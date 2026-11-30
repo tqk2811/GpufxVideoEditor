@@ -92,11 +92,13 @@ fn style(ui: &egui::Ui) -> Style {
     style.tab.tab_body.stroke = Stroke::new(1.0, theme::border());
     // The headers are painted under the bar, in the accent colour for the focused stack.
     style.tab_bar.bg_fill = Color32::TRANSPARENT;
-    style.tab.focused.bg_fill = theme::accent();
-    style.tab.focused.outline_color = theme::accent();
-    style.tab.focused.text_color = theme::on_accent();
-    style.tab.focused_with_kb_focus.bg_fill = theme::accent();
-    style.tab.focused_with_kb_focus.text_color = theme::on_accent();
+    // Flat headers like a Visual Studio tool window: no accent fill, no outline, no rounding.
+    for tab in [&mut style.tab.active, &mut style.tab.inactive, &mut style.tab.focused, &mut style.tab.hovered, &mut style.tab.active_with_kb_focus, &mut style.tab.inactive_with_kb_focus, &mut style.tab.focused_with_kb_focus] {
+        tab.bg_fill = Color32::TRANSPARENT;
+        tab.outline_color = Color32::TRANSPARENT;
+        tab.corner_radius = egui::CornerRadius::ZERO;
+        tab.text_color = theme::text();
+    }
     style.separator.color_idle = theme::background();
     style.separator.color_hovered = theme::accent();
     style.separator.color_dragged = theme::accent();
@@ -156,22 +158,20 @@ struct HeaderState {
     pinned: bool,
     can_float: bool,
     can_dock: bool,
-    /// The focused panel: drawn in the accent colour.
-    active: bool,
 }
 
 impl HeaderState {
-    fn of(layout: &DockLayout, tab: Tab, active: bool) -> Self {
+    fn of(layout: &DockLayout, tab: Tab) -> Self {
         let place = layout.place_of(tab);
-        Self { tab, pinned: place != Some(crate::dock::TabPlace::AutoHidden), can_float: layout.can_float(tab), can_dock: !matches!(place, Some(crate::dock::TabPlace::Main)), active }
+        Self { tab, pinned: place != Some(crate::dock::TabPlace::AutoHidden), can_float: layout.can_float(tab), can_dock: !matches!(place, Some(crate::dock::TabPlace::Main)) }
     }
 
     fn fill(&self) -> Color32 {
-        if self.active { theme::accent() } else { theme::panel_raised() }
+        theme::panel_raised()
     }
 
     fn ink(&self) -> Color32 {
-        if self.active { theme::on_accent() } else { theme::text() }
+        theme::text()
     }
 }
 
@@ -379,7 +379,7 @@ fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<U
         let hidden = state.ui.dock.auto_hidden.iter().find(|hidden| hidden.tab == current.tab).cloned().expect("filtered above");
         let t = ctx.animate_bool_with_time(Id::unique(("auto-hide-slide", current.tab)), true, SLIDE_TIME);
         let rect = flyout_rect(hidden.side, hidden.size, inner, t);
-        let header = HeaderState::of(&state.ui.dock, current.tab, true);
+        let header = HeaderState::of(&state.ui.dock, current.tab);
         let height = style(ui).tab_bar.height;
         egui::Area::new(Id::unique("auto-hide-flyout")).order(egui::Order::Middle).fixed_pos(rect.min).constrain(false).movable(false).show(&ctx, |ui| {
             ui.set_clip_rect(rect.intersect(inner));
@@ -472,9 +472,8 @@ fn show_tree(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRe
     remember_tree(ui.ctx(), base, &dock);
     // The headers: the tab bar of each stack, with its buttons at the right end.
     let language = state.language();
-    let focused = dock.focused_leaf().filter(|path| path.surface.is_main()).map(|path| path.node);
     let mut shapes = Vec::new();
-    for (path, leaf) in dock.iter_leaves().filter(|(path, _)| path.surface.is_main()) {
+    for (_, leaf) in dock.iter_leaves().filter(|(path, _)| path.surface.is_main()) {
         let (rect, body) = (leaf.rect, leaf.viewport);
         let bar = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, body.min.y));
         let Some(&tab) = leaf.tabs.get(leaf.active.0) else { continue };
@@ -483,7 +482,7 @@ fn show_tree(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRe
         }
         // Read from this tree: the layout lacks it while it is drawn.
         let lonely = window.is_some() && dock.iter_all_tabs().count() <= 1;
-        let header = HeaderState { tab, pinned: true, can_float: !lonely, can_dock: window.is_some(), active: focused == Some(path.node) };
+        let header = HeaderState { tab, pinned: true, can_float: !lonely, can_dock: window.is_some() };
         shapes.push(egui::Shape::rect_filled(bar, 0.0, header.fill()));
         if let Some(action) = header_controls(ui, bar, header, language) {
             actions.push((tab, action));
