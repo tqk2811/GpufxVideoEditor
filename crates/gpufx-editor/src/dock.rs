@@ -240,6 +240,23 @@ impl DockLayout {
         tear_offs
     }
 
+    /// Detaches the tab at `dragged` into an `egui_dock` window at `pointer` when a tab drag ended
+    /// over no stack of `state`: `egui_dock` only makes a window when the drop lands inside a
+    /// stack, so a drop on the top bar or outside the OS window would do nothing. A window's only
+    /// tab stays, since tearing it off would only move the window. Returns whether it detached.
+    pub fn detach_dropped(state: &mut DockState<Tab>, dragged: egui_dock::TabPath, pointer: egui::Pos2, lonely: bool) -> bool {
+        if lonely || state.iter_leaves().any(|(_, leaf)| leaf.rect().contains(pointer)) {
+            return false;
+        }
+        let Ok(leaf) = state.leaf(dragged.node_path()) else { return false };
+        if dragged.tab.0 >= leaf.tabs.len() {
+            return false;
+        }
+        let size = leaf.rect().size();
+        state.detach_tab(dragged, egui::Rect::from_min_size(pointer, size));
+        true
+    }
+
     /// Moves each saved window onto the monitor it overlaps most, shrunk to fit; a window that
     /// overlaps none goes on the first monitor. With no monitor or a size that makes no sense, the
     /// window's tabs go back to the main window.
@@ -465,6 +482,20 @@ mod tests {
         assert_eq!(taken[0].at, egui::pos2(30.0, 40.0), "never drawn: it starts where it was dropped");
         assert!(state.iter_surfaces().skip(1).all(|surface| surface.iter_all_tabs().next().is_none()));
         assert!(state.find_tab(&Tab::Inspector).is_none());
+    }
+
+    #[test]
+    fn a_tab_dropped_over_no_stack_is_torn_off() {
+        let mut state = DockLayout::default().state;
+        let path = state.find_tab(&Tab::Inspector).unwrap();
+        // Never drawn: every stack's rectangle is empty, so any point is over none.
+        assert!(DockLayout::detach_dropped(&mut state, path, egui::pos2(-200.0, 50.0), false));
+        let taken = DockLayout::take_egui_windows(&mut state, None, None, 1.0);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(tabs_of(&taken[0].state), vec![Tab::Inspector]);
+        assert!(state.find_tab(&Tab::Inspector).is_none());
+        let path = state.find_tab(&Tab::Library).unwrap();
+        assert!(!DockLayout::detach_dropped(&mut state, path, egui::pos2(0.0, 0.0), true), "a window's only tab stays");
     }
 
     #[test]

@@ -66,9 +66,9 @@ impl TabViewer for Viewer<'_> {
         tab.closable()
     }
 
-    /// Tearing a tab off into a window of its own comes later.
+    /// Every tab may be torn off into a window of its own.
     fn allowed_in_windows(&self, _tab: &mut Tab) -> bool {
-        false
+        true
     }
 
     /// Each panel scrolls what needs it itself.
@@ -106,6 +106,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
         None => Id::unique("main-dock"),
         Some(window) => Id::unique(("floating-dock", window)),
     };
+    tear_off_dropped(ui.ctx(), &mut dock, id, window.is_some());
     DockArea::new(&mut dock)
         .id(id)
         .style(style)
@@ -127,6 +128,29 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
             state.ui.dock.drop_empty_windows();
         }
     }
+}
+
+/// Remembers the tab being dragged and, on the frame it is released over no stack (the top bar,
+/// or outside the OS window: winit captures the mouse on Windows, so the release still comes),
+/// tears it off. `egui_dock` names a tab's widget by its place in the tree, and only acts on a
+/// drop inside a stack itself.
+fn tear_off_dropped(ctx: &egui::Context, dock: &mut DockState<Tab>, id: Id, floating: bool) {
+    let key = id.with("dragged-tab");
+    let tab_id = |path: egui_dock::TabPath| id.with((path.surface, "surface")).with((path.node, "node")).with((path.tab.0, "tab"));
+    let (dragging, released, pointer) = ctx.input(|input| (input.pointer.is_decidedly_dragging(), input.pointer.primary_released(), input.pointer.latest_pos()));
+    if let Some(dragged) = ctx.dragged_id().filter(|_| dragging) {
+        let found = dock.iter_all_tabs().map(|(path, _)| path).find(|path| tab_id(*path) == dragged);
+        if let Some(path) = found {
+            ctx.data_mut(|data| data.insert_temp(key, path));
+        }
+    }
+    if !released {
+        return;
+    }
+    let Some(path) = ctx.data_mut(|data| data.remove_temp::<egui_dock::TabPath>(key)) else { return };
+    let Some(pointer) = pointer else { return };
+    let lonely = floating && dock.iter_all_tabs().count() <= 1;
+    DockLayout::detach_dropped(dock, path, pointer, lonely);
 }
 
 /// Asks to save the layout if it is not the one saved last.
