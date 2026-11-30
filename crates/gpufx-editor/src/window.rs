@@ -1294,7 +1294,7 @@ impl Session {
         }
         let bundling = choice.bundles() || crate::package_manager::backup_folder(&file).is_dir();
         if !bundling {
-            self.write_project(file, choice, Vec::new());
+            let _ = self.write_project(file, choice, Vec::new());
             return;
         }
         let paths = project_paths(Some(&file), &self.package_roots);
@@ -1346,12 +1346,17 @@ impl Session {
         if let Err(message) = outcome.packs {
             problems.push(message);
         }
-        self.write_project(pending.file, pending.choice, problems);
+        // Files added while the copy ran are not in the bundle: written, but said so and kept unsaved.
+        let outside = crate::project_bundle::files_outside_bundle(self.state.project(), &pending.file);
+        if self.write_project(pending.file, pending.choice, problems) && !outside.is_empty() {
+            self.state.report_error(Message::BundleFailed(format!("added while copying, not in the bundle yet (save again): {}", outside.join(", "))));
+            self.state.mark_unsaved();
+        }
     }
 
     /// Writes the project to `file`, then the packed copy when `choice` asks for it. `problems` are
     /// those of the bundle copy before it.
-    fn write_project(&mut self, file: PathBuf, choice: SaveChoice, problems: Vec<String>) {
+    fn write_project(&mut self, file: PathBuf, choice: SaveChoice, problems: Vec<String>) -> bool {
         match save_project_file(self.state.project(), &file) {
             Ok(()) => {
                 if !problems.is_empty() {
@@ -1364,8 +1369,12 @@ impl Session {
                     }
                 }
                 self.state.mark_saved(file);
+                true
             }
-            Err(message) => self.state.report_error(Message::SaveFailed(message)),
+            Err(message) => {
+                self.state.report_error(Message::SaveFailed(message));
+                false
+            }
         }
     }
 

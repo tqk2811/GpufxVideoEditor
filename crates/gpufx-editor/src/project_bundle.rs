@@ -174,6 +174,14 @@ pub fn bundle_media_with(project: &Project, project_file: &Path, progress: &Bund
     Some(report)
 }
 
+/// The files `project` reads that are not in the bundle beside `project_file` and could be:
+/// files added while the bundle was copied for an older copy of the project. Network and device
+/// paths, which the bundle leaves out, and missing files (reported by the copy) are not counted.
+pub fn files_outside_bundle(project: &Project, project_file: &Path) -> Vec<String> {
+    let bundle = backup_folder(project_file);
+    referenced_files(project).into_iter().filter(|source| !gpufx_text::is_network_or_device_path(source) && Path::new(source).is_file() && crate::project_file::relative_under(&bundle, Path::new(source)).is_none()).collect()
+}
+
 /// How many of the files of a bundle copy are done, of how many.
 #[derive(Debug, Default)]
 pub struct BundleProgress {
@@ -429,6 +437,21 @@ mod tests {
         job.cancel();
         // Cancelled at once or finished first: either way the job ends.
         let _ = finished(&job);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_added_after_the_copy_is_found_outside_the_bundle() {
+        let dir = scratch("outside");
+        let a = write(&dir.join("in/a.mp4"), b"first");
+        let file = dir.join("work/film.json");
+        let mut project = project(vec![clip(&a)]);
+        let report = bundle_media(&project, &file);
+        relocate(&mut project, &report.relocated);
+        assert!(files_outside_bundle(&project, &file).is_empty(), "everything is in the bundle");
+        let late = write(&dir.join("in/late.wav"), b"added meanwhile");
+        project.tracks[0].clips.push(clip(&late));
+        assert_eq!(files_outside_bundle(&project, &file), vec![late]);
         let _ = fs::remove_dir_all(&dir);
     }
 

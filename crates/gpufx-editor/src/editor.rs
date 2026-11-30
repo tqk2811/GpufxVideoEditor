@@ -726,6 +726,12 @@ impl EditorState {
     }
 
     /// Records a successful save to `file`.
+    /// Counts the project as not saved, though its file was just written: it still lacks something.
+    pub fn mark_unsaved(&mut self) {
+        // Revisions only grow, so this one is never reached again.
+        self.saved_revision = self.revision.wrapping_sub(1);
+    }
+
     pub fn mark_saved(&mut self, file: PathBuf) {
         self.status = Status::Info(Message::Saved(file.display().to_string()));
         self.project_file = Some(file);
