@@ -44,6 +44,12 @@ use sha2::{Digest, Sha256};
 
 const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MAX_SPARE_IMAGES: usize = 3;
+/// Whether `path` opens and gives its first bytes now.
+fn readable(path: &Path) -> bool {
+    use std::io::Read;
+    std::fs::File::open(path).and_then(|mut file| file.read(&mut [0u8; 16])).is_ok()
+}
+
 /// The longest [`Image::upload`] waits for the GPU to take a picture.
 const STILL_UPLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1274,14 +1280,19 @@ impl D3d12Compositor {
     }
 
     /// `decoded`, remembering its error for the file at `absolute` as it is (`stamp`), so a broken
-    /// file is not read and decoded again on every frame; a success forgets an earlier error.
+    /// file is not read and decoded again on every frame; a success forgets an earlier error. Only
+    /// an error of the content is remembered: when the file cannot be opened and read now (held by
+    /// another program, a drive that went away), the error may pass, so it is tried again.
     fn remember_still_failure<T>(&mut self, absolute: &Path, stamp: (u64, Option<SystemTime>), decoded: Result<T, String>) -> Result<T, String> {
         match &decoded {
             Ok(_) => {
                 self.failed_stills.remove(absolute);
             }
-            Err(message) => {
+            Err(message) if readable(absolute) => {
                 self.failed_stills.insert(absolute.to_path_buf(), (stamp, message.clone()));
+            }
+            Err(_) => {
+                self.failed_stills.remove(absolute);
             }
         }
         decoded
@@ -3140,6 +3151,27 @@ mod tests {
         std::fs::write(&path, b"still not a png, but longer").expect("the changed file");
         assert!(compositor.open_decoder(&clip).is_err());
         assert!(compositor.still_decodes() > decodes, "a changed file is decoded again");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn an_image_that_cannot_be_read_for_now_is_tried_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some((gpu, _)) = overlay_on_hardware() else { return };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../external/FFmpegGpuFilter");
+        let mut compositor = D3d12Compositor::new(Arc::new(gpu), Arc::new(ProjectPaths::new(Path::new("project.json"), vec![root])), 320, 180).expect("a compositor");
+        let folder = std::env::temp_dir().join(format!("gpufx-locked-still-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let path = folder.join("locked.png");
+        std::fs::write(&path, b"not a png at all").expect("the file");
+        let clip = image_clip(&path);
+        // Held open by another program with no sharing: reading fails for now.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).expect("held");
+        assert!(compositor.open_decoder(&clip).is_err());
+        let decodes = compositor.still_decodes();
+        drop(held);
+        assert!(compositor.open_decoder(&clip).is_err(), "still broken");
+        assert!(compositor.still_decodes() > decodes, "a read error is not remembered: the file is read again");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
