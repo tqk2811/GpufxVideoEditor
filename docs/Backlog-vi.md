@@ -32,6 +32,10 @@ Clip H.264 GOP 250 có B-frame tua p95 502 ms so với ngưỡng đề xuất 20
 
 `D3d12Decoder::wait_until_idle` ở `crates/poc/src/decoder.rs` và `SequentialDecoder::wait_idle` ở `crates/d3d12-backend/src/decoder.rs:389-401` chờ CPU trước mỗi `mix` để khung không còn bị decode khác tham chiếu. Phát p99 có lần lên 31,4 ms, sát ngưỡng 33 ms, chưa rõ nguyên nhân. Bản editor cần đồng bộ trên GPU hoặc tách luồng. Ghi ngày 2026-11-09.
 
+### [Thấp] Proxy của clip đã xoá vẫn được giữ mở
+
+`ProxyManager` (`crates/gpufx-editor/src/proxy.rs`) không quên nguồn đã có proxy khi clip của nó bị xoá khỏi project, nên `sync_held` vẫn giữ handle file proxy đó (chặn editor khác dọn nó) tới khi đổi chế độ sang Tắt hoặc đóng app. Nên chỉ giữ proxy của các nguồn trong lần `request` gần nhất. Ghi ngày 2026-11-30.
+
 ### [Thấp] Một file qua nhiều chuỗi đường dẫn thành nhiều mục proxy
 
 `ProxyManager` (`crates/gpufx-editor/src/proxy.rs`) và `ProjectPaths::video_decode_source` lấy khoá map là `std::path::absolute` của đường dẫn, không chuẩn hoá hoa/thường, symlink/junction hay UNC so với ổ đã map; cùng một file qua hai chuỗi khác nhau thành hai mục và (vì `path_key` `proxy.rs:105` chỉ hạ chữ thường) có thể tạo hai proxy. Nên chuẩn hoá bằng `canonicalize`/file ID trước khi làm khoá. Ghi ngày 2026-11-17.
