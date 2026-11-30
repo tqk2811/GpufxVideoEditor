@@ -1,8 +1,8 @@
 # Backlog
 
-### [Vừa] Lưu kèm gói chép media ngay trên luồng UI
+### [Thấp] Lưu kèm gói: tệp đóng gói vẫn ghi trên luồng UI, huỷ chỉ giữa hai tệp
 
-`save_project` (`crates/gpufx-editor/src/window.rs`) gọi `project_bundle::bundle_media` và `package_manager::backup_used_packs` đồng bộ trên luồng UI. Cùng ổ thì chỉ tạo hard link nên nhanh, nhưng khác ổ (hoặc ổ không hỗ trợ hard link) thì chép media lớn làm treo giao diện tới khi chép xong. Nên chuyển sang tác vụ nền có tiến độ, rồi mới đổi đường dẫn trong project và ghi JSON. Ghi ngày 2026-11-20.
+Chép media và gói của "Lưu kèm gói" đã chạy nền (`BundleJob` trong `crates/gpufx-editor/src/project_bundle.rs`, tiến độ theo số tệp trên thanh trên cùng). Còn lại: `project_zip::write_packed` (tuỳ chọn tệp `.zip.gpufxproj`) vẫn chạy đồng bộ trên luồng UI sau khi ghi JSON; tiến độ và nút Huỷ chỉ tính theo tệp, nên một tệp video lớn chép sang ổ khác vẫn chạy hết mới dừng, và thanh tiến độ đứng yên trong lúc đó. Ghi ngày 2026-11-20, cập nhật 2026-11-30.
 
 ### [Thấp] Xoá nền: matte chạy trên ảnh đã kéo giãn theo khung project
 

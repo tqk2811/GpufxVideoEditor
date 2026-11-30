@@ -16,8 +16,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
 
-use d3d12_backend::is_asset_source;
+use d3d12_backend::{is_asset_source, ProjectPaths};
 use engine::{FontRef, Project};
 
 use crate::package_manager::{backup_folder, link_or_copy, next_unique};
@@ -107,13 +110,30 @@ fn numbered(name: &Path, n: usize) -> String {
 /// in the bundle stays where it is; a copy that is up to date is kept; a missing file or one on the
 /// network or a device is left out. A failure on one file does not stop the others.
 pub fn bundle_media(project: &Project, project_file: &Path) -> BundleReport {
+    bundle_media_with(project, project_file, &BundleProgress::default(), &AtomicBool::new(false), &|| {}).expect("nothing cancels it")
+}
+
+/// [`bundle_media`], counting the files in `progress` (and calling `step` after each) and stopping
+/// before the next file once `cancel` is set (`None` then; the files placed so far stay in the
+/// bundle, unused).
+pub fn bundle_media_with(project: &Project, project_file: &Path, progress: &BundleProgress, cancel: &AtomicBool, step: &dyn Fn()) -> Option<BundleReport> {
     let bundle = backup_folder(project_file);
     let media = bundle.join(MEDIA_FOLDER);
     let working = bundle.join(".copying");
     let mut report = BundleReport::default();
     // The copies given out this time, so two files never share one.
     let mut taken: Vec<PathBuf> = Vec::new();
-    for source in referenced_files(project) {
+    let sources = referenced_files(project);
+    progress.total.store(sources.len(), Ordering::Relaxed);
+    for (index, source) in sources.into_iter().enumerate() {
+        progress.done.store(index, Ordering::Relaxed);
+        if index > 0 {
+            step();
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = fs::remove_dir(&working);
+            return None;
+        }
         if gpufx_text::is_network_or_device_path(&source) || crate::project_file::relative_under(&bundle, Path::new(&source)).is_some() {
             continue;
         }
@@ -149,8 +169,87 @@ pub fn bundle_media(project: &Project, project_file: &Path) -> BundleReport {
         }
         report.relocated.insert(source, std::path::absolute(&to).unwrap_or(to).to_string_lossy().into_owned());
     }
+    progress.done.store(progress.total.load(Ordering::Relaxed), Ordering::Relaxed);
     let _ = fs::remove_dir(&working);
-    report
+    Some(report)
+}
+
+/// How many of the files of a bundle copy are done, of how many.
+#[derive(Debug, Default)]
+pub struct BundleProgress {
+    done: AtomicUsize,
+    total: AtomicUsize,
+}
+
+impl BundleProgress {
+    /// `(done, total)`.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed))
+    }
+}
+
+/// What a finished [`BundleJob`] did: the media copied, and the packs copied or why not.
+#[derive(Debug)]
+pub struct BundleOutcome {
+    pub report: BundleReport,
+    pub packs: Result<usize, String>,
+}
+
+/// The copying of a save with its bundle, on a thread of its own so a copy to another volume does
+/// not stop the window: the media into the bundle, then the packs (see
+/// [`crate::package_manager::backup_used_packs`]). The window then points the project at the
+/// copies and writes it. The thread is never joined, like the other tasks of the window.
+pub struct BundleJob {
+    cancel: Arc<AtomicBool>,
+    progress: Arc<BundleProgress>,
+    result: Receiver<Option<BundleOutcome>>,
+}
+
+impl BundleJob {
+    /// Starts copying for `project` saved as `project_file`; `wake` is called on the thread after
+    /// each file and once the result is in (to redraw the window).
+    pub fn start(project: Project, paths: ProjectPaths, project_file: PathBuf, wake: impl Fn() + Send + 'static) -> Result<Self, String> {
+        let (cancel, progress) = (Arc::new(AtomicBool::new(false)), Arc::new(BundleProgress::default()));
+        let (sender, result) = channel();
+        let (thread_cancel, thread_progress) = (cancel.clone(), progress.clone());
+        std::thread::Builder::new()
+            .name("bundle".to_owned())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let report = bundle_media_with(&project, &project_file, &thread_progress, &thread_cancel, &wake)?;
+                    if thread_cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let packs = crate::package_manager::backup_used_packs(&project, &paths, &project_file);
+                    Some(BundleOutcome { report, packs })
+                }));
+                let outcome = outcome.unwrap_or_else(|_| Some(BundleOutcome { report: BundleReport { failed: vec!["the bundle copy stopped unexpectedly".to_owned()], ..BundleReport::default() }, packs: Ok(0) }));
+                let _ = sender.send(outcome);
+                wake();
+            })
+            .map_err(|e| format!("starting the bundle thread failed: {e}"))?;
+        Ok(Self { cancel, progress, result })
+    }
+
+    /// Stops before the next file; the job then finishes with `None`.
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// `(done, total)` files of the media.
+    pub fn progress(&self) -> (usize, usize) {
+        self.progress.counts()
+    }
+
+    /// The outcome once the job ended: `Some(None)` when it was cancelled. `None` while it runs.
+    pub fn poll(&self) -> Option<Option<BundleOutcome>> {
+        match self.result.try_recv() {
+            Ok(outcome) => Some(outcome),
+            Err(TryRecvError::Empty) => None,
+            // The thread is gone without a word: nothing was finished.
+            Err(TryRecvError::Disconnected) => Some(None),
+        }
+    }
 }
 
 /// Links or copies `from` to `to`, which does not exist, through `working` so `to` is never half
@@ -184,6 +283,7 @@ pub fn relocate(project: &mut Project, relocated: &BTreeMap<String, String>) {
 mod tests {
     use super::*;
     use engine::{Clip, MotionTrack, Output, Time, Track, TrackKind};
+    use std::sync::mpsc::channel;
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("gpufx-project-bundle-{name}-{}", std::process::id()));
@@ -273,6 +373,62 @@ mod tests {
         let third = bundle_media(&project, &file);
         assert_eq!(third.written, 1);
         assert!(third.relocated[&a].ends_with("clip (2).mp4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Waits for `job` to end.
+    fn finished(job: &BundleJob) -> Option<BundleOutcome> {
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(outcome) = job.poll() {
+                return outcome;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(20), "the job did not end");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_bundle_job_copies_on_its_own_thread_and_reports_its_files() {
+        let dir = scratch("job");
+        let a = write(&dir.join("in/a.mp4"), b"first");
+        let b = write(&dir.join("in/b.wav"), b"second");
+        let file = dir.join("work/film.json");
+        let (woken, wake) = channel();
+        let caller = std::thread::current().id();
+        // Woken after the first file, then once done.
+        let job = BundleJob::start(project(vec![clip(&a), clip(&b)]), ProjectPaths::new(&file, Vec::new()), file.clone(), move || {
+            let _ = woken.send(std::thread::current().id());
+        })
+        .expect("a job");
+        let outcome = finished(&job).expect("not cancelled");
+        assert_ne!(wake.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), caller, "the copy ran on another thread");
+        assert!(wake.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "and woke the window again at the end");
+        assert!(outcome.report.failed.is_empty(), "{:?}", outcome.report.failed);
+        assert_eq!(outcome.report.written, 2);
+        assert_eq!(outcome.packs, Ok(0));
+        assert_eq!(job.progress(), (2, 2));
+        assert!(dir.join("work/film.bundle/media/video/a.mp4").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancelled_bundle_job_stops_before_the_next_file_and_reports_nothing() {
+        let dir = scratch("job-cancel");
+        let a = write(&dir.join("in/a.mp4"), b"first");
+        let file = dir.join("work/film.json");
+        let progress = BundleProgress::default();
+        assert!(bundle_media_with(&project(vec![clip(&a)]), &file, &progress, &AtomicBool::new(true), &|| {}).is_none());
+        assert!(!dir.join("work/film.bundle/media/video/a.mp4").exists(), "nothing was placed");
+        assert_eq!(progress.counts(), (0, 1));
+        let (woken, _wake) = channel();
+        let job = BundleJob::start(project(vec![clip(&a)]), ProjectPaths::new(&file, Vec::new()), file.clone(), move || {
+            let _ = woken.send(());
+        })
+        .expect("a job");
+        job.cancel();
+        // Cancelled at once or finished first: either way the job ends.
+        let _ = finished(&job);
         let _ = fs::remove_dir_all(&dir);
     }
 

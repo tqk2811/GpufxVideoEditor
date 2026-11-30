@@ -192,6 +192,8 @@ struct Session {
     proxy_sources: (Option<(u64, usize)>, Vec<(String, PathBuf)>),
     /// The status revision of the proxies the badges were built from.
     proxy_statuses: Option<u64>,
+    /// A save with its bundle whose files are being copied; the project is written once done.
+    bundle_copy: Option<PendingBundle>,
     /// When a floating window last moved or was resized; its place is saved once it rests.
     dock_geometry_changed_at: Option<Instant>,
     /// The titles now on the floating windows, by id.
@@ -344,6 +346,7 @@ impl Session {
             next_proxy_recheck: Instant::now() + crate::proxy::RECHECK_INTERVAL,
             proxy_sources: (None, Vec::new()),
             proxy_statuses: None,
+            bundle_copy: None,
             dock_geometry_changed_at: None,
             floating_titles: HashMap::new(),
             drew_this_turn: false,
@@ -757,6 +760,7 @@ impl Session {
         self.collect_text_style_library();
         self.collect_pack_list();
         self.collect_arrivals();
+        self.poll_bundle_copy();
         self.poll_export();
         self.collect_preview();
         self.poll_playback();
@@ -1276,31 +1280,80 @@ impl Session {
     }
 
     /// A project saved with its packs (a bundle beside it, see [`crate::project_bundle`]) keeps its
-    /// packs and media there up to date on every later save to that file.
-    /// The copying runs on this thread for now; see the backlog.
+    /// packs and media there up to date on every later save to that file. The copying runs on a
+    /// thread of its own ([`crate::project_bundle::BundleJob`]), with its progress in the top bar;
+    /// the project is pointed at the copies and written once it is done ([`Self::poll_bundle_copy`]).
     fn save_project(&mut self, file: PathBuf, choice: SaveChoice) {
-        if !self.state.project_file().is_some_and(|current| d3d12_backend::same_file(current, &file)) && held_elsewhere(&file) {
+        if self.bundle_copy.is_some() {
+            self.state.report_info(Message::BundleCopyRunning);
+            return;
+        }
+        if self.held_by_another(&file) {
             self.state.report_refused(Message::ProjectInUse(file.display().to_string()));
             return;
         }
         let bundling = choice.bundles() || crate::package_manager::backup_folder(&file).is_dir();
-        let mut problems = Vec::new();
-        if bundling {
-            let report = crate::project_bundle::bundle_media(self.state.project(), &file);
-            self.state.relocate_files(&report.relocated);
-            problems.extend(report.failed);
-            if !report.missing.is_empty() {
-                problems.push(format!("missing: {}", report.missing.join(", ")));
-            }
+        if !bundling {
+            self.write_project(file, choice, Vec::new());
+            return;
         }
+        let paths = project_paths(Some(&file), &self.package_roots);
+        let window = self.window.clone();
+        match crate::project_bundle::BundleJob::start(self.state.project().clone(), paths, file.clone(), move || window.request_redraw()) {
+            Ok(job) => {
+                self.state.ui.bundle_progress = Some(job.progress());
+                self.bundle_copy = Some(PendingBundle { job, file, choice, generation: self.state.project_generation() });
+            }
+            Err(message) => self.state.report_error(Message::SaveFailed(message)),
+        }
+    }
+
+    /// Whether another editor holds `file`, which is not the file of the open project.
+    fn held_by_another(&self, file: &Path) -> bool {
+        !self.state.project_file().is_some_and(|current| d3d12_backend::same_file(current, file)) && held_elsewhere(file)
+    }
+
+    /// Shows how far the copying of a save with its bundle got, and once it is done points the
+    /// project at the copies and writes it. Edits made meanwhile are written too. Nothing is
+    /// written when the copy was cancelled or another project was opened meanwhile.
+    fn poll_bundle_copy(&mut self) {
+        let Some(pending) = &self.bundle_copy else { return };
+        let Some(outcome) = pending.job.poll() else {
+            self.state.ui.bundle_progress = Some(pending.job.progress());
+            return;
+        };
+        let Some(pending) = self.bundle_copy.take() else { return };
+        self.state.ui.bundle_progress = None;
+        let Some(outcome) = outcome else {
+            self.state.report_info(Message::BundleCopyCancelled);
+            return;
+        };
+        if pending.generation != self.state.project_generation() {
+            self.state.report_info(Message::BundleCopyDropped);
+            return;
+        }
+        // Another editor may have opened the file while it was copied for.
+        if self.held_by_another(&pending.file) {
+            self.state.report_refused(Message::ProjectInUse(pending.file.display().to_string()));
+            return;
+        }
+        let report = outcome.report;
+        self.state.relocate_files(&report.relocated);
+        let mut problems = report.failed;
+        if !report.missing.is_empty() {
+            problems.push(format!("missing: {}", report.missing.join(", ")));
+        }
+        if let Err(message) = outcome.packs {
+            problems.push(message);
+        }
+        self.write_project(pending.file, pending.choice, problems);
+    }
+
+    /// Writes the project to `file`, then the packed copy when `choice` asks for it. `problems` are
+    /// those of the bundle copy before it.
+    fn write_project(&mut self, file: PathBuf, choice: SaveChoice, problems: Vec<String>) {
         match save_project_file(self.state.project(), &file) {
             Ok(()) => {
-                if bundling {
-                    let paths = project_paths(Some(&file), &self.package_roots);
-                    if let Err(message) = crate::package_manager::backup_used_packs(self.state.project(), &paths, &file) {
-                        problems.push(message);
-                    }
-                }
                 if !problems.is_empty() {
                     self.state.report_error(Message::BundleFailed(problems.join("; ")));
                 }
@@ -1807,7 +1860,12 @@ impl Session {
         self.perform(action);
     }
 
+    /// Closing waits for a save with its bundle that is copying: the user cancels it or lets it end.
     fn close_requested(&mut self) {
+        if self.bundle_copy.is_some() {
+            self.state.report_info(Message::BundleCopyRunning);
+            return;
+        }
         let action = self.tasks.close_requested(&mut self.state);
         self.perform(action);
     }
@@ -1905,6 +1963,11 @@ impl Session {
                 }
             }
             UiRequest::CancelProxies => self.proxies.cancel_all(),
+            UiRequest::CancelBundleCopy => {
+                if let Some(pending) = &self.bundle_copy {
+                    pending.job.cancel();
+                }
+            }
             UiRequest::RetryProxies => self.proxies.retry_failed(),
             UiRequest::SetAutosave(seconds) => {
                 self.state.ui.autosave_seconds = seconds;
@@ -2477,6 +2540,15 @@ fn proxy_sources(project: &Project, paths: &ProjectPaths) -> Vec<(String, PathBu
         }
     }
     found
+}
+
+/// A save with its bundle while its files are copied.
+struct PendingBundle {
+    job: crate::project_bundle::BundleJob,
+    file: PathBuf,
+    choice: SaveChoice,
+    /// The project the save is for; another one opened meanwhile drops it.
+    generation: u64,
 }
 
 #[cfg(test)]
