@@ -48,8 +48,8 @@ use crate::ui::{self, UiRequest};
 const PLAYING_REPAINT: Duration = Duration::from_millis(16);
 /// How long a floating window must rest after a move or resize before its place is saved.
 const DOCK_GEOMETRY_SAVE_DELAY: Duration = Duration::from_millis(500);
-/// The smallest client size of a floating window.
-const FLOATING_MIN_SIZE: [u32; 2] = [320, 240];
+/// The smallest client size of a floating window, in logical pixels (points at 100 % zoom).
+const FLOATING_MIN_SIZE: [f64; 2] = [320.0, 240.0];
 /// How long after a frame a redraw in the same turn of the event loop draws again.
 const MIN_FRAME_GAP: Duration = Duration::from_millis(8);
 /// How often the export bar moves.
@@ -918,15 +918,12 @@ impl Session {
         Some(due)
     }
 
-    /// The top left corner of the client area of the main window (`None`) or of floating window
-    /// `id`, in physical screen pixels.
-    fn client_origin(&self, window: Option<u64>) -> Option<[i32; 2]> {
-        let window = match window {
+    /// The main window (`None`) or floating window `id`.
+    fn any_window(&self, window: Option<u64>) -> Option<&Window> {
+        match window {
             None => Some(self.presenter.window()),
             Some(id) => self.presenter.floating_windows().find(|(other, _)| *other == id).map(|(_, window)| window),
-        }?;
-        let position = window.inner_position().ok()?;
-        Some([position.x, position.y])
+        }
     }
 
     /// Gives the tabs dragged out of a dock area this frame windows of their own, where they were
@@ -938,10 +935,16 @@ impl Session {
         }
         let monitors = monitor_rects(event_loop);
         for tear_off in tear_offs {
-            let scale = tear_off.pixels_per_point;
-            let origin = self.client_origin(tear_off.from).unwrap_or([0, 0]);
-            let position = [origin[0] + (tear_off.at.x * scale) as i32, origin[1] + (tear_off.at.y * scale) as i32];
-            let size = [((tear_off.size.x * scale) as u32).max(FLOATING_MIN_SIZE[0]), (((tear_off.size.y + ui::FLOATING_BAR_HEIGHT) * scale) as u32).max(FLOATING_MIN_SIZE[1])];
+            let source = self.any_window(tear_off.from);
+            // The outer corner, as the layout saves and restores: the windows have the same style,
+            // so their client areas lie the same way inside them.
+            let origin = source.and_then(|window| window.outer_position().ok()).map_or([0, 0], |position| [position.x, position.y]);
+            let source_scale = tear_off.pixels_per_point as f64;
+            let zoom = source.map_or(1.0, |window| source_scale / window.scale_factor());
+            let tabs = [origin[0] + (tear_off.at.x as f64 * source_scale) as i32, origin[1] + (tear_off.at.y as f64 * source_scale) as i32];
+            // The new window takes the scale of the monitor the tabs were dropped on.
+            let scale = monitor_scale_at(event_loop, tabs).map_or(source_scale, |scale| scale * zoom);
+            let (position, size) = tear_off_geometry(tabs, tear_off.size, scale);
             let (position, size) = crate::dock::fit_window(position, size, &monitors).unwrap_or((position, size));
             self.state.ui.dock.add_window(tear_off.state, position, size);
         }
@@ -951,12 +954,8 @@ impl Session {
     /// Opens a real window for each floating window of the layout without one, and closes those
     /// whose floating window left the layout. A window that cannot open docks its tabs back.
     fn sync_floating_windows(&mut self, event_loop: &ActiveEventLoop) {
+        self.close_gone_windows();
         let wanted: Vec<u64> = self.state.ui.dock.windows.iter().map(|window| window.id).collect();
-        let gone: Vec<u64> = self.presenter.floating_windows().map(|(id, _)| id).filter(|id| !wanted.contains(id)).collect();
-        for id in gone {
-            self.presenter.remove_window(id);
-            self.floating_titles.remove(&id);
-        }
         let mut failed = false;
         for id in wanted {
             if self.presenter.floating_windows().any(|(other, _)| other == id) {
@@ -1006,10 +1005,20 @@ impl Session {
         }
     }
 
-    /// The user closed floating window `id`: its panels close, the player goes back.
-    fn close_floating(&mut self, event_loop: &ActiveEventLoop, id: u64) {
+    /// Closes the real windows whose floating window left the layout.
+    fn close_gone_windows(&mut self) {
+        let gone: Vec<u64> = self.presenter.floating_windows().map(|(id, _)| id).filter(|id| self.state.ui.dock.window(*id).is_none()).collect();
+        for id in gone {
+            self.presenter.remove_window(id);
+            self.floating_titles.remove(&id);
+        }
+    }
+
+    /// The user closed floating window `id`, with its close button or through the OS: its panels
+    /// close, the player goes back.
+    fn close_floating(&mut self, id: u64) {
         self.state.ui.dock.close_window(id);
-        self.sync_floating_windows(event_loop);
+        self.close_gone_windows();
         self.save_dock_layout();
         self.presenter.request_redraw_all();
     }
@@ -1696,12 +1705,7 @@ impl Session {
                     self.close_requested();
                     self.presenter.window().request_redraw();
                 }
-                // The window itself goes in `sync_floating_windows` on the next frame.
-                Some(id) => {
-                    self.state.ui.dock.close_window(id);
-                    self.save_dock_layout();
-                    self.presenter.request_redraw_all();
-                }
+                Some(id) => self.close_floating(id),
             }
             return;
         }
@@ -2181,7 +2185,7 @@ impl Session {
             window_redraw(self);
         }
         match event {
-            WindowEvent::CloseRequested => self.close_floating(event_loop, id),
+            WindowEvent::CloseRequested => self.close_floating(id),
             WindowEvent::DroppedFile(path) => {
                 let at = self.presenter.floating_windows().find(|(other, _)| *other == id).and_then(|(_, window)| cursor_in_window(window));
                 self.state.ui.files_dropped.push((path, at));
@@ -2221,6 +2225,27 @@ fn monitor_rects(event_loop: &ActiveEventLoop) -> Vec<crate::dock::MonitorRect> 
             ([position.x, position.y], [size.width, size.height])
         })
         .collect()
+}
+
+/// The scale factor of the monitor that holds `point`, in physical screen pixels.
+fn monitor_scale_at(event_loop: &ActiveEventLoop, point: [i32; 2]) -> Option<f64> {
+    event_loop
+        .available_monitors()
+        .find(|monitor| {
+            let (position, size) = (monitor.position(), monitor.size());
+            (position.x..position.x + size.width as i32).contains(&point[0]) && (position.y..position.y + size.height as i32).contains(&point[1])
+        })
+        .map(|monitor| monitor.scale_factor())
+}
+
+/// The outer position and client size, in physical pixels, of a window for tabs torn off to
+/// `tabs` (the top left corner of their area) with `size` in points, at `scale` pixels per point.
+/// The window's bar goes above the tabs, so they stay where they were dropped; the size is at
+/// least [`FLOATING_MIN_SIZE`], in points as well.
+fn tear_off_geometry(tabs: [i32; 2], size: egui::Vec2, scale: f64) -> ([i32; 2], [u32; 2]) {
+    let bar = ui::FLOATING_BAR_HEIGHT as f64;
+    let logical = [(size.x as f64).max(FLOATING_MIN_SIZE[0]), (size.y as f64 + bar).max(FLOATING_MIN_SIZE[1])];
+    ([tabs[0], tabs[1] - (bar * scale).round() as i32], [(logical[0] * scale).round() as u32, (logical[1] * scale).round() as u32])
 }
 
 /// Where the pointer is in the window, in physical pixels. During a file drag the window gets no pointer
@@ -2323,7 +2348,18 @@ mod tests {
     }
 
     #[test]
+    fn a_torn_off_window_puts_its_bar_above_the_tabs_and_keeps_the_minimum_in_points() {
+        let bar = ui::FLOATING_BAR_HEIGHT as f64;
+        let (position, size) = tear_off_geometry([1000, 500], egui::vec2(600.0, 400.0), 1.5);
+        assert_eq!(position, [1000, 500 - (bar * 1.5).round() as i32], "the tabs land where they were dropped");
+        assert_eq!(size, [900, ((400.0 + bar) * 1.5).round() as u32]);
+        let (_, size) = tear_off_geometry([0, 0], egui::vec2(100.0, 50.0), 2.0);
+        assert_eq!(size, [640, 480], "the minimum is in points, as the window's own minimum");
+    }
+
+    #[test]
     fn only_the_preview_paths_hold_the_proxies() {
+
         let original = PathBuf::from(r"D:\work\a.mp4");
         let proxy = PathBuf::from(r"C:\cache\a-proxy.mp4");
         let (shared, preview) = session_paths(ProjectPaths::new(std::path::Path::new(r"D:\work\p.json"), Vec::new()), HashMap::from([(original.clone(), d3d12_backend::ProxyFile::plain(proxy.clone()))]));
