@@ -23,7 +23,7 @@ use std::sync::Arc;
 use d3d12_backend::{is_asset_source, ProjectPaths};
 use engine::{FontRef, Project};
 
-use crate::package_manager::{backup_folder, link_or_copy, next_unique};
+use crate::package_manager::{backup_folder, next_unique};
 use crate::project_file::{same_source, texture_files};
 
 /// The folder under the bundle holding the media.
@@ -161,7 +161,11 @@ pub fn bundle_media_with(project: &Project, project_file: &Path, progress: &Bund
         };
         taken.push(to.clone());
         if !up_to_date(&meta, &to) {
-            if let Err(e) = place(from, &to, &working) {
+            if let Err(e) = place(from, &to, &working, cancel) {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = fs::remove_dir(&working);
+                    return None;
+                }
                 report.failed.push(format!("{source}: {e}"));
                 continue;
             }
@@ -261,18 +265,53 @@ impl BundleJob {
 }
 
 /// Links or copies `from` to `to`, which does not exist, through `working` so `to` is never half
-/// written.
-fn place(from: &Path, to: &Path, working: &Path) -> std::io::Result<()> {
+/// written. A copy stops between two blocks once `cancel` is set.
+fn place(from: &Path, to: &Path, working: &Path, cancel: &AtomicBool) -> std::io::Result<()> {
     fs::create_dir_all(working)?;
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
     let temporary = working.join(next_unique());
-    let result = link_or_copy(from, &temporary).and_then(|()| fs::rename(&temporary, to));
+    let result = link_or_copy_stoppable(from, &temporary, cancel).and_then(|()| fs::rename(&temporary, to));
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+/// The size of a block of [`link_or_copy_stoppable`]: a cancel waits for one block at most.
+const COPY_BLOCK: usize = 4 << 20;
+
+/// [`crate::package_manager::link_or_copy`], copying in blocks of [`COPY_BLOCK`] and stopping with `Interrupted` once
+/// `cancel` is set, so a large file to another volume does not hold a cancel up.
+fn link_or_copy_stoppable(from: &Path, to: &Path, cancel: &AtomicBool) -> std::io::Result<()> {
+    if fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
+    copy_stoppable(from, to, cancel)
+}
+
+/// Copies `from` to `to` block by block, stopping with `Interrupted` once `cancel` is set; the copy
+/// gets the modification time of `from`, as [`crate::package_manager::link_or_copy`] gives it.
+fn copy_stoppable(from: &Path, to: &Path, cancel: &AtomicBool) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut source = fs::File::open(from)?;
+    let mut target = fs::File::create(to)?;
+    let mut block = vec![0u8; COPY_BLOCK];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let read = source.read(&mut block)?;
+        if read == 0 {
+            break;
+        }
+        target.write_all(&block[..read])?;
+    }
+    if let Ok(modified) = source.metadata().and_then(|meta| meta.modified()) {
+        let _ = target.set_modified(modified);
+    }
+    Ok(())
 }
 
 /// Points every path of `project` found in `relocated` at its new place.
@@ -452,6 +491,21 @@ mod tests {
         let late = write(&dir.join("in/late.wav"), b"added meanwhile");
         project.tracks[0].clips.push(clip(&late));
         assert_eq!(files_outside_bundle(&project, &file), vec![late]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_block_copy_stops_when_cancelled_and_keeps_the_time_otherwise() {
+        let dir = scratch("stoppable");
+        let from = dir.join("big.bin");
+        let bytes: Vec<u8> = (0..COPY_BLOCK + 10).map(|i| i as u8).collect();
+        fs::write(&from, &bytes).unwrap();
+        let error = copy_stoppable(&from, &dir.join("stopped.bin"), &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        let to = dir.join("copy.bin");
+        copy_stoppable(&from, &to, &AtomicBool::new(false)).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), bytes);
+        assert_eq!(fs::metadata(&to).unwrap().modified().unwrap(), fs::metadata(&from).unwrap().modified().unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 

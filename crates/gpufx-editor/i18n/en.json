@@ -102,6 +102,7 @@
   "packSaveWithPacksFailed": "The setting could not be saved: {detail}",
   "bundleFailed": "The project was saved, but its bundle is not complete: {detail}",
   "bundleCopying": "Copying into the bundle: {done}/{total} files",
+  "promptCancelBundleCopy": "The project is still being saved with its packs. Stop the copy and close? The project file is not written.",
   "bundleCopyRunning": "The project is being saved with its packs. Wait for the copy to finish, or cancel it in the top bar.",
   "bundleCopyCancelled": "Saving with packs was cancelled; the project file was not written.",
   "bundleCopyDropped": "Another project was opened while the bundle was copied, so that save was not written.",

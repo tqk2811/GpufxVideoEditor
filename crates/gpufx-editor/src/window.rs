@@ -1557,6 +1557,10 @@ impl Session {
                 self.audio_preview.stop();
             }
             Action::Exit => {
+                // A save with its bundle still copying was agreed to stop (see `Tasks::close_requested`).
+                if let Some(pending) = self.bundle_copy.take() {
+                    pending.job.cancel();
+                }
                 self.exit_accepted = true;
                 self.autosave.finish_clean();
             }
@@ -1869,12 +1873,7 @@ impl Session {
         self.perform(action);
     }
 
-    /// Closing waits for a save with its bundle that is copying: the user cancels it or lets it end.
     fn close_requested(&mut self) {
-        if self.bundle_copy.is_some() {
-            self.state.report_info(Message::BundleCopyRunning);
-            return;
-        }
         let action = self.tasks.close_requested(&mut self.state);
         self.perform(action);
     }

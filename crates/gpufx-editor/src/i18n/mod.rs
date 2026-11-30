@@ -206,6 +206,7 @@ pub enum Message {
     PromptDiscardForOpen,
     PromptDiscardForClose,
     PromptCancelExport,
+    PromptCancelBundleCopy,
 
     // Export.
     NothingToExport,
@@ -896,6 +897,7 @@ impl Message {
         Message::PromptDiscardForOpen => Text::key("promptDiscardForOpen"),
         Message::PromptDiscardForClose => Text::key("promptDiscardForClose"),
         Message::PromptCancelExport => Text::key("promptCancelExport"),
+        Message::PromptCancelBundleCopy => Text::key("promptCancelBundleCopy"),
         Message::NothingToExport => Text::key("nothingToExport"),
         Message::ExportProgress { done, total } => Text::key("exportProgress").arg("done", done).arg("total", total),
         Message::ExportCancelled => Text::key("exportCancelled"),
@@ -1693,6 +1695,7 @@ mod tests {
         Message::PromptDiscardForOpen,
         Message::PromptDiscardForClose,
         Message::PromptCancelExport,
+        Message::PromptCancelBundleCopy,
         Message::NothingToExport,
         Message::ExportProgress { done: 2, total: 2 },
         Message::ExportFinished { frames: 2, path: s(), encoder: s() },
