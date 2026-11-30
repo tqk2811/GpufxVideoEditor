@@ -93,6 +93,43 @@ pub fn held_window_origin(cursor: [i32; 2], held: [f64; 2], scale: f64) -> [i32;
     [cursor[0] - (held[0] * scale).round() as i32, cursor[1] - (held[1] * scale).round() as i32]
 }
 
+/// How long a hold the app asked for waits for the move loop of the OS to start. The loop starts
+/// from a posted message, within a few frames; a hold older than this belongs to a move that never
+/// started, and must not take over a later move the user starts on the bar.
+pub const HOLD_START_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The held point of the moves of one window: a hold the app asked for is pending until the OS
+/// enters its move loop, armed for that one move, and dropped when it ends. A move the app did not
+/// start (the user dragging the bar) holds nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HeldMove {
+    pending: Option<([f64; 2], std::time::Instant)>,
+    armed: Option<[f64; 2]>,
+}
+
+impl HeldMove {
+    /// The app asks the OS to move the window held at `held`, at `now`; `None` forgets any hold.
+    pub fn hold(&mut self, held: Option<[f64; 2]>, now: std::time::Instant) {
+        *self = Self { pending: held.map(|held| (held, now)), armed: None };
+    }
+
+    /// The OS entered its move or size loop at `now`: a recent pending hold arms for it.
+    pub fn enter(&mut self, now: std::time::Instant) {
+        let pending = self.pending.take();
+        self.armed = pending.filter(|(_, at)| now.saturating_duration_since(*at) <= HOLD_START_WINDOW).map(|(held, _)| held);
+    }
+
+    /// The OS left its move or size loop.
+    pub fn exit(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The held point of the move in progress, if the app started it.
+    pub fn held(&self) -> Option<[f64; 2]> {
+        self.armed
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::cell::RefCell;
@@ -106,7 +143,7 @@ mod imp {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClientRect, GetCursorPos, GetSystemMetrics, IsZoomed, PostMessageW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SC_MAXIMIZE, SC_RESTORE,
-        SM_SWAPBUTTON, WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SYSCOMMAND,
+        SM_SWAPBUTTON, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SYSCOMMAND,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -128,7 +165,7 @@ mod imp {
         move_ended: bool,
         /// The point the pointer holds the window by during the move the app asked the OS for, in
         /// pixels from the outer corner at a scale of 1.
-        held: Option<[f64; 2]>,
+        held: super::HeldMove,
     }
 
     thread_local! {
@@ -182,12 +219,12 @@ mod imp {
     /// pointer has moved on by then; a monitor of another scale then scales the wrong offset.
     pub fn hold(window: &winit::window::Window, held: Option<[f64; 2]>) {
         let Some(hwnd) = hwnd(window) else { return };
-        FRAMES.with_borrow_mut(|frames| frames.entry(hwnd as usize).or_default().held = held);
+        FRAMES.with_borrow_mut(|frames| frames.entry(hwnd as usize).or_default().held.hold(held, std::time::Instant::now()));
     }
 
     /// Where window `hwnd`, held during a move, goes at `dpi` with the pointer where it is now.
     pub(crate) fn held_origin(hwnd: HWND, dpi: u32) -> Option<[i32; 2]> {
-        let held = FRAMES.with_borrow(|frames| frames.get(&(hwnd as usize)).and_then(|frame| frame.held))?;
+        let held = FRAMES.with_borrow(|frames| frames.get(&(hwnd as usize)).and_then(|frame| frame.held.held()))?;
         let cursor = cursor_position()?;
         Some(held_window_origin(cursor, held, dpi as f64 / 96.0))
     }
@@ -273,6 +310,10 @@ mod imp {
                 unsafe { PostMessageW(hwnd, WM_SYSCOMMAND, command as WPARAM, 0) };
                 0
             }
+            WM_ENTERSIZEMOVE => {
+                FRAMES.with_borrow_mut(|frames| frames.entry(hwnd as usize).or_default().held.enter(std::time::Instant::now()));
+                unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+            }
             // Only a move sends WM_MOVING, so a resize is not taken for a move.
             WM_MOVING => {
                 FRAMES.with_borrow_mut(|frames| frames.entry(hwnd as usize).or_default().moving = true);
@@ -287,7 +328,7 @@ mod imp {
             WM_EXITSIZEMOVE => {
                 FRAMES.with_borrow_mut(|frames| {
                     let frame = frames.entry(hwnd as usize).or_default();
-                    frame.held = None;
+                    frame.held.exit();
                     if std::mem::take(&mut frame.moving) {
                         frame.move_ended = true;
                     }
@@ -401,6 +442,33 @@ mod tests {
         assert_eq!(held_window_origin([1000, 500], [92.0, 42.7], 1.0), [908, 457]);
         assert_eq!(held_window_origin([1000, 500], [92.0, 42.7], 1.5), [1000 - 138, 500 - 64]);
         assert_eq!(held_window_origin([-300, 20], [10.0, 5.0], 2.0), [-320, 10], "a monitor left of or above the primary one");
+    }
+
+    #[test]
+    fn a_hold_arms_only_the_move_the_app_started() {
+        let now = std::time::Instant::now();
+        let mut held = HeldMove::default();
+        held.hold(Some([10.0, 5.0]), now);
+        assert_eq!(held.held(), None, "not before the move loop starts");
+        held.enter(now + std::time::Duration::from_millis(30));
+        assert_eq!(held.held(), Some([10.0, 5.0]));
+        held.exit();
+        assert_eq!(held.held(), None);
+        held.enter(now + std::time::Duration::from_secs(5));
+        assert_eq!(held.held(), None, "a later move on the bar holds nothing");
+    }
+
+    #[test]
+    fn a_hold_whose_move_never_started_does_not_take_a_later_move() {
+        let now = std::time::Instant::now();
+        let mut held = HeldMove::default();
+        held.hold(Some([10.0, 5.0]), now);
+        held.enter(now + HOLD_START_WINDOW * 2);
+        assert_eq!(held.held(), None, "too old");
+        held.hold(Some([10.0, 5.0]), now);
+        held.hold(None, now);
+        held.enter(now);
+        assert_eq!(held.held(), None, "forgotten");
     }
 
     #[test]

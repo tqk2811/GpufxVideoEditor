@@ -205,6 +205,9 @@ struct Session {
     /// The windows the last frame drew besides the one whose redraw event drew it. The next redraw
     /// event of each is the one the frame already answered, and draws nothing.
     answered: Vec<WindowId>,
+    /// When the frame that filled `answered` finished. The OS move loop never ends the turn, so
+    /// the list expires after [`MIN_FRAME_GAP`] instead: a later redraw is a new one.
+    answered_at: Option<Instant>,
     /// Another frame is due once this turn ends: a redraw that came too soon after a frame, or a
     /// request of the frame itself. `about_to_wait` asks every window then.
     redraw_again: bool,
@@ -346,6 +349,7 @@ impl Session {
             drew_this_turn: false,
             last_draw: None,
             answered: Vec::new(),
+            answered_at: None,
             redraw_again: false,
             #[cfg(debug_assertions)]
             smoke,
@@ -1005,6 +1009,9 @@ impl Session {
             if let Err(error) = window.drag_window() {
                 crate::frame_hit::hold(window, None);
                 eprintln!("moving the floating window failed: {error}");
+            } else if !crate::frame_hit::primary_button_down() {
+                // Released already: the move will not start, and its hold must not wait for one.
+                crate::frame_hit::hold(window, None);
             }
         }
     }
@@ -1129,6 +1136,9 @@ impl Session {
         for id in gone {
             self.presenter.remove_window(id);
             self.floating_titles.remove(&id);
+            if self.state.ui.dock.window_drag.is_some_and(|drag| drag.window == id) {
+                self.state.ui.dock.window_drag = None;
+            }
         }
     }
 
@@ -2233,28 +2243,34 @@ impl Session {
     /// frame decided so. `window` is the window whose redraw event this is. A redraw that comes too
     /// soon after a frame is asked again at the end of the turn.
     fn draw(&mut self, event_loop: &ActiveEventLoop, window: WindowId) -> Result<(), String> {
+        let mut now = Instant::now();
+        if answered_expired(self.answered_at, now) {
+            self.answered.clear();
+        }
         if let Some(index) = self.answered.iter().position(|other| *other == window) {
             self.answered.swap_remove(index);
             return Ok(());
         }
-        let now = Instant::now();
         if !may_draw(self.drew_this_turn, self.last_draw, now) {
-            self.redraw_again = true;
             // The OS move loop never ends the turn, so the redraw asked at its end would wait for
-            // the button to be released: the window asks again itself, and draws once the gap
-            // passed. Otherwise a window opened by a tab torn off stays white while it moves, and
-            // the guides of the window under it do not follow the pointer.
-            if self.any_window_moving() {
-                if let Some(other) = std::iter::once(self.presenter.window()).chain(self.presenter.floating_windows().map(|(_, other)| other)).find(|other| other.id() == window) {
-                    other.request_redraw();
-                }
+            // the button to be released: the frame waits out the rest of the gap and draws now.
+            // Otherwise a window opened by a tab torn off stays white while it moves, and the
+            // guides of the window under it do not follow the pointer. Asking the window again
+            // instead would spin a core on the paints the loop keeps sending.
+            if !self.any_window_moving() {
+                self.redraw_again = true;
+                return Ok(());
             }
-            return Ok(());
+            if let Some(last) = self.last_draw {
+                std::thread::sleep(MIN_FRAME_GAP.saturating_sub(now.saturating_duration_since(last)));
+            }
+            now = Instant::now();
         }
         self.drew_this_turn = true;
         self.last_draw = Some(now);
         self.answered = std::iter::once(self.presenter.window().id()).chain(self.presenter.floating_windows().map(|(_, other)| other.id())).filter(|other| *other != window).collect();
         self.redraw(event_loop)?;
+        self.answered_at = Some(Instant::now());
         if self.exit_accepted {
             self.save_dock_geometry(true);
             event_loop.exit();
@@ -2402,6 +2418,11 @@ fn split_native_moves(moves: Vec<crate::dock::NativeMove>, opened: &[u64]) -> (V
     moves.into_iter().partition(|native| !opened.contains(&native.window))
 }
 
+/// Whether the windows a frame finished at `answered_at` answered may draw again at `now`.
+fn answered_expired(answered_at: Option<Instant>, now: Instant) -> bool {
+    answered_at.is_some_and(|at| now.saturating_duration_since(at) >= MIN_FRAME_GAP)
+}
+
 fn may_draw(drew_this_turn: bool, last_draw: Option<Instant>, now: Instant) -> bool {
     !drew_this_turn || last_draw.is_none_or(|last| now.saturating_duration_since(last) >= MIN_FRAME_GAP)
 }
@@ -2474,6 +2495,9 @@ mod tests {
     fn a_redraw_draws_once_per_turn_until_the_last_frame_is_old() {
         let now = Instant::now();
         assert!(may_draw(false, Some(now), now), "the first redraw of a turn draws");
+        assert!(!answered_expired(None, now));
+        assert!(!answered_expired(Some(now), now + MIN_FRAME_GAP / 2), "the other windows' redraws of the same frame");
+        assert!(answered_expired(Some(now), now + MIN_FRAME_GAP), "a later redraw inside the move loop is a new one");
         assert!(!may_draw(true, Some(now), now + MIN_FRAME_GAP / 2), "another window's redraw right after it does not");
         assert!(may_draw(true, Some(now), now + MIN_FRAME_GAP), "a turn that never ends, as in a live resize, still draws");
     }
