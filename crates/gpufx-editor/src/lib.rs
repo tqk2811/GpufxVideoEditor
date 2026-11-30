@@ -9,6 +9,7 @@ pub mod audio_library;
 pub mod beats;
 pub mod censor_draw;
 pub(crate) mod child_process;
+pub mod dock;
 pub mod dpi_window;
 pub mod editor;
 pub mod effect_previews;
