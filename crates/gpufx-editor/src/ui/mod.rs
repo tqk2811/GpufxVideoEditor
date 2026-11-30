@@ -1535,7 +1535,7 @@ mod tests {
     }
 
     #[test]
-    fn hovering_a_strip_tab_slides_its_panel_out_and_leaving_hides_it() {
+    fn hovering_a_strip_tab_does_not_slide_its_panel_out() {
         use crate::dock::Tab;
         let mut state = state();
         let ctx = egui::Context::default();
@@ -1545,17 +1545,9 @@ mod tests {
         let tab = ctx.read_response(dock_area::strip_tab_id(Tab::Library)).expect("the strip tab is drawn").rect;
         assert!(tab.left() < 12.0 && tab.width() <= dock_area::STRIP, "on the left edge: {tab:?}");
         show_frame(&ctx, &mut state, vec![Event::PointerMoved(tab.center())]);
-        assert_eq!(state.ui.dock.auto_hide_open.map(|open| (open.tab, open.focused)), Some((Tab::Library, false)));
-        assert!(drawn_rects(&state).left.width() > 0.0, "slid out");
-        // Onto the panel slid out: it stays.
-        let out = state.ui.dock.auto_hide_open.and_then(|open| open.rect).expect("drawn");
-        show_frame(&ctx, &mut state, vec![Event::PointerMoved(egui::pos2(out.center().x, out.center().y))]);
-        assert!(state.ui.dock.auto_hide_open.is_some());
-        // Away from both: it hides.
-        show_frame(&ctx, &mut state, vec![Event::PointerMoved(egui::pos2(900.0, 300.0))]);
-        assert!(state.ui.dock.auto_hide_open.is_none());
         show_frame(&ctx, &mut state, vec![]);
-        assert!(drawn_rects(&state).left == Rect::NOTHING, "hidden again");
+        assert!(state.ui.dock.auto_hide_open.is_none(), "only a click opens it");
+        assert!(drawn_rects(&state).left == Rect::NOTHING, "still hidden");
     }
 
     #[test]

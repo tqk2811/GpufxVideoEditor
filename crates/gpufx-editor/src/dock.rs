@@ -297,10 +297,13 @@ impl Side {
         }
     }
 
-    /// The edge of `area` that `rect` is nearest to; ties go left, right, top, bottom.
+    /// The edge of `area` that `rect` is nearest to; a tie goes to the edge `rect` covers the most
+    /// of (a panel across the bottom goes bottom), then left, right, top, bottom.
     pub fn nearest(rect: egui::Rect, area: egui::Rect) -> Self {
-        let gaps = [(Self::Left, rect.left() - area.left()), (Self::Right, area.right() - rect.right()), (Self::Top, rect.top() - area.top()), (Self::Bottom, area.bottom() - rect.bottom())];
-        gaps.into_iter().fold((Self::Left, f32::INFINITY), |best, (side, gap)| if gap < best.1 { (side, gap) } else { best }).0
+        let down = rect.height() / area.height().max(1.0);
+        let across = rect.width() / area.width().max(1.0);
+        let gaps = [(Self::Left, rect.left() - area.left(), down), (Self::Right, area.right() - rect.right(), down), (Self::Top, rect.top() - area.top(), across), (Self::Bottom, area.bottom() - rect.bottom(), across)];
+        gaps.into_iter().fold((Self::Left, f32::INFINITY, f32::NEG_INFINITY), |best, (side, gap, cover)| if gap < best.1 || (gap == best.1 && cover > best.2) { (side, gap, cover) } else { best }).0
     }
 }
 
@@ -1315,7 +1318,8 @@ mod tests {
         let at = |x0: f32, y0: f32, x1: f32, y1: f32| Side::nearest(egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)), area);
         assert_eq!(at(0.0, 0.0, 200.0, 400.0), Side::Left);
         assert_eq!(at(800.0, 0.0, 1000.0, 400.0), Side::Right);
-        assert_eq!(at(0.0, 400.0, 1000.0, 600.0), Side::Left, "a tie goes left");
+        assert_eq!(at(0.0, 400.0, 1000.0, 600.0), Side::Bottom, "a tie goes to the edge it spans");
+        assert_eq!(at(0.0, 0.0, 1000.0, 600.0), Side::Left, "a full tie goes left");
         assert_eq!(at(200.0, 400.0, 800.0, 600.0), Side::Bottom);
         assert_eq!(at(200.0, 0.0, 800.0, 400.0), Side::Top);
         // Never drawn: the edge the default layout has it nearest to, at the default size.

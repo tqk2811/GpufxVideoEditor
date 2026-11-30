@@ -4,7 +4,7 @@
 //! Each stack has a header as Visual Studio's tool windows do: its tab bar, with a menu (float,
 //! dock, auto hide, close), a pin and a close button at its right end, in the accent colour for
 //! the focused stack. An unpinned panel waits as a tab of a strip along an edge of the main
-//! window and slides out over the panels while hovered or clicked.
+//! window and slides out over the panels when clicked.
 
 use super::{in_rect, inspector, left_panel, player, theme, timeline_panel, UiRequest};
 use crate::dock::{AutoHideOpen, DockLayout, Side, Tab};
@@ -318,9 +318,8 @@ fn flyout_rect(side: Side, size: f32, inner: Rect, t: f32) -> Rect {
     }
 }
 
-/// Draws the strips of the auto-hidden panels and the one slid out, which opens while its strip
-/// tab is hovered or once it is clicked, and goes when the pointer left both without a click in
-/// it, or a press landed outside them.
+/// Draws the strips of the auto-hidden panels and the one slid out, which opens once its strip
+/// tab is clicked and goes when a press lands outside both.
 fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, strips: &[(Side, Rect)], inner: Rect) -> Vec<(Tab, HeaderAction)> {
     let ctx = ui.ctx().clone();
     let language = state.language();
@@ -344,8 +343,6 @@ fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<U
             let is_open = open.is_some_and(|open| open.tab == tab);
             if response.clicked() {
                 open = Some(AutoHideOpen { tab, focused: true, rect: open.filter(|_| is_open).and_then(|open| open.rect) });
-            } else if response.hovered() && !is_open {
-                open = Some(AutoHideOpen { tab, focused: false, rect: None });
             }
             let shown = open.is_some_and(|open| open.tab == tab);
             if shown {
