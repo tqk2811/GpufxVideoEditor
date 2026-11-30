@@ -269,7 +269,12 @@ impl Image {
             let _gate = gpu.lock_submits();
             gpu.queue.submit([before.finish(), copy.finish(), after.finish()])
         };
-        gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(STILL_UPLOAD_TIMEOUT) }).map_err(|e| format!("waiting for the GPU to upload a picture failed: {e}"))?;
+        if let Err(e) = gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(STILL_UPLOAD_TIMEOUT) }) {
+            // The copy may still run on the GPU: releasing the resource it writes would remove the
+            // device. It is let go of without being released, a leak only on a GPU stuck this long.
+            std::mem::forget(image);
+            return Err(format!("waiting for the GPU to upload a picture failed: {e}"));
+        }
         gpu.check_errors()?;
         Ok(image)
     }
