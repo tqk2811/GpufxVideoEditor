@@ -1564,6 +1564,11 @@ mod tests {
         assert!(state.ui.dock.auto_hide_open.is_some(), "clicked: it stays while the pointer is away");
         click(&ctx, &mut state, egui::pos2(300.0, 300.0));
         assert!(state.ui.dock.auto_hide_open.is_none(), "a press outside hides it");
+        // A second click on its strip tab hides it too.
+        click(&ctx, &mut state, tab.center());
+        assert!(state.ui.dock.auto_hide_open.is_some());
+        click(&ctx, &mut state, tab.center());
+        assert!(state.ui.dock.auto_hide_open.is_none(), "a second click hides it");
         // Out again, its pin docks it where it was.
         click(&ctx, &mut state, tab.center());
         // Until it slid all the way out.

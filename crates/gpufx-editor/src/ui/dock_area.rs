@@ -265,8 +265,6 @@ pub(super) fn apply_header_action(state: &mut EditorState, requests: &mut Vec<Ui
 
 /// How thick the strips of auto-hidden panels are, in points.
 pub(super) const STRIP: f32 = 24.0;
-/// How long an auto-hidden panel takes to slide out, in seconds.
-const SLIDE_TIME: f32 = 0.15;
 
 /// The strips along the edges of `area` that hold auto-hidden panels, and what is left inside
 /// them for the docked panels. The left and right strips run the whole height.
@@ -341,8 +339,9 @@ fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<U
             along += length + 4.0;
             let response = ui.interact(rect, strip_tab_id(tab), Sense::click());
             let is_open = open.is_some_and(|open| open.tab == tab);
+            // A click opens it, a second one hides it.
             if response.clicked() {
-                open = Some(AutoHideOpen { tab, focused: true, rect: open.filter(|_| is_open).and_then(|open| open.rect) });
+                open = if is_open { None } else { Some(AutoHideOpen { tab, focused: true, rect: None }) };
             }
             let shown = open.is_some_and(|open| open.tab == tab);
             if shown {
@@ -370,20 +369,15 @@ fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<U
         }
     }
     let mut actions = Vec::new();
-    // Every strip tab follows its slide, so one opened later slides out from where it rests.
-    for hidden in &state.ui.dock.auto_hidden {
-        ctx.animate_bool_with_time(Id::unique(("auto-hide-slide", hidden.tab)), open.is_some_and(|open| open.tab == hidden.tab), SLIDE_TIME);
-    }
     if let Some(current) = open {
         let hidden = state.ui.dock.auto_hidden.iter().find(|hidden| hidden.tab == current.tab).cloned().expect("filtered above");
-        let t = ctx.animate_bool_with_time(Id::unique(("auto-hide-slide", current.tab)), true, SLIDE_TIME);
-        let rect = flyout_rect(hidden.side, hidden.size, inner, t);
+        // Shown at once: no slide.
+        let rect = flyout_rect(hidden.side, hidden.size, inner, 1.0);
         let header = HeaderState::of(&state.ui.dock, current.tab);
         let height = style(ui).tab_bar.height;
         egui::Area::new(Id::unique("auto-hide-flyout")).order(egui::Order::Middle).fixed_pos(rect.min).constrain(false).movable(false).show(&ctx, |ui| {
             ui.set_clip_rect(rect.intersect(inner));
             ui.painter().rect_filled(rect, 0.0, theme::panel());
-            ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
             let bar = Rect::from_min_size(rect.min, egui::vec2(rect.width(), height));
             ui.painter().rect_filled(bar, 0.0, header.fill());
             let title = ui.painter().layout_no_wrap(language.t(tab_title(current.tab)), egui::FontId::proportional(13.0), header.ink());
@@ -393,12 +387,12 @@ fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<U
             if let Some(action) = header_controls(ui, bar, header, language) {
                 actions.push((current.tab, action));
             }
+            // After the header and its buttons, so they do not cover the border.
+            ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+            ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, theme::border()));
             let body = Rect::from_min_max(egui::pos2(rect.left(), bar.bottom()), rect.max);
             ui.scope_builder(UiBuilder::new().id_salt("auto-hide-body").max_rect(body), |ui| panel_body(ui, body, state, requests, preview, current.tab));
         });
-        if t < 1.0 {
-            ctx.request_repaint();
-        }
         open = Some(AutoHideOpen { rect: Some(rect), ..current });
     }
     if let Some(current) = open {
