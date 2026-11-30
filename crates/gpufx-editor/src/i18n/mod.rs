@@ -812,7 +812,6 @@ pub enum Message {
     PathSpiral,
 
     // Player.
-    Player,
     Fullscreen,
     ExitFullscreen,
     PlayShortcut,
@@ -1356,7 +1355,6 @@ impl Message {
         Message::PathFigureEight => Text::key("pathFigureEight"),
         Message::PathSineWave => Text::key("pathSineWave"),
         Message::PathSpiral => Text::key("pathSpiral"),
-        Message::Player => Text::key("player"),
         Message::Fullscreen => Text::key("fullscreen"),
         Message::ExitFullscreen => Text::key("exitFullscreen"),
         Message::PlayShortcut => Text::key("playShortcut"),
@@ -2191,7 +2189,6 @@ mod tests {
         Message::PathFigureEight,
         Message::PathSineWave,
         Message::PathSpiral,
-        Message::Player,
         Message::Fullscreen,
         Message::ExitFullscreen,
         Message::PlayShortcut,
