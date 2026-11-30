@@ -86,12 +86,20 @@ pub fn hit_test(point: Pos2, size: Vec2, maximized: bool, border: f32, reach: f3
     }
 }
 
+/// The outer position of a window held at `cursor` by the point `held` of it, in pixels from its
+/// outer corner at a scale of 1, at `scale` physical pixels per pixel: the held point stays under
+/// the pointer.
+pub fn held_window_origin(cursor: [i32; 2], held: [f64; 2], scale: f64) -> [i32; 2] {
+    [cursor[0] - (held[0] * scale).round() as i32, cursor[1] - (held[1] * scale).round() as i32]
+}
+
 #[cfg(windows)]
 mod imp {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    use super::{hit_test, CaptionHits, Hit, CORNER_REACH, RESIZE_BORDER};
+    use super::{held_window_origin, hit_test, CaptionHits, Hit, CORNER_REACH, RESIZE_BORDER};
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, ScreenToClient, RDW_INTERNALPAINT};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
@@ -118,6 +126,9 @@ mod imp {
         moving: bool,
         /// A move ended and the app has not seen it yet.
         move_ended: bool,
+        /// The point the pointer holds the window by during the move the app asked the OS for, in
+        /// pixels from the outer corner at a scale of 1.
+        held: Option<[f64; 2]>,
     }
 
     thread_local! {
@@ -160,6 +171,25 @@ mod imp {
     /// Whether a move of `window` by the OS ended since the last call: the button was released.
     pub fn take_move_end(window: &winit::window::Window) -> bool {
         hwnd(window).is_some_and(|hwnd| FRAMES.with_borrow_mut(|frames| frames.get_mut(&(hwnd as usize)).is_some_and(|frame| std::mem::take(&mut frame.move_ended))))
+    }
+
+    /// Makes the next move of `window` by the OS keep the point `held` (in pixels from its outer
+    /// corner at a scale of 1) under the pointer, at every scale, until the move ends; `None`
+    /// forgets it, for a move that did not start.
+    ///
+    /// The OS keeps the offset between the pointer and the window it finds when its move loop
+    /// starts. The loop starts from a posted message, after the app placed the window, and a fast
+    /// pointer has moved on by then; a monitor of another scale then scales the wrong offset.
+    pub fn hold(window: &winit::window::Window, held: Option<[f64; 2]>) {
+        let Some(hwnd) = hwnd(window) else { return };
+        FRAMES.with_borrow_mut(|frames| frames.entry(hwnd as usize).or_default().held = held);
+    }
+
+    /// Where window `hwnd`, held during a move, goes at `dpi` with the pointer where it is now.
+    pub(crate) fn held_origin(hwnd: HWND, dpi: u32) -> Option<[i32; 2]> {
+        let held = FRAMES.with_borrow(|frames| frames.get(&(hwnd as usize)).and_then(|frame| frame.held))?;
+        let cursor = cursor_position()?;
+        Some(held_window_origin(cursor, held, dpi as f64 / 96.0))
     }
 
     /// Where the pointer is on the screen, in physical pixels.
@@ -246,11 +276,18 @@ mod imp {
             // Only a move sends WM_MOVING, so a resize is not taken for a move.
             WM_MOVING => {
                 FRAMES.with_borrow_mut(|frames| frames.entry(hwnd as usize).or_default().moving = true);
+                if let Some([x, y]) = held_origin(hwnd, unsafe { GetDpiForWindow(hwnd) }) {
+                    // SAFETY: for WM_MOVING, `lparam` points to the writable rectangle the OS proposes.
+                    let rect = unsafe { &mut *(lparam as *mut RECT) };
+                    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+                    *rect = RECT { left: x, top: y, right: x + width, bottom: y + height };
+                }
                 unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
             }
             WM_EXITSIZEMOVE => {
                 FRAMES.with_borrow_mut(|frames| {
                     let frame = frames.entry(hwnd as usize).or_default();
+                    frame.held = None;
                     if std::mem::take(&mut frame.moving) {
                         frame.move_ended = true;
                     }
@@ -271,7 +308,9 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{cursor_position, install, is_moving, maximize_hovered, primary_button_down, set_hits, take_move_end};
+pub(crate) use imp::held_origin;
+#[cfg(windows)]
+pub use imp::{cursor_position, hold, install, is_moving, maximize_hovered, primary_button_down, set_hits, take_move_end};
 
 #[cfg(not(windows))]
 pub fn install(_window: &winit::window::Window) {}
@@ -283,6 +322,9 @@ pub fn set_hits(_window: &winit::window::Window, _hits: Option<CaptionHits>, _sc
 pub fn maximize_hovered(_window: &winit::window::Window) -> bool {
     false
 }
+
+#[cfg(not(windows))]
+pub fn hold(_window: &winit::window::Window, _held: Option<[f64; 2]>) {}
 
 #[cfg(not(windows))]
 pub fn is_moving(_window: &winit::window::Window) -> bool {
@@ -352,6 +394,13 @@ mod tests {
         assert_eq!(at(780.0, 20.0, false), Hit::Client, "the close button");
         assert_eq!(at(730.0, 20.0, false), Hit::MaximizeButton, "for the snap layouts");
         assert_eq!(at(400.0, 100.0, false), Hit::Client, "below the bar");
+    }
+
+    #[test]
+    fn a_held_window_keeps_the_held_point_under_the_pointer_at_every_scale() {
+        assert_eq!(held_window_origin([1000, 500], [92.0, 42.7], 1.0), [908, 457]);
+        assert_eq!(held_window_origin([1000, 500], [92.0, 42.7], 1.5), [1000 - 138, 500 - 64]);
+        assert_eq!(held_window_origin([-300, 20], [10.0, 5.0], 2.0), [-320, 10], "a monitor left of or above the primary one");
     }
 
     #[test]

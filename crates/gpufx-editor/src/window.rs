@@ -986,12 +986,12 @@ impl Session {
                 continue;
             }
             let Some((_, window)) = self.presenter.floating_windows().find(|(other, _)| *other == id) else { continue };
+            // The editor's zoom on top of the scale of the monitor the window is on.
+            let zoom = self.state.ui.dock.area(Some(id)).map_or(1.0, |area| area.pixels_per_point as f64 / window.scale_factor());
             // The pointer kept moving while the window was opened and drew its first frame, and
             // the OS keeps the offset it finds when the move starts: put the grabbed point back
             // under the pointer first, for a window just torn off as for one moving its only tab.
             if let Some(cursor) = crate::frame_hit::cursor_position() {
-                // The editor's zoom on top of the scale of the monitor the window is on.
-                let zoom = self.state.ui.dock.area(Some(id)).map_or(1.0, |area| area.pixels_per_point as f64 / window.scale_factor());
                 // A fast drag may have taken the pointer onto a monitor of another scale. Moving
                 // the window there changes its scale on the way, so it is placed a second time
                 // with the scale it then has.
@@ -1000,7 +1000,10 @@ impl Session {
                     window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
                 }
             }
+            // The OS keeps its own offset from where the pointer is when its move starts, later.
+            crate::frame_hit::hold(window, Some(window_grab(grab, zoom)));
             if let Err(error) = window.drag_window() {
+                crate::frame_hit::hold(window, None);
                 eprintln!("moving the floating window failed: {error}");
             }
         }
@@ -2361,9 +2364,13 @@ fn tear_off_geometry(tabs: [i32; 2], size: egui::Vec2, scale: f64) -> ([i32; 2],
 /// `grab` of its dock area (in points from its corner, below the window's own bar), at `scale`
 /// pixels per point: the point of the tab that was pressed stays under the pointer.
 fn grabbed_window_position(cursor: [i32; 2], grab: egui::Vec2, scale: f64) -> [i32; 2] {
-    let x = (grab.x as f64 * scale).round() as i32;
-    let y = ((ui::FLOATING_BAR_HEIGHT + grab.y) as f64 * scale).round() as i32;
-    [cursor[0] - x, cursor[1] - y]
+    crate::frame_hit::held_window_origin(cursor, window_grab(grab, 1.0), scale)
+}
+
+/// The point `grab` of a dock area (in points from its corner, below the window's own bar) in
+/// pixels from the window's outer corner at a scale of 1, with the editor's `zoom`.
+fn window_grab(grab: egui::Vec2, zoom: f64) -> [f64; 2] {
+    [grab.x as f64 * zoom, (ui::FLOATING_BAR_HEIGHT + grab.y) as f64 * zoom]
 }
 
 /// Where the pointer is in the window, in physical pixels. During a file drag the window gets no pointer
