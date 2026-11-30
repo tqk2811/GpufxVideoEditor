@@ -74,6 +74,10 @@ pub enum Icon {
     Magnet,
     Warning,
     Marker,
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
 }
 
 const ICON_STROKE: f32 = 1.5;
@@ -246,6 +250,23 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             // A flag on a pole, as a marker sits on the ruler.
             painter.line_segment([p(-0.55, -0.85), p(-0.55, 0.9)], stroke);
             line(painter, vec![p(-0.55, -0.85), p(0.75, -0.5), p(-0.55, -0.15)], stroke);
+        }
+        Icon::Minimize => {
+            painter.line_segment([p(-0.7, 0.0), p(0.7, 0.0)], Stroke::new(1.0, color));
+        }
+        Icon::Maximize => {
+            painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(s * 1.4)), CornerRadius::ZERO, Stroke::new(1.0, color), StrokeKind::Inside);
+        }
+        Icon::Restore => {
+            // Two squares, the back one showing at the top right, as Windows draws it.
+            let thin = Stroke::new(1.0, color);
+            painter.rect_stroke(Rect::from_min_max(p(-0.7, -0.4), p(0.4, 0.7)), CornerRadius::ZERO, thin, StrokeKind::Inside);
+            line(painter, vec![p(-0.4, -0.4), p(-0.4, -0.7), p(0.7, -0.7), p(0.7, 0.4), p(0.4, 0.4)], thin);
+        }
+        Icon::Close => {
+            let thin = Stroke::new(1.0, color);
+            painter.line_segment([p(-0.7, -0.7), p(0.7, 0.7)], thin);
+            painter.line_segment([p(-0.7, 0.7), p(0.7, -0.7)], thin);
         }
     }
 }

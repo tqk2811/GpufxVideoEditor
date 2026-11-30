@@ -1,7 +1,7 @@
 //! The bar across the top: file menu, project name, encoder and export.
 
 use super::icons::{self, Icon};
-use super::{dock_area, theme, UiRequest};
+use super::{dock_area, theme, window_frame, UiRequest};
 use crate::dock::Tab;
 use crate::editor::EditorState;
 use crate::i18n::{Language, Message};
@@ -14,8 +14,10 @@ const NAME_MARGIN: f32 = 16.0;
 /// The autosave intervals the menu offers, in seconds; zero is off.
 const AUTOSAVE_CHOICES: [u64; 6] = [0, 30, 60, 120, 300, 600];
 
-pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>) {
+pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, maximized: bool) {
     let rect = ui.max_rect();
+    // Before the controls, which lie over it.
+    window_frame::caption_area(ui, rect, None, requests);
     ui.allocate_ui_with_layout(rect.size(), Layout::left_to_right(Align::Center), |ui| {
         ui.add_space(10.0);
         let (language, agent_access) = (state.language(), state.agent_access);
@@ -23,13 +25,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
         proxy_menu(ui, language, state.ui.proxy_mode, state.ui.proxy_pending, state.ui.proxy_retryable, requests);
         layout_menu(ui, state, requests);
         if state.agent_connected {
-            ui.colored_label(theme::accent(), language.t(Message::AgentConnected));
+            ui.add(egui::Label::new(egui::RichText::new(language.t(Message::AgentConnected)).color(theme::accent())).selectable(false));
         }
         if let (left @ 1.., progress) = state.ui.proxy_pending {
             let percent = (progress.unwrap_or(0.0) * 100.0).round() as u32;
-            ui.colored_label(theme::text_dim(), language.t(Message::ProxyMaking { left, percent }));
+            ui.add(egui::Label::new(egui::RichText::new(language.t(Message::ProxyMaking { left, percent })).color(theme::text_dim())).selectable(false));
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            window_frame::caption_buttons(ui, language, maximized, None, requests);
             ui.add_space(10.0);
             export_area(ui, state, requests);
             project_name(ui, state, rect, ui.available_rect_before_wrap());

@@ -204,7 +204,7 @@ struct Session {
 impl Session {
     fn open(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<AgentWake>) -> Result<Self, String> {
         let gpu = Arc::new(Gpu::create()?);
-        let attributes = Window::default_attributes().with_title("gpufx editor").with_inner_size(winit::dpi::LogicalSize::new(1280, 720)).with_min_inner_size(winit::dpi::LogicalSize::new(800, 500));
+        let attributes = undecorated(Window::default_attributes()).with_title("gpufx editor").with_inner_size(winit::dpi::LogicalSize::new(1280, 720)).with_min_inner_size(winit::dpi::LogicalSize::new(800, 500));
         let window = Arc::new(event_loop.create_window(attributes).map_err(|e| format!("creating the window failed: {e}"))?);
         crate::dpi_window::install(&window);
         let presenter = Presenter::new(&gpu, window.clone())?;
@@ -948,7 +948,7 @@ impl Session {
                 continue;
             }
             let Some(layout) = self.state.ui.dock.window(id) else { continue };
-            let attributes = Window::default_attributes()
+            let attributes = undecorated(Window::default_attributes())
                 .with_title("gpufx editor")
                 .with_position(winit::dpi::PhysicalPosition::new(layout.position[0], layout.position[1]))
                 .with_inner_size(winit::dpi::PhysicalSize::new(layout.size[0], layout.size[1]))
@@ -1671,9 +1671,66 @@ impl Session {
         }
     }
 
+    /// Does what the title bar the windows lack did: see `ui::window_frame`.
+    fn window_command(&mut self, id: Option<u64>, command: ui::WindowCommand) {
+        use winit::window::ResizeDirection;
+        if command == ui::WindowCommand::Close {
+            match id {
+                // As the close button of the title bar did: the unsaved changes are asked about.
+                None => {
+                    self.close_requested();
+                    self.presenter.window().request_redraw();
+                }
+                // The window itself goes in `sync_floating_windows` on the next frame.
+                Some(id) => {
+                    self.state.ui.dock.close_window(id);
+                    self.save_dock_layout();
+                    self.presenter.request_redraw_all();
+                }
+            }
+            return;
+        }
+        let window = match id {
+            None => self.presenter.window(),
+            Some(id) => match self.presenter.floating_windows().find(|(other, _)| *other == id) {
+                Some((_, window)) => window,
+                None => return,
+            },
+        };
+        let modal = match command {
+            ui::WindowCommand::Drag => window.drag_window().is_ok(),
+            ui::WindowCommand::Resize(edge) => window
+                .drag_resize_window(match edge {
+                    ui::ResizeEdge::North => ResizeDirection::North,
+                    ui::ResizeEdge::South => ResizeDirection::South,
+                    ui::ResizeEdge::East => ResizeDirection::East,
+                    ui::ResizeEdge::West => ResizeDirection::West,
+                    ui::ResizeEdge::NorthEast => ResizeDirection::NorthEast,
+                    ui::ResizeEdge::NorthWest => ResizeDirection::NorthWest,
+                    ui::ResizeEdge::SouthEast => ResizeDirection::SouthEast,
+                    ui::ResizeEdge::SouthWest => ResizeDirection::SouthWest,
+                })
+                .is_ok(),
+            ui::WindowCommand::Minimize => {
+                window.set_minimized(true);
+                false
+            }
+            ui::WindowCommand::ToggleMaximize => {
+                window.set_maximized(!window.is_maximized());
+                false
+            }
+            ui::WindowCommand::Close => false,
+        };
+        // Windows moves or resizes the window in a loop of its own that eats the release: egui would
+        // think the button still down.
+        if modal {
+            self.presenter.focus_lost(id, &mut self.state);
+        }
+    }
+
     /// Runs outside the frame, so what it starts cannot disturb the UI pass.
     fn handle(&mut self, request: UiRequest) {
-        if self.state.is_exporting() && !matches!(request, UiRequest::CancelExport | UiRequest::ToggleFullscreen | UiRequest::SaveDockLayout | UiRequest::SaveTrackHeight | UiRequest::SetAgentAccess(_)) {
+        if self.state.is_exporting() && !matches!(request, UiRequest::CancelExport | UiRequest::ToggleFullscreen | UiRequest::SaveDockLayout | UiRequest::SaveTrackHeight | UiRequest::SetAgentAccess(_) | UiRequest::Window { .. }) {
             return;
         }
         match request {
@@ -1748,6 +1805,7 @@ impl Session {
             }
             UiRequest::OpenPackFolder { index } => self.open_pack_folder(index),
             UiRequest::RestorePacks => self.restore_packs(),
+            UiRequest::Window { window, command } => self.window_command(window, command),
             // winit restores the placement it saved on entry, maximised or not, on leaving.
             UiRequest::ToggleFullscreen => {
                 let leaving = self.presenter.window().fullscreen().is_some();
@@ -2249,4 +2307,15 @@ mod tests {
         let found = proxy_sources(&project, &paths);
         assert_eq!(found, vec![("a.mp4".to_owned(), PathBuf::from(r"D:\work\a.mp4")), (r"E:\b.mov".to_owned(), PathBuf::from(r"E:\b.mov"))]);
     }
+}
+
+/// Attributes for a window without the OS title bar and borders: the editor draws its own bar,
+/// buttons and resize band (`ui::window_frame`). On Windows winit keeps the caption and thick frame
+/// styles, so Aero snap, the minimise and maximise animations and the rounded corners stay, and it
+/// fits a maximised window to the work area, above the taskbar; the shadow is asked for.
+fn undecorated(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    let attributes = attributes.with_decorations(false);
+    #[cfg(windows)]
+    let attributes = winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(attributes, true);
+    attributes
 }

@@ -299,14 +299,14 @@ impl Presenter {
         let mut repaint_delay = Duration::MAX;
         let mut freed = Vec::new();
         for (index, (target, surface_texture)) in targets.into_iter().enumerate() {
-            let pass = crate::ui::Pass { window: target, first: index == 0, last: index + 1 == count };
-            let surface = match target {
+                        let surface = match target {
                 None => &mut self.main,
                 Some(id) => match self.floating.iter_mut().find(|(other, _)| *other == id) {
                     Some((_, surface)) => surface,
                     None => continue,
                 },
             };
+            let pass = crate::ui::Pass { window: target, first: index == 0, last: index + 1 == count, maximized: surface.window.is_maximized() };
             let raw_input = surface.state.take_egui_input(&surface.window);
             let mut full_output = context.run_ui(raw_input, |root| {
                 if target.is_none() {
