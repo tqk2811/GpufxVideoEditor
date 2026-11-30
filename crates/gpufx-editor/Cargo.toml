@@ -23,6 +23,7 @@ wgpu = { version = "30", default-features = false, features = ["std", "parking_l
 egui = { version = "0.37", features = ["default_fonts"] }
 egui-wgpu = { version = "0.37", default-features = false, features = ["winit"] }
 egui-winit = "0.37"
+egui_dock = { version = "0.22", features = ["serde"] }
 winit = "0.30.13"
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }

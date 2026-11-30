@@ -40,7 +40,6 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-use crate::layout::{PanelSizes, SplitterDrag};
 
 const UNDO_DEPTH: usize = 200;
 /// The reports of finished tracker runs kept for an agent that asks later.
@@ -355,12 +354,14 @@ pub struct UiState {
     /// The tab of the clip card; it stays when another clip is selected.
     pub clip_tab: ClipTab,
     pub picture_tab: PictureTab,
-    pub panel_sizes: PanelSizes,
+    pub dock: crate::dock::DockLayout,
+    /// The dock tree as last saved, to notice a drag or a close that changed it.
+    pub dock_saved: Option<serde_json::Value>,
+    /// Where each docked panel was drawn last frame, by [`crate::dock::Tab::ALL`] order.
+    pub dock_rects: [Option<egui::Rect>; 4],
     /// When Alt + wheel last changed the track height; it is saved once the wheel rests.
     pub track_height_changed_at: Option<f64>,
     pub theme: crate::ui::theme::ThemeChoice,
-    /// The splitter in the user's hand. Not a hold: edits go on while it moves.
-    pub splitter: Option<SplitterDrag>,
     /// Files the window was given, with where the pointer was in physical pixels when known.
     pub files_dropped: Vec<(PathBuf, Option<egui::Pos2>)>,
     /// Drops on the timeline, the first being read one file at a time.
@@ -453,15 +454,6 @@ pub struct DropBatch {
     /// The track of the clips so far, or the row dropped on; `None` makes a new track.
     pub track: Option<usize>,
     pub at: Time,
-}
-
-impl UiState {
-    /// Puts the panels back as they were before the drag, if one was going on.
-    pub fn cancel_splitter(&mut self) {
-        if let Some(drag) = self.splitter.take() {
-            self.panel_sizes = drag.before;
-        }
-    }
 }
 
 /// The tabs of the clip card of the inspector. The one chosen last is kept when another clip is

@@ -214,7 +214,7 @@ impl Session {
         crate::text_shapes::warm_up_shared();
         let mut state = EditorState::default();
         state.set_language(crate::settings::startup_language());
-        state.ui.panel_sizes = crate::settings::startup_panel_sizes();
+        state.ui.dock = crate::settings::startup_dock_layout();
         if let Some(height) = crate::settings::startup_track_height() {
             state.view.set_track_height(height);
         }
@@ -1518,7 +1518,7 @@ impl Session {
 
     /// Runs outside the frame, so what it starts cannot disturb the UI pass.
     fn handle(&mut self, request: UiRequest) {
-        if self.state.is_exporting() && !matches!(request, UiRequest::CancelExport | UiRequest::ToggleFullscreen | UiRequest::SavePanelSizes | UiRequest::SaveTrackHeight | UiRequest::SetAgentAccess(_)) {
+        if self.state.is_exporting() && !matches!(request, UiRequest::CancelExport | UiRequest::ToggleFullscreen | UiRequest::SaveDockLayout | UiRequest::SaveTrackHeight | UiRequest::SetAgentAccess(_)) {
             return;
         }
         match request {
@@ -1556,8 +1556,8 @@ impl Session {
                     self.state.report_error(Message::PanelSizesSaveFailed(message));
                 }
             }
-            UiRequest::SavePanelSizes => {
-                if let Err(message) = crate::settings::save_panel_sizes(&self.state.ui.panel_sizes) {
+            UiRequest::SaveDockLayout => {
+                if let Err(message) = crate::settings::save_dock_layout(&self.state.ui.dock) {
                     self.state.report_error(Message::PanelSizesSaveFailed(message));
                 }
             }

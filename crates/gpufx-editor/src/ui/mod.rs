@@ -10,6 +10,7 @@ mod param_widgets;
 mod placement;
 mod animation_inspector;
 mod censor_overlay;
+mod dock_area;
 mod text_inspector;
 mod text_layers;
 mod player;
@@ -22,9 +23,9 @@ mod tracking_overlay;
 
 use crate::editor::{EditorState, Status};
 use crate::i18n::{Language, Message};
-use crate::layout::{panels, Panels, Splitter, SplitterDrag};
+use crate::layout::{bands, Bands};
 use crate::presenter::PreviewTexture;
-use egui::{CornerRadius, CursorIcon, Event, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, UiBuilder};
+use egui::{CornerRadius, Event, Key, Modifiers, Rect, UiBuilder};
 
 /// Seconds Alt + wheel must rest before the track height is saved.
 const TRACK_HEIGHT_SAVE_DELAY: f64 = 0.5;
@@ -47,7 +48,7 @@ pub enum UiRequest {
     ToggleFullscreen,
     SetLanguage(Language),
     SetTheme(theme::ThemeChoice),
-    SavePanelSizes,
+    SaveDockLayout,
     SaveTrackHeight,
     SetAgentAccess(bool),
     /// How often to autosave, in seconds; zero is off.
@@ -111,9 +112,11 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiR
     // finished in the frame that made it.
     if !root.ctx().input(|input| input.pointer.any_down()) {
         state.pointer_released();
-        if state.ui.splitter.take().is_some_and(|drag| drag.before != state.ui.panel_sizes) {
-            requests.push(UiRequest::SavePanelSizes);
-        }
+    }
+    // A drag, a resize or a closed tab ends with a release; the layout is saved then, not while
+    // it moves.
+    if root.ctx().input(|input| input.pointer.any_released()) {
+        dock_area::save_if_changed(state, requests);
     }
     // The track height is saved once Alt + wheel has rested, not on every notch.
     if let Some(changed_at) = state.ui.track_height_changed_at {
@@ -152,23 +155,11 @@ fn track_fullscreen_activity(ctx: &egui::Context, state: &mut EditorState) {
 
 fn editing_panels(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>) {
     let screen = root.max_rect();
-    let layout = panels(screen.size(), &state.ui.panel_sizes);
-    let Panels { top_bar, left, center, right, timeline, status } = layout;
+    let Bands { top_bar, body, status } = bands(screen.size());
     root.painter().rect_filled(screen, CornerRadius::ZERO, theme::background());
-    let enabled = !state.is_exporting();
     in_rect(root, "top-bar", top_bar, |ui| top_bar::show(ui, state, requests));
-    panel(root, "left-panel", left, |ui| {
-        ui.add_enabled_ui(enabled, |ui| left_panel::show(ui, state, requests));
-    });
-    panel(root, "player-panel", center, |ui| player::show(ui, state, requests, preview));
-    panel(root, "right-panel", right, |ui| {
-        ui.add_enabled_ui(enabled, |ui| inspector::show(ui, state, requests));
-    });
-    panel(root, "timeline-panel", timeline, |ui| {
-        ui.add_enabled_ui(enabled, |ui| timeline_panel::show(ui, state, requests));
-    });
+    in_rect(root, "dock-area", body, |ui| dock_area::show(ui, state, requests, preview));
     in_rect(root, "status-line", status, |ui| status_line(ui, state));
-    splitters(root, state, requests, &layout);
 }
 
 /// The window lost the focus: a hold is cancelled, as Escape cancels it, because switching windows
@@ -177,7 +168,6 @@ fn editing_panels(root: &mut egui::Ui, state: &mut EditorState, requests: &mut V
 /// starts from a clean state; a release that does arrive later finds no button to end.
 pub(crate) fn focus_lost(ctx: &egui::Context, state: &mut EditorState) {
     state.cancel_drag();
-    state.ui.cancel_splitter();
     if ctx.input(|input| input.pointer.any_down()) {
         ctx.input_mut(|input| input.pointer = egui::PointerState::default());
         ctx.stop_dragging();
@@ -189,64 +179,6 @@ fn in_rect(root: &mut egui::Ui, id: &str, rect: Rect, add_contents: impl FnOnce(
         ui.set_clip_rect(rect);
         add_contents(ui);
     });
-}
-
-/// A rounded card holding `add_contents`.
-fn panel(root: &mut egui::Ui, id: &str, rect: Rect, add_contents: impl FnOnce(&mut egui::Ui)) {
-    if rect.width() < 1.0 || rect.height() < 1.0 {
-        return;
-    }
-    let radius = CornerRadius::same(theme::PANEL_RADIUS);
-    root.painter().rect_filled(rect, radius, theme::panel());
-    root.painter().rect_stroke(rect, radius, Stroke::new(1.0, theme::border()), StrokeKind::Inside);
-    in_rect(root, id, rect.shrink(1.0), add_contents);
-}
-
-/// How far past the gap a splitter can be grabbed on each side.
-const SPLITTER_GRAB_MARGIN: f32 = 2.0;
-
-/// The bars in the gaps between the panels. They are drawn last so they sit over the panel edges
-/// they overlap by their grab margin.
-fn splitters(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, layout: &Panels) {
-    let window = root.max_rect().size();
-    let hint = state.language().t(Message::ResizePanelHint);
-    for splitter in Splitter::ALL {
-        let gap = splitter.rect_in(layout);
-        if gap.width() <= 0.0 || gap.height() <= 0.0 {
-            continue;
-        }
-        let margin = if splitter.is_vertical_bar() { egui::vec2(SPLITTER_GRAB_MARGIN, 0.0) } else { egui::vec2(0.0, SPLITTER_GRAB_MARGIN) };
-        let cursor = if splitter.is_vertical_bar() { CursorIcon::ResizeHorizontal } else { CursorIcon::ResizeVertical };
-        let response = root.interact(gap.expand2(margin), root.scope_id().with(("splitter", splitter)), Sense::click_and_drag());
-        if response.drag_started() {
-            let before = state.ui.panel_sizes;
-            state.ui.splitter = Some(SplitterDrag { splitter, start_size: splitter.size_in(layout), before, frozen: before.frozen_for_drag(splitter, layout) });
-        }
-        // A cancelled drag is still dragged for egui until the release, but no longer here.
-        let active = state.ui.splitter.filter(|drag| drag.splitter == splitter && response.dragged());
-        if let Some(drag) = active {
-            let moved = root.ctx().input(|input| input.pointer.press_origin().zip(input.pointer.latest_pos()).map(|(from, to)| to - from));
-            if let Some(moved) = moved {
-                state.ui.panel_sizes = drag.frozen.dragged_to(window, splitter, drag.start_size + splitter.growth(moved));
-                root.ctx().request_repaint();
-            }
-        }
-        if response.hovered() || active.is_some() {
-            let line = if splitter.is_vertical_bar() { Rect::from_center_size(gap.center(), egui::vec2(2.0, gap.height())) } else { Rect::from_center_size(gap.center(), egui::vec2(gap.width(), 2.0)) };
-            root.painter().rect_filled(line, CornerRadius::ZERO, theme::accent());
-        }
-        if response.double_clicked() {
-            let reset = match splitter {
-                Splitter::Left => &mut state.ui.panel_sizes.left,
-                Splitter::Right => &mut state.ui.panel_sizes.right,
-                Splitter::Timeline => &mut state.ui.panel_sizes.timeline,
-            };
-            if reset.take().is_some() {
-                requests.push(UiRequest::SavePanelSizes);
-            }
-        }
-        response.on_hover_text(hint.as_str()).on_hover_and_drag_cursor(cursor);
-    }
 }
 
 /// Consumes `key` only when exactly the `wanted` modifiers are down. egui's own matching ignores
@@ -268,9 +200,7 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState, requests: &mut
     ctx.input_mut(|input| {
         let repeat = is_repeat(input, Key::Escape);
         if consume_exact(input, Modifiers::NONE, Key::Escape) && !repeat {
-            if state.ui.splitter.is_some() {
-                state.ui.cancel_splitter();
-            } else if state.is_holding() {
+            if state.is_holding() {
                 state.cancel_drag();
             } else if state.censor_draw().is_some() {
                 // Ends drawing a censor region and drops what was drawn.
@@ -283,7 +213,7 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState, requests: &mut
             }
         }
         let repeat = is_repeat(input, Key::F11);
-        if consume_exact(input, Modifiers::NONE, Key::F11) && !repeat && !state.is_holding() && state.ui.splitter.is_none() {
+        if consume_exact(input, Modifiers::NONE, Key::F11) && !repeat && !state.is_holding() {
             requests.push(UiRequest::ToggleFullscreen);
         }
         // Holding the key must not toggle again on each repeat.
@@ -400,10 +330,29 @@ mod tests {
     use crate::timeline::drag::{ClipDrag, DragKind};
     use engine::{ClipKey, Time, TrackKind};
     use std::path::Path;
+    use egui::CursorIcon;
 
-    /// The layout before any panel was dragged.
-    fn panels(size: egui::Vec2) -> Panels {
-        crate::layout::panels(size, &Default::default())
+    /// Where the docked panels are drawn, as the cards they were drawn as before.
+    #[derive(Debug, Clone, Copy)]
+    struct TabRects {
+        left: Rect,
+        center: Rect,
+        right: Rect,
+        timeline: Rect,
+    }
+
+    fn drawn_rects(state: &EditorState) -> TabRects {
+        let rect = |tab: crate::dock::Tab| state.ui.dock_rects[crate::dock::Tab::ALL.iter().position(|other| *other == tab).unwrap()].unwrap_or(Rect::NOTHING);
+        use crate::dock::Tab;
+        TabRects { left: rect(Tab::Library), center: rect(Tab::Player), right: rect(Tab::Inspector), timeline: rect(Tab::Timeline) }
+    }
+
+    /// The default layout in a window of `size`, as one frame draws it.
+    fn panels(size: egui::Vec2) -> TabRects {
+        let mut state = EditorState::default();
+        let ctx = egui::Context::default();
+        run_frame(&ctx, window_input(size.x, size.y), |ui| show(ui, &mut state, &mut Vec::new(), None));
+        drawn_rects(&state)
     }
 
     fn seconds(value: i64) -> Time {
@@ -475,135 +424,87 @@ mod tests {
         egui::vec2(1280.0, 720.0)
     }
 
-    fn splitter_center(state: &EditorState, splitter: Splitter) -> egui::Pos2 {
-        splitter.rect_in(&crate::layout::panels(window(), &state.ui.panel_sizes)).center()
-    }
-
     fn show_frame(ctx: &egui::Context, state: &mut EditorState, events: Vec<Event>) -> Vec<UiRequest> {
         let mut requests = Vec::new();
         run_frame(ctx, egui::RawInput { events, ..window_input(1280.0, 720.0) }, |ui| show(ui, state, &mut requests, None));
         requests
     }
 
-    /// Presses on the bar and moves by `by`, leaving the button down.
-    fn start_splitter_drag(ctx: &egui::Context, state: &mut EditorState, splitter: Splitter, by: egui::Vec2) -> egui::Pos2 {
-        let at = splitter_center(state, splitter);
+    /// The bar between the player and the inspector, half way down.
+    fn separator_center(state: &EditorState) -> egui::Pos2 {
+        let rects = drawn_rects(state);
+        egui::pos2((rects.center.right() + rects.right.left()) / 2.0, rects.center.center().y)
+    }
+
+    /// Presses on the bar between the player and the inspector and moves by `by`, leaving the
+    /// button down.
+    fn start_separator_drag(ctx: &egui::Context, state: &mut EditorState, by: egui::Vec2) -> egui::Pos2 {
         show_frame(ctx, state, vec![]);
+        let at = separator_center(state);
         show_frame(ctx, state, vec![Event::PointerMoved(at)]);
         show_frame(ctx, state, pointer_press(at));
+        show_frame(ctx, state, vec![Event::PointerMoved(at + egui::vec2(by.x / 2.0, by.y / 2.0))]);
         show_frame(ctx, state, vec![Event::PointerMoved(at + by)]);
         at + by
     }
 
     #[test]
-    fn dragging_each_splitter_resizes_its_panel_and_saves_on_release() {
-        let cases = [(Splitter::Left, egui::vec2(40.0, 0.0), 40.0), (Splitter::Right, egui::vec2(-30.0, 0.0), 30.0), (Splitter::Timeline, egui::vec2(0.0, -25.0), 25.0)];
-        for (splitter, by, growth) in cases {
-            let mut state = state();
-            let ctx = egui::Context::default();
-            let size_before = splitter.size_in(&panels(window()));
-            let end = start_splitter_drag(&ctx, &mut state, splitter, by);
-            assert!(state.ui.splitter.is_some(), "{splitter:?}");
-            let requests = show_frame(&ctx, &mut state, pointer_release(end));
-            assert_eq!(requests, vec![UiRequest::SavePanelSizes], "{splitter:?}");
-            assert_eq!(state.ui.splitter, None);
-            let after = crate::layout::panels(window(), &state.ui.panel_sizes);
-            assert!((splitter.size_in(&after) - size_before - growth).abs() < 0.5, "{splitter:?} {after:?}");
-        }
+    fn the_default_layout_matches_the_old_arrangement() {
+        let p = panels(window());
+        assert!(p.left.right() <= p.center.left() && p.center.right() <= p.right.left(), "{p:?}");
+        assert!(p.center.bottom() <= p.timeline.top() && p.left.bottom() <= p.timeline.top(), "{p:?}");
+        assert!(p.left.width() >= 240.0 && p.right.width() >= 200.0 && p.center.width() >= 500.0, "{p:?}");
+        assert!(p.timeline.height() >= 180.0 && p.timeline.width() >= 1200.0, "{p:?}");
     }
 
     #[test]
-    fn dragging_a_splitter_leaves_a_squeezed_saved_panel_where_it_is_displayed() {
-        let mut state = state();
-        // Saved on a bigger screen: in this window the two share out what the centre needs.
-        state.ui.panel_sizes = crate::layout::PanelSizes { left: Some(300.0), right: Some(380.0), timeline: None };
-        let size = egui::vec2(800.0, 500.0);
-        let frame = |ctx: &egui::Context, state: &mut EditorState, events: Vec<Event>| {
-            let mut requests = Vec::new();
-            run_frame(ctx, egui::RawInput { events, ..window_input(size.x, size.y) }, |ui| show(ui, state, &mut requests, None));
-        };
-        let before = crate::layout::panels(size, &state.ui.panel_sizes);
-        assert!(before.right.width() < 380.0, "the window must squeeze it for this to mean anything: {before:?}");
-        let at = Splitter::Left.rect_in(&before).center();
-        let ctx = egui::Context::default();
-        frame(&ctx, &mut state, vec![]);
-        frame(&ctx, &mut state, vec![Event::PointerMoved(at)]);
-        frame(&ctx, &mut state, pointer_press(at));
-        frame(&ctx, &mut state, vec![Event::PointerMoved(at - egui::vec2(20.0, 0.0))]);
-        let after = crate::layout::panels(size, &state.ui.panel_sizes);
-        assert!((after.left.width() - before.left.width() + 20.0).abs() < 0.5, "{before:?} {after:?}");
-        assert!((after.right.width() - before.right.width()).abs() < 0.5, "the other panel jumped: {before:?} {after:?}");
-    }
-
-    #[test]
-    fn a_splitter_drag_is_no_hold_and_does_not_touch_the_project() {
+    fn dragging_a_separator_resizes_the_panels_and_saves_once_on_release() {
         let mut state = state();
         let ctx = egui::Context::default();
-        let before = state.project().clone();
-        let end = start_splitter_drag(&ctx, &mut state, Splitter::Left, egui::vec2(40.0, 0.0));
-        assert!(!state.is_holding());
-        assert_eq!(state.project(), &before);
-        show_frame(&ctx, &mut state, pointer_release(end));
+        show_frame(&ctx, &mut state, vec![]);
+        let before = drawn_rects(&state);
+        let end = start_separator_drag(&ctx, &mut state, egui::vec2(-30.0, 0.0));
+        assert!(!state.is_holding(), "a resize is no hold");
+        let mut requests = show_frame(&ctx, &mut state, pointer_release(end));
+        requests.extend(show_frame(&ctx, &mut state, vec![]));
+        assert_eq!(requests, vec![UiRequest::SaveDockLayout]);
+        let after = drawn_rects(&state);
+        assert!((after.right.width() - before.right.width() - 30.0).abs() < 2.0, "{before:?} {after:?}");
         press(&mut state, Key::S, Modifiers::NONE);
         assert_eq!(state.project().tracks[0].clips.len(), 2, "edits go on after the release");
-        assert_ne!(state.status(), &Status::Info(Message::FinishDragFirst));
     }
 
     #[test]
-    fn losing_the_focus_cancels_a_splitter_drag_and_saves_nothing() {
+    fn a_window_resize_alone_saves_nothing() {
         let mut state = state();
         let ctx = egui::Context::default();
-        let end = start_splitter_drag(&ctx, &mut state, Splitter::Timeline, egui::vec2(0.0, -40.0));
-        assert_ne!(state.ui.panel_sizes, Default::default());
-        focus_lost(&ctx, &mut state);
-        assert_eq!(state.ui.panel_sizes, Default::default(), "the panels go back");
-        assert!(show_frame(&ctx, &mut state, vec![]).is_empty());
-        assert!(show_frame(&ctx, &mut state, pointer_release(end)).is_empty(), "a late release saves nothing");
-        assert_eq!(state.ui.panel_sizes, Default::default());
-        assert_eq!(state.ui.splitter, None);
-    }
-
-    #[test]
-    fn escape_cancels_a_splitter_drag_and_later_moves_do_nothing() {
-        let mut state = state();
-        let ctx = egui::Context::default();
-        let end = start_splitter_drag(&ctx, &mut state, Splitter::Left, egui::vec2(40.0, 0.0));
-        let escape = Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false, modifiers: Modifiers::NONE };
-        show_frame(&ctx, &mut state, vec![escape]);
-        assert_eq!(state.ui.panel_sizes, Default::default());
-        show_frame(&ctx, &mut state, vec![Event::PointerMoved(end + egui::vec2(50.0, 0.0))]);
-        assert_eq!(state.ui.panel_sizes, Default::default());
-        assert!(show_frame(&ctx, &mut state, pointer_release(end)).is_empty());
-    }
-
-    #[test]
-    fn double_clicking_a_splitter_goes_back_to_following_the_window() {
-        let mut state = state();
-        state.ui.panel_sizes.left = Some(300.0);
-        let ctx = egui::Context::default();
-        let at = splitter_center(&state, Splitter::Left);
-        show_frame(&ctx, &mut state, vec![Event::PointerMoved(at)]);
         let mut requests = Vec::new();
-        for _ in 0..2 {
-            requests.extend(show_frame(&ctx, &mut state, pointer_press(at)));
-            requests.extend(show_frame(&ctx, &mut state, pointer_release(at)));
+        for (width, height) in [(1280.0, 720.0), (1600.0, 900.0)] {
+            let at = egui::pos2(5.0, 5.0);
+            let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            run_frame(&ctx, egui::RawInput { events: vec![button(true)], ..window_input(width, height) }, |ui| show(ui, &mut state, &mut requests, None));
+            run_frame(&ctx, egui::RawInput { events: vec![button(false)], ..window_input(width, height) }, |ui| show(ui, &mut state, &mut requests, None));
         }
-        assert_eq!(state.ui.panel_sizes.left, None);
-        assert_eq!(requests, vec![UiRequest::SavePanelSizes]);
+        assert!(requests.is_empty(), "{requests:?}");
     }
 
     #[test]
-    fn hovering_a_splitter_shows_the_resize_cursor() {
+    fn the_layout_menu_closes_and_reopens_a_panel_and_never_the_player() {
+        use crate::dock::Tab;
         let mut state = state();
-        let ctx = egui::Context::default();
-        for (splitter, cursor) in [(Splitter::Left, CursorIcon::ResizeHorizontal), (Splitter::Timeline, CursorIcon::ResizeVertical)] {
-            let at = splitter_center(&state, splitter);
-            show_frame(&ctx, &mut state, vec![Event::PointerMoved(at)]);
-            let mut requests = Vec::new();
-            let mut output = ctx.run_ui(egui::RawInput { events: vec![Event::PointerMoved(at)], ..window_input(1280.0, 720.0) }, |ui| show(ui, &mut state, &mut requests, None));
-            output.textures_delta.clear();
-            assert_eq!(output.platform_output.cursor_icon, cursor, "{splitter:?}");
-        }
+        let mut requests = Vec::new();
+        show_frame(&egui::Context::default(), &mut state, vec![]);
+        dock_area::toggle(&mut state, &mut requests, Tab::Inspector);
+        assert_eq!(requests, vec![UiRequest::SaveDockLayout]);
+        show_frame(&egui::Context::default(), &mut state, vec![]);
+        assert!(drawn_rects(&state).right == Rect::NOTHING, "the inspector is not drawn");
+        dock_area::toggle(&mut state, &mut requests, Tab::Player);
+        assert_eq!(requests.len(), 1, "the player does not close");
+        dock_area::toggle(&mut state, &mut requests, Tab::Inspector);
+        show_frame(&egui::Context::default(), &mut state, vec![]);
+        assert!(drawn_rects(&state).right.width() > 100.0);
+        dock_area::reset(&mut state, &mut requests);
+        assert_eq!(requests.len(), 2, "a reopened panel goes where the default has it, so the reset changes nothing: {requests:?}");
     }
 
     fn screen() -> Rect {

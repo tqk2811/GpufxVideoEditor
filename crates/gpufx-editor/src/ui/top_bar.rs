@@ -1,7 +1,8 @@
 //! The bar across the top: file menu, project name, encoder and export.
 
 use super::icons::{self, Icon};
-use super::{theme, UiRequest};
+use super::{dock_area, theme, UiRequest};
+use crate::dock::Tab;
 use crate::editor::EditorState;
 use crate::i18n::{Language, Message};
 use crate::proxy::ProxyMode;
@@ -20,6 +21,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
         let (language, agent_access) = (state.language(), state.agent_access);
         file_menu(ui, language, state.ui.theme, agent_access, state.ui.autosave_seconds, state.is_exporting(), requests);
         proxy_menu(ui, language, state.ui.proxy_mode, state.ui.proxy_pending, state.ui.proxy_retryable, requests);
+        layout_menu(ui, state, requests);
         if state.agent_connected {
             ui.colored_label(theme::accent(), language.t(Message::AgentConnected));
         }
@@ -120,6 +122,26 @@ fn file_menu(ui: &mut egui::Ui, language: Language, theme_choice: theme::ThemeCh
                 }
             });
         });
+    });
+}
+
+/// The docked panels: which are open, and going back to where they start.
+fn layout_menu(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>) {
+    let language = state.language();
+    ui.menu_button(language.t(Message::MenuLayout), |ui| {
+        for tab in Tab::ALL {
+            let mut open = state.ui.dock.is_open(tab);
+            let label = language.t(dock_area::tab_title(tab));
+            if ui.add_enabled(tab.closable(), egui::Checkbox::new(&mut open, label)).clicked() {
+                dock_area::toggle(state, requests, tab);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button(language.t(Message::MenuResetLayout)).clicked() {
+            dock_area::reset(state, requests);
+            ui.close();
+        }
     });
 }
 
