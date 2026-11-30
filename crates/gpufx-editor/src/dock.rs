@@ -1,10 +1,10 @@
-//! Where the panels sit in the main window: an `egui_dock` tree of tabs the user drags, groups and
-//! resizes. The tree is saved in the settings as it is, so the floating windows `egui_dock` keeps
-//! beside the main surface can be saved the same way once tabs may be torn off.
+//! Where the panels sit: an `egui_dock` tree of tabs in the main window, and the windows of their
+//! own that tabs were torn off into. Each such window holds a tree of its own. The trees are saved
+//! in the settings, with where each window was on the screen.
 
-use egui_dock::{DockState, NodeIndex};
+use egui_dock::{DockState, NodeIndex, Surface, Tree};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// A panel that can be docked. The player is always somewhere: it cannot be closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,9 +30,43 @@ const LIBRARY_SHARE: f32 = 0.22;
 /// How much of what is right of the library the player takes.
 const PLAYER_SHARE: f32 = 0.74;
 
+/// The smallest and largest window side, in physical pixels, a saved window may have.
+const MIN_WINDOW_SIDE: u32 = 120;
+const MAX_WINDOW_SIDE: u32 = 16384;
+
+/// A window of its own holding torn off tabs, by its outer position and inner size in physical pixels.
+#[derive(Debug, Clone)]
+pub struct FloatingWindow {
+    /// Names the window while the app runs; not saved.
+    pub id: u64,
+    pub state: DockState<Tab>,
+    pub position: [i32; 2],
+    pub size: [u32; 2],
+}
+
+/// Tabs dragged out of a dock area this frame, which the app turns into a window: where they were
+/// dropped in points of the window they left, and the size egui gave them.
+#[derive(Debug, Clone)]
+pub struct TearOff {
+    /// The floating window the tabs left, or `None` for the main window.
+    pub from: Option<u64>,
+    pub state: DockState<Tab>,
+    pub at: egui::Pos2,
+    pub size: egui::Vec2,
+    pub pixels_per_point: f32,
+}
+
+/// A monitor as (position, size) in physical pixels.
+pub type MonitorRect = ([i32; 2], [u32; 2]);
+
 #[derive(Debug, Clone)]
 pub struct DockLayout {
+    /// The main window's tree: only its main surface is used.
     pub state: DockState<Tab>,
+    pub windows: Vec<FloatingWindow>,
+    /// Tear-offs waiting for the app to give them a window.
+    pub tear_offs: Vec<TearOff>,
+    next_id: u64,
 }
 
 impl Default for DockLayout {
@@ -45,16 +79,89 @@ impl Default for DockLayout {
         // The fraction of a split is the share of the node on the left or on top.
         let [player, _library] = surface.split_left(main, LIBRARY_SHARE, vec![Tab::Library]);
         surface.split_right(player, PLAYER_SHARE, vec![Tab::Inspector]);
-        Self { state }
+        Self { state, windows: Vec::new(), tear_offs: Vec::new(), next_id: 1 }
     }
+}
+
+/// Puts `tab` in `tree` where the default layout has it, as near as the tabs there allow.
+fn place(tree: &mut Tree<Tab>, tab: Tab) {
+    if tree.num_tabs() == 0 {
+        *tree = Tree::new(vec![tab]);
+        return;
+    }
+    let player = tree.find_tab(&Tab::Player).map(|(node, _)| node);
+    let root = NodeIndex::root();
+    match tab {
+        Tab::Library => {
+            tree.split_left(player.unwrap_or(root), LIBRARY_SHARE, vec![tab]);
+        }
+        Tab::Inspector => {
+            tree.split_right(player.unwrap_or(root), PLAYER_SHARE, vec![tab]);
+        }
+        Tab::Timeline => {
+            tree.split_below(root, MAIN_SHARE, vec![tab]);
+        }
+        Tab::Player => {
+            tree.split_above(root, MAIN_SHARE, vec![tab]);
+        }
+    }
+}
+
+fn tabs_of(state: &DockState<Tab>) -> Vec<Tab> {
+    state.iter_all_tabs().map(|(_, tab)| *tab).collect()
+}
+
+fn strip(value: &mut Value, keys: &[&str]) {
+    match value {
+        Value::Object(map) => {
+            for key in keys {
+                map.remove(*key);
+            }
+            map.values_mut().for_each(|value| strip(value, keys));
+        }
+        Value::Array(items) => items.iter_mut().for_each(|value| strip(value, keys)),
+        _ => {}
+    }
+}
+
+fn stripped_state(state: &DockState<Tab>, keys: &[&str]) -> Value {
+    let mut value = serde_json::to_value(state).unwrap_or(Value::Null);
+    strip(&mut value, keys);
+    value
+}
+
+/// A saved tree with only a main surface, or nothing.
+fn read_state(value: &Value) -> Option<DockState<Tab>> {
+    let state: DockState<Tab> = serde_json::from_value(value.clone()).ok()?;
+    // `main_surface` panics without a main surface first.
+    let usable = matches!(state.iter_surfaces().next(), Some(Surface::Main(_))) && state.iter_surfaces().skip(1).all(|surface| surface.iter_all_tabs().next().is_none());
+    usable.then_some(state)
 }
 
 impl DockLayout {
     pub fn is_open(&self, tab: Tab) -> bool {
-        self.state.find_tab(&tab).is_some()
+        self.state.find_tab(&tab).is_some() || self.windows.iter().any(|window| window.state.find_tab(&tab).is_some())
     }
 
-    /// Closes `tab`, or opens it where the default layout has it, beside the player.
+    /// Every tab of the layout, the main window's first.
+    pub fn all_tabs(&self) -> Vec<Tab> {
+        let mut tabs = tabs_of(&self.state);
+        for window in &self.windows {
+            tabs.extend(tabs_of(&window.state));
+        }
+        tabs
+    }
+
+    pub fn window(&self, id: u64) -> Option<&FloatingWindow> {
+        self.windows.iter().find(|window| window.id == id)
+    }
+
+    pub fn window_mut(&mut self, id: u64) -> Option<&mut FloatingWindow> {
+        self.windows.iter_mut().find(|window| window.id == id)
+    }
+
+    /// Closes `tab` wherever it is, or opens it in the main window where the default layout has it.
+    /// A window left without tabs goes.
     pub fn toggle(&mut self, tab: Tab) {
         if let Some(path) = self.state.find_tab(&tab) {
             if tab.closable() {
@@ -62,73 +169,179 @@ impl DockLayout {
             }
             return;
         }
-        let surface = self.state.main_surface_mut();
-        let Some((player, _)) = surface.find_tab(&Tab::Player) else {
-            *self = Self::default();
+        if let Some(window) = self.windows.iter_mut().find(|window| window.state.find_tab(&tab).is_some()) {
+            if tab.closable() {
+                let path = window.state.find_tab(&tab).expect("found above");
+                window.state.remove_tab(path);
+                self.drop_empty_windows();
+            }
             return;
-        };
-        match tab {
-            Tab::Library => {
-                surface.split_left(player, LIBRARY_SHARE, vec![tab]);
+        }
+        place(self.state.main_surface_mut(), tab);
+    }
+
+    /// Puts every panel back where it starts; the floating windows go. Window ids are not reused.
+    pub fn reset(&mut self) {
+        let next_id = self.next_id;
+        *self = Self { next_id, ..Self::default() };
+    }
+
+    /// Removes the windows that hold no tab, as after their last tab was closed.
+    pub fn drop_empty_windows(&mut self) {
+        self.windows.retain(|window| window.state.iter_all_tabs().next().is_some());
+    }
+
+    /// The user closed window `id`: its tabs close too, but the player, which cannot close, goes
+    /// back to the main window.
+    pub fn close_window(&mut self, id: u64) {
+        let Some(index) = self.windows.iter().position(|window| window.id == id) else { return };
+        let window = self.windows.remove(index);
+        for tab in tabs_of(&window.state) {
+            if !tab.closable() {
+                place(self.state.main_surface_mut(), tab);
             }
-            Tab::Inspector => {
-                surface.split_right(player, PLAYER_SHARE, vec![tab]);
-            }
-            Tab::Timeline => {
-                surface.split_below(NodeIndex::root(), MAIN_SHARE, vec![tab]);
-            }
-            Tab::Player => {}
         }
     }
 
-    /// The tree as the settings keep it, without where it was last drawn: a node never drawn has
-    /// an infinite rectangle, which JSON cannot hold.
-    pub fn to_json(&self) -> Value {
-        self.stripped(&["rect", "viewport", "scroll"])
+    /// Puts every tab of window `id` back in the main window, each where the default layout has it.
+    pub fn dock_back(&mut self, id: u64) {
+        let Some(index) = self.windows.iter().position(|window| window.id == id) else { return };
+        let window = self.windows.remove(index);
+        for tab in tabs_of(&window.state) {
+            place(self.state.main_surface_mut(), tab);
+        }
     }
 
-    /// The tree without what changes as it is drawn or clicked, so a window resize or a click in
+    /// Gives tabs torn off a window of their own and returns its id.
+    pub fn add_window(&mut self, state: DockState<Tab>, position: [i32; 2], size: [u32; 2]) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.windows.push(FloatingWindow { id, state, position, size });
+        id
+    }
+
+    /// Takes the windows `egui_dock` made in `state` this frame, when tabs were dragged out of a
+    /// dock area, as tear-offs. A window never drawn yet has no rectangle: then it starts at
+    /// `pointer`, where the tabs were dropped.
+    pub fn take_egui_windows(state: &mut DockState<Tab>, from: Option<u64>, pointer: Option<egui::Pos2>, pixels_per_point: f32) -> Vec<TearOff> {
+        let indices: Vec<_> = state.iter_surfaces_indexed().filter(|(_, surface)| matches!(surface, Surface::Window(..))).map(|(index, _)| index).collect();
+        let mut tear_offs = Vec::new();
+        for index in indices {
+            let Some(Surface::Window(tree, window)) = state.remove_surface(index) else { continue };
+            if tree.num_tabs() == 0 {
+                continue;
+            }
+            let rect = window.rect();
+            let (at, size) = if rect.is_finite() && rect.is_positive() { (rect.min, rect.size()) } else { (pointer.unwrap_or_default(), egui::vec2(640.0, 420.0)) };
+            let mut torn = DockState::new(Vec::new());
+            *torn.main_surface_mut() = tree;
+            tear_offs.push(TearOff { from, state: torn, at, size, pixels_per_point });
+        }
+        tear_offs
+    }
+
+    /// Moves each saved window onto the monitor it overlaps most, shrunk to fit; a window that
+    /// overlaps none goes on the first monitor. With no monitor or a size that makes no sense, the
+    /// window's tabs go back to the main window.
+    pub fn fit_onto(&mut self, monitors: &[MonitorRect]) {
+        let unusable: Vec<u64> = self
+            .windows
+            .iter_mut()
+            .filter_map(|window| match fit_window(window.position, window.size, monitors) {
+                Some((position, size)) => {
+                    window.position = position;
+                    window.size = size;
+                    None
+                }
+                None => Some(window.id),
+            })
+            .collect();
+        for id in unusable {
+            self.dock_back(id);
+        }
+    }
+
+    /// The layout as the settings keep it, without where the trees were last drawn: a node never
+    /// drawn has an infinite rectangle, which JSON cannot hold.
+    pub fn to_json(&self) -> Value {
+        self.value(&["rect", "viewport", "scroll"])
+    }
+
+    /// The layout without what changes as it is drawn or clicked, so a window resize or a click in
     /// a panel alone changes nothing.
     pub fn shape(&self) -> Value {
-        self.stripped(&["rect", "viewport", "scroll", "focused_node", "focused_surface"])
+        self.value(&["rect", "viewport", "scroll", "focused_node", "focused_surface"])
     }
 
-    fn stripped(&self, keys: &[&str]) -> Value {
-        fn strip(value: &mut Value, keys: &[&str]) {
-            match value {
-                Value::Object(map) => {
-                    for key in keys {
-                        map.remove(*key);
-                    }
-                    map.values_mut().for_each(|value| strip(value, keys));
-                }
-                Value::Array(items) => items.iter_mut().for_each(|value| strip(value, keys)),
-                _ => {}
-            }
-        }
-        let mut value = serde_json::to_value(&self.state).unwrap_or(Value::Null);
-        strip(&mut value, keys);
-        value
+    fn value(&self, keys: &[&str]) -> Value {
+        let windows: Vec<Value> = self.windows.iter().map(|window| json!({"tabs": stripped_state(&window.state, keys), "position": window.position, "size": window.size})).collect();
+        json!({"main": stripped_state(&self.state, keys), "windows": windows})
     }
 
-    /// A saved tree, if it can be used: it reads, holds the player, and holds no panel twice.
+    /// A saved layout, if it can be used: it reads, holds the player, holds no panel twice, and
+    /// every window holds a tab. Where the windows go is checked at startup by [`Self::fit_onto`].
     pub fn from_json(value: &Value) -> Option<Self> {
-        let state: DockState<Tab> = serde_json::from_value(value.clone()).ok()?;
-        // `main_surface` panics without a main surface first.
-        if !matches!(state.iter_surfaces().next(), Some(egui_dock::Surface::Main(_))) {
-            return None;
+        let state = read_state(value.get("main")?)?;
+        let mut layout = Self { state, windows: Vec::new(), tear_offs: Vec::new(), next_id: 1 };
+        for window in value.get("windows").and_then(Value::as_array).cloned().unwrap_or_default() {
+            let state = read_state(window.get("tabs")?)?;
+            if state.iter_all_tabs().next().is_none() {
+                return None;
+            }
+            let position: [i32; 2] = serde_json::from_value(window.get("position")?.clone()).ok()?;
+            let size: [u32; 2] = serde_json::from_value(window.get("size")?.clone()).ok()?;
+            layout.add_window(state, position, size);
         }
-        let tabs: Vec<Tab> = state.iter_all_tabs().map(|(_, tab)| *tab).collect();
+        let tabs = layout.all_tabs();
         let unique = Tab::ALL.iter().all(|tab| tabs.iter().filter(|other| *other == tab).count() <= 1);
-        // Floating windows come with tearing tabs off; until then a saved one is not trusted.
-        let main_only = state.iter_surfaces().skip(1).all(|surface| surface.iter_all_tabs().next().is_none());
-        (unique && main_only && state.main_surface().find_tab(&Tab::Player).is_some()).then_some(Self { state })
+        (unique && tabs.contains(&Tab::Player)).then_some(layout)
     }
+}
+
+/// Where a window at `position` of `size` goes on `monitors`, or `None` when it cannot be shown.
+pub fn fit_window(position: [i32; 2], size: [u32; 2], monitors: &[MonitorRect]) -> Option<([i32; 2], [u32; 2])> {
+    let valid = |side: u32| (MIN_WINDOW_SIDE..=MAX_WINDOW_SIDE).contains(&side);
+    if !valid(size[0]) || !valid(size[1]) {
+        return None;
+    }
+    let overlap = |(origin, extent): &MonitorRect| {
+        let side = |axis: usize| {
+            let start = position[axis].max(origin[axis]) as i64;
+            let end = (position[axis] as i64 + size[axis] as i64).min(origin[axis] as i64 + extent[axis] as i64);
+            (end - start).max(0)
+        };
+        side(0) * side(1)
+    };
+    let best = monitors.iter().filter(|monitor| overlap(monitor) > 0).max_by_key(|monitor| overlap(monitor)).or_else(|| monitors.first())?;
+    let (origin, extent) = *best;
+    let fitted = [size[0].min(extent[0]), size[1].min(extent[1])];
+    let clamp = |axis: usize| {
+        let max = origin[axis] as i64 + extent[axis] as i64 - fitted[axis] as i64;
+        (position[axis] as i64).clamp(origin[axis] as i64, max) as i32
+    };
+    Some(([clamp(0), clamp(1)], fitted))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MONITOR: MonitorRect = ([0, 0], [1920, 1080]);
+
+    fn torn(tabs: Vec<Tab>) -> DockState<Tab> {
+        DockState::new(tabs)
+    }
+
+    /// The default layout with `tabs` moved into a window of their own.
+    fn with_window(tabs: &[Tab]) -> (DockLayout, u64) {
+        let mut layout = DockLayout::default();
+        for tab in tabs {
+            let path = layout.state.find_tab(tab).unwrap();
+            layout.state.remove_tab(path);
+        }
+        let id = layout.add_window(torn(tabs.to_vec()), [100, 100], [800, 600]);
+        (layout, id)
+    }
 
     #[test]
     fn the_default_layout_holds_every_panel_once() {
@@ -136,7 +349,7 @@ mod tests {
         for tab in Tab::ALL {
             assert!(layout.is_open(tab), "{tab:?}");
         }
-        assert_eq!(layout.state.iter_all_tabs().count(), 4);
+        assert_eq!(layout.all_tabs().len(), 4);
     }
 
     #[test]
@@ -150,7 +363,7 @@ mod tests {
         }
         layout.toggle(Tab::Player);
         assert!(layout.is_open(Tab::Player));
-        assert_eq!(layout.state.iter_all_tabs().count(), 4);
+        assert_eq!(layout.all_tabs().len(), 4);
     }
 
     #[test]
@@ -163,12 +376,118 @@ mod tests {
     }
 
     #[test]
+    fn a_window_reads_back_with_its_tabs_and_place() {
+        let (layout, _) = with_window(&[Tab::Player, Tab::Timeline]);
+        let back = DockLayout::from_json(&layout.to_json()).expect("usable");
+        assert_eq!(back.windows.len(), 1);
+        let window = &back.windows[0];
+        assert_eq!((window.position, window.size), ([100, 100], [800, 600]));
+        assert_eq!(tabs_of(&window.state), vec![Tab::Player, Tab::Timeline]);
+        assert_eq!(back.shape(), layout.shape());
+    }
+
+    #[test]
     fn an_unusable_layout_is_refused() {
-        assert!(DockLayout::from_json(&serde_json::json!({"nothing": 1})).is_none());
+        assert!(DockLayout::from_json(&json!({"nothing": 1})).is_none());
         assert!(DockLayout::from_json(&Value::Null).is_none());
-        let without_player = DockLayout { state: DockState::new(vec![Tab::Timeline]) };
-        assert!(DockLayout::from_json(&without_player.to_json()).is_none());
-        let twice = DockLayout { state: DockState::new(vec![Tab::Player, Tab::Player]) };
-        assert!(DockLayout::from_json(&twice.to_json()).is_none());
+        let only = |state: DockState<Tab>| DockLayout { state, ..DockLayout::default() };
+        assert!(DockLayout::from_json(&only(torn(vec![Tab::Timeline])).to_json()).is_none(), "no player");
+        assert!(DockLayout::from_json(&only(torn(vec![Tab::Player, Tab::Player])).to_json()).is_none(), "twice");
+        let mut layout = DockLayout::default();
+        layout.add_window(torn(vec![Tab::Timeline]), [0, 0], [400, 300]);
+        assert!(DockLayout::from_json(&layout.to_json()).is_none(), "a panel in a window and in the main window");
+        let mut empty = DockLayout::default();
+        empty.windows.push(FloatingWindow { id: 5, state: torn(Vec::new()), position: [0, 0], size: [400, 300] });
+        assert!(DockLayout::from_json(&empty.to_json()).is_none(), "a window without tabs");
+    }
+
+    #[test]
+    fn closing_a_window_closes_its_panels_but_returns_the_player() {
+        let (mut layout, id) = with_window(&[Tab::Player, Tab::Inspector]);
+        layout.close_window(id);
+        assert!(layout.windows.is_empty());
+        assert!(layout.state.find_tab(&Tab::Player).is_some(), "the player is back in the main window");
+        assert!(!layout.is_open(Tab::Inspector), "the inspector closed, so the layout menu shows it unchecked");
+        layout.toggle(Tab::Inspector);
+        assert!(layout.state.find_tab(&Tab::Inspector).is_some(), "the layout menu opens it again in the main window");
+        assert_eq!(layout.all_tabs().len(), 4);
+    }
+
+    #[test]
+    fn a_panel_closed_in_a_window_is_unchecked_and_its_empty_window_goes() {
+        let (mut layout, _) = with_window(&[Tab::Library]);
+        assert!(layout.is_open(Tab::Library));
+        layout.toggle(Tab::Library);
+        assert!(!layout.is_open(Tab::Library));
+        assert!(layout.windows.is_empty());
+        layout.toggle(Tab::Library);
+        assert!(layout.state.find_tab(&Tab::Library).is_some());
+    }
+
+    #[test]
+    fn the_player_in_a_window_cannot_be_closed_from_the_menu() {
+        let (mut layout, _) = with_window(&[Tab::Player]);
+        layout.toggle(Tab::Player);
+        assert_eq!(layout.windows.len(), 1);
+        assert!(layout.is_open(Tab::Player));
+    }
+
+    #[test]
+    fn docking_back_returns_every_panel_to_the_main_window() {
+        let (mut layout, id) = with_window(&[Tab::Player, Tab::Library, Tab::Timeline]);
+        layout.dock_back(id);
+        assert!(layout.windows.is_empty());
+        for tab in Tab::ALL {
+            assert!(layout.state.find_tab(&tab).is_some(), "{tab:?}");
+        }
+        assert_eq!(layout.all_tabs().len(), 4);
+    }
+
+    #[test]
+    fn a_panel_goes_back_into_an_empty_main_window() {
+        let mut layout = DockLayout::default();
+        let tabs = tabs_of(&layout.state);
+        *layout.state.main_surface_mut() = Tree::new(Vec::new());
+        let id = layout.add_window(torn(tabs), [0, 0], [800, 600]);
+        layout.dock_back(id);
+        assert_eq!(tabs_of(&layout.state).len(), 4);
+    }
+
+    #[test]
+    fn a_window_dragged_out_becomes_a_tear_off() {
+        let mut state = DockLayout::default().state;
+        let path = state.find_tab(&Tab::Inspector).unwrap();
+        state.remove_tab(path);
+        state.add_window(vec![Tab::Inspector]);
+        let taken = DockLayout::take_egui_windows(&mut state, None, Some(egui::pos2(30.0, 40.0)), 1.5);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(tabs_of(&taken[0].state), vec![Tab::Inspector]);
+        assert_eq!(taken[0].at, egui::pos2(30.0, 40.0), "never drawn: it starts where it was dropped");
+        assert!(state.iter_surfaces().skip(1).all(|surface| surface.iter_all_tabs().next().is_none()));
+        assert!(state.find_tab(&Tab::Inspector).is_none());
+    }
+
+    #[test]
+    fn a_window_is_moved_onto_a_monitor_and_shrunk_to_fit() {
+        assert_eq!(fit_window([100, 100], [800, 600], &[MONITOR]), Some(([100, 100], [800, 600])));
+        assert_eq!(fit_window([1800, 900], [800, 600], &[MONITOR]), Some(([1120, 480], [800, 600])));
+        assert_eq!(fit_window([-5000, -5000], [800, 600], &[MONITOR]), Some(([0, 0], [800, 600])), "on no monitor: the first");
+        assert_eq!(fit_window([0, 0], [4000, 3000], &[MONITOR]), Some(([0, 0], [1920, 1080])));
+        let second: MonitorRect = ([1920, 0], [2560, 1440]);
+        assert_eq!(fit_window([2000, 100], [800, 600], &[MONITOR, second]), Some(([2000, 100], [800, 600])));
+        assert_eq!(fit_window([0, 0], [800, 600], &[]), None);
+        assert_eq!(fit_window([0, 0], [10, 600], &[MONITOR]), None);
+    }
+
+    #[test]
+    fn an_unusable_window_puts_its_panels_back_at_startup() {
+        let (mut layout, _) = with_window(&[Tab::Player, Tab::Timeline]);
+        layout.fit_onto(&[]);
+        assert!(layout.windows.is_empty());
+        assert!(layout.state.find_tab(&Tab::Player).is_some() && layout.state.find_tab(&Tab::Timeline).is_some());
+        let (mut layout, _) = with_window(&[Tab::Library]);
+        layout.windows[0].position = [5000, 5000];
+        layout.fit_onto(&[MONITOR]);
+        assert_eq!(layout.windows[0].position, [1120, 480]);
     }
 }

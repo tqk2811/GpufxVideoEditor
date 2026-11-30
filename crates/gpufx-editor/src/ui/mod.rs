@@ -29,6 +29,8 @@ use egui::{CornerRadius, Event, Key, Modifiers, Rect, UiBuilder};
 
 /// Seconds Alt + wheel must rest before the track height is saved.
 const TRACK_HEIGHT_SAVE_DELAY: f64 = 0.5;
+/// The height of the bar atop a floating window.
+const FLOATING_BAR_HEIGHT: f32 = 30.0;
 
 /// Work the window does after the frame, outside the UI pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,57 +78,99 @@ pub enum UiRequest {
     RestorePacks,
 }
 
+/// Which window a pass of the UI draws. A frame runs one pass for each window, the main one first;
+/// what belongs to the whole frame happens in its first and last pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pass {
+    /// The floating window drawn, or `None` for the main window.
+    pub window: Option<u64>,
+    pub first: bool,
+    pub last: bool,
+}
+
+impl Pass {
+    /// The main window alone.
+    pub const MAIN: Self = Self { window: None, first: true, last: true };
+}
+
+/// Draws the main window as the whole frame.
 pub fn show(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>) {
+    show_pass(root, state, requests, preview, Pass::MAIN);
+}
+
+pub fn show_pass(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, pass: Pass) {
     theme::apply(root.ctx(), state.ui.theme);
-    state.visuals.borrow_mut().begin_frame(root.ctx());
-    state.previews.borrow_mut().begin_frame(root.ctx());
-    state.sticker_motion.borrow_mut().begin_frame(root.ctx());
+    if pass.first {
+        begin_frame(root.ctx(), state);
+    }
+    handle_shortcuts(root.ctx(), state, requests);
+    match pass.window {
+        None if state.ui.fullscreen => {
+            let screen = root.max_rect();
+            in_rect(root, "fullscreen-player", screen, |ui| player::show_fullscreen(ui, state, requests, preview));
+        }
+        None => editing_panels(root, state, requests, preview),
+        Some(window) => floating_panels(root, state, requests, preview, window),
+    }
+    if pass.window.is_none() {
+        if state.ui.packages.open {
+            package_manager::show(root.ctx(), state, requests);
+        }
+        if !state.ui.recovery_offers.is_empty() {
+            recovery_dialog::show(root.ctx(), state, requests);
+        }
+        // The track height is saved once Alt + wheel has rested, not on every notch.
+        if let Some(changed_at) = state.ui.track_height_changed_at {
+            let now = root.ctx().input(|input| input.time);
+            if now - changed_at >= TRACK_HEIGHT_SAVE_DELAY {
+                state.ui.track_height_changed_at = None;
+                requests.push(UiRequest::SaveTrackHeight);
+            } else {
+                root.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TRACK_HEIGHT_SAVE_DELAY - (now - changed_at)));
+            }
+        }
+    }
+    let (down, released) = root.ctx().input(|input| (input.pointer.any_down(), input.pointer.any_released()));
+    state.ui.frame_pointer_down |= down;
+    state.ui.frame_pointer_released |= released;
+    if pass.last {
+        end_frame(state, requests);
+    }
+}
+
+fn begin_frame(ctx: &egui::Context, state: &mut EditorState) {
+    state.ui.dock_rects = [None; 4];
+    state.ui.frame_pointer_down = false;
+    state.ui.frame_pointer_released = false;
+    state.visuals.borrow_mut().begin_frame(ctx);
+    state.previews.borrow_mut().begin_frame(ctx);
+    state.sticker_motion.borrow_mut().begin_frame(ctx);
     state.visuals.borrow_mut().sync_project(state.revision(), state.project());
     // Finished detections write their beats; running ones need the progress drawn.
     if state.poll_beats() {
-        root.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     // Finished tracker runs write their samples.
     if state.poll_tracking() {
-        root.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
     // Finished face censor jobs write their regions.
     if state.poll_face_censor() {
-        root.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
-    track_fullscreen_activity(root.ctx(), state);
-    handle_shortcuts(root.ctx(), state, requests);
-    if state.ui.fullscreen {
-        let screen = root.max_rect();
-        in_rect(root, "fullscreen-player", screen, |ui| player::show_fullscreen(ui, state, requests, preview));
-    } else {
-        editing_panels(root, state, requests, preview);
-    }
-    if state.ui.packages.open {
-        package_manager::show(root.ctx(), state, requests);
-    }
-    if !state.ui.recovery_offers.is_empty() {
-        recovery_dialog::show(root.ctx(), state, requests);
-    }
+    track_fullscreen_activity(ctx, state);
+}
+
+fn end_frame(state: &mut EditorState, requests: &mut Vec<UiRequest>) {
     // A release ends a held control wherever the pointer went, and a click or key press is
-    // finished in the frame that made it.
-    if !root.ctx().input(|input| input.pointer.any_down()) {
+    // finished in the frame that made it. A button down in any window keeps the hold.
+    if !state.ui.frame_pointer_down {
         state.pointer_released();
     }
     // A drag, a resize or a closed tab ends with a release; the layout is saved then, not while
     // it moves.
-    if root.ctx().input(|input| input.pointer.any_released()) {
+    if state.ui.frame_pointer_released {
         dock_area::save_if_changed(state, requests);
-    }
-    // The track height is saved once Alt + wheel has rested, not on every notch.
-    if let Some(changed_at) = state.ui.track_height_changed_at {
-        let now = root.ctx().input(|input| input.time);
-        if now - changed_at >= TRACK_HEIGHT_SAVE_DELAY {
-            state.ui.track_height_changed_at = None;
-            requests.push(UiRequest::SaveTrackHeight);
-        } else {
-            root.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TRACK_HEIGHT_SAVE_DELAY - (now - changed_at)));
-        }
     }
     // After the panels and the shortcuts: Stop in this frame must release the pool in this frame,
     // because nothing may ask for another one.
@@ -138,6 +182,25 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiR
     previews.end_frame();
     // A decode no tile asked for this frame is cancelled: the pointer left its sticker.
     state.sticker_motion.borrow_mut().end_frame();
+}
+
+/// A floating window: a bar to dock its panels back, and their tree.
+fn floating_panels(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, window: u64) {
+    let screen = root.max_rect();
+    root.painter().rect_filled(screen, CornerRadius::ZERO, theme::background());
+    let bar = Rect::from_min_size(screen.min, egui::vec2(screen.width(), FLOATING_BAR_HEIGHT));
+    let body = Rect::from_min_max(egui::pos2(screen.min.x, bar.max.y), screen.max);
+    let language = state.language();
+    in_rect(root, "floating-bar", bar, |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.add_space(6.0);
+            if ui.button(language.t(Message::DockBack)).on_hover_text(language.t(Message::DockBackHint)).clicked() {
+                state.ui.dock.dock_back(window);
+                dock_area::save_if_changed(state, requests);
+            }
+        });
+    });
+    in_rect(root, "dock-area", body, |ui| dock_area::show(ui, state, requests, preview, Some(window)));
 }
 
 /// Starts or restarts the time the fullscreen controls stay up. Before the shortcuts, which consume
@@ -158,7 +221,7 @@ fn editing_panels(root: &mut egui::Ui, state: &mut EditorState, requests: &mut V
     let Bands { top_bar, body, status } = bands(screen.size());
     root.painter().rect_filled(screen, CornerRadius::ZERO, theme::background());
     in_rect(root, "top-bar", top_bar, |ui| top_bar::show(ui, state, requests));
-    in_rect(root, "dock-area", body, |ui| dock_area::show(ui, state, requests, preview));
+    in_rect(root, "dock-area", body, |ui| dock_area::show(ui, state, requests, preview, None));
     in_rect(root, "status-line", status, |ui| status_line(ui, state));
 }
 
@@ -486,6 +549,60 @@ mod tests {
             run_frame(&ctx, egui::RawInput { events: vec![button(false)], ..window_input(width, height) }, |ui| show(ui, &mut state, &mut requests, None));
         }
         assert!(requests.is_empty(), "{requests:?}");
+    }
+
+    /// The state with `tab` torn off into a floating window, and that window's id.
+    fn torn_off(tab: crate::dock::Tab) -> (EditorState, u64) {
+        let mut state = state();
+        state.ui.dock.toggle(tab);
+        let id = state.ui.dock.add_window(egui_dock::DockState::new(vec![tab]), [0, 0], [640, 420]);
+        (state, id)
+    }
+
+    fn floating_frame(ctx: &egui::Context, state: &mut EditorState, window: u64, events: Vec<Event>) -> Vec<UiRequest> {
+        let mut requests = Vec::new();
+        let viewport_id = egui::ViewportId::from_hash_of(window);
+        let mut raw = egui::RawInput { events, viewport_id, ..window_input(640.0, 420.0) };
+        raw.viewports.insert(viewport_id, egui::ViewportInfo::default());
+        run_frame(ctx, raw, |ui| show_pass(ui, state, &mut requests, None, Pass { window: Some(window), first: true, last: true }));
+        requests
+    }
+
+    #[test]
+    fn a_floating_window_draws_its_panel_and_docks_it_back() {
+        use crate::dock::Tab;
+        let (mut state, id) = torn_off(Tab::Inspector);
+        let ctx = egui::Context::default();
+        floating_frame(&ctx, &mut state, id, vec![]);
+        let drawn = state.ui.dock_rects[2].expect("the inspector is drawn in its window");
+        assert!(drawn.min.y >= FLOATING_BAR_HEIGHT, "below the bar");
+        let at = egui::pos2(30.0, FLOATING_BAR_HEIGHT / 2.0);
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let mut requests = Vec::new();
+        for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            requests.extend(floating_frame(&ctx, &mut state, id, events));
+        }
+        assert!(state.ui.dock.windows.is_empty(), "the window is gone");
+        assert!(state.ui.dock.state.find_tab(&Tab::Inspector).is_some(), "the inspector is back in the main window");
+        assert!(requests.contains(&UiRequest::SaveDockLayout));
+    }
+
+    #[test]
+    fn closing_a_floating_window_unchecks_its_panels_in_the_layout_menu_and_they_reopen() {
+        use crate::dock::Tab;
+        let (mut state, id) = torn_off(Tab::Timeline);
+        let ctx = egui::Context::default();
+        floating_frame(&ctx, &mut state, id, vec![]);
+        // What the app does when the user closes the window.
+        state.ui.dock.close_window(id);
+        show_frame(&ctx, &mut state, vec![]);
+        assert!(!state.ui.dock.is_open(Tab::Timeline), "the layout menu shows it unchecked");
+        let mut requests = Vec::new();
+        dock_area::toggle(&mut state, &mut requests, Tab::Timeline);
+        assert!(state.ui.dock.state.find_tab(&Tab::Timeline).is_some(), "reopened in the main window");
+        assert_eq!(requests, vec![UiRequest::SaveDockLayout]);
+        show_frame(&ctx, &mut state, vec![]);
+        assert!(state.ui.dock_rects[3].is_some(), "and drawn there");
     }
 
     #[test]

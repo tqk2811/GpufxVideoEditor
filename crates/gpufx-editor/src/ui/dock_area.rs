@@ -89,15 +89,25 @@ fn style(ui: &egui::Ui) -> Style {
     style
 }
 
-pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>) {
+/// Draws the tree of the main window (`window` `None`) or of floating window `window`. Tabs
+/// dragged out of it wait in [`crate::dock::DockLayout::tear_offs`] for a window of their own.
+pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, window: Option<u64>) {
     if state.ui.dock_saved.is_none() {
         state.ui.dock_saved = Some(state.ui.dock.shape());
     }
-    state.ui.dock_rects = [None; 4];
-    let mut dock = std::mem::replace(&mut state.ui.dock.state, DockState::new(Vec::new()));
+    let slot = match window {
+        None => Some(&mut state.ui.dock.state),
+        Some(id) => state.ui.dock.window_mut(id).map(|window| &mut window.state),
+    };
+    let Some(slot) = slot else { return };
+    let mut dock = std::mem::replace(slot, DockState::new(Vec::new()));
     let style = style(ui);
+    let id = match window {
+        None => Id::unique("main-dock"),
+        Some(window) => Id::unique(("floating-dock", window)),
+    };
     DockArea::new(&mut dock)
-        .id(Id::unique("main-dock"))
+        .id(id)
         .style(style)
         .show_add_buttons(false)
         .tab_context_menus(false)
@@ -105,7 +115,18 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
         .show_leaf_collapse_buttons(false)
         .window_bounds(ui.max_rect())
         .show_inside(ui, &mut Viewer { state, requests, preview });
-    state.ui.dock.state = dock;
+    let pointer = ui.ctx().input(|input| input.pointer.latest_pos());
+    let torn = DockLayout::take_egui_windows(&mut dock, window, pointer, ui.ctx().pixels_per_point());
+    state.ui.dock.tear_offs.extend(torn);
+    match window {
+        None => state.ui.dock.state = dock,
+        Some(id) => {
+            if let Some(slot) = state.ui.dock.window_mut(id) {
+                slot.state = dock;
+            }
+            state.ui.dock.drop_empty_windows();
+        }
+    }
 }
 
 /// Asks to save the layout if it is not the one saved last.
@@ -125,6 +146,7 @@ pub(super) fn toggle(state: &mut EditorState, requests: &mut Vec<UiRequest>, tab
 
 /// Puts every panel back where it starts.
 pub(super) fn reset(state: &mut EditorState, requests: &mut Vec<UiRequest>) {
-    state.ui.dock = DockLayout::default();
+    // The floating windows go with their tabs: the app closes them once they leave the layout.
+    state.ui.dock.reset();
     save_if_changed(state, requests);
 }

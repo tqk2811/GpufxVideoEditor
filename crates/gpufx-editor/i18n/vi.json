@@ -111,6 +111,8 @@
   "menuProxy": "Xem trước bằng proxy",
   "menuLayout": "Bố cục",
   "menuResetLayout": "Đặt lại bố cục",
+  "dockBack": "Gắn lại",
+  "dockBackHint": "Đưa các bảng này về cửa sổ chính",
   "panelLibrary": "Thư viện",
   "panelPlayer": "Trình phát",
   "panelInspector": "Thuộc tính",

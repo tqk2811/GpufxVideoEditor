@@ -112,6 +112,8 @@
   "menuProxy": "Proxy preview",
   "menuLayout": "Layout",
   "menuResetLayout": "Reset layout",
+  "dockBack": "Dock back",
+  "dockBackHint": "Put these panels back in the main window",
   "panelLibrary": "Library",
   "panelPlayer": "Player",
   "panelInspector": "Inspector",

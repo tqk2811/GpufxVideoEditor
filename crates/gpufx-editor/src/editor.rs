@@ -359,6 +359,11 @@ pub struct UiState {
     pub dock_saved: Option<serde_json::Value>,
     /// Where each docked panel was drawn last frame, by [`crate::dock::Tab::ALL`] order.
     pub dock_rects: [Option<egui::Rect>; 4],
+    /// Whether a pointer button was down, or released, in any window during this frame's passes.
+    pub frame_pointer_down: bool,
+    pub frame_pointer_released: bool,
+    /// The window the files of `files_dropped` were dropped on.
+    pub files_dropped_viewport: egui::ViewportId,
     /// When Alt + wheel last changed the track height; it is saved once the wheel rests.
     pub track_height_changed_at: Option<f64>,
     pub theme: crate::ui::theme::ThemeChoice,
