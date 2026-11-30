@@ -487,6 +487,8 @@ fn show_tree(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRe
         let lonely = window.is_some() && dock.iter_all_tabs().count() <= 1;
         let header = HeaderState { tab, pinned: true, can_float: !lonely, can_dock: window.is_some() };
         shapes.push(egui::Shape::rect_filled(bar, 0.0, header.fill()));
+        // On top of everything: the line under the header, as strong as the body's border.
+        ui.painter().hline(bar.x_range(), body.min.y - 0.5, Stroke::new(1.0, theme::border()));
         if let Some(action) = header_controls(ui, bar, header, language) {
             actions.push((tab, action));
         }
