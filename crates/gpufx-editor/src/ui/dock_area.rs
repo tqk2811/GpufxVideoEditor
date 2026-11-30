@@ -342,6 +342,11 @@ fn flyout_resized(side: Side, shown: f32, delta: egui::Vec2, inner: Rect) -> f32
     (shown + moved).min(across * 0.9).max(80.0)
 }
 
+/// Whether Escape this frame hides the flyout: not while a menu or a text field takes it.
+fn escape_hides_flyout(escape: bool, popup_open: bool, typing: bool) -> bool {
+    escape && !popup_open && !typing
+}
+
 /// Draws the strips of the auto-hidden panels and the one slid out, which opens once its strip
 /// tab is clicked and goes when a press lands outside both.
 fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, strips: &[(Side, Rect)], inner: Rect) -> Vec<(Tab, HeaderAction)> {
@@ -429,6 +434,13 @@ fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<U
             }
         });
         open = Some(AutoHideOpen { rect: Some(rect), ..current });
+    }
+    if open.is_some() {
+        let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+        if escape_hides_flyout(escape, egui::Popup::is_any_open(&ctx), ctx.text_edit_focused()) {
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            open = None;
+        }
     }
     if let Some(current) = open {
         let (pointer, pressed) = ctx.input(|input| (input.pointer.hover_pos(), input.pointer.any_pressed()));
@@ -860,6 +872,14 @@ mod tests {
         assert_eq!(flyout_resized(Side::Bottom, 300.0, egui::vec2(0.0, -20.0), inner), 320.0);
         assert_eq!(flyout_resized(Side::Left, 300.0, egui::vec2(-1000.0, 0.0), inner), 80.0);
         assert_eq!(flyout_resized(Side::Left, 300.0, egui::vec2(5000.0, 0.0), inner), 900.0);
+    }
+
+    #[test]
+    fn escape_hides_the_flyout_unless_a_menu_or_a_text_field_takes_it() {
+        assert!(escape_hides_flyout(true, false, false));
+        assert!(!escape_hides_flyout(false, false, false));
+        assert!(!escape_hides_flyout(true, true, false));
+        assert!(!escape_hides_flyout(true, false, true));
     }
 
     #[test]
