@@ -237,6 +237,27 @@ mod imp {
         (found != 0).then_some([point.x, point.y])
     }
 
+    /// The top-level windows of the desktop in the order the OS stacks them, topmost first, as
+    /// numbers to match against [`window_number`].
+    pub fn z_order() -> Vec<isize> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetTopWindow, GetWindow, GW_HWNDNEXT};
+        let mut order = Vec::new();
+        // SAFETY: a null window asks for the top window of the desktop; each next one is a window
+        // handle the OS just gave, and a null one ends the walk.
+        let mut at = unsafe { GetTopWindow(std::ptr::null_mut()) };
+        // Bounded, in case the list changes under the walk.
+        while !at.is_null() && order.len() < 100_000 {
+            order.push(at as isize);
+            at = unsafe { GetWindow(at, GW_HWNDNEXT) };
+        }
+        order
+    }
+
+    /// The `HWND` of `window` as a number, 0 when it has none.
+    pub fn window_number(window: &winit::window::Window) -> isize {
+        hwnd(window).map_or(0, |hwnd| hwnd as isize)
+    }
+
     /// Whether the primary mouse button is held down now, the buttons swapped or not.
     pub fn primary_button_down() -> bool {
         let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
@@ -351,7 +372,26 @@ mod imp {
 #[cfg(windows)]
 pub(crate) use imp::held_origin;
 #[cfg(windows)]
-pub use imp::{cursor_position, hold, install, is_moving, maximize_hovered, primary_button_down, set_hits, take_move_end};
+pub use imp::{cursor_position, hold, install, is_moving, maximize_hovered, primary_button_down, set_hits, take_move_end, window_number, z_order};
+
+/// The OS stacking order is not known here: nothing is ordered.
+#[cfg(not(windows))]
+pub fn z_order() -> Vec<isize> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub fn window_number(_window: &winit::window::Window) -> isize {
+    0
+}
+
+/// `candidates` (each with its window number) topmost first by `z_order`, topmost first; those
+/// it does not hold keep their order after the rest.
+pub fn order_by_z<T>(candidates: Vec<(T, isize)>, z_order: &[isize]) -> Vec<T> {
+    let mut ranked: Vec<(usize, usize, T)> = candidates.into_iter().enumerate().map(|(index, (item, number))| (z_order.iter().position(|other| *other == number && number != 0).unwrap_or(usize::MAX), index, item)).collect();
+    ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+    ranked.into_iter().map(|(_, _, item)| item).collect()
+}
 
 #[cfg(not(windows))]
 pub fn install(_window: &winit::window::Window) {}
@@ -390,6 +430,22 @@ pub fn primary_button_down() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_windows_are_taken_in_the_order_the_os_stacks_them() {
+        // Listed as the app made them (main last), but window 2 was raised above window 1.
+        let candidates = vec![(Some(2u64), 20), (Some(1), 10), (None, 5)];
+        assert_eq!(order_by_z(candidates.clone(), &[99, 20, 10, 5]), vec![Some(2), Some(1), None]);
+        assert_eq!(order_by_z(candidates.clone(), &[10, 99, 5, 20]), vec![Some(1), None, Some(2)], "the main window raised above window 2");
+        // A window the OS does not list, or without a handle, keeps its place after the rest.
+        assert_eq!(order_by_z(vec![(Some(3u64), 0), (Some(1), 10)], &[10]), vec![Some(1), Some(3)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_desktop_has_a_stacking_order() {
+        assert!(!z_order().is_empty());
+    }
 
     const SIZE: Vec2 = Vec2::new(800.0, 600.0);
 
