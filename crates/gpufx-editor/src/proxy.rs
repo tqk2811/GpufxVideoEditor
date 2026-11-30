@@ -380,7 +380,8 @@ struct State {
     statuses: u64,
     /// Bumped by a mode change, so a result made for an old mode is dropped.
     generation: u64,
-    /// The proxy file of each entry of `files`, kept open so other editors cannot remove it.
+    /// The proxy file of each proxy in use ([`State::active`]), kept open so other editors cannot
+    /// remove it. One the mode no longer uses (Off included) is let go.
     held: HashMap<PathBuf, (PathBuf, std::fs::File)>,
 }
 
@@ -403,11 +404,11 @@ impl State {
         self.sync_held();
     }
 
-    /// Holds the proxy files of `files` open and lets go of the others.
+    /// Holds the proxy files in use open and lets go of the others.
     fn sync_held(&mut self) {
-        let files = &self.files;
-        self.held.retain(|source, (path, _)| files.get(source).is_some_and(|(file, _)| file.path == *path));
-        for (source, (file, _)) in files {
+        let active = self.active();
+        self.held.retain(|source, (path, _)| active.get(source).is_some_and(|file| file.path == *path));
+        for (source, file) in &active {
             if !self.held.contains_key(source) {
                 if let Some(handle) = hold(&file.path) {
                     self.held.insert(source.clone(), (file.path.clone(), handle));
@@ -1092,6 +1093,9 @@ mod tests {
         assert!(proxy.exists(), "the sweep leaves a proxy this editor uses");
         remove_other_versions(&folder, &proxy_file(&folder, big, stamp(9, 9)));
         assert!(proxy.exists(), "so does the clean-up of older versions");
+        manager.set_mode(ProxyMode::Off);
+        remove_other_versions(&folder, &proxy_file(&folder, big, stamp(9, 9)));
+        assert!(!proxy.exists(), "a proxy no longer used is let go, so others may clean it up");
     }
 
     #[test]
