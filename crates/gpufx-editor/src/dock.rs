@@ -62,15 +62,28 @@ pub struct TearOff {
 /// A monitor as (position, size) in physical pixels.
 pub type MonitorRect = ([i32; 2], [u32; 2]);
 
-/// How far, in points, the pointer dragging a tab must go out of its dock area before the tab
-/// tears off into a window of its own.
+/// How far, in points, the pointer dragging a tab must go out of the tab bar of its stack before
+/// the tab tears off into a window of its own, as in Visual Studio.
 pub const TEAR_OFF_MARGIN: f32 = 24.0;
 /// Where the pointer holds a window torn off by a drag: in points from the corner of its tab bar.
 pub const TEAR_OFF_GRAB: egui::Vec2 = egui::vec2(48.0, 12.0);
 
-/// Whether a tab dragged to `pointer` has left the dock area `area` far enough to tear off.
-pub fn crossed_tear_off(area: egui::Rect, pointer: egui::Pos2) -> bool {
-    !area.expand(TEAR_OFF_MARGIN).contains(pointer)
+/// Whether a tab dragged to `pointer` has left the tab bar `bar` of its stack far enough to tear
+/// off. Measured from the bar, not the dock area, which covers the whole window body: a tab pulled
+/// down into the panels tears off while still inside the window, and one dragged along the bar
+/// is only reordered.
+pub fn crossed_tear_off(bar: egui::Rect, pointer: egui::Pos2) -> bool {
+    !bar.expand(TEAR_OFF_MARGIN).contains(pointer)
+}
+
+/// The tab bar of the stack holding `tab` on the main surface of `state`, as last drawn: the strip
+/// of the stack above its body. `None` before the stack was drawn.
+pub fn tab_bar_rect(state: &DockState<Tab>, tab: Tab) -> Option<egui::Rect> {
+    let path = state.find_tab(&tab).filter(|path| path.surface.is_main())?;
+    let leaf = state.leaf(path.node_path()).ok()?;
+    let (rect, body) = (leaf.rect, leaf.viewport);
+    let bar = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, body.min.y));
+    (bar.is_finite() && bar.width() > 0.0 && bar.height() > 0.0).then_some(bar)
 }
 
 /// A side of a stack, or of a whole dock area, or its middle, that a window can be dropped on.
@@ -91,9 +104,14 @@ pub struct DropTarget {
     pub zone: DropZone,
 }
 
-/// The side of a guide button, in points.
+/// The side of a guide button on an edge of the area, in points.
 pub const GUIDE_SIZE: f32 = 32.0;
-const GUIDE_GAP: f32 = 4.0;
+/// The gap between the guides of a stack: `egui_dock`'s `OverlayStyle::button_spacing`, which
+/// `Style::from_egui` takes from egui's `icon_spacing`, so the guides of a dragged window lie as
+/// those `egui_dock` shows for a dragged tab.
+pub const GUIDE_GAP: f32 = 4.0;
+/// The largest guide of a stack: `egui_dock`'s `OverlayStyle::max_button_size`.
+const GUIDE_MAX_SIZE: f32 = 100.0;
 /// How far the guides of the area's edges are from them, in points.
 const GUIDE_EDGE_INSET: f32 = 8.0;
 /// The share of a stack or area the dropped tabs take beside it.
@@ -102,6 +120,13 @@ const DOCKED_SHARE: f32 = 0.3;
 /// The stack of the main surface of `state` under `pointer`, with where it was last drawn.
 fn stack_at(state: &DockState<Tab>, pointer: egui::Pos2) -> Option<(NodeIndex, egui::Rect)> {
     state.iter_leaves().filter(|(path, _)| path.surface.is_main()).map(|(path, leaf)| (path.node, leaf.rect())).find(|(_, rect)| rect.is_finite() && rect.is_positive() && rect.contains(pointer))
+}
+
+/// The side of the guides on stack `rect`, sized as `egui_dock` sizes its overlay buttons: a
+/// third of the stack, less the gaps, at most [`GUIDE_MAX_SIZE`].
+pub fn stack_guide_side(rect: egui::Rect) -> f32 {
+    let rect = rect.shrink(GUIDE_GAP);
+    ((rect.width() - GUIDE_GAP * 2.0) / 3.0).min((rect.height() - GUIDE_GAP * 2.0) / 3.0).min(GUIDE_MAX_SIZE).max(8.0)
 }
 
 /// The guides shown while a window is dragged to `pointer` over the dock area `area` holding
@@ -120,7 +145,9 @@ pub fn drop_guides(state: &DockState<Tab>, area: egui::Rect, pointer: egui::Pos2
     }
     if let Some((node, rect)) = stack_at(state, pointer) {
         let center = rect.center();
-        let step = GUIDE_SIZE + GUIDE_GAP;
+        let side = stack_guide_side(rect);
+        let step = side + GUIDE_GAP;
+        let guide = |center: egui::Pos2| egui::Rect::from_center_size(center, egui::Vec2::splat(side));
         for (zone, offset) in [(DropZone::Center, egui::Vec2::ZERO), (DropZone::Left, egui::vec2(-step, 0.0)), (DropZone::Right, egui::vec2(step, 0.0)), (DropZone::Top, egui::vec2(0.0, -step)), (DropZone::Bottom, egui::vec2(0.0, step))] {
             guides.push((DropTarget { node: Some(node), zone }, guide(center + offset)));
         }
@@ -806,13 +833,14 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_tears_off_once_dragged_past_the_margin() {
-        let area = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(800.0, 600.0));
-        assert!(!crossed_tear_off(area, egui::pos2(400.0, 300.0)));
-        assert!(!crossed_tear_off(area, egui::pos2(400.0, 40.0 - TEAR_OFF_MARGIN + 1.0)), "just above, within the margin");
-        assert!(crossed_tear_off(area, egui::pos2(400.0, 40.0 - TEAR_OFF_MARGIN - 1.0)));
-        assert!(crossed_tear_off(area, egui::pos2(-30.0, 300.0)));
-        assert!(crossed_tear_off(area, egui::pos2(400.0, 700.0)));
+    fn a_tab_tears_off_once_dragged_past_the_margin_of_its_tab_bar() {
+        let bar = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(800.0, 64.0));
+        assert!(!crossed_tear_off(bar, egui::pos2(400.0, 50.0)), "on the bar");
+        assert!(!crossed_tear_off(bar, egui::pos2(-10.0, 50.0)), "along the bar, within the margin");
+        assert!(!crossed_tear_off(bar, egui::pos2(400.0, 64.0 + TEAR_OFF_MARGIN - 1.0)), "just below, within the margin");
+        assert!(crossed_tear_off(bar, egui::pos2(400.0, 64.0 + TEAR_OFF_MARGIN + 1.0)), "pulled down into the panels");
+        assert!(crossed_tear_off(bar, egui::pos2(400.0, 40.0 - TEAR_OFF_MARGIN - 1.0)));
+        assert!(crossed_tear_off(bar, egui::pos2(400.0, 300.0)));
     }
 
     #[test]
@@ -823,7 +851,8 @@ mod tests {
         let center = guides.iter().find(|(target, _)| *target == DropTarget { node: Some(right), zone: DropZone::Center }).unwrap().1;
         assert_eq!(center.center(), egui::pos2(700.0, 340.0), "in the middle of the right stack");
         let at = |pointer: egui::Pos2| drop_target_at(&state, AREA, pointer);
-        let step = GUIDE_SIZE + GUIDE_GAP;
+        let step = stack_guide_side(state.main_surface()[right].rect().unwrap()) + GUIDE_GAP;
+        assert_eq!(step, GUIDE_MAX_SIZE + GUIDE_GAP, "as large as egui_dock draws them");
         assert_eq!(at(egui::pos2(700.0, 340.0)), Some(DropTarget { node: Some(right), zone: DropZone::Center }));
         assert_eq!(at(egui::pos2(700.0 - step, 340.0)), Some(DropTarget { node: Some(right), zone: DropZone::Left }));
         assert_eq!(at(egui::pos2(700.0, 340.0 + step)), Some(DropTarget { node: Some(right), zone: DropZone::Bottom }));
