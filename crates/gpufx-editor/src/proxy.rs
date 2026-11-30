@@ -141,9 +141,10 @@ pub fn proxy_file(folder: &Path, original: &Path, stamp: FileStamp) -> PathBuf {
     folder.join(format!("{}-{}.{EXTENSION}", path_key(original), stamp_key(stamp)))
 }
 
-/// Whether `name` is a finished proxy: `<16 hex>-<16 hex>.mp4`.
+/// Whether `name` is a finished proxy, `<16 hex>-<16 hex>.mp4`, or the keyframe note of one
+/// (`.gop`, see [`cached_long_gop`]).
 fn is_proxy_name(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".mp4") else { return false };
+    let Some(stem) = name.strip_suffix(".mp4").or_else(|| name.strip_suffix(GOP_EXTENSION)) else { return false };
     let hex = |part: &str| part.len() == 16 && part.bytes().all(|b| b.is_ascii_hexdigit());
     stem.split_once('-').is_some_and(|(path, stamp)| hex(path) && hex(stamp))
 }
@@ -155,7 +156,8 @@ pub fn remove_other_versions(folder: &Path, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name != keep_name && is_proxy_name(&name) && name.starts_with(&format!("{prefix}-")) {
+        let same_version = Path::new(&name).file_stem() == keep.file_stem();
+        if !same_version && is_proxy_name(&name) && name.starts_with(&format!("{prefix}-")) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -181,6 +183,30 @@ pub fn sweep(folder: &Path, now: SystemTime, max_age: Duration) -> usize {
         }
     }
     removed
+}
+
+const GOP_EXTENSION: &str = ".gop";
+
+/// Whether this version of `source` has keyframes more than [`AUTO_LONG_GOP`] apart, read from the
+/// note beside its proxy name in `folder` (`1` or `0`), or found by `probe` and noted there, so a
+/// source is read for its keyframes once, not every session. `None` (a probe cancelled or failed
+/// for now) is not noted.
+fn cached_long_gop(folder: &Path, source: &Path, stamp: FileStamp, probe: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    let note = proxy_file(folder, source, stamp).with_extension(&GOP_EXTENSION[1..]);
+    match std::fs::read(&note).as_deref() {
+        Ok(b"1") => {
+            touch(&note);
+            return Some(true);
+        }
+        Ok(b"0") => {
+            touch(&note);
+            return Some(false);
+        }
+        _ => {}
+    }
+    let found = probe()?;
+    let _ = std::fs::write(&note, if found { b"1" } else { b"0" });
+    Some(found)
 }
 
 /// Marks a proxy as used now, so the sweep keeps it.
@@ -280,8 +306,9 @@ pub trait ProxyMaker: Send + Sync + 'static {
     /// sound file on a video track), which needs no proxy.
     fn inspect(&self, path: &Path) -> Result<Option<(VideoFormat, Time)>, String>;
     /// Whether the keyframes of the video `path` are more than [`AUTO_LONG_GOP`] apart. Asked only
-    /// of a source whose height alone does not settle [`ProxyMode::Auto`].
-    fn long_gop(&self, path: &Path) -> bool;
+    /// of a source whose height alone does not settle [`ProxyMode::Auto`]. `None` when it could not
+    /// be read now, or `cancel` stopped it.
+    fn long_gop(&self, path: &Path, cancel: &AtomicBool) -> Option<bool>;
     /// Writes the proxy of `original` to `out`, calling `progress` with 0 to 1 now and then.
     fn make(&self, original: &Path, format: &VideoFormat, duration: Time, out: &Path, cancel: &Arc<AtomicBool>, progress: &dyn Fn(f32)) -> MakeOutcome;
 }
@@ -306,11 +333,11 @@ impl ProxyMaker for ChildProxyMaker {
         Ok(Some((probe_video_format(path)?, duration)))
     }
 
-    fn long_gop(&self, path: &Path) -> bool {
+    fn long_gop(&self, path: &Path, cancel: &AtomicBool) -> Option<bool> {
         let span = Time::from_ticks(GOP_PROBE_SPAN.as_millis() as i64 * engine::TICKS_PER_SECOND / 1000);
         let limit = AUTO_LONG_GOP.as_millis() as i64 * engine::TICKS_PER_SECOND / 1000;
-        // A file whose start cannot be read for this is left to its height.
-        probe_keyframe_gap(path, span).ok().flatten().is_some_and(|gap| gap.ticks() > limit)
+        // A start that does not tell is a short GOP; one that cannot be read is asked again later.
+        probe_keyframe_gap(path, span, cancel).ok().map(|gap| gap.is_some_and(|gap| gap.ticks() > limit))
     }
 
     fn make(&self, original: &Path, format: &VideoFormat, duration: Time, out: &Path, cancel: &Arc<AtomicBool>, progress: &dyn Fn(f32)) -> MakeOutcome {
@@ -763,7 +790,10 @@ fn make_stamped<M: ProxyMaker>(shared: &Shared, maker: &M, folder: &Path, source
     };
     // The keyframes are read only when the height alone does not settle Auto; under On too, so
     // the proxy stays in use when the mode goes back to Auto.
-    let long_gop = mode != ProxyMode::Off && format.height > PROXY_HEIGHT && format.height <= AUTO_MIN_HEIGHT && maker.long_gop(source);
+    let long_gop = mode != ProxyMode::Off && format.height > PROXY_HEIGHT && format.height <= AUTO_MIN_HEIGHT && cached_long_gop(folder, source, stamp, || maker.long_gop(source, cancel)).unwrap_or(false);
+    if cancel.load(Ordering::SeqCst) {
+        return (ProxyStatus::Cancelled, None);
+    }
     let shape = SourceShape { height: format.height, long_gop };
     if !mode.wants_shape(shape) {
         return (ProxyStatus::NotNeeded, None);
@@ -978,8 +1008,8 @@ mod tests {
             Ok(self.formats.get(path).map(|format| (*format, Time::from_ticks(90_000))))
         }
 
-        fn long_gop(&self, path: &Path) -> bool {
-            path == Path::new(r"D:\gop.mp4")
+        fn long_gop(&self, path: &Path, _: &AtomicBool) -> Option<bool> {
+            Some(path == Path::new(r"D:\gop.mp4"))
         }
 
         fn make(&self, original: &Path, _: &VideoFormat, _: Time, out: &Path, cancel: &Arc<AtomicBool>, progress: &dyn Fn(f32)) -> MakeOutcome {
@@ -1076,6 +1106,20 @@ mod tests {
         assert!(ProxyMode::Auto.wants_shape(SourceShape { height: 1080, long_gop: true }));
         assert!(!ProxyMode::Auto.wants_shape(SourceShape { height: 540, long_gop: true }), "no smaller than a proxy: nothing to gain");
         assert!(!ProxyMode::Off.wants_shape(SourceShape { height: 1080, long_gop: true }));
+    }
+
+    #[test]
+    fn the_keyframe_answer_is_noted_per_version_and_read_back_without_probing() {
+        let folder = scratch("gop-note");
+        let source = Path::new(r"D:\gop.mp4");
+        assert_eq!(cached_long_gop(&folder, source, stamp(1, 1), || None), None, "a probe that could not tell");
+        assert_eq!(cached_long_gop(&folder, source, stamp(1, 1), || Some(true)), Some(true), "is asked again");
+        assert_eq!(cached_long_gop(&folder, source, stamp(1, 1), || panic!("probed again")), Some(true), "then read from the note");
+        assert_eq!(cached_long_gop(&folder, source, stamp(2, 2), || Some(false)), Some(false), "a new version is probed");
+        let old_note = proxy_file(&folder, source, stamp(1, 1)).with_extension("gop");
+        remove_other_versions(&folder, &proxy_file(&folder, source, stamp(2, 2)));
+        assert!(!old_note.exists(), "the note of an old version goes with it");
+        assert!(proxy_file(&folder, source, stamp(2, 2)).with_extension("gop").exists());
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use engine::{Time, TICKS_PER_SECOND};
 
@@ -209,10 +210,17 @@ fn longest_keyframe_gap(packets: impl IntoIterator<Item = (i64, bool)>, within: 
     longest.map(Time::from_ticks)
 }
 
+/// Tells libavformat to stop while the flag `opaque` points at is set.
+unsafe extern "C" fn interrupted(opaque: *mut core::ffi::c_void) -> core::ffi::c_int {
+    // SAFETY: `opaque` is the flag of `probe_keyframe_gap`, alive while the input is open.
+    i32::from(unsafe { (*opaque.cast::<AtomicBool>()).load(Ordering::Relaxed) })
+}
+
 /// The longest distance between keyframes of the best video stream of `path`, read from the
 /// packets of its first `within` (after the first keyframe; see [`longest_keyframe_gap`]). Reads
-/// packets only, no frame is decoded. `None` when the start of the file does not tell.
-pub fn probe_keyframe_gap(path: &Path, within: Time) -> Result<Option<Time>, String> {
+/// packets only, no frame is decoded. `None` when the start of the file does not tell. Setting
+/// `cancel` stops it, at once even inside a slow read, with an error.
+pub fn probe_keyframe_gap(path: &Path, within: Time, cancel: &AtomicBool) -> Result<Option<Time>, String> {
     /// A file whose packets carry no usable time is not read on forever.
     const MOST_PACKETS: usize = 20_000;
     let shown = path.display();
@@ -220,8 +228,14 @@ pub fn probe_keyframe_gap(path: &Path, within: Time) -> Result<Option<Time>, Str
     let c_path = CString::new(text).map_err(|_| format!("{shown}: the path contains NUL"))?;
     let mut input = Input(ptr::null_mut());
     // SAFETY: Drop releases the context either way; it is valid once open_input succeeds. The
-    // packet is freed on every path, and its fields are read between a read and its unref.
+    // packet is freed on every path, and its fields are read between a read and its unref. The
+    // interrupt flag outlives the input, which is closed before this returns.
     unsafe {
+        input.0 = ffi::avformat_alloc_context();
+        if input.0.is_null() {
+            return Err("avformat_alloc_context failed".to_owned());
+        }
+        (*input.0).interrupt_callback = ffi::AVIOInterruptCB { callback: Some(interrupted), opaque: ptr::from_ref(cancel).cast_mut().cast() };
         check(ffi::avformat_open_input(&mut input.0, c_path.as_ptr(), ptr::null(), ptr::null_mut()), "avformat_open_input").map_err(|e| format!("{shown}: {e}"))?;
         check(ffi::avformat_find_stream_info(input.0, ptr::null_mut()), "avformat_find_stream_info").map_err(|e| format!("{shown}: {e}"))?;
         let index = check(ffi::av_find_best_stream(input.0, ffi::AVMEDIA_TYPE_VIDEO, -1, -1, ptr::null_mut(), 0), "av_find_best_stream").map_err(|e| format!("{shown}: {e}"))?;
@@ -257,6 +271,9 @@ pub fn probe_keyframe_gap(path: &Path, within: Time) -> Result<Option<Time>, Str
             }
         }
         ffi::av_packet_free(&mut packet);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(format!("{shown}: reading the keyframes was cancelled"));
+        }
         Ok(longest_keyframe_gap(packets, within))
     }
 }
@@ -361,12 +378,14 @@ mod tests {
         let short = clip("gop-short.mp4", &["-f", "lavfi", "-i", "testsrc=s=64x48:r=30:d=6", "-c:v", "mpeg4", "-g", "15"]);
         let long = clip("gop-long.mp4", &["-f", "lavfi", "-i", "testsrc=s=64x48:r=30:d=6", "-c:v", "mpeg4", "-g", "250"]);
         let within = Time::from_ticks(4 * TICKS_PER_SECOND);
-        let gap = probe_keyframe_gap(&short, within).expect("probe").expect("a gap");
+        let go = AtomicBool::new(false);
+        let gap = probe_keyframe_gap(&short, within, &go).expect("probe").expect("a gap");
         assert!((gap.ticks() - TICKS_PER_SECOND / 2).abs() <= FRAME, "{gap:?}");
-        let gap = probe_keyframe_gap(&long, within).expect("probe").expect("a gap");
+        let gap = probe_keyframe_gap(&long, within, &go).expect("probe").expect("a gap");
         assert!(gap >= within, "{gap:?}");
         let sound = clip("gop-sound.m4a", &["-f", "lavfi", "-i", "sine=f=440:d=1", "-c:a", "aac"]);
-        assert!(probe_keyframe_gap(&sound, within).is_err(), "no video stream");
+        assert!(probe_keyframe_gap(&sound, within, &go).is_err(), "no video stream");
+        assert!(probe_keyframe_gap(&long, within, &AtomicBool::new(true)).is_err(), "a cancelled read stops with an error");
     }
 
     #[test]
