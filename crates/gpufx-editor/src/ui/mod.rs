@@ -278,6 +278,8 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState, requests: &mut
     if ctx.text_edit_focused() {
         return;
     }
+    // Read before `input_mut`: it holds the context's lock.
+    let popup_open = egui::Popup::is_any_open(ctx);
     ctx.input_mut(|input| {
         let repeat = is_repeat(input, Key::Escape);
         if consume_exact(input, Modifiers::NONE, Key::Escape) && !repeat {
@@ -289,6 +291,9 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState, requests: &mut
             } else if state.track_pick().is_some() {
                 // Ends "Pick object" and drops the box being drawn.
                 state.cancel_track_pick();
+            } else if state.ui.dock.auto_hide_open.is_some() && !popup_open {
+                // Hides the auto-hidden panel shown.
+                state.ui.dock.auto_hide_open = None;
             } else if state.ui.fullscreen {
                 requests.push(UiRequest::ToggleFullscreen);
             }
@@ -1532,6 +1537,20 @@ mod tests {
         header_menu_last_item(&ctx, &mut state, Tab::Player);
         assert_eq!(state.ui.dock.place_of(Tab::Player), Some(TabPlace::AutoHidden));
         assert!(!state.ui.dock.close(Tab::Player) && state.ui.dock.is_open(Tab::Player));
+    }
+
+    #[test]
+    fn escape_hides_the_auto_hidden_panel_shown() {
+        use crate::dock::Tab;
+        let mut state = state();
+        let ctx = egui::Context::default();
+        state.ui.dock.auto_hide(Tab::Library);
+        show_frame(&ctx, &mut state, vec![]);
+        let tab = ctx.read_response(dock_area::strip_tab_id(Tab::Library)).expect("drawn").rect;
+        click(&ctx, &mut state, tab.center());
+        assert!(state.ui.dock.auto_hide_open.is_some());
+        show_frame(&ctx, &mut state, vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        assert!(state.ui.dock.auto_hide_open.is_none(), "Esc hides it");
     }
 
     #[test]
