@@ -2,7 +2,7 @@
 //! own that tabs were torn off into. Each such window holds a tree of its own. The trees are saved
 //! in the settings, with where each window was on the screen.
 
-use egui_dock::{DockState, NodeIndex, Surface, Tree};
+use egui_dock::{DockState, Node, NodeIndex, Surface, Tree};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -90,7 +90,7 @@ pub fn tab_bar_rect(state: &DockState<Tab>, tab: Tab) -> Option<egui::Rect> {
 }
 
 /// A side of a stack, or of a whole dock area, or its middle, that a window can be dropped on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DropZone {
     Center,
     Left,
@@ -269,6 +269,170 @@ pub struct NativeMove {
     pub grab: egui::Vec2,
 }
 
+/// An edge of the main window that auto-hidden panels wait along, as tabs of a strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Side {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Top, Self::Bottom];
+
+    /// Whether the strip of this side runs up and down the window.
+    pub fn vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    /// Where a panel waits that was not drawn in the main window when it was hidden: the edge the
+    /// default layout has it nearest to.
+    pub fn of(tab: Tab) -> Self {
+        match tab {
+            Tab::Library => Self::Left,
+            Tab::Inspector => Self::Right,
+            Tab::Timeline => Self::Bottom,
+            Tab::Player => Self::Top,
+        }
+    }
+
+    /// The edge of `area` that `rect` is nearest to; ties go left, right, top, bottom.
+    pub fn nearest(rect: egui::Rect, area: egui::Rect) -> Self {
+        let gaps = [(Self::Left, rect.left() - area.left()), (Self::Right, area.right() - rect.right()), (Self::Top, rect.top() - area.top()), (Self::Bottom, area.bottom() - rect.bottom())];
+        gaps.into_iter().fold((Self::Left, f32::INFINITY), |best, (side, gap)| if gap < best.1 { (side, gap) } else { best }).0
+    }
+}
+
+/// Where an auto-hidden panel was docked: into the stack of `neighbours` (`zone` centre), or on
+/// side `zone` of the smallest part of the tree holding them, the split giving `fraction` to its
+/// left or top part.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Anchor {
+    pub neighbours: Vec<Tab>,
+    pub zone: DropZone,
+    pub fraction: f32,
+}
+
+/// A panel taken out of the tree (unpinned), waiting as a tab of the strip on `side` of the main
+/// window. It slides out `size` points wide (or high) over the panels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoHidden {
+    pub tab: Tab,
+    pub side: Side,
+    pub size: f32,
+    #[serde(default)]
+    pub anchor: Option<Anchor>,
+}
+
+/// The size an auto-hidden panel slides out at when its docked size is not known, and the
+/// bounds a saved size is kept in.
+pub const AUTO_HIDE_SIZE: f32 = 320.0;
+const AUTO_HIDE_MIN: f32 = 80.0;
+const AUTO_HIDE_MAX: f32 = 4000.0;
+
+/// The auto-hidden panel slid out now; not saved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoHideOpen {
+    pub tab: Tab,
+    /// Clicked: it stays out until a press lands outside it, not only while hovered.
+    pub focused: bool,
+    /// Where it was drawn last, in points of the main window.
+    pub rect: Option<egui::Rect>,
+}
+
+/// Whether `node` is `ancestor` or lies under it.
+fn descends(node: NodeIndex, ancestor: NodeIndex) -> bool {
+    let mut at = Some(node);
+    while let Some(index) = at {
+        if index == ancestor {
+            return true;
+        }
+        at = index.parent();
+    }
+    false
+}
+
+/// Where `tab` sits in `tree`, as an [`Anchor`] to put it back there. `None` for the only stack.
+fn anchor_of(tree: &Tree<Tab>, tab: Tab) -> Option<Anchor> {
+    let (node, _) = tree.find_tab(&tab)?;
+    let leaf = tree.leaf(node).ok()?;
+    if leaf.tabs.len() > 1 {
+        return Some(Anchor { neighbours: leaf.tabs.iter().copied().filter(|other| *other != tab).collect(), zone: DropZone::Center, fraction: 0.5 });
+    }
+    let parent = node.parent()?;
+    let sibling = if node.is_left() { parent.right() } else { parent.left() };
+    let neighbours: Vec<Tab> = tree.iter().enumerate().filter(|(index, _)| descends(NodeIndex(*index), sibling)).flat_map(|(_, node)| node.iter_tabs().copied()).collect();
+    let (horizontal, fraction) = match &tree[parent] {
+        Node::Horizontal(split) => (true, split.fraction),
+        Node::Vertical(split) => (false, split.fraction),
+        _ => return None,
+    };
+    let zone = match (horizontal, node.is_left()) {
+        (true, true) => DropZone::Left,
+        (true, false) => DropZone::Right,
+        (false, true) => DropZone::Top,
+        (false, false) => DropZone::Bottom,
+    };
+    (!neighbours.is_empty()).then_some(Anchor { neighbours, zone, fraction })
+}
+
+/// The smallest part of `tree` holding every tab of `tabs` it still has.
+fn common_node(tree: &Tree<Tab>, tabs: &[Tab]) -> Option<NodeIndex> {
+    let mut nodes = tabs.iter().filter_map(|tab| tree.find_tab(tab)).map(|(node, _)| node);
+    let first = nodes.next()?;
+    nodes.try_fold(first, |mut common, node| {
+        while !descends(node, common) {
+            common = common.parent()?;
+        }
+        Some(common)
+    })
+}
+
+/// Puts `tab` back in `tree` where `anchor` says, or where the default layout has it when the
+/// neighbours are all gone.
+fn restore(tree: &mut Tree<Tab>, tab: Tab, anchor: Option<&Anchor>) {
+    let found = anchor.and_then(|anchor| common_node(tree, &anchor.neighbours).map(|node| (anchor, node)));
+    let Some((anchor, node)) = found else {
+        place(tree, tab);
+        return;
+    };
+    let fraction = if anchor.fraction.is_finite() { anchor.fraction.clamp(0.05, 0.95) } else { 0.5 };
+    match anchor.zone {
+        DropZone::Center => {
+            let leaf = anchor.neighbours.iter().find_map(|other| tree.find_tab(other)).map(|(node, _)| node);
+            match leaf.and_then(|leaf| tree.leaf_mut(leaf).ok()) {
+                Some(leaf) => {
+                    leaf.tabs.push(tab);
+                    let last = leaf.tabs.len() - 1;
+                    let _ = leaf.set_active_tab(last);
+                }
+                None => place(tree, tab),
+            }
+        }
+        DropZone::Left => {
+            tree.split_left(node, fraction, vec![tab]);
+        }
+        DropZone::Right => {
+            tree.split_right(node, fraction, vec![tab]);
+        }
+        DropZone::Top => {
+            tree.split_above(node, fraction, vec![tab]);
+        }
+        DropZone::Bottom => {
+            tree.split_below(node, fraction, vec![tab]);
+        }
+    }
+}
+
+/// Where a panel is in the layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabPlace {
+    Main,
+    Window(u64),
+    AutoHidden,
+}
+
 #[derive(Debug, Clone)]
 pub struct DockLayout {
     /// The main window's tree: only its main surface is used.
@@ -282,6 +446,10 @@ pub struct DockLayout {
     pub window_drag: Option<WindowDrag>,
     /// Windows the app starts moving with the pointer after this frame.
     pub native_moves: Vec<NativeMove>,
+    /// The panels unpinned to the strips of the main window, in the order of their strips.
+    pub auto_hidden: Vec<AutoHidden>,
+    /// The auto-hidden panel slid out now; not saved.
+    pub auto_hide_open: Option<AutoHideOpen>,
     next_id: u64,
 }
 
@@ -295,7 +463,7 @@ impl Default for DockLayout {
         // The fraction of a split is the share of the node on the left or on top.
         let [player, _library] = surface.split_left(main, LIBRARY_SHARE, vec![Tab::Library]);
         surface.split_right(player, PLAYER_SHARE, vec![Tab::Inspector]);
-        Self { state, windows: Vec::new(), tear_offs: Vec::new(), areas: Vec::new(), window_drag: None, native_moves: Vec::new(), next_id: 1 }
+        Self { state, windows: Vec::new(), tear_offs: Vec::new(), areas: Vec::new(), window_drag: None, native_moves: Vec::new(), auto_hidden: Vec::new(), auto_hide_open: None, next_id: 1 }
     }
 }
 
@@ -369,7 +537,158 @@ impl DockLayout {
         for tear_off in &self.tear_offs {
             tabs.extend(tabs_of(&tear_off.state));
         }
+        tabs.extend(self.auto_hidden.iter().map(|hidden| hidden.tab));
         tabs
+    }
+
+    /// Where `tab` is, if it is open. A tear-off waiting for its window counts as nowhere.
+    pub fn place_of(&self, tab: Tab) -> Option<TabPlace> {
+        if self.state.find_tab(&tab).is_some() {
+            return Some(TabPlace::Main);
+        }
+        if let Some(window) = self.windows.iter().find(|window| window.state.find_tab(&tab).is_some()) {
+            return Some(TabPlace::Window(window.id));
+        }
+        self.is_auto_hidden(tab).then_some(TabPlace::AutoHidden)
+    }
+
+    pub fn is_auto_hidden(&self, tab: Tab) -> bool {
+        self.auto_hidden.iter().any(|hidden| hidden.tab == tab)
+    }
+
+    /// The auto-hidden panel slid out now.
+    pub fn open_auto_hidden(&self) -> Option<&AutoHidden> {
+        let open = self.auto_hide_open?;
+        self.auto_hidden.iter().find(|hidden| hidden.tab == open.tab)
+    }
+
+    fn forget_open(&mut self, tab: Tab) {
+        if self.auto_hide_open.is_some_and(|open| open.tab == tab) {
+            self.auto_hide_open = None;
+        }
+    }
+
+    /// Unpins `tab`: takes it out of the tree it is in and puts it on the strip of the main
+    /// window's edge it was nearest to, remembering where it was docked. A tab of a floating
+    /// window goes to the main window's strip too, on the side the default layout has it nearest,
+    /// and is pinned into the main window. Returns whether it moved.
+    pub fn auto_hide(&mut self, tab: Tab) -> bool {
+        let place = self.place_of(tab);
+        let main_area = self.area(None).map(|area| area.rect);
+        let tree = match place {
+            Some(TabPlace::Main) => &mut self.state,
+            Some(TabPlace::Window(id)) => &mut self.windows.iter_mut().find(|window| window.id == id).expect("found above").state,
+            _ => return false,
+        };
+        let path = tree.find_tab(&tab).expect("found above");
+        let drawn = tree.leaf(path.node_path()).ok().map(|leaf| leaf.rect()).filter(|rect| rect.is_finite() && rect.is_positive());
+        let anchor = if place == Some(TabPlace::Main) { anchor_of(tree.main_surface(), tab) } else { None };
+        tree.remove_tab(path);
+        let side = match (place, drawn, main_area) {
+            (Some(TabPlace::Main), Some(rect), Some(area)) => Side::nearest(rect, area),
+            _ => Side::of(tab),
+        };
+        let size = drawn.map_or(AUTO_HIDE_SIZE, |rect| if side.vertical() { rect.width() } else { rect.height() });
+        self.drop_empty_windows();
+        self.auto_hidden.push(AutoHidden { tab, side, size: size.clamp(AUTO_HIDE_MIN, AUTO_HIDE_MAX), anchor });
+        self.auto_hide_open = None;
+        true
+    }
+
+    /// Pins auto-hidden `tab` back into the main window where it was docked, or where the default
+    /// layout has it when that place is gone. Returns whether it was auto-hidden.
+    pub fn pin(&mut self, tab: Tab) -> bool {
+        let Some(index) = self.auto_hidden.iter().position(|hidden| hidden.tab == tab) else { return false };
+        let hidden = self.auto_hidden.remove(index);
+        restore(self.state.main_surface_mut(), tab, hidden.anchor.as_ref());
+        self.forget_open(tab);
+        true
+    }
+
+    /// Closes `tab` wherever it is: docked, floating or auto-hidden. The player never closes.
+    /// Returns whether it closed.
+    pub fn close(&mut self, tab: Tab) -> bool {
+        if !tab.closable() {
+            return false;
+        }
+        match self.place_of(tab) {
+            Some(TabPlace::Main) => {
+                let path = self.state.find_tab(&tab).expect("found above");
+                self.state.remove_tab(path);
+            }
+            Some(TabPlace::Window(id)) => {
+                let window = self.window_mut(id).expect("found above");
+                let path = window.state.find_tab(&tab).expect("found above");
+                window.state.remove_tab(path);
+                self.drop_empty_windows();
+            }
+            Some(TabPlace::AutoHidden) => {
+                self.auto_hidden.retain(|hidden| hidden.tab != tab);
+                self.forget_open(tab);
+            }
+            None => return false,
+        }
+        true
+    }
+
+    /// Puts `tab` back in the main window: a floating tab where the default layout has it, an
+    /// auto-hidden one where it was docked. Returns whether it moved.
+    pub fn dock(&mut self, tab: Tab) -> bool {
+        match self.place_of(tab) {
+            Some(TabPlace::Window(id)) => {
+                let window = self.window_mut(id).expect("found above");
+                let path = window.state.find_tab(&tab).expect("found above");
+                window.state.remove_tab(path);
+                self.drop_empty_windows();
+                place(self.state.main_surface_mut(), tab);
+                true
+            }
+            Some(TabPlace::AutoHidden) => self.pin(tab),
+            _ => false,
+        }
+    }
+
+    /// Whether `tab` can go into a window of its own: not when it already is the only tab of one.
+    pub fn can_float(&self, tab: Tab) -> bool {
+        match self.place_of(tab) {
+            Some(TabPlace::Window(id)) => self.window(id).is_some_and(|window| window.state.iter_all_tabs().count() > 1),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Takes `tab` into a window of its own: a tear-off the app opens where the tab was, at its
+    /// size. Returns whether it did.
+    pub fn float(&mut self, tab: Tab) -> bool {
+        if !self.can_float(tab) {
+            return false;
+        }
+        let place = self.place_of(tab);
+        let from = match place {
+            Some(TabPlace::Window(id)) => Some(id),
+            _ => None,
+        };
+        let area = self.area(from);
+        let pixels_per_point = area.map_or(1.0, |area| area.pixels_per_point);
+        let fallback = area.map_or(egui::Pos2::ZERO, |area| area.rect.min) + egui::vec2(40.0, 40.0);
+        let (at, size) = if place == Some(TabPlace::AutoHidden) {
+            let index = self.auto_hidden.iter().position(|hidden| hidden.tab == tab).expect("auto-hidden");
+            let hidden = self.auto_hidden.remove(index);
+            self.forget_open(tab);
+            (fallback, if hidden.side.vertical() { egui::vec2(hidden.size, 420.0) } else { egui::vec2(640.0, hidden.size) })
+        } else {
+            let tree = match from {
+                None => &mut self.state,
+                Some(id) => &mut self.windows.iter_mut().find(|window| window.id == id).expect("found above").state,
+            };
+            let path = tree.find_tab(&tab).expect("found above");
+            let rect = tree.leaf(path.node_path()).ok().map(|leaf| leaf.rect()).filter(|rect| rect.is_finite() && rect.is_positive());
+            tree.remove_tab(path);
+            rect.map_or((fallback, egui::vec2(640.0, 420.0)), |rect| (rect.min, rect.size()))
+        };
+        self.tear_offs.push(TearOff { from, state: DockState::new(vec![tab]), at, size, pixels_per_point, live: None });
+        self.drop_empty_windows();
+        true
     }
 
     pub fn window(&self, id: u64) -> Option<&FloatingWindow> {
@@ -383,18 +702,8 @@ impl DockLayout {
     /// Closes `tab` wherever it is, or opens it in the main window where the default layout has it.
     /// A window left without tabs goes.
     pub fn toggle(&mut self, tab: Tab) {
-        if let Some(path) = self.state.find_tab(&tab) {
-            if tab.closable() {
-                self.state.remove_tab(path);
-            }
-            return;
-        }
-        if let Some(window) = self.windows.iter_mut().find(|window| window.state.find_tab(&tab).is_some()) {
-            if tab.closable() {
-                let path = window.state.find_tab(&tab).expect("found above");
-                window.state.remove_tab(path);
-                self.drop_empty_windows();
-            }
+        if self.place_of(tab).is_some() {
+            self.close(tab);
             return;
         }
         place(self.state.main_surface_mut(), tab);
@@ -569,7 +878,7 @@ impl DockLayout {
 
     fn value(&self, keys: &[&str]) -> Value {
         let windows: Vec<Value> = self.windows.iter().map(|window| json!({"tabs": stripped_state(&window.state, keys), "position": window.position, "size": window.size})).collect();
-        json!({"main": stripped_state(&self.state, keys), "windows": windows})
+        json!({"main": stripped_state(&self.state, keys), "windows": windows, "autoHidden": serde_json::to_value(&self.auto_hidden).unwrap_or(Value::Null)})
     }
 
     /// A saved layout, if it can be used: its main tree reads, it holds the player and no panel
@@ -596,6 +905,15 @@ impl DockLayout {
                     }
                 }
             }
+        }
+        // An entry that does not read, or whose size makes no sense, is left out.
+        for entry in value.get("autoHidden").and_then(Value::as_array).cloned().unwrap_or_default() {
+            let Ok(mut hidden) = serde_json::from_value::<AutoHidden>(entry) else { continue };
+            if !hidden.size.is_finite() {
+                continue;
+            }
+            hidden.size = hidden.size.clamp(AUTO_HIDE_MIN, AUTO_HIDE_MAX);
+            layout.auto_hidden.push(hidden);
         }
         let tabs = layout.all_tabs();
         let unique = Tab::ALL.iter().all(|tab| tabs.iter().filter(|other| *other == tab).count() <= 1);
@@ -946,5 +1264,154 @@ mod tests {
         layout.windows[0].position = [5000, 5000];
         layout.fit_onto(&[MONITOR]);
         assert_eq!(layout.windows[0].position, [1120, 480]);
+    }
+
+    #[test]
+    fn an_unpinned_panel_is_pinned_back_where_it_was() {
+        let start = DockLayout::default().shape();
+        for tab in Tab::ALL {
+            let mut layout = DockLayout::default();
+            assert!(layout.auto_hide(tab), "{tab:?}");
+            assert_eq!(layout.place_of(tab), Some(TabPlace::AutoHidden));
+            assert!(layout.state.find_tab(&tab).is_none());
+            assert!(layout.pin(tab));
+            assert_eq!(layout.shape(), start, "{tab:?} back where it was");
+        }
+        // Two unpinned, pinned back in the other order.
+        let mut layout = DockLayout::default();
+        layout.auto_hide(Tab::Inspector);
+        layout.auto_hide(Tab::Library);
+        layout.pin(Tab::Library);
+        layout.pin(Tab::Inspector);
+        assert_eq!(layout.shape(), start);
+    }
+
+    #[test]
+    fn a_panel_unpinned_from_a_stack_goes_back_into_it() {
+        let mut layout = DockLayout::default();
+        layout.toggle(Tab::Inspector);
+        let (node, _) = layout.state.main_surface().find_tab(&Tab::Player).unwrap();
+        layout.state.main_surface_mut().leaf_mut(node).unwrap().tabs.push(Tab::Inspector);
+        layout.auto_hide(Tab::Inspector);
+        assert_eq!(layout.auto_hidden[0].anchor.as_ref().map(|anchor| anchor.zone), Some(DropZone::Center));
+        layout.pin(Tab::Inspector);
+        let (again, _) = layout.state.main_surface().find_tab(&Tab::Inspector).unwrap();
+        assert_eq!(layout.state.main_surface().find_tab(&Tab::Player).unwrap().0, again, "the same stack");
+    }
+
+    #[test]
+    fn a_panel_whose_neighbours_are_gone_is_pinned_where_the_default_has_it() {
+        let mut layout = DockLayout::default();
+        layout.auto_hide(Tab::Library);
+        layout.auto_hidden[0].anchor = Some(Anchor { neighbours: vec![Tab::Inspector], zone: DropZone::Left, fraction: 0.3 });
+        layout.toggle(Tab::Inspector);
+        layout.pin(Tab::Library);
+        assert!(layout.state.find_tab(&Tab::Library).is_some());
+    }
+
+    #[test]
+    fn an_unpinned_panel_waits_on_the_edge_it_was_nearest_to() {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 600.0));
+        let at = |x0: f32, y0: f32, x1: f32, y1: f32| Side::nearest(egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1)), area);
+        assert_eq!(at(0.0, 0.0, 200.0, 400.0), Side::Left);
+        assert_eq!(at(800.0, 0.0, 1000.0, 400.0), Side::Right);
+        assert_eq!(at(0.0, 400.0, 1000.0, 600.0), Side::Left, "a tie goes left");
+        assert_eq!(at(200.0, 400.0, 800.0, 600.0), Side::Bottom);
+        assert_eq!(at(200.0, 0.0, 800.0, 400.0), Side::Top);
+        // Never drawn: the edge the default layout has it nearest to, at the default size.
+        let mut layout = DockLayout::default();
+        layout.auto_hide(Tab::Timeline);
+        assert_eq!((layout.auto_hidden[0].side, layout.auto_hidden[0].size), (Side::Bottom, AUTO_HIDE_SIZE));
+    }
+
+    #[test]
+    fn auto_hidden_panels_are_saved_and_read_back() {
+        let mut layout = DockLayout::default();
+        layout.auto_hide(Tab::Library);
+        layout.auto_hide(Tab::Player);
+        layout.auto_hidden[1].size = 250.0;
+        let read = DockLayout::from_json(&layout.to_json()).expect("reads");
+        assert_eq!(read.auto_hidden, layout.auto_hidden, "side, size, order and where they were docked");
+        assert_eq!(read.shape(), layout.shape());
+        let mut read = read;
+        assert!(read.pin(Tab::Player) && read.state.find_tab(&Tab::Player).is_some());
+    }
+
+    #[test]
+    fn a_saved_layout_with_bad_auto_hidden_entries_is_checked() {
+        let mut layout = DockLayout::default();
+        layout.auto_hide(Tab::Library);
+        let mut value = layout.to_json();
+        // A panel both docked and auto-hidden: the layout is not used.
+        value["autoHidden"].as_array_mut().unwrap().push(json!({"tab": "Timeline", "side": "Bottom", "size": 200.0}));
+        assert!(DockLayout::from_json(&value).is_none());
+        // Entries that do not read are left out; a size out of bounds is brought in.
+        let mut value = layout.to_json();
+        let entries = value["autoHidden"].as_array_mut().unwrap();
+        entries.push(json!({"tab": "Nothing", "side": "Bottom", "size": 200.0}));
+        entries.push(json!("junk"));
+        entries[0]["size"] = json!(1.0e9);
+        let read = DockLayout::from_json(&value).expect("reads");
+        assert_eq!(read.auto_hidden.len(), 1);
+        assert_eq!(read.auto_hidden[0].size, AUTO_HIDE_MAX);
+        // The player only auto-hidden counts as present; nowhere at all, it does not.
+        let mut layout = DockLayout::default();
+        layout.auto_hide(Tab::Player);
+        assert!(DockLayout::from_json(&layout.to_json()).is_some());
+        let mut value = layout.to_json();
+        value["autoHidden"] = json!([]);
+        assert!(DockLayout::from_json(&value).is_none());
+        // A layout saved before auto hide still reads.
+        let mut value = DockLayout::default().to_json();
+        value.as_object_mut().unwrap().remove("autoHidden");
+        assert!(DockLayout::from_json(&value).is_some_and(|layout| layout.auto_hidden.is_empty()));
+    }
+
+    #[test]
+    fn auto_hidden_panels_count_as_open_and_close_but_the_player() {
+        let mut layout = DockLayout::default();
+        layout.auto_hide(Tab::Timeline);
+        layout.auto_hide(Tab::Player);
+        assert!(layout.is_open(Tab::Timeline) && layout.is_open(Tab::Player));
+        layout.toggle(Tab::Timeline);
+        assert!(!layout.is_open(Tab::Timeline), "the layout menu closes it");
+        layout.toggle(Tab::Player);
+        assert!(!layout.close(Tab::Player));
+        assert!(layout.is_auto_hidden(Tab::Player), "the player never closes");
+        layout.toggle(Tab::Timeline);
+        assert!(layout.state.find_tab(&Tab::Timeline).is_some(), "reopened docked");
+        layout.reset();
+        assert!(layout.auto_hidden.is_empty() && layout.auto_hide_open.is_none());
+        assert_eq!(layout.shape(), DockLayout::default().shape());
+    }
+
+    #[test]
+    fn a_floating_panel_auto_hides_to_the_main_window() {
+        let (mut layout, id) = with_window(&[Tab::Inspector, Tab::Library]);
+        assert!(layout.auto_hide(Tab::Inspector));
+        assert_eq!(layout.auto_hidden[0].side, Side::Right);
+        assert!(layout.auto_hidden[0].anchor.is_none());
+        assert_eq!(layout.place_of(Tab::Library), Some(TabPlace::Window(id)));
+        assert!(layout.auto_hide(Tab::Library));
+        assert!(layout.windows.is_empty(), "the emptied window goes");
+        assert!(layout.pin(Tab::Inspector) && layout.state.find_tab(&Tab::Inspector).is_some());
+    }
+
+    #[test]
+    fn float_and_dock_move_a_panel_between_windows() {
+        let mut layout = DockLayout::default();
+        assert!(layout.float(Tab::Timeline));
+        assert_eq!(layout.tear_offs.len(), 1);
+        assert_eq!(layout.tear_offs[0].from, None);
+        assert!(layout.state.find_tab(&Tab::Timeline).is_none());
+        let (mut layout, id) = with_window(&[Tab::Timeline]);
+        assert!(!layout.can_float(Tab::Timeline), "already alone in a window");
+        assert!(!layout.float(Tab::Timeline));
+        assert!(layout.dock(Tab::Timeline));
+        assert!(layout.window(id).is_none() && layout.state.find_tab(&Tab::Timeline).is_some());
+        assert!(!layout.dock(Tab::Timeline), "already docked");
+        layout.auto_hide(Tab::Library);
+        assert!(layout.float(Tab::Library) && !layout.is_auto_hidden(Tab::Library));
+        assert_eq!(layout.tear_offs.len(), 1);
     }
 }
