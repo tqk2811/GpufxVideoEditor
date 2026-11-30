@@ -1,12 +1,17 @@
 //! Draws the docked panels with `egui_dock`: their tabs are dragged to another side or into
 //! another stack, the bars between them resize them, and every tab but the player closes.
+//!
+//! Each stack has a header as Visual Studio's tool windows do: its tab bar, with a menu (float,
+//! dock, auto hide, close), a pin and a close button at its right end, in the accent colour for
+//! the focused stack. An unpinned panel waits as a tab of a strip along an edge of the main
+//! window and slides out over the panels when clicked.
 
 use super::{in_rect, inspector, left_panel, player, theme, timeline_panel, UiRequest};
-use crate::dock::{DockLayout, Tab};
+use crate::dock::{AutoHideOpen, DockLayout, Side, Tab};
 use crate::editor::EditorState;
-use crate::i18n::Message;
+use crate::i18n::{Language, Message};
 use crate::presenter::PreviewTexture;
-use egui::{Id, Margin, Stroke, WidgetText};
+use egui::{Color32, Id, Margin, Rect, Sense, Stroke, UiBuilder, WidgetText};
 use egui_dock::{DockArea, DockState, Style, TabViewer};
 
 pub fn tab_title(tab: Tab) -> Message {
@@ -41,25 +46,7 @@ impl TabViewer for Viewer<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
         let rect = ui.available_rect_before_wrap();
-        self.state.ui.dock_rects[tab_index(*tab)] = Some(rect);
-        if rect.width() < 2.0 || rect.height() < 2.0 {
-            return;
-        }
-        let enabled = !self.state.is_exporting();
-        let (state, requests, preview) = (&mut *self.state, &mut *self.requests, self.preview);
-        // The panels draw inside a one point border, as they did as cards.
-        in_rect(ui, "dock-tab-body", rect.shrink(1.0), |ui| match tab {
-            Tab::Library => {
-                ui.add_enabled_ui(enabled, |ui| left_panel::show(ui, state, requests));
-            }
-            Tab::Player => player::show(ui, state, requests, preview),
-            Tab::Inspector => {
-                ui.add_enabled_ui(enabled, |ui| inspector::show(ui, state, requests));
-            }
-            Tab::Timeline => {
-                ui.add_enabled_ui(enabled, |ui| timeline_panel::show(ui, state, requests));
-            }
-        });
+        panel_body(ui, rect, self.state, self.requests, self.preview, *tab);
     }
 
     fn is_closeable(&self, tab: &Tab) -> bool {
@@ -77,24 +64,378 @@ impl TabViewer for Viewer<'_> {
     }
 }
 
+/// Draws panel `tab` in `rect`, inside a one point border, as the panels were drawn as cards.
+fn panel_body(ui: &mut egui::Ui, rect: Rect, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, tab: Tab) {
+    state.ui.dock_rects[tab_index(tab)] = Some(rect);
+    if rect.width() < 2.0 || rect.height() < 2.0 {
+        return;
+    }
+    let enabled = !state.is_exporting();
+    in_rect(ui, "dock-tab-body", rect.shrink(1.0), |ui| match tab {
+        Tab::Library => {
+            ui.add_enabled_ui(enabled, |ui| left_panel::show(ui, state, requests));
+        }
+        Tab::Player => player::show(ui, state, requests, preview),
+        Tab::Inspector => {
+            ui.add_enabled_ui(enabled, |ui| inspector::show(ui, state, requests));
+        }
+        Tab::Timeline => {
+            ui.add_enabled_ui(enabled, |ui| timeline_panel::show(ui, state, requests));
+        }
+    });
+}
+
 fn style(ui: &egui::Ui) -> Style {
     let mut style = Style::from_egui(ui.style());
     style.tab.tab_body.inner_margin = Margin::ZERO;
+    style.tab.tab_body.corner_radius = egui::CornerRadius::ZERO;
+    style.tab_bar.corner_radius = egui::CornerRadius::ZERO;
     style.tab.tab_body.bg_fill = theme::panel();
     style.tab.tab_body.stroke = Stroke::new(1.0, theme::border());
-    style.tab_bar.bg_fill = theme::background();
+    // The headers are painted under the bar, in the accent colour for the focused stack.
+    style.tab_bar.bg_fill = Color32::TRANSPARENT;
+    // Flat headers like a Visual Studio tool window: no accent fill, no outline, no rounding.
+    for tab in [&mut style.tab.active, &mut style.tab.inactive, &mut style.tab.focused, &mut style.tab.hovered, &mut style.tab.active_with_kb_focus, &mut style.tab.inactive_with_kb_focus, &mut style.tab.focused_with_kb_focus] {
+        tab.bg_fill = Color32::TRANSPARENT;
+        tab.outline_color = Color32::TRANSPARENT;
+        tab.corner_radius = egui::CornerRadius::ZERO;
+        tab.text_color = theme::text();
+    }
     style.separator.color_idle = theme::background();
     style.separator.color_hovered = theme::accent();
     style.separator.color_dragged = theme::accent();
     style
 }
 
-/// Draws the tree of the main window (`window` `None`) or of floating window `window`. Tabs
-/// dragged out of it wait in [`crate::dock::DockLayout::tear_offs`] for a window of their own.
+/// What a button or the menu of a panel's header asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeaderAction {
+    Float,
+    /// Back into the main window: a floating panel where the default layout has it, an
+    /// auto-hidden one where it was docked (pinned).
+    Dock,
+    AutoHide,
+    Close,
+}
+
+/// A button at the right end of a header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum HeaderButton {
+    Menu,
+    Pin,
+    Close,
+}
+
+/// The buttons of a header along `bar`, right to left: close (not for the player), pin, menu.
+pub(super) fn header_buttons(bar: Rect, closable: bool) -> Vec<(HeaderButton, Rect)> {
+    let side = bar.height().min(24.0);
+    let mut right = bar.right() - 2.0;
+    let mut buttons = Vec::new();
+    for button in [HeaderButton::Close, HeaderButton::Pin, HeaderButton::Menu] {
+        if button == HeaderButton::Close && !closable {
+            continue;
+        }
+        let rect = Rect::from_min_size(egui::pos2(right - side, bar.center().y - side / 2.0), egui::vec2(side, side));
+        buttons.push((button, rect.shrink(2.0)));
+        right -= side;
+    }
+    buttons
+}
+
+fn header_button_id(tab: Tab, button: HeaderButton) -> Id {
+    Id::unique(("dock-header", tab, button))
+}
+
+/// The id of the menu of `tab`'s header, as egui keeps it open: `Popup::default_response_id`
+/// of its button, which egui 0.37 makes as below.
+pub(super) fn header_menu_id(tab: Tab) -> Id {
+    header_button_id(tab, HeaderButton::Menu).with("popup")
+}
+
+/// What a header can do for its panel.
+#[derive(Debug, Clone, Copy)]
+struct HeaderState {
+    tab: Tab,
+    /// Docked; `false` for an auto-hidden panel.
+    pinned: bool,
+    can_float: bool,
+    can_dock: bool,
+}
+
+impl HeaderState {
+    fn of(layout: &DockLayout, tab: Tab) -> Self {
+        let place = layout.place_of(tab);
+        Self { tab, pinned: place != Some(crate::dock::TabPlace::AutoHidden), can_float: layout.can_float(tab), can_dock: !matches!(place, Some(crate::dock::TabPlace::Main)) }
+    }
+
+    fn fill(&self) -> Color32 {
+        theme::panel_raised()
+    }
+
+    fn ink(&self) -> Color32 {
+        theme::text()
+    }
+}
+
+/// Draws the buttons at the right end of header `bar`, on its fill, and the menu of the first;
+/// returns what was asked.
+fn header_controls(ui: &mut egui::Ui, bar: Rect, header: HeaderState, language: Language) -> Option<HeaderAction> {
+    let buttons = header_buttons(bar, header.tab.closable());
+    let left = buttons.iter().map(|(_, rect)| rect.left()).fold(bar.right(), f32::min) - 2.0;
+    // Over the titles of the tabs that reach this far.
+    ui.painter().rect_filled(Rect::from_min_max(egui::pos2(left, bar.top()), bar.max), 0.0, header.fill());
+    let mut action = None;
+    for (button, rect) in buttons {
+        let response = ui.interact(rect, header_button_id(header.tab, button), Sense::click());
+        if response.hovered() {
+            ui.painter().rect_filled(rect, 3.0, header.ink().gamma_multiply(0.2));
+        }
+        let stroke = Stroke::new(1.3, header.ink());
+        let painter = ui.painter();
+        let c = rect.center();
+        match button {
+            HeaderButton::Close => {
+                let r = rect.width() * 0.22;
+                painter.line_segment([c + egui::vec2(-r, -r), c + egui::vec2(r, r)], stroke);
+                painter.line_segment([c + egui::vec2(r, -r), c + egui::vec2(-r, r)], stroke);
+                if response.on_hover_text(language.t(Message::DockClose)).clicked() {
+                    action = Some(HeaderAction::Close);
+                }
+            }
+            HeaderButton::Pin => {
+                draw_pin(painter, c, rect.width() * 0.24, header.pinned, stroke);
+                let hint = if header.pinned { Message::DockAutoHide } else { Message::DockDock };
+                if response.on_hover_text(language.t(hint)).clicked() {
+                    action = Some(if header.pinned { HeaderAction::AutoHide } else { HeaderAction::Dock });
+                }
+            }
+            HeaderButton::Menu => {
+                let r = rect.width() * 0.2;
+                painter.add(egui::Shape::convex_polygon(vec![c + egui::vec2(-r, -r * 0.5), c + egui::vec2(r, -r * 0.5), c + egui::vec2(0.0, r * 0.6)], header.ink(), Stroke::NONE));
+                let response = response.on_hover_text(language.t(Message::DockWindowPosition));
+                egui::Popup::menu(&response).show(|ui| {
+                    let items = [
+                        (Message::DockFloat, HeaderAction::Float, header.can_float),
+                        (Message::DockDock, HeaderAction::Dock, header.can_dock),
+                        (Message::DockAutoHide, HeaderAction::AutoHide, header.pinned),
+                    ];
+                    for (label, asked, enabled) in items {
+                        if ui.add_enabled(enabled, egui::Button::new(language.t(label))).clicked() {
+                            action = Some(asked);
+                            ui.close();
+                        }
+                    }
+                    // The player cannot close: its menu has no Close.
+                    if header.tab.closable() {
+                        ui.separator();
+                        if ui.button(language.t(Message::DockClose)).clicked() {
+                            action = Some(HeaderAction::Close);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        }
+    }
+    action
+}
+
+/// A pin as Visual Studio draws it: upright when pinned (docked), lying on its side when the panel
+/// auto-hides.
+fn draw_pin(painter: &egui::Painter, center: egui::Pos2, r: f32, pinned: bool, stroke: Stroke) {
+    // Drawn upright, then turned a quarter for an unpinned one.
+    let turn = |v: egui::Vec2| if pinned { center + v } else { center + egui::vec2(-v.y, v.x) };
+    let head = [egui::vec2(-r * 0.6, -r), egui::vec2(r * 0.6, -r), egui::vec2(r * 0.6, r * 0.2), egui::vec2(-r * 0.6, r * 0.2)];
+    painter.add(egui::Shape::closed_line(head.iter().map(|v| turn(*v)).collect(), stroke));
+    painter.line_segment([turn(egui::vec2(-r, r * 0.2)), turn(egui::vec2(r, r * 0.2))], stroke);
+    painter.line_segment([turn(egui::vec2(0.0, r * 0.2)), turn(egui::vec2(0.0, r * 1.2))], stroke);
+}
+
+/// Does what a header asked of `tab`, and asks to save the layout if it changed.
+pub(super) fn apply_header_action(state: &mut EditorState, requests: &mut Vec<UiRequest>, tab: Tab, action: HeaderAction) {
+    let layout = &mut state.ui.dock;
+    match action {
+        HeaderAction::Float => layout.float(tab),
+        HeaderAction::Dock => layout.dock(tab),
+        HeaderAction::AutoHide => layout.auto_hide(tab),
+        HeaderAction::Close => layout.close(tab),
+    };
+    save_if_changed(state, requests);
+}
+
+/// How thick the strips of auto-hidden panels are, in points.
+pub(super) const STRIP: f32 = 24.0;
+
+/// The strips along the edges of `area` that hold auto-hidden panels, and what is left inside
+/// them for the docked panels. The left and right strips run the whole height.
+fn strips(area: Rect, layout: &DockLayout) -> (Vec<(Side, Rect)>, Rect) {
+    let mut inner = area;
+    let mut strips = Vec::new();
+    for side in Side::ALL {
+        if !layout.auto_hidden.iter().any(|hidden| hidden.side == side) {
+            continue;
+        }
+        let strip = match side {
+            Side::Left => {
+                inner.min.x += STRIP;
+                Rect::from_min_max(egui::pos2(inner.left() - STRIP, inner.top()), egui::pos2(inner.left(), inner.bottom()))
+            }
+            Side::Right => {
+                inner.max.x -= STRIP;
+                Rect::from_min_max(egui::pos2(inner.right(), inner.top()), egui::pos2(inner.right() + STRIP, inner.bottom()))
+            }
+            Side::Top => {
+                inner.min.y += STRIP;
+                Rect::from_min_max(egui::pos2(inner.left(), inner.top() - STRIP), egui::pos2(inner.right(), inner.top()))
+            }
+            Side::Bottom => {
+                inner.max.y -= STRIP;
+                Rect::from_min_max(egui::pos2(inner.left(), inner.bottom()), egui::pos2(inner.right(), inner.bottom() + STRIP))
+            }
+        };
+        strips.push((side, strip));
+    }
+    (strips, inner)
+}
+
+pub(super) fn strip_tab_id(tab: Tab) -> Id {
+    Id::unique(("auto-hide-tab", tab))
+}
+
+/// Where the panel slid out of the strip on `side` lies over `inner`, `size` across, at `t` of
+/// its slide (1 when out).
+fn flyout_rect(side: Side, size: f32, inner: Rect, t: f32) -> Rect {
+    let across = if side.vertical() { inner.width() } else { inner.height() };
+    let size = size.min(across * 0.9).max(across.min(80.0));
+    let hidden = (1.0 - t) * size;
+    match side {
+        Side::Left => Rect::from_min_max(egui::pos2(inner.left() - hidden, inner.top()), egui::pos2(inner.left() + size - hidden, inner.bottom())),
+        Side::Right => Rect::from_min_max(egui::pos2(inner.right() - size + hidden, inner.top()), egui::pos2(inner.right() + hidden, inner.bottom())),
+        Side::Top => Rect::from_min_max(egui::pos2(inner.left(), inner.top() - hidden), egui::pos2(inner.right(), inner.top() + size - hidden)),
+        Side::Bottom => Rect::from_min_max(egui::pos2(inner.left(), inner.bottom() - size + hidden), egui::pos2(inner.right(), inner.bottom() + hidden)),
+    }
+}
+
+/// Draws the strips of the auto-hidden panels and the one slid out, which opens once its strip
+/// tab is clicked and goes when a press lands outside both.
+fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, strips: &[(Side, Rect)], inner: Rect) -> Vec<(Tab, HeaderAction)> {
+    let ctx = ui.ctx().clone();
+    let language = state.language();
+    let mut open = state.ui.dock.auto_hide_open.filter(|open| state.ui.dock.is_auto_hidden(open.tab));
+    let mut open_tab_rect = None;
+    let font = egui::FontId::proportional(12.0);
+    for &(side, strip) in strips {
+        ui.painter().rect_filled(strip, 0.0, theme::background());
+        let mut along = 4.0;
+        let tabs: Vec<Tab> = state.ui.dock.auto_hidden.iter().filter(|hidden| hidden.side == side).map(|hidden| hidden.tab).collect();
+        for tab in tabs {
+            let galley = ui.painter().layout_no_wrap(language.t(tab_title(tab)), font.clone(), theme::text());
+            let length = galley.size().x + 16.0;
+            let rect = if side.vertical() {
+                Rect::from_min_size(egui::pos2(strip.left() + 2.0, strip.top() + along), egui::vec2(STRIP - 4.0, length))
+            } else {
+                Rect::from_min_size(egui::pos2(strip.left() + along, strip.top() + 2.0), egui::vec2(length, STRIP - 4.0))
+            };
+            along += length + 4.0;
+            let response = ui.interact(rect, strip_tab_id(tab), Sense::click());
+            let is_open = open.is_some_and(|open| open.tab == tab);
+            // A click opens it, a second one hides it.
+            if response.clicked() {
+                open = if is_open { None } else { Some(AutoHideOpen { tab, focused: true, rect: None }) };
+            }
+            let shown = open.is_some_and(|open| open.tab == tab);
+            if shown {
+                open_tab_rect = Some(rect);
+            }
+            let fill = if shown { theme::accent_soft() } else if response.hovered() { theme::hover() } else { theme::panel_raised() };
+            ui.painter().rect_filled(rect, 2.0, fill);
+            // A bar along the edge of the window marks each tab, in the accent colour for the one out.
+            let mark = if shown { theme::accent() } else { theme::border() };
+            let edge = match side {
+                Side::Left => Rect::from_min_max(rect.min, egui::pos2(rect.left() + 3.0, rect.bottom())),
+                Side::Right => Rect::from_min_max(egui::pos2(rect.right() - 3.0, rect.top()), rect.max),
+                Side::Top => Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + 3.0)),
+                Side::Bottom => Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - 3.0), rect.max),
+            };
+            ui.painter().rect_filled(edge, 0.0, mark);
+            let height = galley.size().y;
+            if side.vertical() {
+                // Turned a quarter clockwise: the text runs down the strip.
+                let at = egui::pos2(rect.center().x + height / 2.0, rect.top() + 8.0);
+                ui.painter().add(egui::epaint::TextShape::new(at, galley, theme::text()).with_angle(std::f32::consts::FRAC_PI_2));
+            } else {
+                ui.painter().galley(egui::pos2(rect.left() + 8.0, rect.center().y - height / 2.0), galley, theme::text());
+            }
+        }
+    }
+    let mut actions = Vec::new();
+    if let Some(current) = open {
+        let hidden = state.ui.dock.auto_hidden.iter().find(|hidden| hidden.tab == current.tab).cloned().expect("filtered above");
+        // Shown at once: no slide.
+        let rect = flyout_rect(hidden.side, hidden.size, inner, 1.0);
+        let header = HeaderState::of(&state.ui.dock, current.tab);
+        let height = style(ui).tab_bar.height;
+        egui::Area::new(Id::unique("auto-hide-flyout")).order(egui::Order::Middle).fixed_pos(rect.min).constrain(false).movable(false).show(&ctx, |ui| {
+            ui.set_clip_rect(rect.intersect(inner));
+            ui.painter().rect_filled(rect, 0.0, theme::panel());
+            let bar = Rect::from_min_size(rect.min, egui::vec2(rect.width(), height));
+            ui.painter().rect_filled(bar, 0.0, header.fill());
+            let title = ui.painter().layout_no_wrap(language.t(tab_title(current.tab)), egui::FontId::proportional(13.0), header.ink());
+            ui.painter().galley(egui::pos2(bar.left() + 8.0, bar.center().y - title.size().y / 2.0), title, header.ink());
+            // Takes the whole rectangle, so the panels under it get no hover.
+            ui.allocate_rect(rect, Sense::hover());
+            if let Some(action) = header_controls(ui, bar, header, language) {
+                actions.push((current.tab, action));
+            }
+            // After the header and its buttons, so they do not cover the border.
+            ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+            ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, theme::border()));
+            let body = Rect::from_min_max(egui::pos2(rect.left(), bar.bottom()), rect.max);
+            ui.scope_builder(UiBuilder::new().id_salt("auto-hide-body").max_rect(body), |ui| panel_body(ui, body, state, requests, preview, current.tab));
+        });
+        open = Some(AutoHideOpen { rect: Some(rect), ..current });
+    }
+    if let Some(current) = open {
+        let (pointer, pressed) = ctx.input(|input| (input.pointer.hover_pos(), input.pointer.any_pressed()));
+        let menu = egui::Popup::is_id_open(&ctx, header_menu_id(current.tab));
+        let over = menu || pointer.is_some_and(|pointer| current.rect.is_some_and(|rect| rect.contains(pointer)) || open_tab_rect.is_some_and(|rect| rect.contains(pointer)));
+        open = if pressed && !over {
+            None
+        } else if pressed {
+            Some(AutoHideOpen { focused: true, ..current })
+        } else if !current.focused && !over {
+            None
+        } else {
+            Some(current)
+        };
+    }
+    state.ui.dock.auto_hide_open = open;
+    actions
+}
+
+/// Draws the tree of the main window (`window` `None`) or of floating window `window`, with the
+/// strips of the auto-hidden panels around the main window's. Tabs dragged out of it wait in
+/// [`crate::dock::DockLayout::tear_offs`] for a window of their own.
 pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, window: Option<u64>) {
     if state.ui.dock_saved.is_none() {
         state.ui.dock_saved = Some(state.ui.dock.shape());
     }
+    let (strips, inner) = match window {
+        None => strips(ui.max_rect(), &state.ui.dock),
+        Some(_) => (Vec::new(), ui.max_rect()),
+    };
+    let mut actions = Vec::new();
+    in_rect(ui, "dock-tree", inner, |ui| show_tree(ui, state, requests, preview, window, &mut actions));
+    if window.is_none() {
+        actions.extend(auto_hide_ui(ui, state, requests, preview, &strips, inner));
+    }
+    for (tab, action) in actions {
+        apply_header_action(state, requests, tab, action);
+    }
+}
+
+/// Draws one tree of tabs with `egui_dock`, and the buttons of the headers of its stacks.
+fn show_tree(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, window: Option<u64>, actions: &mut Vec<(Tab, HeaderAction)>) {
     let slot = match window {
         None => Some(&mut state.ui.dock.state),
         Some(id) => state.ui.dock.window_mut(id).map(|window| &mut window.state),
@@ -109,16 +450,45 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
     let id = area_id(ui.ctx(), base, &dock);
     // Read before `egui_dock` draws: the widget ids of the tabs are those of the tree last drawn.
     let drag = track_dragged_tab(ui.ctx(), &dock, id);
+    // Filled once `egui_dock` drew and the stacks are where they are this frame, under it.
+    let fills = ui.painter().add(egui::Shape::Noop);
     DockArea::new(&mut dock)
         .id(id)
         .style(style)
         .show_add_buttons(false)
+        .show_close_buttons(false)
         .tab_context_menus(false)
         .show_leaf_close_all_buttons(false)
         .show_leaf_collapse_buttons(false)
         .window_bounds(ui.max_rect())
         .show_inside(ui, &mut Viewer { state, requests, preview });
     remember_tree(ui.ctx(), base, &dock);
+    // The headers: the tab bar of each stack, with its buttons at the right end.
+    let language = state.language();
+    let mut shapes = Vec::new();
+    for (_, leaf) in dock.iter_leaves().filter(|(path, _)| path.surface.is_main()) {
+        let (rect, body) = (leaf.rect, leaf.viewport);
+        // Stops a point above the body, so the line under the header stays visible.
+        // egui_dock draws the body's border a point inside the body (`rect_stroke_box`): the header
+        // keeps to the same width.
+        let bar = Rect::from_min_max(egui::pos2(body.min.x + 1.0, rect.min.y), egui::pos2(body.max.x - 1.0, body.min.y - 1.0));
+        let Some(&tab) = leaf.tabs.get(leaf.active.0) else { continue };
+        if !bar.is_finite() || bar.width() <= 0.0 || bar.height() <= 0.0 {
+            continue;
+        }
+        // Read from this tree: the layout lacks it while it is drawn.
+        let lonely = window.is_some() && dock.iter_all_tabs().count() <= 1;
+        let header = HeaderState { tab, pinned: true, can_float: !lonely, can_dock: window.is_some() };
+        shapes.push(egui::Shape::rect_filled(bar, 0.0, header.fill()));
+        if let Some(action) = header_controls(ui, bar, header, language) {
+            actions.push((tab, action));
+        }
+        // After the buttons' strip, on top of everything: the line under the header, as strong as the body's border.
+        ui.painter().hline(bar.x_range(), body.min.y - 0.5, Stroke::new(1.0, theme::border()));
+        // And the sides of the header, which the body's border does not reach.
+        ui.painter().rect_stroke(Rect::from_min_max(bar.min, egui::pos2(bar.max.x, body.min.y)), 0.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+    }
+    ui.painter().set(fills, egui::Shape::Vec(shapes));
     // After `egui_dock` acted on the release: it may have moved the tab, which is found by value.
     tear_off_dropped(ui.ctx(), &mut dock, drag, window.is_some());
     let area = ui.max_rect();
