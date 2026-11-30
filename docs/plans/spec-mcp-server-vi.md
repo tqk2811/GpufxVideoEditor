@@ -1,6 +1,6 @@
 # Đặc tả MCP server cho agent
 
-Ngày lập: 2026-11-09. Trạng thái: **đã code trên nhánh `feat/mcp-server`**; các mục "Đề xuất" trong bảng dưới vẫn chờ user chốt. Kế hoạch tổng ở [plan-video-editor-vi.md](plan-video-editor-vi.md), giao diện ở [spec-ui-phase3-vi.md](spec-ui-phase3-vi.md).
+Ngày lập: 2026-11-09. Trạng thái: **đã code trên nhánh `feat/mcp-server`**; các mục "Đề xuất" trong bảng dưới vẫn chờ user chốt. Kế hoạch tổng ở [plan-video-editor-vi.md](plan-video-editor-vi.md).
 
 Mục tiêu: agent dựng video qua MCP với cùng các lệnh mà giao diện dùng, tự xem kết quả bằng ảnh chụp, và xuất file.
 
