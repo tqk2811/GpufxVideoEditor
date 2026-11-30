@@ -40,6 +40,14 @@ function Build-Variant {
         $built = Join-Path $TargetDir "release\$name"
         if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "$built was not built" }
     }
+    # AI background removal compiles its shaders with DXC: the release carries dxcompiler.dll and its
+    # three licences. setup-poc.ps1 puts them only in third_party\ffmpeg\bin, so the GPL variant takes
+    # them from there too.
+    foreach ($name in 'dxcompiler.dll', 'LICENSE-dxcompiler-LLVM.txt', 'LICENSE-dxcompiler-MIT.txt', 'LICENSE-dxcompiler-MS.txt') {
+        $source = Join-Path $repoRoot "third_party\ffmpeg\bin\$name"
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "$source is missing: run scripts\setup-poc.ps1" }
+        Copy-Item -LiteralPath $source -Destination (Join-Path $TargetDir 'release') -Force
+    }
     # English is built into the editor; the other languages are read from the i18n folder beside it.
     $i18n = Join-Path $TargetDir 'release\i18n'
     if (Test-Path -LiteralPath $i18n) { Remove-Item -LiteralPath $i18n -Recurse -Force }

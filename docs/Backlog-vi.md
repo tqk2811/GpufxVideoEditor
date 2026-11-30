@@ -1,12 +1,8 @@
 # Backlog
 
-### [Vừa] Lưu kèm gói chép media ngay trên luồng UI
+### [Thấp] Lưu kèm gói: tệp đóng gói vẫn ghi trên luồng UI, tiến độ chỉ theo số tệp
 
-`save_project` (`crates/gpufx-editor/src/window.rs`) gọi `project_bundle::bundle_media` và `package_manager::backup_used_packs` đồng bộ trên luồng UI. Cùng ổ thì chỉ tạo hard link nên nhanh, nhưng khác ổ (hoặc ổ không hỗ trợ hard link) thì chép media lớn làm treo giao diện tới khi chép xong. Nên chuyển sang tác vụ nền có tiến độ, rồi mới đổi đường dẫn trong project và ghi JSON. Ghi ngày 2026-11-20.
-
-### [Cao] Gói phát hành editor phải kèm `dxcompiler.dll` và giấy phép của nó
-
-Shader nn của xoá nền chỉ biên dịch được bằng DXC; thiếu `dxcompiler.dll` thì clip hiện chưa xoá nền (`D3d12Compositor::matte_problems`). `scripts/setup-poc.ps1` tải DLL và 3 file `LICENSE-dxcompiler-*.txt` vào `third_party/ffmpeg/bin`, `crates/d3d12-backend/build.rs` chép DLL cạnh exe; khi có script đóng gói phát hành thì phải kèm DLL và cả 3 file giấy phép. Model nằm ở release `models-matting-v0.1.0` của `tqk2811/FFmpegGpuFilter`; dựng lại zip thì cập nhật `sha256_zip` trong `source.json` của gói và upload lại. Ghi ngày 2026-11-17.
+Chép media và gói của "Lưu kèm gói" đã chạy nền (`BundleJob` trong `crates/gpufx-editor/src/project_bundle.rs`), huỷ được giữa hai khối 4 MiB. Còn lại: `project_zip::write_packed` (tuỳ chọn tệp `.zip.gpufxproj`) vẫn chạy đồng bộ trên luồng UI sau khi ghi JSON; thanh tiến độ chỉ tính theo số tệp nên đứng yên khi chép một tệp lớn sang ổ khác. Ghi ngày 2026-11-20, cập nhật 2026-11-30.
 
 ### [Thấp] Xoá nền: matte chạy trên ảnh đã kéo giãn theo khung project
 
@@ -20,10 +16,6 @@ Shader nn của xoá nền chỉ biên dịch được bằng DXC; thiếu `dxco
 
 Preview dùng file proxy (độ phân giải thấp) thì model chạy trên ảnh proxy, nên mặt nạ khác bản export (luôn đọc file gốc); khoá cache theo file giải mã nên hai bên không trộn lẫn. Preview khớp từng pixel với export chỉ khi không dùng proxy và cùng kích thước output. Nên cân nhắc cho clip có xoá nền đọc file gốc, hoặc ghi chú trong giao diện. Ghi ngày 2026-11-17.
 
-### [Vừa] Giải mã ảnh không huỷ được và ảnh hỏng được giải mã lại mỗi lần render
-
-`crates/d3d12-backend/src/compositor.rs` `load_still` (khối gọi `read_still` và `Image::upload`) và `open_decoder` chạy đồng bộ, bỏ qua cờ abort/closing; `Image::upload` chờ `PollType::Wait` không có timeout. Ảnh lớn hoặc GPU kẹt làm preview và lệnh đóng phải chờ hết. Ảnh hỏng không có negative cache nên mỗi lần render lại đọc và giải mã file từ đầu. Nên kiểm cờ trước khi giải mã, thêm timeout chờ, và nhớ lỗi theo dấu (cỡ + mtime) của file. Ghi ngày 2026-11-10.
-
 ### [Vừa] Project không biết phiên bản gói nó dùng
 
 `crates/gpufx-editor/src/package_import.rs` (`install_zip`) trả về `packages/gpufx/user/<id>.zip`, và project lưu đúng chuỗi đó, không kèm phiên bản. Việc lấy lại gói khi đổi máy đã có tuỳ chọn "Lưu kèm bản sao các gói project dùng" (`crates/gpufx-editor/src/package_manager.rs`, xem `docs/plans/spec-package-manager-vi.md`), nhưng khi hai máy cài hai bản khác nhau của cùng một gói thì vẫn không phân biệt được bản cũ với bản mới. Nên cân nhắc lưu phiên bản trong project và cảnh báo khi lệch. Ghi ngày 2026-11-10, cập nhật 2026-11-17.
@@ -32,17 +24,17 @@ Preview dùng file proxy (độ phân giải thấp) thì model chạy trên ả
 
 `pack_uses` (`crates/gpufx-editor/src/package_manager.rs`) chỉ thấy gói mà project nêu trực tiếp. Gói hiệu ứng mà một item animation clip gọi theo id manifest (vd `io.github.tqk2811.circle-grow`) không được liệt kê khi gỡ, không được chép kèm project và không được đề nghị cài lại. Tên gói trần (`mix`, không có `packages/gpufx/<nhóm>/`) cũng không khôi phục được từ bản sao vì không biết nhóm. Việc chép bản sao chạy đồng bộ trên luồng UI khi lưu, gói lớn (font) làm cửa sổ khựng. Ghi ngày 2026-11-17.
 
-### [Vừa] Tua clip GOP dài vượt ngưỡng đề xuất
+### [Thấp] Tua clip GOP dài vẫn chậm khi tắt proxy
 
-Clip H.264 GOP 250 có B-frame tua p95 502 ms so với ngưỡng đề xuất 200 ms (`docs/plans/result-poc-phase0-vi.md`). Footage thật thường có GOP dài. Menu "Xem trước bằng proxy" (`crates/gpufx-editor/src/proxy.rs`) đã giải quyết khi bật "Mọi video", còn chế độ Tự động chỉ tạo proxy cho video cao hơn 1080p nên clip 1080p GOP dài vẫn tua chậm; nên cân nhắc thêm tiêu chí GOP dài (đọc khoảng keyframe lúc probe), cache hoặc giải mã trước. Ghi ngày 2026-11-09, cập nhật 2026-11-17.
+Clip H.264 GOP 250 có B-frame tua p95 502 ms so với ngưỡng đề xuất 200 ms (`docs/plans/result-poc-phase0-vi.md`). Chế độ proxy Tự động nay tạo proxy cho cả video có keyframe cách nhau quá `AUTO_LONG_GOP` (2 giây, lựa chọn tạm; `crates/gpufx-editor/src/proxy.rs`, đọc bằng `probe_keyframe_gap`), nhưng khi tắt proxy, hoặc trong lúc proxy chưa làm xong, clip GOP dài vẫn tua chậm. Nên cân nhắc cache hoặc giải mã trước quanh playhead. Ghi ngày 2026-11-09, cập nhật 2026-11-30.
 
 ### [Vừa] Chờ decoder rảnh trước mỗi lần mix làm mất giải mã song song
 
 `D3d12Decoder::wait_until_idle` ở `crates/poc/src/decoder.rs` và `SequentialDecoder::wait_idle` ở `crates/d3d12-backend/src/decoder.rs:389-401` chờ CPU trước mỗi `mix` để khung không còn bị decode khác tham chiếu. Phát p99 có lần lên 31,4 ms, sát ngưỡng 33 ms, chưa rõ nguyên nhân. Bản editor cần đồng bộ trên GPU hoặc tách luồng. Ghi ngày 2026-11-09.
 
-### [Vừa] Hai editor cùng dọn thư mục proxy chung
+### [Thấp] Proxy của clip đã xoá vẫn được giữ mở
 
-Hai tiến trình editor dùng chung `%LOCALAPPDATA%\gpufx-editor\proxies`: `sweep` (`crates/gpufx-editor/src/proxy.rs:144`) lúc khởi động và `remove_other_versions` sau mỗi proxy mới có thể xoá file mà editor kia đang giải mã hoặc vừa ghi vào map, làm preview bên kia báo lỗi mở file. Nên khoá thư mục (file lock) hoặc chỉ xoá file không bị mở, và để preview rơi về file gốc khi proxy biến mất. Ghi ngày 2026-11-17.
+`ProxyManager` (`crates/gpufx-editor/src/proxy.rs`) không quên nguồn đã có proxy khi clip của nó bị xoá khỏi project, nên `sync_held` vẫn giữ handle file proxy đó (chặn editor khác dọn nó) tới khi đổi chế độ sang Tắt hoặc đóng app. Nên chỉ giữ proxy của các nguồn trong lần `request` gần nhất. Ghi ngày 2026-11-30.
 
 ### [Thấp] Một file qua nhiều chuỗi đường dẫn thành nhiều mục proxy
 
@@ -62,7 +54,7 @@ Khi có proxy, preview dùng `ProjectPaths` riêng còn capture của agent dùn
 
 ### [Thấp] Proxy chế độ Tự động chỉ xét chiều cao, proxy tối đa 60 fps
 
-`crates/gpufx-editor/src/proxy.rs:75` (`ProxyMode::wants`) chỉ xét cao hơn 1080; chưa xét fps cao hay codec nặng (HEVC 10-bit, AV1). `proxy_frame_duration` (`proxy.rs`) kẹp tốc độ khung về 60 fps vì project không cho nhanh hơn, nên nguồn 120 fps có proxy 60 fps và preview đọc proxy theo thời gian của gốc (`preview_file` bỏ `ProxyTiming`), lệch dưới một khung proxy. Nguồn VFR (avg khác `r_frame_rate`) cũng không giữ PTS gốc: proxy lấy mẫu theo `r_frame_rate` làm tròn xuống và đọc theo thời gian của gốc, nên khung hiện ra có thể là khung gốc trước đó tối đa một bước proxy; muốn khớp tuyệt đối phải mã proxy giữ PTS gốc. Ghi ngày 2026-11-17.
+`ProxyMode::wants_shape` (`crates/gpufx-editor/src/proxy.rs`) chỉ xét cao hơn 1080 hoặc GOP dài; chưa xét fps cao hay codec nặng (HEVC 10-bit, AV1). `proxy_frame_duration` (`proxy.rs`) kẹp tốc độ khung về 60 fps vì project không cho nhanh hơn, nên nguồn 120 fps có proxy 60 fps và preview đọc proxy theo thời gian của gốc (`preview_file` bỏ `ProxyTiming`), lệch dưới một khung proxy. Nguồn VFR (avg khác `r_frame_rate`) cũng không giữ PTS gốc: proxy lấy mẫu theo `r_frame_rate` làm tròn xuống và đọc theo thời gian của gốc, nên khung hiện ra có thể là khung gốc trước đó tối đa một bước proxy; muốn khớp tuyệt đối phải mã proxy giữ PTS gốc. Ghi ngày 2026-11-17.
 
 ### [Thấp] Agent không xem được trạng thái proxy
 

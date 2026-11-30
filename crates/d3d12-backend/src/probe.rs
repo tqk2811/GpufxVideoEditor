@@ -4,6 +4,7 @@
 use std::ffi::{CStr, CString};
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use engine::{Time, TICKS_PER_SECOND};
 
@@ -184,6 +185,102 @@ pub fn probe_video_format(path: &Path) -> Result<VideoFormat, String> {
     }
 }
 
+/// The longest stretch between two keyframes among `packets` (decode order: the time in ticks
+/// and whether it is a keyframe), reading until `within` past the first keyframe. A stretch the
+/// read stops in counts as far as it got, since the GOP is at least that long; the stretch the
+/// file ends in does not, since a short file's tail is not a GOP. `None` without two keyframes
+/// and without reaching `within`.
+fn longest_keyframe_gap(packets: impl IntoIterator<Item = (i64, bool)>, within: Time) -> Option<Time> {
+    let (mut first, mut last_key, mut longest) = (None::<i64>, None::<i64>, None::<i64>);
+    for (time, key) in packets {
+        if key {
+            if let Some(previous) = last_key {
+                longest = Some(longest.unwrap_or(0).max(time - previous));
+            }
+            last_key = Some(time);
+            first.get_or_insert(time);
+        }
+        if let (Some(first), Some(last)) = (first, last_key) {
+            if time - first >= within.ticks() {
+                longest = Some(longest.unwrap_or(0).max(time - last));
+                break;
+            }
+        }
+    }
+    longest.map(Time::from_ticks)
+}
+
+/// Tells libavformat to stop while the flag `opaque` points at is set.
+unsafe extern "C" fn interrupted(opaque: *mut core::ffi::c_void) -> core::ffi::c_int {
+    // SAFETY: `opaque` is the flag of `probe_keyframe_gap`, alive while the input is open.
+    i32::from(unsafe { (*opaque.cast::<AtomicBool>()).load(Ordering::Relaxed) })
+}
+
+/// The longest distance between keyframes of the best video stream of `path`, read from the
+/// packets of its first `within` (after the first keyframe; see [`longest_keyframe_gap`]). Reads
+/// packets only, no frame is decoded. `None` when the start of the file does not tell. Setting
+/// `cancel` stops it, at once even inside a slow read, with an error.
+pub fn probe_keyframe_gap(path: &Path, within: Time, cancel: &AtomicBool) -> Result<Option<Time>, String> {
+    /// A file whose packets carry no usable time is not read on forever.
+    const MOST_PACKETS: usize = 20_000;
+    let shown = path.display();
+    let text = path.to_str().ok_or_else(|| format!("{shown}: the path is not valid UTF-8"))?;
+    let c_path = CString::new(text).map_err(|_| format!("{shown}: the path contains NUL"))?;
+    let mut input = Input(ptr::null_mut());
+    // SAFETY: Drop releases the context either way; it is valid once open_input succeeds. The
+    // packet is freed on every path, and its fields are read between a read and its unref. The
+    // interrupt flag outlives the input, which is closed before this returns.
+    unsafe {
+        input.0 = ffi::avformat_alloc_context();
+        if input.0.is_null() {
+            return Err("avformat_alloc_context failed".to_owned());
+        }
+        (*input.0).interrupt_callback = ffi::AVIOInterruptCB { callback: Some(interrupted), opaque: ptr::from_ref(cancel).cast_mut().cast() };
+        check(ffi::avformat_open_input(&mut input.0, c_path.as_ptr(), ptr::null(), ptr::null_mut()), "avformat_open_input").map_err(|e| format!("{shown}: {e}"))?;
+        check(ffi::avformat_find_stream_info(input.0, ptr::null_mut()), "avformat_find_stream_info").map_err(|e| format!("{shown}: {e}"))?;
+        let index = check(ffi::av_find_best_stream(input.0, ffi::AVMEDIA_TYPE_VIDEO, -1, -1, ptr::null_mut(), 0), "av_find_best_stream").map_err(|e| format!("{shown}: {e}"))?;
+        let time_base = (**(*input.0).streams.add(index as usize)).time_base;
+        if time_base.num <= 0 || time_base.den <= 0 {
+            return Ok(None);
+        }
+        let mut packet = ffi::av_packet_alloc();
+        if packet.is_null() {
+            return Err("av_packet_alloc failed".to_owned());
+        }
+        let mut packets = Vec::new();
+        let mut first_key = None;
+        let mut read = 0;
+        while read < MOST_PACKETS && ffi::av_read_frame(input.0, packet) >= 0 {
+            read += 1;
+            let mut done = false;
+            if (*packet).stream_index == index {
+                let stamp = if (*packet).dts != ffi::NO_PTS { (*packet).dts } else { (*packet).pts };
+                if stamp != ffi::NO_PTS {
+                    let ticks = (i128::from(stamp) * i128::from(TICKS_PER_SECOND) * i128::from(time_base.num) / i128::from(time_base.den)) as i64;
+                    let key = (*packet).flags & AV_PKT_FLAG_KEY != 0;
+                    if key {
+                        first_key.get_or_insert(ticks);
+                    }
+                    packets.push((ticks, key));
+                    done = first_key.is_some_and(|first| ticks - first >= within.ticks());
+                }
+            }
+            ffi::av_packet_unref(packet);
+            if done {
+                break;
+            }
+        }
+        ffi::av_packet_free(&mut packet);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(format!("{shown}: reading the keyframes was cancelled"));
+        }
+        Ok(longest_keyframe_gap(packets, within))
+    }
+}
+
+/// `AV_PKT_FLAG_KEY`: the packet holds a keyframe.
+const AV_PKT_FLAG_KEY: i32 = 0x0001;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,6 +359,33 @@ mod tests {
         assert!((format.aspect - 48.0 / 64.0).abs() < 1e-9, "{}", format.aspect);
         assert_eq!(format.rate, Some((24000, 1001)));
         assert_eq!(format.frame_duration, Some(Time::from_ticks(3753)));
+    }
+
+    #[test]
+    fn the_keyframe_gap_is_the_longest_stretch_read_and_ignores_the_tail_of_the_file() {
+        let second = TICKS_PER_SECOND;
+        let within = Time::from_ticks(5 * second);
+        let every = |step: i64, count: i64, gop: i64| (0..count).map(move |i| (i * step, i % gop == 0));
+        assert_eq!(longest_keyframe_gap(every(second / 30, 300, 30), within), Some(Time::from_ticks(second)), "a keyframe a second");
+        assert_eq!(longest_keyframe_gap(every(second / 30, 300, 250), within), Some(Time::from_ticks(5 * second)), "no second keyframe within 5 s: at least that long");
+        assert_eq!(longest_keyframe_gap(every(second / 30, 45, 30), within), Some(Time::from_ticks(second)), "the stretch the file ends in does not count");
+        assert_eq!(longest_keyframe_gap(every(second / 30, 20, 250), within), None, "a short file with one keyframe tells nothing");
+        assert_eq!(longest_keyframe_gap([(0, false), (10, true), (20, false), (40, true)], within), Some(Time::from_ticks(30)), "packets before the first keyframe do not count");
+    }
+
+    #[test]
+    fn the_keyframe_gap_of_a_file_follows_its_gop() {
+        let short = clip("gop-short.mp4", &["-f", "lavfi", "-i", "testsrc=s=64x48:r=30:d=6", "-c:v", "mpeg4", "-g", "15"]);
+        let long = clip("gop-long.mp4", &["-f", "lavfi", "-i", "testsrc=s=64x48:r=30:d=6", "-c:v", "mpeg4", "-g", "250"]);
+        let within = Time::from_ticks(4 * TICKS_PER_SECOND);
+        let go = AtomicBool::new(false);
+        let gap = probe_keyframe_gap(&short, within, &go).expect("probe").expect("a gap");
+        assert!((gap.ticks() - TICKS_PER_SECOND / 2).abs() <= FRAME, "{gap:?}");
+        let gap = probe_keyframe_gap(&long, within, &go).expect("probe").expect("a gap");
+        assert!(gap >= within, "{gap:?}");
+        let sound = clip("gop-sound.m4a", &["-f", "lavfi", "-i", "sine=f=440:d=1", "-c:a", "aac"]);
+        assert!(probe_keyframe_gap(&sound, within, &go).is_err(), "no video stream");
+        assert!(probe_keyframe_gap(&long, within, &AtomicBool::new(true)).is_err(), "a cancelled read stops with an error");
     }
 
     #[test]

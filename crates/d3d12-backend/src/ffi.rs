@@ -73,6 +73,7 @@ unsafe extern "C" {
     pub fn avcodec_get_name(id: AVCodecID) -> *const core::ffi::c_char;
     pub fn av_index_search_timestamp(stream: *mut AVStream, timestamp: i64, flags: core::ffi::c_int) -> core::ffi::c_int;
     pub fn avformat_index_get_entries_count(stream: *const AVStream) -> core::ffi::c_int;
+    pub fn avformat_alloc_context() -> *mut AVFormatContext;
     pub fn avformat_index_get_entry(stream: *mut AVStream, index: core::ffi::c_int) -> *const AVIndexEntry;
     pub fn sws_getContext(
         source_width: core::ffi::c_int,

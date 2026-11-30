@@ -14,6 +14,10 @@
 //! used for [`MAX_AGE`] are swept at start. While the editor runs, [`ProxyManager::recheck`]
 //! reads the size and time of the originals again (the window calls it on focus and every
 //! [`RECHECK_INTERVAL`]), so a file replaced meanwhile drops its old proxy and gets a new one.
+//!
+//! Several editors share the folder. Each keeps every proxy it has mapped open without delete
+//! sharing ([`hold`]), so the sweep or the clean-up of another one cannot remove it; should one
+//! vanish anyway, the preview reads the original (see `ProjectPaths::video_decode_source`).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -21,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
-use d3d12_backend::{probe_media, probe_video_format, EncoderChoice, ExportJob, ProjectPaths, ProxyFile, ProxyTiming, VideoCodec, VideoFormat};
+use d3d12_backend::{probe_keyframe_gap, probe_media, probe_video_format, EncoderChoice, ExportJob, ProjectPaths, ProxyFile, ProxyTiming, VideoCodec, VideoFormat};
 use engine::{ClipPlacement, Output, Project, Time, Track, TrackKind, FrameRate, SUPPORTED_VERSION};
 
 use crate::visuals::worker::FileStamp;
@@ -32,6 +36,15 @@ pub const PROXY_HEIGHT: u32 = 540;
 pub const KEYFRAME_INTERVAL: u32 = 10;
 /// In [`ProxyMode::Auto`], sources taller than this get a proxy.
 pub const AUTO_MIN_HEIGHT: u32 = 1080;
+/// In [`ProxyMode::Auto`], sources with keyframes further apart than this get a proxy too,
+/// whatever their height (above [`PROXY_HEIGHT`]): seeking one decodes up to a whole GOP. A
+/// provisional choice: H.264 with a GOP of 250 seeks at p95 502 ms against the 200 ms aimed for
+/// (`docs/plans/result-poc-phase0-vi.md`), and 2 s is the GOP most cameras and encoders default to,
+/// so footage at or under it is left alone.
+pub const AUTO_LONG_GOP: Duration = Duration::from_secs(2);
+/// How much of a source is read for its keyframe distance: enough to tell a GOP longer than
+/// [`AUTO_LONG_GOP`] without reading the whole file.
+const GOP_PROBE_SPAN: Duration = Duration::from_secs(4);
 /// A proxy not used for this long is removed when the editor starts.
 pub const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 /// A temporary file left by a proxy that did not finish is removed after this long.
@@ -50,7 +63,7 @@ pub enum ProxyMode {
     /// None: the preview decodes the originals.
     #[default]
     Off,
-    /// Videos taller than [`AUTO_MIN_HEIGHT`].
+    /// Videos taller than [`AUTO_MIN_HEIGHT`], or with keyframes more than [`AUTO_LONG_GOP`] apart.
     Auto,
     /// Every video.
     On,
@@ -72,21 +85,30 @@ impl ProxyMode {
         Self::ALL.into_iter().find(|mode| mode.code() == code)
     }
 
-    /// Whether a video of `format` gets a proxy in this mode.
+    /// Whether a video of `format`, with keyframes no further apart than [`AUTO_LONG_GOP`], gets a
+    /// proxy in this mode.
     pub fn wants(self, format: &VideoFormat) -> bool {
-        self.wants_height(format.height)
+        self.wants_shape(SourceShape { height: format.height, long_gop: false })
     }
 
-    /// Whether a video this many pixels high (upright) gets a proxy in this mode. One not taller
-    /// than a proxy never does: its proxy would be no smaller.
-    pub fn wants_height(self, height: u32) -> bool {
-        height > PROXY_HEIGHT
+    /// Whether a video of `shape` gets a proxy in this mode. One not taller than a proxy never
+    /// does: its proxy would be no smaller.
+    pub fn wants_shape(self, shape: SourceShape) -> bool {
+        shape.height > PROXY_HEIGHT
             && match self {
                 ProxyMode::Off => false,
-                ProxyMode::Auto => height > AUTO_MIN_HEIGHT,
+                ProxyMode::Auto => shape.height > AUTO_MIN_HEIGHT || shape.long_gop,
                 ProxyMode::On => true,
             }
     }
+}
+
+/// What decides whether a source gets a proxy: its upright height and whether its keyframes are
+/// more than [`AUTO_LONG_GOP`] apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceShape {
+    pub height: u32,
+    pub long_gop: bool,
 }
 
 /// `%LOCALAPPDATA%\gpufx-editor\proxies`, when the variable is set.
@@ -119,9 +141,10 @@ pub fn proxy_file(folder: &Path, original: &Path, stamp: FileStamp) -> PathBuf {
     folder.join(format!("{}-{}.{EXTENSION}", path_key(original), stamp_key(stamp)))
 }
 
-/// Whether `name` is a finished proxy: `<16 hex>-<16 hex>.mp4`.
+/// Whether `name` is a finished proxy, `<16 hex>-<16 hex>.mp4`, or the keyframe note of one
+/// (`.gop`, see [`cached_long_gop`]).
 fn is_proxy_name(name: &str) -> bool {
-    let Some(stem) = name.strip_suffix(".mp4") else { return false };
+    let Some(stem) = name.strip_suffix(".mp4").or_else(|| name.strip_suffix(GOP_EXTENSION)) else { return false };
     let hex = |part: &str| part.len() == 16 && part.bytes().all(|b| b.is_ascii_hexdigit());
     stem.split_once('-').is_some_and(|(path, stamp)| hex(path) && hex(stamp))
 }
@@ -133,7 +156,8 @@ pub fn remove_other_versions(folder: &Path, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name != keep_name && is_proxy_name(&name) && name.starts_with(&format!("{prefix}-")) {
+        let same_version = Path::new(&name).file_stem() == keep.file_stem();
+        if !same_version && is_proxy_name(&name) && name.starts_with(&format!("{prefix}-")) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -159,6 +183,30 @@ pub fn sweep(folder: &Path, now: SystemTime, max_age: Duration) -> usize {
         }
     }
     removed
+}
+
+const GOP_EXTENSION: &str = ".gop";
+
+/// Whether this version of `source` has keyframes more than [`AUTO_LONG_GOP`] apart, read from the
+/// note beside its proxy name in `folder` (`1` or `0`), or found by `probe` and noted there, so a
+/// source is read for its keyframes once, not every session. `None` (a probe cancelled or failed
+/// for now) is not noted.
+fn cached_long_gop(folder: &Path, source: &Path, stamp: FileStamp, probe: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    let note = proxy_file(folder, source, stamp).with_extension(&GOP_EXTENSION[1..]);
+    match std::fs::read(&note).as_deref() {
+        Ok(b"1") => {
+            touch(&note);
+            return Some(true);
+        }
+        Ok(b"0") => {
+            touch(&note);
+            return Some(false);
+        }
+        _ => {}
+    }
+    let found = probe()?;
+    let _ = std::fs::write(&note, if found { b"1" } else { b"0" });
+    Some(found)
 }
 
 /// Marks a proxy as used now, so the sweep keeps it.
@@ -257,6 +305,10 @@ pub trait ProxyMaker: Send + Sync + 'static {
     /// The picture of the video and how long it runs; `None` for a file with no video stream (a
     /// sound file on a video track), which needs no proxy.
     fn inspect(&self, path: &Path) -> Result<Option<(VideoFormat, Time)>, String>;
+    /// Whether the keyframes of the video `path` are more than [`AUTO_LONG_GOP`] apart. Asked only
+    /// of a source whose height alone does not settle [`ProxyMode::Auto`]. `None` when it could not
+    /// be read now, or `cancel` stopped it.
+    fn long_gop(&self, path: &Path, cancel: &AtomicBool) -> Option<bool>;
     /// Writes the proxy of `original` to `out`, calling `progress` with 0 to 1 now and then.
     fn make(&self, original: &Path, format: &VideoFormat, duration: Time, out: &Path, cancel: &Arc<AtomicBool>, progress: &dyn Fn(f32)) -> MakeOutcome;
 }
@@ -279,6 +331,13 @@ impl ProxyMaker for ChildProxyMaker {
         }
         let duration = probe.video_duration.ok_or("the video states no length")?;
         Ok(Some((probe_video_format(path)?, duration)))
+    }
+
+    fn long_gop(&self, path: &Path, cancel: &AtomicBool) -> Option<bool> {
+        let span = Time::from_ticks(GOP_PROBE_SPAN.as_millis() as i64 * engine::TICKS_PER_SECOND / 1000);
+        let limit = AUTO_LONG_GOP.as_millis() as i64 * engine::TICKS_PER_SECOND / 1000;
+        // A start that does not tell is a short GOP; one that cannot be read is asked again later.
+        probe_keyframe_gap(path, span, cancel).ok().map(|gap| gap.is_some_and(|gap| gap.ticks() > limit))
     }
 
     fn make(&self, original: &Path, format: &VideoFormat, duration: Time, out: &Path, cancel: &Arc<AtomicBool>, progress: &dyn Fn(f32)) -> MakeOutcome {
@@ -330,7 +389,7 @@ struct State {
     entries: HashMap<PathBuf, ProxyStatus>,
     /// How the preview reads each ready proxy, and the upright height of its source: a ready
     /// proxy is used only while the mode wants a source that high.
-    files: HashMap<PathBuf, (ProxyFile, u32)>,
+    files: HashMap<PathBuf, (ProxyFile, SourceShape)>,
     /// The size and time of each settled source when its status was found; `None` when it could
     /// not be read.
     stamps: HashMap<PathBuf, Option<FileStamp>>,
@@ -348,13 +407,16 @@ struct State {
     statuses: u64,
     /// Bumped by a mode change, so a result made for an old mode is dropped.
     generation: u64,
+    /// The proxy file of each proxy in use ([`State::active`]), kept open so other editors cannot
+    /// remove it. One the mode no longer uses (Off included) is let go.
+    held: HashMap<PathBuf, (PathBuf, std::fs::File)>,
 }
 
 impl State {
     /// The ready proxies the mode uses now, by source.
     fn active(&self) -> HashMap<PathBuf, ProxyFile> {
         self.entries.iter().filter_map(|(source, status)| match status {
-            ProxyStatus::Ready(_) => self.files.get(source).filter(|(_, height)| self.mode.wants_height(*height)).map(|(file, _)| (source.clone(), file.clone())),
+            ProxyStatus::Ready(_) => self.files.get(source).filter(|(_, shape)| self.mode.wants_shape(*shape)).map(|(file, _)| (source.clone(), file.clone())),
             _ => None,
         }).collect()
     }
@@ -366,7 +428,36 @@ impl State {
         if self.active() != before {
             self.revision += 1;
         }
+        self.sync_held();
     }
+
+    /// Holds the proxy files in use open and lets go of the others.
+    fn sync_held(&mut self) {
+        let active = self.active();
+        self.held.retain(|source, (path, _)| active.get(source).is_some_and(|file| file.path == *path));
+        for (source, file) in &active {
+            if !self.held.contains_key(source) {
+                if let Some(handle) = hold(&file.path) {
+                    self.held.insert(source.clone(), (file.path.clone(), handle));
+                }
+            }
+        }
+    }
+}
+
+/// Opens `path` for reading, sharing reads and writes but not deletion, so no process (another
+/// editor's sweep included) can remove it while the handle lives. The decoder still opens it, and
+/// [`touch`] still sets its time.
+fn hold(path: &Path) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    options.open(path).ok()
 }
 
 struct Shared {
@@ -567,7 +658,7 @@ impl ProxyManager {
 
 fn status_of(state: &State, source: &Path) -> Option<ProxyStatus> {
     let status = state.entries.get(source)?;
-    let unwanted = matches!(status, ProxyStatus::Ready(_)) && state.files.get(source).is_none_or(|(_, height)| !state.mode.wants_height(*height));
+    let unwanted = matches!(status, ProxyStatus::Ready(_)) && state.files.get(source).is_none_or(|(_, shape)| !state.mode.wants_shape(*shape));
     Some(if unwanted { ProxyStatus::NotNeeded } else { status.clone() })
 }
 
@@ -636,7 +727,7 @@ fn recheck(shared: &Shared, stamper: &dyn Fn(&Path) -> Option<FileStamp>) {
 }
 
 /// Sets the status of `source`, if the mode it was made for still holds.
-fn settle(shared: &Shared, source: &Path, generation: u64, (status, file, stamp): (ProxyStatus, Option<(ProxyFile, u32)>, Option<FileStamp>)) {
+fn settle(shared: &Shared, source: &Path, generation: u64, (status, file, stamp): (ProxyStatus, Option<(ProxyFile, SourceShape)>, Option<FileStamp>)) {
     let mut state = shared.lock();
     if state.generation != generation {
         return;
@@ -681,14 +772,14 @@ fn work<M: ProxyMaker>(shared: &Shared, maker: &M, folder: &Path) {
     }
 }
 
-fn make_one<M: ProxyMaker>(shared: &Shared, maker: &M, folder: &Path, source: &Path, generation: u64, mode: ProxyMode, cancel: &Arc<AtomicBool>) -> (ProxyStatus, Option<(ProxyFile, u32)>, Option<FileStamp>) {
+fn make_one<M: ProxyMaker>(shared: &Shared, maker: &M, folder: &Path, source: &Path, generation: u64, mode: ProxyMode, cancel: &Arc<AtomicBool>) -> (ProxyStatus, Option<(ProxyFile, SourceShape)>, Option<FileStamp>) {
     let stamp = maker.stamp(source);
     let (status, file) = make_stamped(shared, maker, folder, source, generation, mode, cancel, stamp);
     (status, file, stamp)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn make_stamped<M: ProxyMaker>(shared: &Shared, maker: &M, folder: &Path, source: &Path, generation: u64, mode: ProxyMode, cancel: &Arc<AtomicBool>, stamp: Option<FileStamp>) -> (ProxyStatus, Option<(ProxyFile, u32)>) {
+fn make_stamped<M: ProxyMaker>(shared: &Shared, maker: &M, folder: &Path, source: &Path, generation: u64, mode: ProxyMode, cancel: &Arc<AtomicBool>, stamp: Option<FileStamp>) -> (ProxyStatus, Option<(ProxyFile, SourceShape)>) {
     let failed = |message: String| (ProxyStatus::Failed(message), None);
     let Some(stamp) = stamp else { return failed(format!("{} cannot be read", source.display())) };
     // The source's shape and frame rate are needed to read even a proxy made earlier.
@@ -697,13 +788,20 @@ fn make_stamped<M: ProxyMaker>(shared: &Shared, maker: &M, folder: &Path, source
         Ok(None) => return (ProxyStatus::NotNeeded, None),
         Err(message) => return failed(message),
     };
-    if !mode.wants(&format) {
+    // The keyframes are read only when the height alone does not settle Auto; under On too, so
+    // the proxy stays in use when the mode goes back to Auto.
+    let long_gop = mode != ProxyMode::Off && format.height > PROXY_HEIGHT && format.height <= AUTO_MIN_HEIGHT && cached_long_gop(folder, source, stamp, || maker.long_gop(source, cancel)).unwrap_or(false);
+    if cancel.load(Ordering::SeqCst) {
+        return (ProxyStatus::Cancelled, None);
+    }
+    let shape = SourceShape { height: format.height, long_gop };
+    if !mode.wants_shape(shape) {
         return (ProxyStatus::NotNeeded, None);
     }
     let target = proxy_file(folder, source, stamp);
     if target.is_file() {
         touch(&target);
-        return (ProxyStatus::Ready(target.clone()), Some((preview_file(target, &format), format.height)));
+        return (ProxyStatus::Ready(target.clone()), Some((preview_file(target, &format), shape)));
     }
     let progress = |fraction: f32| {
         let mut state = shared.lock();
@@ -718,7 +816,7 @@ fn make_stamped<M: ProxyMaker>(shared: &Shared, maker: &M, folder: &Path, source
     match maker.make(source, &format, duration, &target, cancel, &progress) {
         MakeOutcome::Done if target.is_file() => {
             remove_other_versions(folder, &target);
-            (ProxyStatus::Ready(target.clone()), Some((preview_file(target, &format), format.height)))
+            (ProxyStatus::Ready(target.clone()), Some((preview_file(target, &format), shape)))
         }
         MakeOutcome::Done => failed(format!("{} was not written", target.display())),
         MakeOutcome::Cancelled => (ProxyStatus::Cancelled, None),
@@ -910,6 +1008,10 @@ mod tests {
             Ok(self.formats.get(path).map(|format| (*format, Time::from_ticks(90_000))))
         }
 
+        fn long_gop(&self, path: &Path, _: &AtomicBool) -> Option<bool> {
+            Some(path == Path::new(r"D:\gop.mp4"))
+        }
+
         fn make(&self, original: &Path, _: &VideoFormat, _: Time, out: &Path, cancel: &Arc<AtomicBool>, progress: &dyn Fn(f32)) -> MakeOutcome {
             progress(0.5);
             let _ = self.made.send(original.to_path_buf());
@@ -948,7 +1050,7 @@ mod tests {
         let folder = scratch(name);
         let (made, made_rx) = channel();
         let (outcome_tx, outcomes) = channel();
-        let formats = HashMap::from([(PathBuf::from(r"D:\big.mp4"), format(3840, 2160)), (PathBuf::from(r"D:\small.mp4"), format(1280, 720)), (PathBuf::from(r"D:\other.mp4"), format(3840, 2160)), (PathBuf::from(r"D:\low.mp4"), format(640, 360))]);
+        let formats = HashMap::from([(PathBuf::from(r"D:\big.mp4"), format(3840, 2160)), (PathBuf::from(r"D:\small.mp4"), format(1280, 720)), (PathBuf::from(r"D:\other.mp4"), format(3840, 2160)), (PathBuf::from(r"D:\low.mp4"), format(640, 360)), (PathBuf::from(r"D:\gop.mp4"), format(1920, 1080)), (PathBuf::from(r"D:\hd.mp4"), format(1920, 1080))]);
         let version = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let maker = FakeMaker { formats, version: version.clone(), made, outcomes: Mutex::new(outcomes) };
         (ProxyManager::start(maker, Some(folder.clone()), mode, None), made_rx, outcome_tx, folder, version)
@@ -986,6 +1088,58 @@ mod tests {
         assert_eq!(made.recv_timeout(Duration::from_secs(10)).unwrap(), small, "On makes one for every video");
         outcomes.send(MakeOutcome::Done).unwrap();
         wait_for(&manager, small, |s| matches!(s, ProxyStatus::Ready(_)));
+    }
+
+    #[test]
+    fn auto_makes_a_proxy_of_a_1080p_video_with_a_long_gop_and_keeps_it_across_modes() {
+        let (manager, made, outcomes, folder) = manager("long-gop", ProxyMode::Auto);
+        let (gop, hd) = (Path::new(r"D:\gop.mp4"), Path::new(r"D:\hd.mp4"));
+        manager.request([hd, gop]);
+        assert_eq!(made.recv_timeout(Duration::from_secs(10)).unwrap(), gop, "a 1080p video with keyframes far apart");
+        assert_eq!(manager.status(hd), Some(ProxyStatus::NotNeeded), "1080p with short GOPs needs none");
+        outcomes.send(MakeOutcome::Done).unwrap();
+        wait_for(&manager, gop, |s| matches!(s, ProxyStatus::Ready(_)));
+        assert_eq!(manager.proxies().get(gop).map(|file| file.path.clone()), Some(proxy_file(&folder, gop, stamp(1, 1))));
+        manager.set_mode(ProxyMode::On);
+        manager.set_mode(ProxyMode::Auto);
+        assert!(manager.proxies().contains_key(gop), "Auto still uses it after a round through On");
+        assert!(ProxyMode::Auto.wants_shape(SourceShape { height: 1080, long_gop: true }));
+        assert!(!ProxyMode::Auto.wants_shape(SourceShape { height: 540, long_gop: true }), "no smaller than a proxy: nothing to gain");
+        assert!(!ProxyMode::Off.wants_shape(SourceShape { height: 1080, long_gop: true }));
+    }
+
+    #[test]
+    fn the_keyframe_answer_is_noted_per_version_and_read_back_without_probing() {
+        let folder = scratch("gop-note");
+        let source = Path::new(r"D:\gop.mp4");
+        assert_eq!(cached_long_gop(&folder, source, stamp(1, 1), || None), None, "a probe that could not tell");
+        assert_eq!(cached_long_gop(&folder, source, stamp(1, 1), || Some(true)), Some(true), "is asked again");
+        assert_eq!(cached_long_gop(&folder, source, stamp(1, 1), || panic!("probed again")), Some(true), "then read from the note");
+        assert_eq!(cached_long_gop(&folder, source, stamp(2, 2), || Some(false)), Some(false), "a new version is probed");
+        let old_note = proxy_file(&folder, source, stamp(1, 1)).with_extension("gop");
+        remove_other_versions(&folder, &proxy_file(&folder, source, stamp(2, 2)));
+        assert!(!old_note.exists(), "the note of an old version goes with it");
+        assert!(proxy_file(&folder, source, stamp(2, 2)).with_extension("gop").exists());
+    }
+
+    #[test]
+    fn a_proxy_in_use_is_not_removed_by_another_editor_cleaning_the_folder() {
+        let (manager, made, outcomes, folder) = manager("in-use", ProxyMode::On);
+        let big = Path::new(r"D:\big.mp4");
+        manager.request([big]);
+        assert_eq!(made.recv_timeout(Duration::from_secs(10)).unwrap(), big);
+        outcomes.send(MakeOutcome::Done).unwrap();
+        wait_for(&manager, big, |s| matches!(s, ProxyStatus::Ready(_)));
+        let proxy = proxy_file(&folder, big, stamp(1, 1));
+        // What a second editor does to the shared folder: its start-up sweep, here a month later,
+        // and the clean-up after it made a newer version of the same file.
+        sweep(&folder, SystemTime::now() + MAX_AGE + Duration::from_secs(60), MAX_AGE);
+        assert!(proxy.exists(), "the sweep leaves a proxy this editor uses");
+        remove_other_versions(&folder, &proxy_file(&folder, big, stamp(9, 9)));
+        assert!(proxy.exists(), "so does the clean-up of older versions");
+        manager.set_mode(ProxyMode::Off);
+        remove_other_versions(&folder, &proxy_file(&folder, big, stamp(9, 9)));
+        assert!(!proxy.exists(), "a proxy no longer used is let go, so others may clean it up");
     }
 
     #[test]
@@ -1052,6 +1206,7 @@ mod tests {
         wait_for(&manager, big, |s| matches!(s, ProxyStatus::Ready(_)));
         wait_for(&manager, other, |s| matches!(s, ProxyStatus::Ready(_)));
         assert_eq!(manager.proxies()[big].path, proxy_file(&folder, big, stamp(2, 1)), "the new version");
+        assert!(!old.exists(), "the old version is let go and removed");
     }
 
     #[test]

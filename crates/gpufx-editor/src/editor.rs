@@ -85,6 +85,8 @@ pub struct EditorState {
     project_file: Option<PathBuf>,
     /// The revision that is on disk.
     saved_revision: u64,
+    /// Counts the projects opened or started, so work begun for one is not applied to the next.
+    project_generation: u64,
     preview_error: Option<String>,
     playing: bool,
     transport: Vec<TransportCommand>,
@@ -401,6 +403,8 @@ pub struct UiState {
     pub proxy_pending: (usize, Option<f32>),
     /// How many proxies failed or were stopped, so can be retried.
     pub proxy_retryable: usize,
+    /// The files copied and to copy of a save with its bundle running in the background.
+    pub bundle_progress: Option<(usize, usize)>,
     /// The package manager window.
     pub packages: crate::ui::package_manager::PackageManagerUi,
     /// The video clip whose preview takes a box drawn for a new motion track, with its source
@@ -624,6 +628,7 @@ impl EditorState {
             audio_revision: 0,
             project_file: None,
             saved_revision: 0,
+            project_generation: 0,
             preview_error: None,
             playing: false,
             transport: Vec::new(),
@@ -710,12 +715,23 @@ impl EditorState {
         self.project_file.as_deref()
     }
 
+    /// Changes whenever another project replaces this one (opened, new or restored).
+    pub fn project_generation(&self) -> u64 {
+        self.project_generation
+    }
+
     /// Whether the project changed since it was last saved or opened.
     pub fn is_dirty(&self) -> bool {
         self.revision != self.saved_revision
     }
 
     /// Records a successful save to `file`.
+    /// Counts the project as not saved, though its file was just written: it still lacks something.
+    pub fn mark_unsaved(&mut self) {
+        // Revisions only grow, so this one is never reached again.
+        self.saved_revision = self.revision.wrapping_sub(1);
+    }
+
     pub fn mark_saved(&mut self, file: PathBuf) {
         self.status = Status::Info(Message::Saved(file.display().to_string()));
         self.project_file = Some(file);
@@ -799,6 +815,7 @@ impl EditorState {
             self.beats.cancel(&request.path);
         }
         self.history = EditHistory::new(project, UNDO_DEPTH);
+        self.project_generation += 1;
         self.revision += 1;
         self.audio_revision = self.revision;
         self.saved_revision = self.revision;
@@ -3663,6 +3680,16 @@ mod tests {
         assert_eq!(refusal_message(&project, &EditError::TrackNotFound { track: 9 }), Message::EditTrackNotFound(10));
         let invalid = refusal_message(&project, &EditError::Invalid(Vec::new()));
         assert!(Language::from_code("vi").unwrap().text(&invalid).starts_with("Kết quả không hợp lệ"));
+    }
+
+    #[test]
+    fn another_project_changes_the_generation_and_an_edit_does_not() {
+        let mut state = EditorState::default();
+        let first = state.project_generation();
+        state.add_clip_from_file(0, Path::new("a.mp4"));
+        assert_eq!(state.project_generation(), first, "an edit keeps the project");
+        state.new_project();
+        assert_ne!(state.project_generation(), first, "a save begun for the old project is not for this one");
     }
 
     #[test]

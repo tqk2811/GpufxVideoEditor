@@ -348,14 +348,15 @@ impl ProjectPaths {
         self.video_decode_source(source).map_or_else(|| self.source_path(source), |proxy| proxy.path)
     }
 
-    /// The proxy of `source`, when the preview has one.
+    /// The proxy of `source`, when the preview has one and its file is still there: one removed
+    /// meanwhile (by another editor cleaning the shared folder, say) reads the original again.
     pub fn video_decode_source(&self, source: &str) -> Option<ProxyFile> {
         if self.proxies.is_empty() {
             return None;
         }
         let original = self.source_path(source);
         let key = std::path::absolute(&original).unwrap_or(original);
-        self.proxies.get(&key).cloned()
+        self.proxies.get(&key).filter(|proxy| proxy.path.is_file()).cloned()
     }
 
     /// Like [`Self::new`], but packages come only from the package roots. A package is shader code
@@ -755,8 +756,11 @@ mod tests {
 
     #[test]
     fn a_video_decodes_from_its_proxy_and_an_export_copy_reads_the_original() {
+        let folder = std::env::temp_dir().join(format!("gpufx-paths-proxy-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
         let original = PathBuf::from(r"D:\work\a.mp4");
-        let proxy = PathBuf::from(r"C:\cache\a-proxy.mp4");
+        let proxy = folder.join("a-proxy.mp4");
+        std::fs::write(&proxy, b"proxy").unwrap();
         let map = HashMap::from([(original.clone(), ProxyFile::plain(proxy.clone()))]);
         let paths = ProjectPaths::new(Path::new(r"D:\work\p.json"), Vec::new()).with_proxies(Arc::new(map));
         assert!(paths.has_proxies());
@@ -767,6 +771,11 @@ mod tests {
         let export = paths.without_proxies();
         assert!(!export.has_proxies());
         assert_eq!(export.video_decode_path("a.mp4"), original);
+        // Another editor removed the proxy meanwhile: the preview reads the original again.
+        std::fs::remove_file(&proxy).unwrap();
+        assert_eq!(paths.video_decode_path("a.mp4"), original, "a vanished proxy falls back to the original");
+        assert!(paths.video_decode_source("a.mp4").is_none());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

@@ -206,6 +206,7 @@ pub enum Message {
     PromptDiscardForOpen,
     PromptDiscardForClose,
     PromptCancelExport,
+    PromptCancelBundleCopy,
 
     // Export.
     NothingToExport,
@@ -305,6 +306,14 @@ pub enum Message {
     PackOpenFolderFailed(String),
     PackSaveWithPacksFailed(String),
     BundleFailed(String),
+    /// A save with its bundle is copying files in the background: this many of so many done.
+    BundleCopying { done: usize, total: usize },
+    /// A save with its bundle is still copying, so another save or closing has to wait.
+    BundleCopyRunning,
+    /// The copying of a save with its bundle was stopped; the project file was not written.
+    BundleCopyCancelled,
+    /// Another project was opened while the bundle was copied, so that save was dropped.
+    BundleCopyDropped,
     /// The project was saved but its packed copy could not be written.
     ZipFailed(String),
     /// The open project uses packs that are not installed but are in the copy beside it.
@@ -888,6 +897,7 @@ impl Message {
         Message::PromptDiscardForOpen => Text::key("promptDiscardForOpen"),
         Message::PromptDiscardForClose => Text::key("promptDiscardForClose"),
         Message::PromptCancelExport => Text::key("promptCancelExport"),
+        Message::PromptCancelBundleCopy => Text::key("promptCancelBundleCopy"),
         Message::NothingToExport => Text::key("nothingToExport"),
         Message::ExportProgress { done, total } => Text::key("exportProgress").arg("done", done).arg("total", total),
         Message::ExportCancelled => Text::key("exportCancelled"),
@@ -946,6 +956,10 @@ impl Message {
         Message::PackOpenFolderFailed(detail) => Text::key("packOpenFolderFailed").arg("detail", detail),
         Message::PackSaveWithPacksFailed(detail) => Text::key("packSaveWithPacksFailed").arg("detail", detail),
         Message::BundleFailed(detail) => Text::key("bundleFailed").arg("detail", detail),
+        Message::BundleCopying { done, total } => Text::key("bundleCopying").arg("done", done).arg("total", total),
+        Message::BundleCopyRunning => Text::key("bundleCopyRunning"),
+        Message::BundleCopyCancelled => Text::key("bundleCopyCancelled"),
+        Message::BundleCopyDropped => Text::key("bundleCopyDropped"),
         Message::ZipFailed(detail) => Text::key("zipFailed").arg("detail", detail),
         Message::PackRestoreInstall => Text::key("packRestoreInstall"),
         Message::PackRestoreDismiss => Text::key("packRestoreDismiss"),
@@ -1681,6 +1695,7 @@ mod tests {
         Message::PromptDiscardForOpen,
         Message::PromptDiscardForClose,
         Message::PromptCancelExport,
+        Message::PromptCancelBundleCopy,
         Message::NothingToExport,
         Message::ExportProgress { done: 2, total: 2 },
         Message::ExportFinished { frames: 2, path: s(), encoder: s() },
@@ -1757,6 +1772,10 @@ mod tests {
         Message::PackOpenFolderFailed(s()),
         Message::PackSaveWithPacksFailed(s()),
         Message::BundleFailed(s()),
+        Message::BundleCopying { done: 2, total: 2 },
+        Message::BundleCopyRunning,
+        Message::BundleCopyCancelled,
+        Message::BundleCopyDropped,
         Message::ZipFailed(s()),
         Message::PackRestoreOffer(2),
         Message::PackRestoreInstall,

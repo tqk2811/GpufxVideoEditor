@@ -60,6 +60,8 @@ pub enum UiRequest {
     SetAutosave(u64),
     SetProxyMode(crate::proxy::ProxyMode),
     CancelProxies,
+    /// Stops the copying of a save with its bundle; the project file is then not written.
+    CancelBundleCopy,
     /// Makes again the proxies that failed or were stopped.
     RetryProxies,
     /// The choice for autosave `index` of the recovery dialog.

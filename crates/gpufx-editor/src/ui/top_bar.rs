@@ -27,6 +27,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
         if state.agent_connected {
             ui.add(egui::Label::new(egui::RichText::new(language.t(Message::AgentConnected)).color(theme::accent())).selectable(false));
         }
+        if let Some((done, total)) = state.ui.bundle_progress {
+            ui.add(egui::Label::new(egui::RichText::new(language.t(Message::BundleCopying { done, total })).color(theme::text_dim())).selectable(false));
+            if ui.small_button(language.t(Message::Cancel)).clicked() {
+                requests.push(UiRequest::CancelBundleCopy);
+            }
+        }
         if let (left @ 1.., progress) = state.ui.proxy_pending {
             let percent = (progress.unwrap_or(0.0) * 100.0).round() as u32;
             ui.add(egui::Label::new(egui::RichText::new(language.t(Message::ProxyMaking { left, percent })).color(theme::text_dim())).selectable(false));

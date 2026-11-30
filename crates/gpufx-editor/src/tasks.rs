@@ -72,6 +72,8 @@ pub enum Prompt {
     /// The project has unsaved changes; go on and lose them?
     DiscardFor(Discard),
     CancelExportForClose,
+    /// A save with its bundle is still copying; stop it and close?
+    CancelBundleForClose,
     /// A package with the name in [`Tasks::package_to_overwrite`] is installed; replace it?
     OverwritePackage,
 }
@@ -85,6 +87,7 @@ impl Prompt {
             Self::DiscardFor(Discard::OpenProject) => Message::PromptDiscardForOpen,
             Self::DiscardFor(Discard::Close) => Message::PromptDiscardForClose,
             Self::CancelExportForClose => Message::PromptCancelExport,
+            Self::CancelBundleForClose => Message::PromptCancelBundleCopy,
         }
     }
 }
@@ -371,7 +374,9 @@ impl Tasks {
             state.report_info(Message::DialogOpen);
             return Action::Nothing;
         }
-        if state.is_exporting() {
+        if state.ui.bundle_progress.is_some() {
+            self.start_prompt(Prompt::CancelBundleForClose)
+        } else if state.is_exporting() {
             self.start_prompt(Prompt::CancelExportForClose)
         } else if state.is_dirty() {
             self.start_prompt(Prompt::DiscardFor(Discard::Close))
@@ -488,6 +493,10 @@ impl Tasks {
                     Prompt::DiscardFor(Discard::Close) => self.exit(state),
                     Prompt::CancelExportForClose if state.is_dirty() => self.start_prompt(Prompt::DiscardFor(Discard::Close)),
                     Prompt::CancelExportForClose => self.exit(state),
+                    // The copy is stopped when the app exits; until then the user may still say No.
+                    Prompt::CancelBundleForClose if state.is_exporting() => self.start_prompt(Prompt::CancelExportForClose),
+                    Prompt::CancelBundleForClose if state.is_dirty() => self.start_prompt(Prompt::DiscardFor(Discard::Close)),
+                    Prompt::CancelBundleForClose => self.exit(state),
                 }
             }
             Arrival::ClipProbed { load, track, path, result } => self.load_finished(state, load, Finished::Clip { track, path, result }),
@@ -1227,6 +1236,20 @@ mod tests {
         assert_eq!(tasks.close_requested(&mut state), Action::ShowPrompt(cancel));
         let discard = Prompt::DiscardFor(Discard::Close);
         assert_eq!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt: cancel, accepted: true }), Action::ShowPrompt(discard));
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt: discard, accepted: true }), Action::Exit);
+    }
+
+    #[test]
+    fn closing_while_a_bundle_copies_asks_to_stop_it_then_about_unsaved_changes() {
+        let (mut tasks, mut state) = (Tasks::default(), with_tracks());
+        state.add_track(TrackKind::Video);
+        state.ui.bundle_progress = Some((1, 3));
+        let stop = Prompt::CancelBundleForClose;
+        assert_eq!(tasks.close_requested(&mut state), Action::ShowPrompt(stop));
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt: stop, accepted: false }), Action::Nothing, "No keeps the app and the copy");
+        assert_eq!(tasks.close_requested(&mut state), Action::ShowPrompt(stop));
+        let discard = Prompt::DiscardFor(Discard::Close);
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt: stop, accepted: true }), Action::ShowPrompt(discard));
         assert_eq!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt: discard, accepted: true }), Action::Exit);
     }
 
