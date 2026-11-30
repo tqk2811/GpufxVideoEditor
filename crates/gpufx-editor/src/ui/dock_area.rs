@@ -102,10 +102,11 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
     let Some(slot) = slot else { return };
     let mut dock = std::mem::replace(slot, DockState::new(Vec::new()));
     let style = style(ui);
-    let id = match window {
+    let base = match window {
         None => Id::unique("main-dock"),
         Some(window) => Id::unique(("floating-dock", window)),
     };
+    let id = area_id(ui.ctx(), base, &dock);
     // Read before `egui_dock` draws: the widget ids of the tabs are those of the tree last drawn.
     let drag = track_dragged_tab(ui.ctx(), &dock, id);
     DockArea::new(&mut dock)
@@ -117,6 +118,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
         .show_leaf_collapse_buttons(false)
         .window_bounds(ui.max_rect())
         .show_inside(ui, &mut Viewer { state, requests, preview });
+    remember_tree(ui.ctx(), base, &dock);
     // After `egui_dock` acted on the release: it may have moved the tab, which is found by value.
     tear_off_dropped(ui.ctx(), &mut dock, drag, window.is_some());
     let area = ui.max_rect();
@@ -140,6 +142,46 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
             state.ui.dock.drop_empty_windows();
         }
     }
+}
+
+/// A hash of the nodes and tabs of `dock`, by index: what `egui_dock` keeps paths into.
+fn tree_fingerprint(dock: &DockState<Tab>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (path, node) in dock.iter_all_nodes() {
+        (path.surface.0, path.node.0, node.is_leaf(), node.is_empty(), node.is_horizontal()).hash(&mut hasher);
+        node.iter_tabs().for_each(|tab| tab.hash(&mut hasher));
+    }
+    dock.iter_surfaces().count().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The id `egui_dock` draws the tree of dock area `base` under this frame.
+///
+/// `egui_dock` keeps the drag it follows (`State::dnd`, and the `drag_data` and `hover_data` of
+/// the frame before) in egui's memory under its id, as surface and node indices. When the app
+/// changes the tree between two frames (a tab torn off live, a window docked into it, a window
+/// closed or docked back mid-drag), those indices point into a tree that is gone, and
+/// `egui_dock` 0.22 indexes them unchecked (`show_drag_drop_overlay`), which panics. Its state is
+/// private to the crate and cannot be removed by type, so the id moves on to a new generation
+/// instead whenever the tree is not the one `egui_dock` left last frame ([`remember_tree`]).
+fn area_id(ctx: &egui::Context, base: Id, dock: &DockState<Tab>) -> Id {
+    let (seen_key, generation_key) = (base.with("seen-tree"), base.with("generation"));
+    let now = tree_fingerprint(dock);
+    let generation = ctx.data_mut(|data| {
+        let seen = data.get_temp::<u64>(seen_key);
+        let generation = data.get_temp::<u64>(generation_key).unwrap_or(0);
+        let generation = if seen.is_some_and(|seen| seen != now) { generation + 1 } else { generation };
+        data.insert_temp(generation_key, generation);
+        generation
+    });
+    base.with(("generation", generation))
+}
+
+/// Remembers the tree `egui_dock` left, right after it drew, for [`area_id`] the next frame.
+fn remember_tree(ctx: &egui::Context, base: Id, dock: &DockState<Tab>) {
+    let fingerprint = tree_fingerprint(dock);
+    ctx.data_mut(|data| data.insert_temp(base.with("seen-tree"), fingerprint));
 }
 
 /// The tab drag of a dock area: the tab dragged in the previous frame and the one dragged now.
@@ -424,6 +466,44 @@ mod tests {
         assert!(!detached && !still_dragged);
         assert_eq!(layout.native_moves, vec![crate::dock::NativeMove { window: 7, from: Some(7) }]);
         assert_eq!(dock.iter_all_tabs().count(), 1, "the tab stays in its window");
+    }
+
+    /// One frame of a dock area drawn as the app draws it, through [`area_id`].
+    fn guarded_frame(ctx: &egui::Context, dock: &mut DockState<Tab>, events: Vec<Event>) {
+        let base = Id::unique("guarded-dock");
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+        let mut output = ctx.run_ui(raw, |ui| {
+            let id = area_id(ui.ctx(), base, dock);
+            DockArea::new(dock).id(id).show_inside(ui, &mut TestViewer);
+            remember_tree(ui.ctx(), base, dock);
+        });
+        output.textures_delta.clear();
+    }
+
+    /// The crash of a tab dropped after a live tear-off: `egui_dock` kept the drag of a node the
+    /// app took out of the tree, and indexed it on the next frame (`show/mod.rs:209`).
+    #[test]
+    fn a_tree_changed_by_the_app_mid_drag_does_not_crash_egui_dock() {
+        let ctx = egui::Context::default();
+        // Three stacks: the dragged tab sits in the last node of the tree.
+        let mut dock = DockState::new(vec![Tab::Library]);
+        let [_, right] = dock.main_surface_mut().split_right(egui_dock::NodeIndex::root(), 0.5, vec![Tab::Player]);
+        dock.main_surface_mut().split_below(right, 0.5, vec![Tab::Inspector, Tab::Timeline]);
+        guarded_frame(&ctx, &mut dock, vec![]);
+        let rect = crate::dock::tab_bar_rect(&dock, Tab::Inspector).expect("drawn");
+        let at = rect.left_center() + egui::vec2(40.0, 0.0);
+        guarded_frame(&ctx, &mut dock, vec![Event::PointerMoved(at)]);
+        guarded_frame(&ctx, &mut dock, vec![Event::PointerMoved(at), button(at, true)]);
+        for step in 1..=6 {
+            guarded_frame(&ctx, &mut dock, vec![Event::PointerMoved(at + egui::vec2(-30.0 * step as f32, 0.0))]);
+        }
+        // The app changes the tree outside `egui_dock`, as a tear-off or a docked window does.
+        dock = DockState::new(vec![Tab::Library, Tab::Player, Tab::Inspector, Tab::Timeline]);
+        let end = at + egui::vec2(-200.0, 0.0);
+        guarded_frame(&ctx, &mut dock, vec![Event::PointerMoved(end)]);
+        guarded_frame(&ctx, &mut dock, vec![button(end, false)]);
+        guarded_frame(&ctx, &mut dock, vec![]);
+        assert_eq!(dock.iter_all_tabs().count(), 4);
     }
 
     #[test]
