@@ -649,6 +649,20 @@ impl DockLayout {
         true
     }
 
+    /// Tears auto-hidden `tab` off, dragged by its strip tab or the header of its flyout: a live
+    /// tear-off from the main window, whose window opens under `pointer` (points of the main
+    /// window) held at `grab` and moves with it, then docks where a guide takes it as any floating
+    /// window does. It opens as large as its flyout. Returns whether it was auto-hidden.
+    pub fn tear_off_auto_hidden(&mut self, tab: Tab, pointer: egui::Pos2, grab: egui::Vec2) -> bool {
+        let Some(index) = self.auto_hidden.iter().position(|hidden| hidden.tab == tab) else { return false };
+        let hidden = self.auto_hidden.remove(index);
+        self.forget_open(tab);
+        let size = if hidden.side.vertical() { egui::vec2(hidden.size, 420.0) } else { egui::vec2(640.0, hidden.size) };
+        let pixels_per_point = self.area(None).map_or(1.0, |area| area.pixels_per_point);
+        self.tear_offs.push(TearOff { from: None, state: DockState::new(vec![tab]), at: pointer - grab, size, pixels_per_point, live: Some(grab) });
+        true
+    }
+
     /// Sets the size auto-hidden `tab` slides out at, kept in its bounds. Returns whether it changed.
     pub fn resize_auto_hidden(&mut self, tab: Tab, size: f32) -> bool {
         if !size.is_finite() {
@@ -1188,6 +1202,26 @@ mod tests {
         layout.resize_auto_hidden(Tab::Library, 450.0);
         let read = DockLayout::from_json(&layout.to_json()).unwrap();
         assert_eq!(read.auto_hidden[0].size, 450.0);
+    }
+
+    #[test]
+    fn an_auto_hidden_panel_dragged_away_tears_off_live_at_its_flyout_size() {
+        let mut layout = DockLayout::default();
+        layout.set_area(None, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0)), 1.5);
+        assert!(layout.auto_hide(Tab::Library));
+        layout.resize_auto_hidden(Tab::Library, 350.0);
+        layout.auto_hide_open = Some(AutoHideOpen { tab: Tab::Library, focused: true, rect: None });
+        assert!(layout.tear_off_auto_hidden(Tab::Library, egui::pos2(500.0, 300.0), egui::vec2(40.0, 10.0)));
+        assert!(!layout.is_auto_hidden(Tab::Library));
+        assert!(layout.auto_hide_open.is_none(), "its flyout goes");
+        let tear_off = &layout.tear_offs[0];
+        assert_eq!(tabs_of(&tear_off.state), vec![Tab::Library]);
+        assert_eq!(tear_off.live, Some(egui::vec2(40.0, 10.0)), "the window moves with the pointer");
+        assert_eq!(tear_off.at, egui::pos2(460.0, 290.0));
+        assert_eq!(tear_off.size.x, 350.0);
+        assert_eq!(tear_off.pixels_per_point, 1.5);
+        assert_eq!(layout.all_tabs().iter().filter(|tab| **tab == Tab::Library).count(), 1);
+        assert!(!layout.tear_off_auto_hidden(Tab::Inspector, egui::Pos2::ZERO, egui::Vec2::ZERO), "only an auto-hidden panel");
     }
 
     #[test]

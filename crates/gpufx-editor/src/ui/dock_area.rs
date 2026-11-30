@@ -342,6 +342,17 @@ fn flyout_resized(side: Side, shown: f32, delta: egui::Vec2, inner: Rect) -> f32
     (shown + moved).min(across * 0.9).max(80.0)
 }
 
+/// The pointer and where the press was, once `response` (over `from`) is dragged far enough out of
+/// `from` to tear off, as a docked tab is out of its tab bar.
+fn dragged_out(ctx: &egui::Context, response: &egui::Response, from: Rect) -> Option<(egui::Pos2, egui::Pos2)> {
+    if !response.dragged() {
+        return None;
+    }
+    let (pointer, press) = ctx.input(|input| (input.pointer.latest_pos(), input.pointer.press_origin()));
+    let (pointer, press) = (pointer?, press?);
+    crate::dock::crossed_tear_off(from, pointer).then_some((pointer, press))
+}
+
 /// Whether Escape this frame hides the flyout: not while a menu or a text field takes it.
 fn escape_hides_flyout(escape: bool, popup_open: bool, typing: bool) -> bool {
     escape && !popup_open && !typing
@@ -354,6 +365,8 @@ fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<U
     let language = state.language();
     let mut open = state.ui.dock.auto_hide_open.filter(|open| state.ui.dock.is_auto_hidden(open.tab));
     let mut open_tab_rect = None;
+    // An auto-hidden panel dragged out of its strip tab or its flyout's header: where, and held how.
+    let mut torn: Option<(Tab, egui::Pos2, egui::Vec2)> = None;
     let font = egui::FontId::proportional(12.0);
     for &(side, strip) in strips {
         ui.painter().rect_filled(strip, 0.0, theme::background());
@@ -368,7 +381,10 @@ fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<U
                 Rect::from_min_size(egui::pos2(strip.left() + along, strip.top() + 2.0), egui::vec2(length, STRIP - 4.0))
             };
             along += length + 4.0;
-            let response = ui.interact(rect, strip_tab_id(tab), Sense::click());
+            let response = ui.interact(rect, strip_tab_id(tab), Sense::click_and_drag());
+            if torn.is_none() {
+                torn = dragged_out(&ctx, &response, rect).map(|(pointer, _)| (tab, pointer, crate::dock::TEAR_OFF_GRAB));
+            }
             let is_open = open.is_some_and(|open| open.tab == tab);
             // A click opens it, a second one hides it.
             if response.clicked() {
@@ -415,6 +431,13 @@ fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<U
             ui.painter().galley(egui::pos2(bar.left() + 8.0, bar.center().y - title.size().y / 2.0), title, header.ink());
             // Takes the whole rectangle, so the panels under it get no hover.
             ui.allocate_rect(rect, Sense::hover());
+            // Dragged by its header like a docked tab; the buttons, made after, keep their clicks.
+            let drag = ui.interact(bar, Id::unique(("auto-hide-header", current.tab)), Sense::drag());
+            if let Some((pointer, press)) = dragged_out(&ctx, &drag, bar) {
+                // The pressed point stays under the pointer, as far as the new window's tab reaches.
+                let grab = egui::vec2((press.x - bar.left()).clamp(0.0, 120.0), (press.y - bar.top()).clamp(0.0, bar.height()));
+                torn = Some((current.tab, pointer, grab));
+            }
             if let Some(action) = header_controls(ui, bar, header, language) {
                 actions.push((current.tab, action));
             }
@@ -457,6 +480,12 @@ fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<U
         };
     }
     state.ui.dock.auto_hide_open = open;
+    if let Some((tab, pointer, grab)) = torn {
+        if state.ui.dock.tear_off_auto_hidden(tab, pointer, grab) {
+            // The OS moves the new window from here, the button still down.
+            ctx.stop_dragging();
+        }
+    }
     actions
 }
 
@@ -910,6 +939,36 @@ mod tests {
         assert_eq!(header_underline(bar, None), vec![bar], "a single tab: the line runs across");
         assert_eq!(header_underline(bar, Some(egui::Rangef::new(80.0, 160.0))), vec![egui::Rangef::new(0.0, 80.0), egui::Rangef::new(160.0, 300.0)]);
         assert_eq!(header_underline(bar, Some(egui::Rangef::new(0.0, 90.0))), vec![egui::Rangef::new(90.0, 300.0)], "the first tab leaves no stub");
+    }
+
+    #[test]
+    fn a_strip_tab_tears_off_only_once_dragged_past_the_margin_and_a_click_stays_a_click() {
+        let ctx = egui::Context::default();
+        let tab = Rect::from_min_size(Pos2::new(0.0, 100.0), egui::vec2(24.0, 80.0));
+        let step = |events: Vec<Event>| {
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+            let mut out = (None, false);
+            let mut output = ctx.run_ui(raw, |ui| {
+                let response = ui.interact(tab, Id::unique("strip-tab"), Sense::click_and_drag());
+                out = (dragged_out(ui.ctx(), &response, tab), response.clicked());
+            });
+            output.textures_delta.clear();
+            out
+        };
+        let press = Pos2::new(10.0, 120.0);
+        step(vec![Event::PointerMoved(press)]);
+        step(vec![button(press, true)]);
+        assert_eq!(step(vec![button(press, false)]), (None, true), "a click opens or hides the flyout");
+        step(vec![button(press, true)]);
+        let mut torn = None;
+        for x in 1..=10 {
+            let (out, _) = step(vec![Event::PointerMoved(press + egui::vec2(x as f32 * 8.0, 0.0))]);
+            if x * 8 <= 24 + 14 {
+                assert_eq!(out, None, "within the margin at {x}");
+            }
+            torn = torn.or(out);
+        }
+        assert_eq!(torn.map(|(_, at)| at), Some(press), "torn off, with where it was pressed");
     }
 
     #[test]
