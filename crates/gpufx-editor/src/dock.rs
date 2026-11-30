@@ -54,10 +54,188 @@ pub struct TearOff {
     pub at: egui::Pos2,
     pub size: egui::Vec2,
     pub pixels_per_point: f32,
+    /// Torn off while the tab was still dragged: the window opens under the pointer and the OS
+    /// moves it on with the button still down.
+    pub live: bool,
 }
 
 /// A monitor as (position, size) in physical pixels.
 pub type MonitorRect = ([i32; 2], [u32; 2]);
+
+/// How far, in points, the pointer dragging a tab must go out of its dock area before the tab
+/// tears off into a window of its own.
+pub const TEAR_OFF_MARGIN: f32 = 24.0;
+/// Where the pointer holds a window torn off by a drag: in points from the corner of its tab bar.
+pub const TEAR_OFF_GRAB: egui::Vec2 = egui::vec2(48.0, 12.0);
+
+/// Whether a tab dragged to `pointer` has left the dock area `area` far enough to tear off.
+pub fn crossed_tear_off(area: egui::Rect, pointer: egui::Pos2) -> bool {
+    !area.expand(TEAR_OFF_MARGIN).contains(pointer)
+}
+
+/// A side of a stack, or of a whole dock area, or its middle, that a window can be dropped on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropZone {
+    Center,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Where a window dropped on a dock area puts its tabs: into or beside stack `node`, or along an
+/// edge of the whole area when `node` is `None` (or into it, when it holds no tab).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropTarget {
+    pub node: Option<NodeIndex>,
+    pub zone: DropZone,
+}
+
+/// The side of a guide button, in points.
+pub const GUIDE_SIZE: f32 = 32.0;
+const GUIDE_GAP: f32 = 4.0;
+/// How far the guides of the area's edges are from them, in points.
+const GUIDE_EDGE_INSET: f32 = 8.0;
+/// The share of a stack or area the dropped tabs take beside it.
+const DOCKED_SHARE: f32 = 0.3;
+
+/// The stack of the main surface of `state` under `pointer`, with where it was last drawn.
+fn stack_at(state: &DockState<Tab>, pointer: egui::Pos2) -> Option<(NodeIndex, egui::Rect)> {
+    state.iter_leaves().filter(|(path, _)| path.surface.is_main()).map(|(path, leaf)| (path.node, leaf.rect())).find(|(_, rect)| rect.is_finite() && rect.is_positive() && rect.contains(pointer))
+}
+
+/// The guides shown while a window is dragged to `pointer` over the dock area `area` holding
+/// `state`, as Visual Studio shows them: a cross of five on the stack under the pointer (its
+/// middle and its sides), and one on each edge of the area. An area without tabs has one guide in
+/// its middle. None when the pointer is outside the area.
+pub fn drop_guides(state: &DockState<Tab>, area: egui::Rect, pointer: egui::Pos2) -> Vec<(DropTarget, egui::Rect)> {
+    let mut guides = Vec::new();
+    if !area.contains(pointer) {
+        return guides;
+    }
+    let guide = |center: egui::Pos2| egui::Rect::from_center_size(center, egui::Vec2::splat(GUIDE_SIZE));
+    if state.main_surface().num_tabs() == 0 {
+        guides.push((DropTarget { node: None, zone: DropZone::Center }, guide(area.center())));
+        return guides;
+    }
+    if let Some((node, rect)) = stack_at(state, pointer) {
+        let center = rect.center();
+        let step = GUIDE_SIZE + GUIDE_GAP;
+        for (zone, offset) in [(DropZone::Center, egui::Vec2::ZERO), (DropZone::Left, egui::vec2(-step, 0.0)), (DropZone::Right, egui::vec2(step, 0.0)), (DropZone::Top, egui::vec2(0.0, -step)), (DropZone::Bottom, egui::vec2(0.0, step))] {
+            guides.push((DropTarget { node: Some(node), zone }, guide(center + offset)));
+        }
+    }
+    let inset = GUIDE_EDGE_INSET + GUIDE_SIZE / 2.0;
+    let center = area.center();
+    for (zone, at) in [
+        (DropZone::Left, egui::pos2(area.left() + inset, center.y)),
+        (DropZone::Right, egui::pos2(area.right() - inset, center.y)),
+        (DropZone::Top, egui::pos2(center.x, area.top() + inset)),
+        (DropZone::Bottom, egui::pos2(center.x, area.bottom() - inset)),
+    ] {
+        guides.push((DropTarget { node: None, zone }, guide(at)));
+    }
+    guides
+}
+
+/// The guide under `pointer`, if any: where a window dropped there goes.
+pub fn drop_target_at(state: &DockState<Tab>, area: egui::Rect, pointer: egui::Pos2) -> Option<DropTarget> {
+    drop_guides(state, area, pointer).into_iter().find(|(_, rect)| rect.contains(pointer)).map(|(target, _)| target)
+}
+
+/// The part of the area `target` gives the dropped tabs, to show before the drop.
+pub fn drop_preview(state: &DockState<Tab>, area: egui::Rect, target: DropTarget) -> Option<egui::Rect> {
+    let base = match target.node {
+        Some(node) => state.main_surface().leaf(node).ok()?.rect(),
+        None => area,
+    };
+    if !base.is_finite() || !base.is_positive() {
+        return None;
+    }
+    let (width, height) = (base.width() * DOCKED_SHARE, base.height() * DOCKED_SHARE);
+    Some(match target.zone {
+        DropZone::Center => base,
+        DropZone::Left => egui::Rect::from_min_max(base.min, egui::pos2(base.left() + width, base.bottom())),
+        DropZone::Right => egui::Rect::from_min_max(egui::pos2(base.right() - width, base.top()), base.max),
+        DropZone::Top => egui::Rect::from_min_max(base.min, egui::pos2(base.right(), base.top() + height)),
+        DropZone::Bottom => egui::Rect::from_min_max(egui::pos2(base.left(), base.bottom() - height), base.max),
+    })
+}
+
+/// Whether `tabs` can go into `tree` at `target`.
+fn can_insert(tree: &Tree<Tab>, target: DropTarget) -> bool {
+    if tree.num_tabs() == 0 {
+        return true;
+    }
+    match target.node {
+        Some(node) => tree.leaf(node).is_ok(),
+        None => target.zone != DropZone::Center,
+    }
+}
+
+/// Puts `tabs` into `tree` at `target`, which [`can_insert`] allowed.
+fn insert_tabs(tree: &mut Tree<Tab>, tabs: Vec<Tab>, target: DropTarget) {
+    if tree.num_tabs() == 0 {
+        *tree = Tree::new(tabs);
+        return;
+    }
+    let node = target.node.unwrap_or(NodeIndex::root());
+    match target.zone {
+        DropZone::Center => {
+            if let Ok(leaf) = tree.leaf_mut(node) {
+                let first = leaf.tabs.len();
+                leaf.tabs.extend(tabs);
+                let _ = leaf.set_active_tab(first);
+            }
+        }
+        // The fraction of a split is the share of the node on the left or on top.
+        DropZone::Left => {
+            tree.split_left(node, DOCKED_SHARE, tabs);
+        }
+        DropZone::Right => {
+            tree.split_right(node, 1.0 - DOCKED_SHARE, tabs);
+        }
+        DropZone::Top => {
+            tree.split_above(node, DOCKED_SHARE, tabs);
+        }
+        DropZone::Bottom => {
+            tree.split_below(node, 1.0 - DOCKED_SHARE, tabs);
+        }
+    }
+}
+
+/// Where a dock area was last drawn: `window` `None` for the main window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawnArea {
+    pub window: Option<u64>,
+    /// In points of its window.
+    pub rect: egui::Rect,
+    pub pixels_per_point: f32,
+}
+
+/// The dock area under the pointer while a floating window is moved by the OS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DragOver {
+    /// The window of the dock area: `None` for the main window.
+    pub window: Option<u64>,
+    /// The pointer in points of that window.
+    pub pointer: egui::Pos2,
+}
+
+/// A floating window the OS is moving, and the dock area it is over.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowDrag {
+    pub window: u64,
+    pub over: Option<DragOver>,
+}
+
+/// A floating window the OS is to move with the pointer, the button still down, after a tab of
+/// window `from` (`None` for the main window) was dragged out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeMove {
+    pub window: u64,
+    pub from: Option<u64>,
+}
 
 #[derive(Debug, Clone)]
 pub struct DockLayout {
@@ -66,6 +244,12 @@ pub struct DockLayout {
     pub windows: Vec<FloatingWindow>,
     /// Tear-offs waiting for the app to give them a window.
     pub tear_offs: Vec<TearOff>,
+    /// Where each dock area was drawn last; not saved.
+    pub areas: Vec<DrawnArea>,
+    /// The floating window being moved, while the OS moves it; not saved.
+    pub window_drag: Option<WindowDrag>,
+    /// Windows the app starts moving with the pointer after this frame.
+    pub native_moves: Vec<NativeMove>,
     next_id: u64,
 }
 
@@ -79,7 +263,7 @@ impl Default for DockLayout {
         // The fraction of a split is the share of the node on the left or on top.
         let [player, _library] = surface.split_left(main, LIBRARY_SHARE, vec![Tab::Library]);
         surface.split_right(player, PLAYER_SHARE, vec![Tab::Inspector]);
-        Self { state, windows: Vec::new(), tear_offs: Vec::new(), next_id: 1 }
+        Self { state, windows: Vec::new(), tear_offs: Vec::new(), areas: Vec::new(), window_drag: None, native_moves: Vec::new(), next_id: 1 }
     }
 }
 
@@ -239,7 +423,7 @@ impl DockLayout {
             let (at, size) = if rect.is_finite() && rect.is_positive() { (rect.min, rect.size()) } else { (pointer.unwrap_or_default(), egui::vec2(640.0, 420.0)) };
             let mut torn = DockState::new(Vec::new());
             *torn.main_surface_mut() = tree;
-            tear_offs.push(TearOff { from, state: torn, at, size, pixels_per_point });
+            tear_offs.push(TearOff { from, state: torn, at, size, pixels_per_point, live: false });
         }
         tear_offs
     }
@@ -266,6 +450,55 @@ impl DockLayout {
         let size = leaf.rect().size();
         let size = if size.is_finite() && size.x > 0.0 && size.y > 0.0 { size } else { egui::vec2(640.0, 420.0) };
         state.detach_tab(path, egui::Rect::from_min_size(at, size));
+        true
+    }
+
+    /// Remembers where the dock area of `window` (`None` for the main window) was drawn.
+    pub fn set_area(&mut self, window: Option<u64>, rect: egui::Rect, pixels_per_point: f32) {
+        self.areas.retain(|area| area.window != window);
+        self.areas.push(DrawnArea { window, rect, pixels_per_point });
+    }
+
+    /// Where the dock area of `window` was drawn last.
+    pub fn area(&self, window: Option<u64>) -> Option<DrawnArea> {
+        self.areas.iter().find(|area| area.window == window).copied()
+    }
+
+    /// The tree of `window`, `None` for the main window.
+    pub fn tree(&self, window: Option<u64>) -> Option<&DockState<Tab>> {
+        match window {
+            None => Some(&self.state),
+            Some(id) => self.window(id).map(|window| &window.state),
+        }
+    }
+
+    /// The guide under the pointer of `over`, where a window dropped now would go.
+    pub fn drop_target(&self, over: DragOver) -> Option<DropTarget> {
+        let area = self.area(over.window)?;
+        drop_target_at(self.tree(over.window)?, area.rect, over.pointer)
+    }
+
+    /// Moves every tab of floating window `id` into the tree of `into` (`None` for the main
+    /// window) at `target`, and removes the window. The tabs go together, as one stack. Returns
+    /// whether they moved; nothing changes when the target is not there.
+    pub fn dock_window_into(&mut self, id: u64, into: Option<u64>, target: DropTarget) -> bool {
+        if into == Some(id) {
+            return false;
+        }
+        let Some(index) = self.windows.iter().position(|window| window.id == id) else { return false };
+        let usable = self.tree(into).is_some_and(|tree| can_insert(tree.main_surface(), target));
+        if !usable {
+            return false;
+        }
+        let tabs = tabs_of(&self.windows.remove(index).state);
+        if tabs.is_empty() {
+            return true;
+        }
+        let tree = match into {
+            None => &mut self.state,
+            Some(other) => &mut self.window_mut(other).expect("checked above").state,
+        };
+        insert_tabs(tree.main_surface_mut(), tabs, target);
         true
     }
 
@@ -313,7 +546,7 @@ impl DockLayout {
     /// [`Self::fit_onto`].
     pub fn from_json(value: &Value) -> Option<Self> {
         let state = read_state(value.get("main")?)?;
-        let mut layout = Self { state, windows: Vec::new(), tear_offs: Vec::new(), next_id: 1 };
+        let mut layout = Self { state, windows: Vec::new(), ..Self::default() };
         for window in value.get("windows").and_then(Value::as_array).cloned().unwrap_or_default() {
             let Some(state) = window.get("tabs").and_then(read_state) else { continue };
             if state.iter_all_tabs().next().is_none() {
@@ -476,7 +709,7 @@ mod tests {
         let mut layout = DockLayout::default();
         let path = layout.state.find_tab(&Tab::Inspector).unwrap();
         layout.state.remove_tab(path);
-        layout.tear_offs.push(TearOff { from: None, state: torn(vec![Tab::Inspector]), at: egui::Pos2::ZERO, size: egui::vec2(100.0, 100.0), pixels_per_point: 1.0 });
+        layout.tear_offs.push(TearOff { from: None, state: torn(vec![Tab::Inspector]), at: egui::Pos2::ZERO, size: egui::vec2(100.0, 100.0), pixels_per_point: 1.0, live: false });
         assert!(layout.is_open(Tab::Inspector));
         assert_eq!(layout.all_tabs().len(), 4);
     }
@@ -558,6 +791,103 @@ mod tests {
         assert!(state.find_tab(&Tab::Inspector).is_none());
         assert!(!DockLayout::detach_dropped(&mut state, Tab::Library, egui::pos2(0.0, 0.0), true), "a window's only tab stays");
         assert!(!DockLayout::detach_dropped(&mut state, Tab::Inspector, egui::pos2(0.0, 0.0), false), "a tab no longer there");
+    }
+
+    const AREA: egui::Rect = egui::Rect { min: egui::pos2(0.0, 40.0), max: egui::pos2(1000.0, 640.0) };
+
+    /// The main tree split into a left stack (0..400) holding the library and a right one
+    /// (400..1000) holding the player, as if drawn in [`AREA`].
+    fn two_stacks() -> (DockState<Tab>, NodeIndex, NodeIndex) {
+        let mut state = DockState::new(vec![Tab::Player]);
+        let [right, left] = state.main_surface_mut().split_left(NodeIndex::root(), 0.4, vec![Tab::Library]);
+        state.main_surface_mut().leaf_mut(left).unwrap().set_rect(egui::Rect::from_min_max(AREA.min, egui::pos2(400.0, AREA.max.y)));
+        state.main_surface_mut().leaf_mut(right).unwrap().set_rect(egui::Rect::from_min_max(egui::pos2(400.0, AREA.min.y), AREA.max));
+        (state, left, right)
+    }
+
+    #[test]
+    fn a_tab_tears_off_once_dragged_past_the_margin() {
+        let area = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(800.0, 600.0));
+        assert!(!crossed_tear_off(area, egui::pos2(400.0, 300.0)));
+        assert!(!crossed_tear_off(area, egui::pos2(400.0, 40.0 - TEAR_OFF_MARGIN + 1.0)), "just above, within the margin");
+        assert!(crossed_tear_off(area, egui::pos2(400.0, 40.0 - TEAR_OFF_MARGIN - 1.0)));
+        assert!(crossed_tear_off(area, egui::pos2(-30.0, 300.0)));
+        assert!(crossed_tear_off(area, egui::pos2(400.0, 700.0)));
+    }
+
+    #[test]
+    fn the_guides_cross_the_stack_under_the_pointer_and_mark_the_edges() {
+        let (state, left, right) = two_stacks();
+        let guides = drop_guides(&state, AREA, egui::pos2(700.0, 300.0));
+        assert_eq!(guides.len(), 9, "five on the stack, four on the edges");
+        let center = guides.iter().find(|(target, _)| *target == DropTarget { node: Some(right), zone: DropZone::Center }).unwrap().1;
+        assert_eq!(center.center(), egui::pos2(700.0, 340.0), "in the middle of the right stack");
+        let at = |pointer: egui::Pos2| drop_target_at(&state, AREA, pointer);
+        let step = GUIDE_SIZE + GUIDE_GAP;
+        assert_eq!(at(egui::pos2(700.0, 340.0)), Some(DropTarget { node: Some(right), zone: DropZone::Center }));
+        assert_eq!(at(egui::pos2(700.0 - step, 340.0)), Some(DropTarget { node: Some(right), zone: DropZone::Left }));
+        assert_eq!(at(egui::pos2(700.0, 340.0 + step)), Some(DropTarget { node: Some(right), zone: DropZone::Bottom }));
+        assert_eq!(at(egui::pos2(200.0, 340.0 - step)), Some(DropTarget { node: Some(left), zone: DropZone::Top }));
+        assert_eq!(at(egui::pos2(AREA.left() + 20.0, 340.0)), Some(DropTarget { node: None, zone: DropZone::Left }), "the edge of the whole area");
+        assert_eq!(at(egui::pos2(500.0, AREA.bottom() - 20.0)), Some(DropTarget { node: None, zone: DropZone::Bottom }));
+        assert_eq!(at(egui::pos2(600.0, 200.0)), None, "between the guides");
+        assert!(drop_guides(&state, AREA, egui::pos2(500.0, 10.0)).is_empty(), "outside the area");
+        let preview = drop_preview(&state, AREA, DropTarget { node: Some(right), zone: DropZone::Right }).unwrap();
+        assert_eq!(preview, egui::Rect::from_min_max(egui::pos2(820.0, 40.0), egui::pos2(1000.0, 640.0)));
+        let empty = DockState::new(Vec::new());
+        assert_eq!(drop_target_at(&empty, AREA, AREA.center()), Some(DropTarget { node: None, zone: DropZone::Center }));
+    }
+
+    #[test]
+    fn a_window_dropped_on_a_guide_gives_its_tabs_to_that_place() {
+        let (state, left, right) = two_stacks();
+        let fresh = || {
+            let mut layout = DockLayout { state: state.clone(), ..DockLayout::default() };
+            let id = layout.add_window(torn(vec![Tab::Inspector, Tab::Timeline]), [0, 0], [400, 300]);
+            (layout, id)
+        };
+
+        let (mut layout, id) = fresh();
+        assert!(layout.dock_window_into(id, None, DropTarget { node: Some(right), zone: DropZone::Center }));
+        assert!(layout.windows.is_empty());
+        let leaf = layout.state.main_surface().leaf(right).unwrap();
+        assert_eq!(leaf.tabs, vec![Tab::Player, Tab::Inspector, Tab::Timeline], "merged into the stack");
+        assert_eq!(leaf.active.0, 1, "the first dropped tab shows");
+
+        let (mut layout, id) = fresh();
+        assert!(layout.dock_window_into(id, None, DropTarget { node: Some(left), zone: DropZone::Bottom }));
+        let (path, _) = layout.state.iter_all_tabs().find(|(_, tab)| **tab == Tab::Inspector).unwrap();
+        let stack = &layout.state.main_surface().leaf(path.node).unwrap().tabs;
+        assert_eq!(stack, &vec![Tab::Inspector, Tab::Timeline], "a stack of their own beside the library");
+        assert_eq!(layout.all_tabs().len(), 4);
+
+        let (mut layout, id) = fresh();
+        assert!(layout.dock_window_into(id, None, DropTarget { node: None, zone: DropZone::Left }));
+        assert_eq!(layout.all_tabs().len(), 4);
+        assert_eq!(layout.state.main_surface().num_tabs(), 4);
+
+        // Into another floating window, and refusals that change nothing.
+        let (mut layout, id) = fresh();
+        let other = layout.add_window(torn(vec![]), [0, 0], [400, 300]);
+        assert!(!layout.dock_window_into(id, Some(id), DropTarget { node: None, zone: DropZone::Left }), "onto itself");
+        assert!(!layout.dock_window_into(id, None, DropTarget { node: None, zone: DropZone::Center }), "the middle of a full area is no guide");
+        assert!(!layout.dock_window_into(id, None, DropTarget { node: Some(NodeIndex(99)), zone: DropZone::Center }), "a stack no longer there");
+        assert_eq!(layout.windows.len(), 2);
+        assert!(layout.dock_window_into(id, Some(other), DropTarget { node: None, zone: DropZone::Center }), "an empty window takes them whole");
+        assert_eq!(tabs_of(&layout.window(other).unwrap().state), vec![Tab::Inspector, Tab::Timeline]);
+        assert!(layout.window(id).is_none());
+    }
+
+    #[test]
+    fn the_drop_target_is_read_from_the_area_drawn_last() {
+        let (state, _, right) = two_stacks();
+        let mut layout = DockLayout { state, ..DockLayout::default() };
+        let over = DragOver { window: None, pointer: egui::pos2(700.0, 340.0) };
+        assert_eq!(layout.drop_target(over), None, "never drawn");
+        layout.set_area(None, AREA, 1.25);
+        layout.set_area(None, AREA, 1.5);
+        assert_eq!(layout.areas.len(), 1, "one per window");
+        assert_eq!(layout.drop_target(over), Some(DropTarget { node: Some(right), zone: DropZone::Center }));
     }
 
     #[test]

@@ -97,9 +97,10 @@ mod imp {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, IsZoomed, PostMessageW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SC_MAXIMIZE, SC_RESTORE, WM_NCDESTROY,
-        WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SYSCOMMAND,
+        GetClientRect, GetCursorPos, GetSystemMetrics, IsZoomed, PostMessageW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, SC_MAXIMIZE, SC_RESTORE,
+        SM_SWAPBUTTON, WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_SYSCOMMAND,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     const SUBCLASS_ID: usize = 0x6770_6668;
@@ -113,6 +114,10 @@ mod imp {
         scale: f32,
         /// The pointer is over the Maximize button, which egui does not see.
         maximize_hovered: bool,
+        /// The OS is moving the window (its move loop sent `WM_MOVING`).
+        moving: bool,
+        /// A move ended and the app has not seen it yet.
+        move_ended: bool,
     }
 
     thread_local! {
@@ -145,6 +150,33 @@ mod imp {
     /// Whether the pointer is over the Maximize button of `window`.
     pub fn maximize_hovered(window: &winit::window::Window) -> bool {
         hwnd(window).is_some_and(|hwnd| FRAMES.with_borrow(|frames| frames.get(&(hwnd as usize)).is_some_and(|frame| frame.maximize_hovered)))
+    }
+
+    /// Whether the OS is moving `window` now, in its move loop.
+    pub fn is_moving(window: &winit::window::Window) -> bool {
+        hwnd(window).is_some_and(|hwnd| FRAMES.with_borrow(|frames| frames.get(&(hwnd as usize)).is_some_and(|frame| frame.moving)))
+    }
+
+    /// Whether a move of `window` by the OS ended since the last call: the button was released.
+    pub fn take_move_end(window: &winit::window::Window) -> bool {
+        hwnd(window).is_some_and(|hwnd| FRAMES.with_borrow_mut(|frames| frames.get_mut(&(hwnd as usize)).is_some_and(|frame| std::mem::take(&mut frame.move_ended))))
+    }
+
+    /// Where the pointer is on the screen, in physical pixels.
+    pub fn cursor_position() -> Option<[i32; 2]> {
+        let mut point = POINT { x: 0, y: 0 };
+        // SAFETY: `point` is a valid place for the call to write to.
+        let found = unsafe { GetCursorPos(&mut point) };
+        (found != 0).then_some([point.x, point.y])
+    }
+
+    /// Whether the primary mouse button is held down now, the buttons swapped or not.
+    pub fn primary_button_down() -> bool {
+        let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+        let key = if swapped { VK_RBUTTON } else { VK_LBUTTON };
+        // The high bit says the button is down.
+        let state = unsafe { GetAsyncKeyState(key as i32) };
+        state < 0
     }
 
     fn set_maximize_hovered(hwnd: HWND, hovered: bool) {
@@ -211,6 +243,23 @@ mod imp {
                 unsafe { PostMessageW(hwnd, WM_SYSCOMMAND, command as WPARAM, 0) };
                 0
             }
+            // Only a move sends WM_MOVING, so a resize is not taken for a move.
+            WM_MOVING => {
+                FRAMES.with_borrow_mut(|frames| frames.entry(hwnd as usize).or_default().moving = true);
+                unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+            }
+            WM_EXITSIZEMOVE => {
+                FRAMES.with_borrow_mut(|frames| {
+                    let frame = frames.entry(hwnd as usize).or_default();
+                    if std::mem::take(&mut frame.moving) {
+                        frame.move_ended = true;
+                    }
+                });
+                let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+                // Wakes the app, whose loop waited out the move, to look at where the move ended.
+                unsafe { RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INTERNALPAINT) };
+                result
+            }
             WM_NCDESTROY => {
                 FRAMES.with_borrow_mut(|frames| frames.remove(&(hwnd as usize)));
                 unsafe { RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID) };
@@ -222,7 +271,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{install, maximize_hovered, set_hits};
+pub use imp::{cursor_position, install, is_moving, maximize_hovered, primary_button_down, set_hits, take_move_end};
 
 #[cfg(not(windows))]
 pub fn install(_window: &winit::window::Window) {}
@@ -232,6 +281,26 @@ pub fn set_hits(_window: &winit::window::Window, _hits: Option<CaptionHits>, _sc
 
 #[cfg(not(windows))]
 pub fn maximize_hovered(_window: &winit::window::Window) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn is_moving(_window: &winit::window::Window) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn take_move_end(_window: &winit::window::Window) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn cursor_position() -> Option<[i32; 2]> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn primary_button_down() -> bool {
     false
 }
 

@@ -119,9 +119,18 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
         .show_inside(ui, &mut Viewer { state, requests, preview });
     // After `egui_dock` acted on the release: it may have moved the tab, which is found by value.
     tear_off_dropped(ui.ctx(), &mut dock, drag, window.is_some());
+    let area = ui.max_rect();
+    let live = tear_off_live(ui.ctx(), &mut dock, &mut state.ui.dock, drag, area, window);
     let pointer = ui.ctx().input(|input| input.pointer.latest_pos());
-    let torn = DockLayout::take_egui_windows(&mut dock, window, pointer, ui.ctx().pixels_per_point());
+    let mut torn = DockLayout::take_egui_windows(&mut dock, window, pointer, ui.ctx().pixels_per_point());
+    for tear_off in &mut torn {
+        tear_off.live = live;
+    }
     state.ui.dock.tear_offs.extend(torn);
+    state.ui.dock.set_area(window, area, ui.ctx().pixels_per_point());
+    if let Some(over) = state.ui.dock.window_drag.and_then(|drag| drag.over).filter(|over| over.window == window) {
+        draw_guides(ui, &dock, area, over.pointer);
+    }
     match window {
         None => state.ui.dock.state = dock,
         Some(id) => {
@@ -178,6 +187,63 @@ fn tear_off_dropped(ctx: &egui::Context, dock: &mut DockState<Tab>, drag: TabDra
     let Some(pointer) = ctx.input(|input| input.pointer.latest_pos()) else { return };
     let lonely = floating && dock.iter_all_tabs().count() <= 1;
     DockLayout::detach_dropped(dock, tab, pointer, lonely);
+}
+
+/// Tears the dragged tab off while it is still dragged, once the pointer left the dock area by
+/// [`crate::dock::TEAR_OFF_MARGIN`], as Visual Studio does: the tab goes into a tear-off the app
+/// opens under the pointer and hands to the OS to move on. A floating window's only tab moves its
+/// window instead. egui's drag ends here, since the OS takes the rest. Returns whether a tab was
+/// detached.
+fn tear_off_live(ctx: &egui::Context, dock: &mut DockState<Tab>, layout: &mut DockLayout, drag: TabDrag, area: egui::Rect, window: Option<u64>) -> bool {
+    let Some(tab) = drag.current else { return false };
+    let Some(pointer) = ctx.input(|input| input.pointer.latest_pos()) else { return false };
+    if !crate::dock::crossed_tear_off(area, pointer) {
+        return false;
+    }
+    let lonely = window.is_some() && dock.iter_all_tabs().count() <= 1;
+    let detached = match window {
+        Some(id) if lonely => {
+            layout.native_moves.push(crate::dock::NativeMove { window: id, from: window });
+            false
+        }
+        _ => {
+            if !DockLayout::detach_at(dock, tab, pointer) {
+                return false;
+            }
+            true
+        }
+    };
+    ctx.stop_dragging();
+    detached
+}
+
+/// The guides of a window dragged over this dock area, with the place the one under the pointer
+/// would give the window's tabs.
+fn draw_guides(ui: &egui::Ui, dock: &DockState<Tab>, area: egui::Rect, pointer: egui::Pos2) {
+    use crate::dock::{drop_guides, drop_preview, drop_target_at, DropZone};
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("dock-guides")));
+    let accent = theme::accent();
+    let target = drop_target_at(dock, area, pointer);
+    if let Some(preview) = target.and_then(|target| drop_preview(dock, area, target)) {
+        painter.rect_filled(preview, 2.0, accent.gamma_multiply(0.25));
+        painter.rect_stroke(preview, 2.0, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+    }
+    for (guide, rect) in drop_guides(dock, area, pointer) {
+        let hovered = target == Some(guide);
+        painter.rect_filled(rect, 4.0, theme::panel());
+        painter.rect_stroke(rect, 4.0, Stroke::new(if hovered { 2.0 } else { 1.0 }, if hovered { accent } else { theme::border() }), egui::StrokeKind::Inside);
+        // A small window in the button, filled on the side the tabs would take.
+        let inner = rect.shrink(7.0);
+        painter.rect_stroke(inner, 1.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+        let half = |zone: DropZone| match zone {
+            DropZone::Center => inner,
+            DropZone::Left => egui::Rect::from_min_max(inner.min, egui::pos2(inner.center().x, inner.max.y)),
+            DropZone::Right => egui::Rect::from_min_max(egui::pos2(inner.center().x, inner.min.y), inner.max),
+            DropZone::Top => egui::Rect::from_min_max(inner.min, egui::pos2(inner.max.x, inner.center().y)),
+            DropZone::Bottom => egui::Rect::from_min_max(egui::pos2(inner.min.x, inner.center().y), inner.max),
+        };
+        painter.rect_filled(half(guide.zone).shrink(1.0), 0.0, if hovered { accent } else { accent.gamma_multiply(0.6) });
+    }
 }
 
 /// Asks to save the layout if it is not the one saved last. Not while tabs torn off wait for a
@@ -273,6 +339,51 @@ mod tests {
         assert_eq!((released.previous, released.current, released.released), (Some(Tab::Library), None, true));
         let after = frame(&ctx, &mut dock, vec![]);
         assert_eq!(after, TabDrag::default(), "forgotten once the drag ended");
+    }
+
+    /// Drags the first tab of `dock` out of the area, below it by `below` points, as floating
+    /// window `window` (`None` for the main one), and returns what the live tear-off did.
+    fn drag_out(dock: &mut DockState<Tab>, window: Option<u64>, below: f32) -> (bool, DockLayout, bool) {
+        let ctx = egui::Context::default();
+        start_drag(&ctx, dock);
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let out = egui::pos2(60.0, 600.0 + below);
+        let id = Id::unique("test-dock");
+        let mut layout = DockLayout::default();
+        let mut detached = false;
+        let raw = egui::RawInput { screen_rect: Some(area), events: vec![Event::PointerMoved(out)], ..Default::default() };
+        let mut output = ctx.run_ui(raw, |ui| {
+            let drag = track_dragged_tab(ui.ctx(), dock, id);
+            DockArea::new(dock).id(id).show_inside(ui, &mut TestViewer);
+            detached = tear_off_live(ui.ctx(), dock, &mut layout, drag, area, window);
+        });
+        output.textures_delta.clear();
+        (detached, layout, ctx.dragged_id().is_some())
+    }
+
+    #[test]
+    fn a_tab_dragged_out_of_the_area_tears_off_while_still_held() {
+        let mut dock = DockState::new(vec![Tab::Library, Tab::Timeline]);
+        let (detached, layout, still_dragged) = drag_out(&mut dock, None, crate::dock::TEAR_OFF_MARGIN + 10.0);
+        assert!(detached);
+        assert!(!still_dragged, "the OS takes the rest of the drag");
+        assert!(layout.native_moves.is_empty(), "the app asks for the move once the window is open");
+        let torn = DockLayout::take_egui_windows(&mut dock, None, None, 1.0);
+        assert_eq!(torn.len(), 1);
+        assert_eq!(torn[0].state.iter_all_tabs().map(|(_, tab)| *tab).collect::<Vec<_>>(), vec![Tab::Library]);
+
+        let mut dock = DockState::new(vec![Tab::Library, Tab::Timeline]);
+        let (detached, _, still_dragged) = drag_out(&mut dock, None, crate::dock::TEAR_OFF_MARGIN - 10.0);
+        assert!(!detached && still_dragged, "within the margin the drag goes on in egui_dock");
+    }
+
+    #[test]
+    fn the_only_tab_of_a_floating_window_dragged_out_moves_its_window() {
+        let mut dock = DockState::new(vec![Tab::Player]);
+        let (detached, layout, still_dragged) = drag_out(&mut dock, Some(7), crate::dock::TEAR_OFF_MARGIN + 10.0);
+        assert!(!detached && !still_dragged);
+        assert_eq!(layout.native_moves, vec![crate::dock::NativeMove { window: 7, from: Some(7) }]);
+        assert_eq!(dock.iter_all_tabs().count(), 1, "the tab stays in its window");
     }
 
     #[test]

@@ -763,6 +763,7 @@ impl Session {
             self.set_surface_error(retried.err());
         }
         self.state.ui.fullscreen = self.presenter.window().fullscreen().is_some();
+        self.finish_window_drags();
         let mut requests = Vec::new();
         let state = &mut self.state;
         let mut ui_time = Duration::ZERO;
@@ -780,6 +781,7 @@ impl Session {
         }
         self.adopt_tear_offs(event_loop);
         self.sync_floating_windows(event_loop);
+        self.start_native_moves();
         let next_drop = self.tasks.next_file_drop(&mut self.state);
         self.perform(next_drop);
         if let Some(clip) = self.state.ui.font_file_request.take() {
@@ -954,9 +956,101 @@ impl Session {
             let scale = monitor_scale_at(event_loop, tabs).map_or(source_scale, |scale| scale * zoom);
             let (position, size) = tear_off_geometry(tabs, tear_off.size, scale);
             let (position, size) = crate::dock::fit_window(position, size, &monitors).unwrap_or((position, size));
-            self.state.ui.dock.add_window(tear_off.state, position, size);
+            // Torn off mid-drag: the window opens with its tab under the pointer, which the OS
+            // then moves it with. Not fitted onto a monitor, or it would leave the pointer.
+            let live = tear_off.live.then(crate::frame_hit::cursor_position).flatten();
+            let position = live.map_or(position, |cursor| grabbed_window_position(cursor, scale));
+            let id = self.state.ui.dock.add_window(tear_off.state, position, size);
+            if live.is_some() {
+                self.state.ui.dock.native_moves.push(crate::dock::NativeMove { window: id, from: tear_off.from });
+            }
         }
         self.save_dock_layout();
+    }
+
+    /// Hands each floating window a tab drag asked to move to the OS, which moves it with the
+    /// pointer while the button stays down. A window that moves its only tab is first put under
+    /// the pointer. The window the drag began in forgets the press, which the OS now has.
+    fn start_native_moves(&mut self) {
+        let moves = std::mem::take(&mut self.state.ui.dock.native_moves);
+        for crate::dock::NativeMove { window: id, from } in moves {
+            self.presenter.focus_lost(from, &mut self.state);
+            // A release that came before the window did would leave it stuck to the pointer.
+            if !crate::frame_hit::primary_button_down() {
+                continue;
+            }
+            let Some((_, window)) = self.presenter.floating_windows().find(|(other, _)| *other == id) else { continue };
+            if from == Some(id) {
+                if let Some(cursor) = crate::frame_hit::cursor_position() {
+                    // Points as egui last drew the window, with the zoom.
+                    let scale = self.state.ui.dock.area(Some(id)).map_or(window.scale_factor(), |area| area.pixels_per_point as f64);
+                    let [x, y] = grabbed_window_position(cursor, scale);
+                    window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                }
+            }
+            if let Err(error) = window.drag_window() {
+                eprintln!("moving the floating window failed: {error}");
+            }
+        }
+    }
+
+    /// Floating window `id` moved: while the OS moves it, finds the dock area under the pointer,
+    /// whose window then draws the guides.
+    fn track_window_drag(&mut self, id: u64) {
+        let Some((_, window)) = self.presenter.floating_windows().find(|(other, _)| *other == id) else { return };
+        if !crate::frame_hit::is_moving(window) {
+            return;
+        }
+        let over = crate::frame_hit::cursor_position().and_then(|cursor| self.dock_area_under(cursor, id));
+        let drag = Some(crate::dock::WindowDrag { window: id, over });
+        if self.state.ui.dock.window_drag != drag {
+            self.state.ui.dock.window_drag = drag;
+            self.presenter.request_redraw_all();
+        }
+    }
+
+    /// The dock area at `cursor` (physical screen pixels) of the top window there other than
+    /// floating window `except`: the floating windows are taken to lie above the main window.
+    fn dock_area_under(&self, cursor: [i32; 2], except: u64) -> Option<crate::dock::DragOver> {
+        let floating = self.presenter.floating_windows().filter(|(id, _)| *id != except).map(|(id, window)| (Some(id), window));
+        let mut candidates: Vec<(Option<u64>, &Window)> = floating.collect();
+        candidates.reverse();
+        candidates.push((None, self.presenter.window()));
+        let (target, window) = candidates.into_iter().find(|(_, window)| {
+            let (Ok(inner), size) = (window.inner_position(), window.inner_size()) else { return false };
+            window.is_minimized() != Some(true) && (inner.x..inner.x + size.width as i32).contains(&cursor[0]) && (inner.y..inner.y + size.height as i32).contains(&cursor[1])
+        })?;
+        let area = self.state.ui.dock.area(target)?;
+        let inner = window.inner_position().ok()?;
+        let scale = area.pixels_per_point.max(0.01);
+        let pointer = egui::pos2((cursor[0] - inner.x) as f32 / scale, (cursor[1] - inner.y) as f32 / scale);
+        area.rect.contains(pointer).then_some(crate::dock::DragOver { window: target, pointer })
+    }
+
+    /// A floating window the OS moved was let go: over a guide, its tabs dock there and the
+    /// window closes; elsewhere it stays where it was left.
+    fn finish_window_drags(&mut self) {
+        let ended: Vec<u64> = self.presenter.floating_windows().filter(|(_, window)| crate::frame_hit::take_move_end(window)).map(|(id, _)| id).collect();
+        if ended.is_empty() {
+            return;
+        }
+        for id in ended {
+            let over = crate::frame_hit::cursor_position().and_then(|cursor| self.dock_area_under(cursor, id));
+            if self.state.ui.dock.window_drag.is_some_and(|drag| drag.window == id) {
+                self.state.ui.dock.window_drag = None;
+            }
+            let target = over.and_then(|over| Some((over.window, self.state.ui.dock.drop_target(over)?)));
+            if let Some((into, target)) = target {
+                if self.state.ui.dock.dock_window_into(id, into, target) {
+                    self.close_gone_windows();
+                    self.save_dock_layout();
+                    if let Some(window) = self.any_window(into) {
+                        window.focus_window();
+                    }
+                }
+            }
+        }
+        self.presenter.request_redraw_all();
     }
 
     /// Opens a real window for each floating window of the layout without one, and closes those
@@ -2102,6 +2196,7 @@ impl ApplicationHandler<AgentWake> for EditorApp {
         if std::mem::take(&mut session.redraw_again) {
             session.presenter.request_redraw_all();
         }
+        session.finish_window_drags();
         let geometry_due = session.save_dock_geometry(false);
         let repaint = match session.next_repaint {
             Some(at) if at <= Instant::now() => {
@@ -2188,7 +2283,10 @@ impl Session {
                 let _ = self.presenter.resize_floating(&self.gpu, id, size.width, size.height);
                 self.floating_geometry_changed(id);
             }
-            WindowEvent::Moved(_) => self.floating_geometry_changed(id),
+            WindowEvent::Moved(_) => {
+                self.floating_geometry_changed(id);
+                self.track_window_drag(id);
+            }
             WindowEvent::RedrawRequested => {
                 let window = self.presenter.floating_windows().find(|(other, _)| *other == id).map(|(_, window)| window.id());
                 if let Some(window) = window {
@@ -2231,6 +2329,16 @@ fn tear_off_geometry(tabs: [i32; 2], size: egui::Vec2, scale: f64) -> ([i32; 2],
     let bar = ui::FLOATING_BAR_HEIGHT as f64;
     let logical = [(size.x as f64).max(FLOATING_MIN_SIZE[0]), (size.y as f64 + bar).max(FLOATING_MIN_SIZE[1])];
     ([tabs[0], tabs[1] - (bar * scale).round() as i32], [(logical[0] * scale).round() as u32, (logical[1] * scale).round() as u32])
+}
+
+/// The outer position, in physical pixels, of a floating window held at `cursor` by its first tab:
+/// [`crate::dock::TEAR_OFF_GRAB`] into its tab bar, below the window's own bar, at `scale` pixels
+/// per point.
+fn grabbed_window_position(cursor: [i32; 2], scale: f64) -> [i32; 2] {
+    let grab = crate::dock::TEAR_OFF_GRAB;
+    let x = (grab.x as f64 * scale).round() as i32;
+    let y = ((ui::FLOATING_BAR_HEIGHT + grab.y) as f64 * scale).round() as i32;
+    [cursor[0] - x, cursor[1] - y]
 }
 
 /// Where the pointer is in the window, in physical pixels. During a file drag the window gets no pointer
@@ -2340,6 +2448,14 @@ mod tests {
         assert_eq!(size, [900, ((400.0 + bar) * 1.5).round() as u32]);
         let (_, size) = tear_off_geometry([0, 0], egui::vec2(100.0, 50.0), 2.0);
         assert_eq!(size, [640, 480], "the minimum is in points, as the window's own minimum");
+    }
+
+    #[test]
+    fn a_window_torn_off_mid_drag_has_its_first_tab_under_the_pointer() {
+        let bar = ui::FLOATING_BAR_HEIGHT;
+        let grab = crate::dock::TEAR_OFF_GRAB;
+        assert_eq!(grabbed_window_position([1000, 500], 1.0), [1000 - grab.x as i32, 500 - (bar + grab.y) as i32]);
+        assert_eq!(grabbed_window_position([1000, 500], 2.0), [1000 - 2 * grab.x as i32, 500 - 2 * (bar + grab.y) as i32]);
     }
 
     #[test]
