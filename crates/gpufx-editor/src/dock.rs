@@ -629,7 +629,13 @@ impl DockLayout {
                 self.auto_hidden.retain(|hidden| hidden.tab != tab);
                 self.forget_open(tab);
             }
-            None => return false,
+            None => {
+                // A tear-off waiting for its window: the tab leaves it, an emptied one goes.
+                let Some(tear_off) = self.tear_offs.iter_mut().find(|tear_off| tear_off.state.find_tab(&tab).is_some()) else { return false };
+                let path = tear_off.state.find_tab(&tab).expect("found above");
+                tear_off.state.remove_tab(path);
+                self.tear_offs.retain(|tear_off| tear_off.state.iter_all_tabs().next().is_some());
+            }
         }
         true
     }
@@ -705,7 +711,8 @@ impl DockLayout {
     /// Closes `tab` wherever it is, or opens it in the main window where the default layout has it.
     /// A window left without tabs goes.
     pub fn toggle(&mut self, tab: Tab) {
-        if self.place_of(tab).is_some() {
+        // A tab in a tear-off still waiting for its window is open too: it must not be placed again.
+        if self.is_open(tab) {
             self.close(tab);
             return;
         }
@@ -1065,6 +1072,20 @@ mod tests {
         layout.tear_offs.push(TearOff { from: None, state: torn(vec![Tab::Inspector]), at: egui::Pos2::ZERO, size: egui::vec2(100.0, 100.0), pixels_per_point: 1.0, live: None });
         assert!(layout.is_open(Tab::Inspector));
         assert_eq!(layout.all_tabs().len(), 4);
+    }
+
+    #[test]
+    fn toggling_a_panel_waiting_in_a_tear_off_closes_it_and_never_duplicates_it() {
+        let mut layout = DockLayout::default();
+        assert!(layout.float(Tab::Inspector));
+        assert_eq!(layout.tear_offs.len(), 1);
+        layout.toggle(Tab::Inspector);
+        assert!(!layout.all_tabs().contains(&Tab::Inspector), "the menu closed the waiting panel");
+        assert!(layout.tear_offs.is_empty(), "the emptied tear-off goes");
+        // The player cannot close: toggling it while it waits leaves it there, once.
+        assert!(layout.float(Tab::Player));
+        layout.toggle(Tab::Player);
+        assert_eq!(layout.all_tabs().iter().filter(|tab| **tab == Tab::Player).count(), 1);
     }
 
     #[test]
