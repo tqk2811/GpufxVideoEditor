@@ -780,8 +780,10 @@ impl Session {
             }
         }
         self.adopt_tear_offs(event_loop);
+        let open_before: Vec<u64> = self.presenter.floating_windows().map(|(id, _)| id).collect();
         self.sync_floating_windows(event_loop);
-        self.start_native_moves();
+        let opened: Vec<u64> = self.presenter.floating_windows().map(|(id, _)| id).filter(|id| !open_before.contains(id)).collect();
+        self.start_native_moves(&opened);
         let next_drop = self.tasks.next_file_drop(&mut self.state);
         self.perform(next_drop);
         if let Some(clip) = self.state.ui.font_file_request.take() {
@@ -971,8 +973,12 @@ impl Session {
     /// Hands each floating window a tab drag asked to move to the OS, which moves it with the
     /// pointer while the button stays down. A window that moves its only tab is first put under
     /// the pointer. The window the drag began in forgets the press, which the OS now has.
-    fn start_native_moves(&mut self) {
-        let moves = std::mem::take(&mut self.state.ui.dock.native_moves);
+    ///
+    /// A window `opened` in this frame waits for the next one: it has not drawn yet, and the move
+    /// loop the OS enters right away would leave it white until the button is released.
+    fn start_native_moves(&mut self, opened: &[u64]) {
+        let (moves, waiting) = split_native_moves(std::mem::take(&mut self.state.ui.dock.native_moves), opened);
+        self.state.ui.dock.native_moves = waiting;
         for crate::dock::NativeMove { window: id, from } in moves {
             self.presenter.focus_lost(from, &mut self.state);
             // A release that came before the window did would leave it stuck to the pointer.
@@ -2225,6 +2231,15 @@ impl Session {
         let now = Instant::now();
         if !may_draw(self.drew_this_turn, self.last_draw, now) {
             self.redraw_again = true;
+            // The OS move loop never ends the turn, so the redraw asked at its end would wait for
+            // the button to be released: the window asks again itself, and draws once the gap
+            // passed. Otherwise a window opened by a tab torn off stays white while it moves, and
+            // the guides of the window under it do not follow the pointer.
+            if self.any_window_moving() {
+                if let Some(other) = std::iter::once(self.presenter.window()).chain(self.presenter.floating_windows().map(|(_, other)| other)).find(|other| other.id() == window) {
+                    other.request_redraw();
+                }
+            }
             return Ok(());
         }
         self.drew_this_turn = true;
@@ -2245,6 +2260,11 @@ impl Session {
             event_loop.exit();
         }
         Ok(())
+    }
+
+    /// Whether the OS is moving a window of the app now, in its move loop.
+    fn any_window_moving(&self) -> bool {
+        std::iter::once(self.presenter.window()).chain(self.presenter.floating_windows().map(|(_, window)| window)).any(crate::frame_hit::is_moving)
     }
 
     fn focus_gained(&mut self) {
@@ -2364,6 +2384,12 @@ fn cursor_in_window(_window: &winit::window::Window) -> Option<egui::Pos2> {
 /// so does a later one once the last frame is [`MIN_FRAME_GAP`] old. The Windows move and resize
 /// loop dispatches the events of every window without ending the turn, and the windows must still
 /// draw while it runs.
+/// Splits the native moves asked into those to start now and those whose window was `opened` in
+/// this frame, which wait for the next one.
+fn split_native_moves(moves: Vec<crate::dock::NativeMove>, opened: &[u64]) -> (Vec<crate::dock::NativeMove>, Vec<crate::dock::NativeMove>) {
+    moves.into_iter().partition(|native| !opened.contains(&native.window))
+}
+
 fn may_draw(drew_this_turn: bool, last_draw: Option<Instant>, now: Instant) -> bool {
     !drew_this_turn || last_draw.is_none_or(|last| now.saturating_duration_since(last) >= MIN_FRAME_GAP)
 }
@@ -2438,6 +2464,19 @@ mod tests {
         assert!(may_draw(false, Some(now), now), "the first redraw of a turn draws");
         assert!(!may_draw(true, Some(now), now + MIN_FRAME_GAP / 2), "another window's redraw right after it does not");
         assert!(may_draw(true, Some(now), now + MIN_FRAME_GAP), "a turn that never ends, as in a live resize, still draws");
+    }
+
+    /// A window opened by a live tear-off draws once before the OS move loop takes over.
+    #[test]
+    fn the_move_of_a_window_opened_this_frame_waits_for_the_next_one() {
+        use crate::dock::NativeMove;
+        let fresh = NativeMove { window: 9, from: None };
+        let lonely = NativeMove { window: 4, from: Some(4) };
+        let (now, waiting) = split_native_moves(vec![fresh, lonely], &[9]);
+        assert_eq!(now, vec![lonely]);
+        assert_eq!(waiting, vec![fresh]);
+        let (now, waiting) = split_native_moves(waiting, &[]);
+        assert_eq!((now, waiting), (vec![fresh], vec![]));
     }
 
     #[test]
