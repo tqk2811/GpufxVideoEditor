@@ -14,6 +14,10 @@
 //! used for [`MAX_AGE`] are swept at start. While the editor runs, [`ProxyManager::recheck`]
 //! reads the size and time of the originals again (the window calls it on focus and every
 //! [`RECHECK_INTERVAL`]), so a file replaced meanwhile drops its old proxy and gets a new one.
+//!
+//! Several editors share the folder. Each keeps every proxy it has mapped open without delete
+//! sharing ([`hold`]), so the sweep or the clean-up of another one cannot remove it; should one
+//! vanish anyway, the preview reads the original (see `ProjectPaths::video_decode_source`).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -348,6 +352,8 @@ struct State {
     statuses: u64,
     /// Bumped by a mode change, so a result made for an old mode is dropped.
     generation: u64,
+    /// The proxy file of each entry of `files`, kept open so other editors cannot remove it.
+    held: HashMap<PathBuf, (PathBuf, std::fs::File)>,
 }
 
 impl State {
@@ -366,7 +372,36 @@ impl State {
         if self.active() != before {
             self.revision += 1;
         }
+        self.sync_held();
     }
+
+    /// Holds the proxy files of `files` open and lets go of the others.
+    fn sync_held(&mut self) {
+        let files = &self.files;
+        self.held.retain(|source, (path, _)| files.get(source).is_some_and(|(file, _)| file.path == *path));
+        for (source, (file, _)) in files {
+            if !self.held.contains_key(source) {
+                if let Some(handle) = hold(&file.path) {
+                    self.held.insert(source.clone(), (file.path.clone(), handle));
+                }
+            }
+        }
+    }
+}
+
+/// Opens `path` for reading, sharing reads and writes but not deletion, so no process (another
+/// editor's sweep included) can remove it while the handle lives. The decoder still opens it, and
+/// [`touch`] still sets its time.
+fn hold(path: &Path) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    options.open(path).ok()
 }
 
 struct Shared {
@@ -989,6 +1024,23 @@ mod tests {
     }
 
     #[test]
+    fn a_proxy_in_use_is_not_removed_by_another_editor_cleaning_the_folder() {
+        let (manager, made, outcomes, folder) = manager("in-use", ProxyMode::On);
+        let big = Path::new(r"D:\big.mp4");
+        manager.request([big]);
+        assert_eq!(made.recv_timeout(Duration::from_secs(10)).unwrap(), big);
+        outcomes.send(MakeOutcome::Done).unwrap();
+        wait_for(&manager, big, |s| matches!(s, ProxyStatus::Ready(_)));
+        let proxy = proxy_file(&folder, big, stamp(1, 1));
+        // What a second editor does to the shared folder: its start-up sweep, here a month later,
+        // and the clean-up after it made a newer version of the same file.
+        sweep(&folder, SystemTime::now() + MAX_AGE + Duration::from_secs(60), MAX_AGE);
+        assert!(proxy.exists(), "the sweep leaves a proxy this editor uses");
+        remove_other_versions(&folder, &proxy_file(&folder, big, stamp(9, 9)));
+        assert!(proxy.exists(), "so does the clean-up of older versions");
+    }
+
+    #[test]
     fn an_existing_proxy_is_used_without_making_it_again() {
         let (manager, made, _outcomes, folder) = manager("existing", ProxyMode::On);
         let big = Path::new(r"D:\big.mp4");
@@ -1052,6 +1104,7 @@ mod tests {
         wait_for(&manager, big, |s| matches!(s, ProxyStatus::Ready(_)));
         wait_for(&manager, other, |s| matches!(s, ProxyStatus::Ready(_)));
         assert_eq!(manager.proxies()[big].path, proxy_file(&folder, big, stamp(2, 1)), "the new version");
+        assert!(!old.exists(), "the old version is let go and removed");
     }
 
     #[test]

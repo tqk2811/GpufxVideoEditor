@@ -2549,13 +2549,18 @@ mod tests {
     fn only_the_preview_paths_hold_the_proxies() {
 
         let original = PathBuf::from(r"D:\work\a.mp4");
-        let proxy = PathBuf::from(r"C:\cache\a-proxy.mp4");
+        // A file that is there: a proxy that vanished reads the original.
+        let folder = std::env::temp_dir().join(format!("gpufx-window-proxy-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let proxy = folder.join("a-proxy.mp4");
+        std::fs::write(&proxy, b"proxy").unwrap();
         let (shared, preview) = session_paths(ProjectPaths::new(std::path::Path::new(r"D:\work\p.json"), Vec::new()), HashMap::from([(original.clone(), d3d12_backend::ProxyFile::plain(proxy.clone()))]));
         assert!(!shared.has_proxies(), "capture, agent paths, thumbnails and export read the originals");
         assert_eq!(shared.video_decode_path("a.mp4"), original);
         assert_eq!(preview.video_decode_path("a.mp4"), proxy, "the preview decodes the proxy");
         let (shared, preview) = session_paths(ProjectPaths::new(std::path::Path::new(r"D:\work\p.json"), Vec::new()), HashMap::new());
         assert!(Arc::ptr_eq(&shared, &preview), "no proxy: one set of paths, so the preview keeps its compositor across captures");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
