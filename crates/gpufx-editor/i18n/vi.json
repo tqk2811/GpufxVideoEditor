@@ -128,7 +128,7 @@
   "panelInspector": "Thuộc tính",
   "panelTimeline": "Dòng thời gian",
   "proxyOff": "Tắt",
-  "proxyAuto": "Tự động (video cao hơn 1080p)",
+  "proxyAuto": "Tự động (video cao hơn 1080p hoặc keyframe cách nhau quá 2 giây)",
   "proxyOn": "Mọi video",
   "proxyCancel": "Dừng tạo proxy",
   "proxyRetry": "Tạo lại proxy bị lỗi",

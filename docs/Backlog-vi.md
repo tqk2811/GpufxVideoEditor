@@ -24,9 +24,9 @@ Preview dùng file proxy (độ phân giải thấp) thì model chạy trên ả
 
 `pack_uses` (`crates/gpufx-editor/src/package_manager.rs`) chỉ thấy gói mà project nêu trực tiếp. Gói hiệu ứng mà một item animation clip gọi theo id manifest (vd `io.github.tqk2811.circle-grow`) không được liệt kê khi gỡ, không được chép kèm project và không được đề nghị cài lại. Tên gói trần (`mix`, không có `packages/gpufx/<nhóm>/`) cũng không khôi phục được từ bản sao vì không biết nhóm. Việc chép bản sao chạy đồng bộ trên luồng UI khi lưu, gói lớn (font) làm cửa sổ khựng. Ghi ngày 2026-11-17.
 
-### [Vừa] Tua clip GOP dài vượt ngưỡng đề xuất
+### [Thấp] Tua clip GOP dài vẫn chậm khi tắt proxy
 
-Clip H.264 GOP 250 có B-frame tua p95 502 ms so với ngưỡng đề xuất 200 ms (`docs/plans/result-poc-phase0-vi.md`). Footage thật thường có GOP dài. Menu "Xem trước bằng proxy" (`crates/gpufx-editor/src/proxy.rs`) đã giải quyết khi bật "Mọi video", còn chế độ Tự động chỉ tạo proxy cho video cao hơn 1080p nên clip 1080p GOP dài vẫn tua chậm; nên cân nhắc thêm tiêu chí GOP dài (đọc khoảng keyframe lúc probe), cache hoặc giải mã trước. Ghi ngày 2026-11-09, cập nhật 2026-11-17.
+Clip H.264 GOP 250 có B-frame tua p95 502 ms so với ngưỡng đề xuất 200 ms (`docs/plans/result-poc-phase0-vi.md`). Chế độ proxy Tự động nay tạo proxy cho cả video có keyframe cách nhau quá `AUTO_LONG_GOP` (2 giây, lựa chọn tạm; `crates/gpufx-editor/src/proxy.rs`, đọc bằng `probe_keyframe_gap`), nhưng khi tắt proxy, hoặc trong lúc proxy chưa làm xong, clip GOP dài vẫn tua chậm. Nên cân nhắc cache hoặc giải mã trước quanh playhead. Ghi ngày 2026-11-09, cập nhật 2026-11-30.
 
 ### [Vừa] Chờ decoder rảnh trước mỗi lần mix làm mất giải mã song song
 
@@ -50,7 +50,7 @@ Khi có proxy, preview dùng `ProjectPaths` riêng còn capture của agent dùn
 
 ### [Thấp] Proxy chế độ Tự động chỉ xét chiều cao, proxy tối đa 60 fps
 
-`crates/gpufx-editor/src/proxy.rs:75` (`ProxyMode::wants`) chỉ xét cao hơn 1080; chưa xét fps cao hay codec nặng (HEVC 10-bit, AV1). `proxy_frame_duration` (`proxy.rs`) kẹp tốc độ khung về 60 fps vì project không cho nhanh hơn, nên nguồn 120 fps có proxy 60 fps và preview đọc proxy theo thời gian của gốc (`preview_file` bỏ `ProxyTiming`), lệch dưới một khung proxy. Nguồn VFR (avg khác `r_frame_rate`) cũng không giữ PTS gốc: proxy lấy mẫu theo `r_frame_rate` làm tròn xuống và đọc theo thời gian của gốc, nên khung hiện ra có thể là khung gốc trước đó tối đa một bước proxy; muốn khớp tuyệt đối phải mã proxy giữ PTS gốc. Ghi ngày 2026-11-17.
+`ProxyMode::wants_shape` (`crates/gpufx-editor/src/proxy.rs`) chỉ xét cao hơn 1080 hoặc GOP dài; chưa xét fps cao hay codec nặng (HEVC 10-bit, AV1). `proxy_frame_duration` (`proxy.rs`) kẹp tốc độ khung về 60 fps vì project không cho nhanh hơn, nên nguồn 120 fps có proxy 60 fps và preview đọc proxy theo thời gian của gốc (`preview_file` bỏ `ProxyTiming`), lệch dưới một khung proxy. Nguồn VFR (avg khác `r_frame_rate`) cũng không giữ PTS gốc: proxy lấy mẫu theo `r_frame_rate` làm tròn xuống và đọc theo thời gian của gốc, nên khung hiện ra có thể là khung gốc trước đó tối đa một bước proxy; muốn khớp tuyệt đối phải mã proxy giữ PTS gốc. Ghi ngày 2026-11-17.
 
 ### [Thấp] Agent không xem được trạng thái proxy
 

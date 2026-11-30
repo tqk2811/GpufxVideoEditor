@@ -129,7 +129,7 @@
   "panelInspector": "Inspector",
   "panelTimeline": "Timeline",
   "proxyOff": "Off",
-  "proxyAuto": "Auto (videos taller than 1080p)",
+  "proxyAuto": "Auto (videos taller than 1080p or with keyframes over 2 s apart)",
   "proxyOn": "All videos",
   "proxyCancel": "Stop making proxies",
   "proxyRetry": "Retry failed proxies",
