@@ -469,7 +469,9 @@ fn show_tree(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRe
     for (_, leaf) in dock.iter_leaves().filter(|(path, _)| path.surface.is_main()) {
         let (rect, body) = (leaf.rect, leaf.viewport);
         // Stops a point above the body, so the line under the header stays visible.
-        let bar = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, body.min.y - 1.0));
+        // egui_dock draws the body's border a point inside the body (`rect_stroke_box`): the header
+        // keeps to the same width.
+        let bar = Rect::from_min_max(egui::pos2(body.min.x + 1.0, rect.min.y), egui::pos2(body.max.x - 1.0, body.min.y - 1.0));
         let Some(&tab) = leaf.tabs.get(leaf.active.0) else { continue };
         if !bar.is_finite() || bar.width() <= 0.0 || bar.height() <= 0.0 {
             continue;
