@@ -215,6 +215,9 @@ impl Session {
         let mut state = EditorState::default();
         state.set_language(crate::settings::startup_language());
         state.ui.panel_sizes = crate::settings::startup_panel_sizes();
+        if let Some(height) = crate::settings::startup_track_height() {
+            state.view.set_track_height(height);
+        }
         state.ui.theme = crate::settings::startup_theme();
         state.ui.autosave_seconds = crate::settings::startup_autosave_seconds();
         #[cfg(debug_assertions)]
@@ -1515,7 +1518,7 @@ impl Session {
 
     /// Runs outside the frame, so what it starts cannot disturb the UI pass.
     fn handle(&mut self, request: UiRequest) {
-        if self.state.is_exporting() && !matches!(request, UiRequest::CancelExport | UiRequest::ToggleFullscreen | UiRequest::SavePanelSizes | UiRequest::SetAgentAccess(_)) {
+        if self.state.is_exporting() && !matches!(request, UiRequest::CancelExport | UiRequest::ToggleFullscreen | UiRequest::SavePanelSizes | UiRequest::SaveTrackHeight | UiRequest::SetAgentAccess(_)) {
             return;
         }
         match request {
@@ -1546,6 +1549,11 @@ impl Session {
                 self.set_agent_access(enabled);
                 if let Err(message) = crate::settings::save_agent_access(self.state.agent_access) {
                     self.state.report_error(Message::AgentAccessFailed(message));
+                }
+            }
+            UiRequest::SaveTrackHeight => {
+                if let Err(message) = crate::settings::save_track_height(self.state.view.track_height()) {
+                    self.state.report_error(Message::PanelSizesSaveFailed(message));
                 }
             }
             UiRequest::SavePanelSizes => {

@@ -356,6 +356,8 @@ pub struct UiState {
     pub clip_tab: ClipTab,
     pub picture_tab: PictureTab,
     pub panel_sizes: PanelSizes,
+    /// When Alt + wheel last changed the track height; it is saved once the wheel rests.
+    pub track_height_changed_at: Option<f64>,
     pub theme: crate::ui::theme::ThemeChoice,
     /// The splitter in the user's hand. Not a hold: edits go on while it moves.
     pub splitter: Option<SplitterDrag>,
@@ -818,7 +820,10 @@ impl EditorState {
         self.playback_message = None;
         self.silence_ms = 0;
         self.no_sound = None;
+        // The track height is the user's choice for this machine, not part of a project.
+        let track_height = self.view.track_height();
         self.view = TimelineView::default();
+        self.view.set_track_height(track_height);
         self.drag = None;
     }
 

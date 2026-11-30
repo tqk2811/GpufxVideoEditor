@@ -401,6 +401,8 @@ fn handle_wheel(ui: &egui::Ui, state: &mut EditorState, rect: Rect, tracks_rect:
     }
     let cursor_x = ui.ctx().pointer_latest_pos().map_or(0.0, |p| f64::from(p.x - tracks_rect.left()));
     let view = &mut state.view;
+    let height_before = view.track_height();
+    let now = ui.ctx().input(|input| input.time);
     ui.ctx().input_mut(|input| {
         let mut consumed = false;
         input.events.retain(|event| {
@@ -421,6 +423,9 @@ fn handle_wheel(ui: &egui::Ui, state: &mut EditorState, rect: Rect, tracks_rect:
             input.smooth_scroll_delta = Vec2::ZERO;
         }
     });
+    if view.track_height() != height_before {
+        state.ui.track_height_changed_at = Some(now);
+    }
 }
 
 fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Response, tracks_rect: Rect) {

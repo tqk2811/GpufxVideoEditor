@@ -17,6 +17,7 @@ const THEME_KEY: &str = "theme";
 const AGENT_ACCESS_KEY: &str = "agent_access";
 const AUTOSAVE_KEY: &str = "autosave_seconds";
 const PROXY_KEY: &str = "proxy_preview";
+const TRACK_HEIGHT_KEY: &str = "track_height";
 
 /// `%APPDATA%\gpufx-editor\settings.json`, when the variable is set.
 pub fn settings_file() -> Option<PathBuf> {
@@ -217,6 +218,20 @@ pub fn save_proxy_mode(mode: ProxyMode) -> Result<(), String> {
     write_setting(&file, PROXY_KEY, json!(mode.code()))
 }
 
+/// The track row height chosen with Alt + wheel, if one was saved.
+fn saved_track_height(file: &Path) -> Option<f64> {
+    read_settings(file).get(TRACK_HEIGHT_KEY).and_then(Value::as_f64).filter(|height| height.is_finite() && *height > 0.0)
+}
+
+pub fn startup_track_height() -> Option<f64> {
+    settings_file().and_then(|file| saved_track_height(&file))
+}
+
+pub fn save_track_height(height: f64) -> Result<(), String> {
+    let file = settings_file().ok_or("APPDATA is not set")?;
+    write_setting(&file, TRACK_HEIGHT_KEY, json!(height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,6 +301,16 @@ mod tests {
         assert_eq!(read_settings(&file).get("other"), Some(&json!(1)));
         assert_eq!(saved_panel_sizes(&file).left, Some(300.0));
         assert_eq!(read_settings(&file).get("theme"), Some(&json!("dark")));
+    }
+
+    #[test]
+    fn a_saved_track_height_is_read_back_and_unusable_counts_as_none() {
+        let file = temp_file("track-height");
+        assert_eq!(saved_track_height(&file), None);
+        write_setting(&file, TRACK_HEIGHT_KEY, json!(100.0)).unwrap();
+        assert_eq!(saved_track_height(&file), Some(100.0));
+        write_setting(&file, TRACK_HEIGHT_KEY, json!("tall")).unwrap();
+        assert_eq!(saved_track_height(&file), None);
     }
 
     fn temp_file(name: &str) -> PathBuf {
