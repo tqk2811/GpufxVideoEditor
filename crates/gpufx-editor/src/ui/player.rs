@@ -10,9 +10,8 @@ use crate::timecode::{aspect_label, format_fps, format_timecode};
 use engine::FrameRate;
 use crate::timeline::view::content_end;
 use crate::media::MediaItem;
-use egui::{Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke, UiBuilder, Vec2};
+use egui::{Align, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Stroke, UiBuilder, Vec2};
 
-const HEADER_HEIGHT: f32 = 34.0;
 const CONTROLS_HEIGHT: f32 = 40.0;
 const PLAY_HALF_WIDTH: f32 = 16.0;
 /// The fullscreen button, with what keeps the row from touching the panel edge.
@@ -26,13 +25,11 @@ const FULLSCREEN_ERROR_PADDING: f32 = 8.0;
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>) {
     let rect = ui.max_rect();
-    let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEADER_HEIGHT.min(rect.height())));
-    let controls = Rect::from_min_max(Pos2::new(rect.left(), (rect.bottom() - CONTROLS_HEIGHT).max(header.bottom())), rect.max);
-    let area = Rect::from_min_max(Pos2::new(rect.left(), header.bottom()), Pos2::new(rect.right(), controls.top()));
+    let controls = Rect::from_min_max(Pos2::new(rect.left(), (rect.bottom() - CONTROLS_HEIGHT).max(rect.top())), rect.max);
+    let area = Rect::from_min_max(rect.min, Pos2::new(rect.right(), controls.top()));
 
     let painter = ui.painter_at(rect);
-    painter.text(header.left_center() + Vec2::new(12.0, 0.0), Align2::LEFT_CENTER, state.language().t(Message::Player), FontId::proportional(14.0), theme::text());
-    painter.hline(rect.x_range(), header.bottom(), Stroke::new(1.0, theme::border()));
+    // The dock header names the panel: the picture starts right under it.
     draw_picture(ui, area, preview);
     let output = &state.project().output;
     let frame = picture_rect(area, (output.width, output.height));

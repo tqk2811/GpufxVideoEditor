@@ -1032,12 +1032,15 @@ impl Session {
     }
 
     /// The dock area at `cursor` (physical screen pixels) of the top window there other than
-    /// floating window `except`: the floating windows are taken to lie above the main window.
+    /// floating window `except`, the windows taken in the order the OS stacks them.
     fn dock_area_under(&self, cursor: [i32; 2], except: u64) -> Option<crate::dock::DragOver> {
         let floating = self.presenter.floating_windows().filter(|(id, _)| *id != except).map(|(id, window)| (Some(id), window));
         let mut candidates: Vec<(Option<u64>, &Window)> = floating.collect();
+        // Without a known order the floating windows lie above the main window, the newest on top.
         candidates.reverse();
         candidates.push((None, self.presenter.window()));
+        let numbered = candidates.into_iter().map(|candidate| (candidate, crate::frame_hit::window_number(candidate.1))).collect();
+        let candidates = crate::frame_hit::order_by_z(numbered, &crate::frame_hit::z_order());
         let (target, window) = candidates.into_iter().find(|(_, window)| {
             let (Ok(inner), size) = (window.inner_position(), window.inner_size()) else { return false };
             window.is_minimized() != Some(true) && (inner.x..inner.x + size.width as i32).contains(&cursor[0]) && (inner.y..inner.y + size.height as i32).contains(&cursor[1])
