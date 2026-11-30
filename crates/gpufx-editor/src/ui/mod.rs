@@ -26,6 +26,9 @@ use crate::layout::{panels, Panels, Splitter, SplitterDrag};
 use crate::presenter::PreviewTexture;
 use egui::{CornerRadius, CursorIcon, Event, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, UiBuilder};
 
+/// Seconds Alt + wheel must rest before the track height is saved.
+const TRACK_HEIGHT_SAVE_DELAY: f64 = 0.5;
+
 /// Work the window does after the frame, outside the UI pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiRequest {
@@ -45,6 +48,7 @@ pub enum UiRequest {
     SetLanguage(Language),
     SetTheme(theme::ThemeChoice),
     SavePanelSizes,
+    SaveTrackHeight,
     SetAgentAccess(bool),
     /// How often to autosave, in seconds; zero is off.
     SetAutosave(u64),
@@ -109,6 +113,16 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiR
         state.pointer_released();
         if state.ui.splitter.take().is_some_and(|drag| drag.before != state.ui.panel_sizes) {
             requests.push(UiRequest::SavePanelSizes);
+        }
+    }
+    // The track height is saved once Alt + wheel has rested, not on every notch.
+    if let Some(changed_at) = state.ui.track_height_changed_at {
+        let now = root.ctx().input(|input| input.time);
+        if now - changed_at >= TRACK_HEIGHT_SAVE_DELAY {
+            state.ui.track_height_changed_at = None;
+            requests.push(UiRequest::SaveTrackHeight);
+        } else {
+            root.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TRACK_HEIGHT_SAVE_DELAY - (now - changed_at)));
         }
     }
     // After the panels and the shortcuts: Stop in this frame must release the pool in this frame,

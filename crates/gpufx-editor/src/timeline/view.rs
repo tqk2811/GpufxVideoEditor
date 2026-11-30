@@ -79,6 +79,18 @@ impl TimelineView {
         self.scroll_y
     }
 
+    /// Height of the rows of every kind but text, which Alt + wheel changes.
+    pub fn track_height(&self) -> f64 {
+        self.track_height
+    }
+
+    /// Sets the height of the rows of every kind but text, kept within its limits.
+    pub fn set_track_height(&mut self, height: f64) {
+        if height.is_finite() {
+            self.track_height = height.clamp(MIN_TRACK_HEIGHT, MAX_TRACK_HEIGHT);
+        }
+    }
+
     /// Height of the row of a track of `kind`.
     pub fn row_height(&self, kind: TrackKind) -> f64 {
         if kind == TrackKind::Text {
