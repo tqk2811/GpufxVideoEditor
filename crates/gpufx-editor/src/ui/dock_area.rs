@@ -316,6 +316,32 @@ fn flyout_rect(side: Side, size: f32, inner: Rect, t: f32) -> Rect {
     }
 }
 
+/// How wide the grip that resizes a flyout is, in points.
+const FLYOUT_GRIP: f32 = 6.0;
+
+/// The grip of flyout `rect` slid out of the strip on `side`: along its edge opposite the strip.
+fn flyout_grip(side: Side, rect: Rect) -> Rect {
+    match side {
+        Side::Left => Rect::from_min_max(egui::pos2(rect.right() - FLYOUT_GRIP, rect.top()), rect.max),
+        Side::Right => Rect::from_min_max(rect.min, egui::pos2(rect.left() + FLYOUT_GRIP, rect.bottom())),
+        Side::Top => Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - FLYOUT_GRIP), rect.max),
+        Side::Bottom => Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + FLYOUT_GRIP)),
+    }
+}
+
+/// The size a flyout on `side` shown `shown` across takes once its grip moved by `delta`: as
+/// large as [`flyout_rect`] lets it be over `inner`, and at least 80 points.
+fn flyout_resized(side: Side, shown: f32, delta: egui::Vec2, inner: Rect) -> f32 {
+    let across = if side.vertical() { inner.width() } else { inner.height() };
+    let moved = match side {
+        Side::Left => delta.x,
+        Side::Right => -delta.x,
+        Side::Top => delta.y,
+        Side::Bottom => -delta.y,
+    };
+    (shown + moved).min(across * 0.9).max(80.0)
+}
+
 /// Draws the strips of the auto-hidden panels and the one slid out, which opens once its strip
 /// tab is clicked and goes when a press lands outside both.
 fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, strips: &[(Side, Rect)], inner: Rect) -> Vec<(Tab, HeaderAction)> {
@@ -392,6 +418,15 @@ fn auto_hide_ui(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<U
             ui.painter().hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, theme::border()));
             let body = Rect::from_min_max(egui::pos2(rect.left(), bar.bottom()), rect.max);
             ui.scope_builder(UiBuilder::new().id_salt("auto-hide-body").max_rect(body), |ui| panel_body(ui, body, state, requests, preview, current.tab));
+            // After the body, so its widgets do not take the edge from the grip.
+            let grip = ui.interact(flyout_grip(hidden.side, rect), Id::unique(("auto-hide-grip", current.tab)), Sense::drag());
+            if grip.hovered() || grip.dragged() {
+                ui.ctx().set_cursor_icon(if hidden.side.vertical() { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
+            }
+            if grip.dragged() {
+                let shown = if hidden.side.vertical() { rect.width() } else { rect.height() };
+                state.ui.dock.resize_auto_hidden(current.tab, flyout_resized(hidden.side, shown, grip.drag_delta(), inner));
+            }
         });
         open = Some(AutoHideOpen { rect: Some(rect), ..current });
     }
@@ -810,6 +845,23 @@ mod tests {
 
     /// Guards the widget id scheme of `egui_dock` that [`dragged_tab`] rebuilds: when an update
     /// changes it, no dragged tab is found and this fails.
+    #[test]
+    fn the_grip_of_a_flyout_lies_on_its_inner_edge_and_resizes_it_within_bounds() {
+        let rect = Rect::from_min_max(Pos2::new(100.0, 50.0), Pos2::new(400.0, 650.0));
+        assert_eq!(flyout_grip(Side::Left, rect).right(), rect.right());
+        assert_eq!(flyout_grip(Side::Right, rect).left(), rect.left());
+        assert_eq!(flyout_grip(Side::Top, rect).bottom(), rect.bottom());
+        assert_eq!(flyout_grip(Side::Bottom, rect).top(), rect.top());
+        assert!(rect.contains_rect(flyout_grip(Side::Left, rect)), "a press on the grip is a press inside the flyout");
+        let inner = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        assert_eq!(flyout_resized(Side::Left, 300.0, egui::vec2(50.0, 0.0), inner), 350.0);
+        assert_eq!(flyout_resized(Side::Right, 300.0, egui::vec2(50.0, 0.0), inner), 250.0);
+        assert_eq!(flyout_resized(Side::Top, 300.0, egui::vec2(0.0, -20.0), inner), 280.0);
+        assert_eq!(flyout_resized(Side::Bottom, 300.0, egui::vec2(0.0, -20.0), inner), 320.0);
+        assert_eq!(flyout_resized(Side::Left, 300.0, egui::vec2(-1000.0, 0.0), inner), 80.0);
+        assert_eq!(flyout_resized(Side::Left, 300.0, egui::vec2(5000.0, 0.0), inner), 900.0);
+    }
+
     #[test]
     fn the_dragged_tab_is_found_by_its_widget_id() {
         let ctx = egui::Context::default();

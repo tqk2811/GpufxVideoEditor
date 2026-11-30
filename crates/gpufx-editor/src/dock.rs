@@ -649,6 +649,18 @@ impl DockLayout {
         true
     }
 
+    /// Sets the size auto-hidden `tab` slides out at, kept in its bounds. Returns whether it changed.
+    pub fn resize_auto_hidden(&mut self, tab: Tab, size: f32) -> bool {
+        if !size.is_finite() {
+            return false;
+        }
+        let Some(hidden) = self.auto_hidden.iter_mut().find(|hidden| hidden.tab == tab) else { return false };
+        let size = size.clamp(AUTO_HIDE_MIN, AUTO_HIDE_MAX);
+        let changed = hidden.size != size;
+        hidden.size = size;
+        changed
+    }
+
     /// Pins auto-hidden `tab` back into the main window where it was docked, or where the default
     /// layout has it when that place is gone. Returns whether it was auto-hidden.
     pub fn pin(&mut self, tab: Tab) -> bool {
@@ -1159,6 +1171,23 @@ mod tests {
             _ => panic!("the window's split is lost"),
         }
         assert!(library.is_left(), "the library stays on top");
+    }
+
+    #[test]
+    fn a_resized_flyout_keeps_its_size_in_bounds_and_saves_it() {
+        let mut layout = DockLayout::default();
+        assert!(layout.auto_hide(Tab::Library));
+        assert!(layout.resize_auto_hidden(Tab::Library, 450.0));
+        assert!(!layout.resize_auto_hidden(Tab::Library, 450.0), "the same size changes nothing");
+        assert!(layout.resize_auto_hidden(Tab::Library, 10.0));
+        assert_eq!(layout.auto_hidden[0].size, AUTO_HIDE_MIN);
+        assert!(layout.resize_auto_hidden(Tab::Library, 1.0e6));
+        assert_eq!(layout.auto_hidden[0].size, AUTO_HIDE_MAX);
+        assert!(!layout.resize_auto_hidden(Tab::Library, f32::NAN));
+        assert!(!layout.resize_auto_hidden(Tab::Inspector, 300.0), "a docked panel has no flyout");
+        layout.resize_auto_hidden(Tab::Library, 450.0);
+        let read = DockLayout::from_json(&layout.to_json()).unwrap();
+        assert_eq!(read.auto_hidden[0].size, 450.0);
     }
 
     #[test]
