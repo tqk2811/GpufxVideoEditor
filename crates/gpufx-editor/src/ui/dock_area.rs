@@ -513,7 +513,7 @@ fn show_tree(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRe
     // The headers: the tab bar of each stack, with its buttons at the right end.
     let language = state.language();
     let mut shapes = Vec::new();
-    for (_, leaf) in dock.iter_leaves().filter(|(path, _)| path.surface.is_main()) {
+    for (path, leaf) in dock.iter_leaves().filter(|(path, _)| path.surface.is_main()) {
         let (rect, body) = (leaf.rect, leaf.viewport);
         // Stops a point above the body, so the line under the header stays visible.
         // egui_dock draws the body's border a point inside the body (`rect_stroke_box`): the header
@@ -527,13 +527,37 @@ fn show_tree(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRe
         let lonely = window.is_some() && dock.iter_all_tabs().count() <= 1;
         let header = HeaderState { tab, pinned: true, can_float: !lonely, can_dock: window.is_some() };
         shapes.push(egui::Shape::rect_filled(bar, 0.0, header.fill()));
+        // With more than one tab, the open one is outlined and opens into the body, as in Visual Studio.
+        let active = (leaf.tabs.len() > 1)
+            .then(|| ui.ctx().read_response(tab_widget_id(id, egui_dock::TabPath::new(path.surface, path.node, leaf.active))))
+            .flatten()
+            .map(|title| Rect::from_min_max(egui::pos2(title.rect.min.x.max(bar.min.x), bar.min.y), egui::pos2(title.rect.max.x.min(bar.max.x), body.min.y)))
+            .filter(|title| title.width() > 0.0);
+        if let Some(title) = active {
+            shapes.push(egui::Shape::rect_filled(title, 0.0, theme::panel()));
+        }
         if let Some(action) = header_controls(ui, bar, header, language) {
             actions.push((tab, action));
         }
-        // After the buttons' strip, on top of everything: the line under the header, as strong as the body's border.
-        ui.painter().hline(bar.x_range(), body.min.y - 0.5, Stroke::new(1.0, theme::border()));
+        // After the buttons' strip, on top of everything: the line under the header, as strong as the
+        // body's border, broken under the open tab.
+        for range in header_underline(bar.x_range(), active.map(|title| title.x_range())) {
+            ui.painter().hline(range, body.min.y - 0.5, Stroke::new(1.0, theme::border()));
+        }
+        if let Some(title) = active {
+            let stroke = Stroke::new(1.0, theme::border());
+            let (left, right, top) = (title.left() + 0.5, title.right() - 0.5, title.top() + 0.5);
+            ui.painter().line_segment([egui::pos2(left, body.min.y), egui::pos2(left, top)], stroke);
+            ui.painter().line_segment([egui::pos2(left, top), egui::pos2(right, top)], stroke);
+            ui.painter().line_segment([egui::pos2(right, top), egui::pos2(right, body.min.y)], stroke);
+        }
         // And the sides of the header, which the body's border does not reach.
-        ui.painter().rect_stroke(Rect::from_min_max(bar.min, egui::pos2(bar.max.x, body.min.y)), 0.0, Stroke::new(1.0, theme::border()), egui::StrokeKind::Inside);
+        // Without its bottom edge, which the line above draws.
+        let outline = Rect::from_min_max(bar.min, egui::pos2(bar.max.x, body.min.y)).shrink(0.5);
+        let stroke = Stroke::new(1.0, theme::border());
+        ui.painter().line_segment([outline.left_bottom(), outline.left_top()], stroke);
+        ui.painter().line_segment([outline.left_top(), outline.right_top()], stroke);
+        ui.painter().line_segment([outline.right_top(), outline.right_bottom()], stroke);
     }
     ui.painter().set(fills, egui::Shape::Vec(shapes));
     // After `egui_dock` acted on the release: it may have moved the tab, which is found by value.
@@ -559,6 +583,12 @@ fn show_tree(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRe
             state.ui.dock.drop_empty_windows();
         }
     }
+}
+
+/// The parts of the line under a header across `bar`, left open under the open tab `active`.
+fn header_underline(bar: egui::Rangef, active: Option<egui::Rangef>) -> Vec<egui::Rangef> {
+    let Some(active) = active else { return vec![bar] };
+    [egui::Rangef::new(bar.min, active.min.max(bar.min)), egui::Rangef::new(active.max.min(bar.max), bar.max)].into_iter().filter(|range| range.span() > 0.0).collect()
 }
 
 /// A hash of the nodes and tabs of `dock`, by index: what `egui_dock` keeps paths into.
@@ -872,6 +902,14 @@ mod tests {
         assert_eq!(flyout_resized(Side::Bottom, 300.0, egui::vec2(0.0, -20.0), inner), 320.0);
         assert_eq!(flyout_resized(Side::Left, 300.0, egui::vec2(-1000.0, 0.0), inner), 80.0);
         assert_eq!(flyout_resized(Side::Left, 300.0, egui::vec2(5000.0, 0.0), inner), 900.0);
+    }
+
+    #[test]
+    fn the_line_under_a_header_breaks_under_the_open_tab() {
+        let bar = egui::Rangef::new(0.0, 300.0);
+        assert_eq!(header_underline(bar, None), vec![bar], "a single tab: the line runs across");
+        assert_eq!(header_underline(bar, Some(egui::Rangef::new(80.0, 160.0))), vec![egui::Rangef::new(0.0, 80.0), egui::Rangef::new(160.0, 300.0)]);
+        assert_eq!(header_underline(bar, Some(egui::Rangef::new(0.0, 90.0))), vec![egui::Rangef::new(90.0, 300.0)], "the first tab leaves no stub");
     }
 
     #[test]
