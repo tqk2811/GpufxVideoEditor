@@ -296,7 +296,11 @@ impl Presenter {
         let preview = self.preview_texture();
         let context = self.context.clone();
         let count = targets.len();
-        let mut repaint_delay = Duration::MAX;
+        // The viewports drawn this frame, and the repaint delays the last pass gave every viewport.
+        // Only the drawn ones count: a window that took no frame (minimised, covered) keeps the
+        // delay of its last pass, which could ask for frames without end.
+        let mut drawn: Vec<egui::ViewportId> = Vec::with_capacity(count);
+        let mut delays: Vec<(egui::ViewportId, Duration)> = Vec::new();
         let mut freed = Vec::new();
         for (index, (target, surface_texture)) in targets.into_iter().enumerate() {
                         let surface = match target {
@@ -306,6 +310,10 @@ impl Presenter {
                     None => continue,
                 },
             };
+            // When the main window takes no frame (minimised, covered, timed out) the floating
+            // windows still draw, without a root pass: egui forgets a child viewport only after a
+            // pass of its parent that did not show it, so theirs live on. The first of their passes
+            // then does what belongs to the whole frame (`Pass::first`).
             let pass = crate::ui::Pass { window: target, first: index == 0, last: index + 1 == count, maximized: surface.window.is_maximized() };
             let raw_input = surface.state.take_egui_input(&surface.window);
             let mut full_output = context.run_ui(raw_input, |root| {
@@ -318,9 +326,8 @@ impl Presenter {
                 }
                 ui(root, preview, pass)
             });
-            for viewport in full_output.viewport_output.values() {
-                repaint_delay = repaint_delay.min(viewport.repaint_delay);
-            }
+            drawn.push(surface.viewport);
+            delays = full_output.viewport_output.iter().map(|(id, viewport)| (*id, viewport.repaint_delay)).collect();
             surface.state.handle_platform_output(&surface.window, std::mem::take(&mut full_output.platform_output));
             let paint_jobs = context.tessellate(std::mem::take(&mut full_output.shapes), full_output.pixels_per_point);
             let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [surface.config.width, surface.config.height], pixels_per_point: full_output.pixels_per_point };
@@ -375,8 +382,14 @@ impl Presenter {
         for id in freed {
             self.renderer.free_texture(&id);
         }
-        Ok(repaint_delay)
+        Ok(drawn_repaint_delay(&drawn, &delays))
     }
+}
+
+/// The shortest repaint delay among the viewports `drawn` this frame, from the `delays` of the last
+/// pass, which hold every viewport's latest.
+fn drawn_repaint_delay(drawn: &[egui::ViewportId], delays: &[(egui::ViewportId, Duration)]) -> Duration {
+    delays.iter().filter(|(id, _)| drawn.contains(id)).map(|(_, delay)| *delay).min().unwrap_or(Duration::MAX)
 }
 
 /// The error for a surface that cannot be acquired on a lost device. Reconfiguring cannot help then,
@@ -459,6 +472,15 @@ mod tests {
         assert!(is_backing_off(Some(now + RESIZE_BACKOFF), now));
         assert!(is_backing_off(Some(now + RESIZE_BACKOFF), now + RESIZE_BACKOFF / 2));
         assert!(!is_backing_off(Some(now + RESIZE_BACKOFF), now + RESIZE_BACKOFF));
+    }
+
+    #[test]
+    fn only_the_viewports_drawn_set_the_repaint_delay() {
+        let floating = floating_viewport(1);
+        let delays = [(egui::ViewportId::ROOT, Duration::from_secs(1)), (floating, Duration::ZERO)];
+        assert_eq!(drawn_repaint_delay(&[egui::ViewportId::ROOT], &delays), Duration::from_secs(1), "a covered window's old zero delay does not keep the loop busy");
+        assert_eq!(drawn_repaint_delay(&[egui::ViewportId::ROOT, floating], &delays), Duration::ZERO);
+        assert_eq!(drawn_repaint_delay(&[], &delays), Duration::MAX);
     }
 
     #[test]

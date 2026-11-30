@@ -50,6 +50,8 @@ const PLAYING_REPAINT: Duration = Duration::from_millis(16);
 const DOCK_GEOMETRY_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// The smallest client size of a floating window.
 const FLOATING_MIN_SIZE: [u32; 2] = [320, 240];
+/// How long after a frame a redraw in the same turn of the event loop draws again.
+const MIN_FRAME_GAP: Duration = Duration::from_millis(8);
 /// How often the export bar moves.
 const EXPORT_REPAINT: Duration = Duration::from_millis(100);
 
@@ -197,6 +199,15 @@ struct Session {
     /// Set once this turn of the event loop drew a frame: every window draws in one frame, so the
     /// redraw events of the other windows in the same turn draw nothing more.
     drew_this_turn: bool,
+    /// When the last frame was drawn. The Windows move and resize loop may not end the turn, so a
+    /// frame older than [`MIN_FRAME_GAP`] lets a redraw draw again in the same turn.
+    last_draw: Option<Instant>,
+    /// The windows the last frame drew besides the one whose redraw event drew it. The next redraw
+    /// event of each is the one the frame already answered, and draws nothing.
+    answered: Vec<WindowId>,
+    /// Another frame is due once this turn ends: a redraw that came too soon after a frame, or a
+    /// request of the frame itself. `about_to_wait` asks every window then.
+    redraw_again: bool,
     #[cfg(debug_assertions)]
     smoke: Smoke,
 }
@@ -332,6 +343,9 @@ impl Session {
             dock_geometry_changed_at: None,
             floating_titles: HashMap::new(),
             drew_this_turn: false,
+            last_draw: None,
+            answered: Vec::new(),
+            redraw_again: false,
             #[cfg(debug_assertions)]
             smoke,
         };
@@ -814,9 +828,10 @@ impl Session {
             delay
         };
         self.next_repaint = self.smoke_exit_at().filter(|_| !self.state.is_playing()).or_else(|| Instant::now().checked_add(delay));
-        // A request can change the status line, which only the next frame shows.
+        // A request can change the status line, which only the next frame shows. Asked once the
+        // turn ends: a redraw asked now could be taken for one this frame already answered.
         if !requests.is_empty() {
-            self.presenter.request_redraw_all();
+            self.redraw_again = true;
         }
         for request in requests {
             self.handle(request);
@@ -2083,7 +2098,7 @@ impl ApplicationHandler<AgentWake> for EditorApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Some(message) = session.draw(event_loop).err() {
+                if let Some(message) = session.draw(event_loop, window).err() {
                     self.fail(event_loop, message);
                 }
             }
@@ -2094,6 +2109,10 @@ impl ApplicationHandler<AgentWake> for EditorApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(session) = self.session.as_mut() else { return };
         session.drew_this_turn = false;
+        session.answered.clear();
+        if std::mem::take(&mut session.redraw_again) {
+            session.presenter.request_redraw_all();
+        }
         let geometry_due = session.save_dock_geometry(false);
         let repaint = match session.next_repaint {
             Some(at) if at <= Instant::now() => {
@@ -2112,11 +2131,21 @@ impl ApplicationHandler<AgentWake> for EditorApp {
 
 impl Session {
     /// Draws a frame of every window, once per turn of the event loop, and ends the app when the
-    /// frame decided so.
-    fn draw(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        if std::mem::replace(&mut self.drew_this_turn, true) {
+    /// frame decided so. `window` is the window whose redraw event this is. A redraw that comes too
+    /// soon after a frame is asked again at the end of the turn.
+    fn draw(&mut self, event_loop: &ActiveEventLoop, window: WindowId) -> Result<(), String> {
+        if let Some(index) = self.answered.iter().position(|other| *other == window) {
+            self.answered.swap_remove(index);
             return Ok(());
         }
+        let now = Instant::now();
+        if !may_draw(self.drew_this_turn, self.last_draw, now) {
+            self.redraw_again = true;
+            return Ok(());
+        }
+        self.drew_this_turn = true;
+        self.last_draw = Some(now);
+        self.answered = std::iter::once(self.presenter.window().id()).chain(self.presenter.floating_windows().map(|(_, other)| other.id())).filter(|other| *other != window).collect();
         self.redraw(event_loop)?;
         if self.exit_accepted {
             self.save_dock_geometry(true);
@@ -2171,7 +2200,12 @@ impl Session {
                 self.floating_geometry_changed(id);
             }
             WindowEvent::Moved(_) => self.floating_geometry_changed(id),
-            WindowEvent::RedrawRequested => return self.draw(event_loop),
+            WindowEvent::RedrawRequested => {
+                let window = self.presenter.floating_windows().find(|(other, _)| *other == id).map(|(_, window)| window.id());
+                if let Some(window) = window {
+                    return self.draw(event_loop, window);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -2206,6 +2240,14 @@ fn cursor_in_window(window: &winit::window::Window) -> Option<egui::Pos2> {
 #[cfg(not(windows))]
 fn cursor_in_window(_window: &winit::window::Window) -> Option<egui::Pos2> {
     None
+}
+
+/// Whether a redraw event at `now` draws a frame: the first in a turn of the event loop does, and
+/// so does a later one once the last frame is [`MIN_FRAME_GAP`] old. The Windows move and resize
+/// loop dispatches the events of every window without ending the turn, and the windows must still
+/// draw while it runs.
+fn may_draw(drew_this_turn: bool, last_draw: Option<Instant>, now: Instant) -> bool {
+    !drew_this_turn || last_draw.is_none_or(|last| now.saturating_duration_since(last) >= MIN_FRAME_GAP)
 }
 
 /// Whether an event asks for another frame. egui-winit reports a repaint for the redraw event
@@ -2270,6 +2312,14 @@ mod tests {
     fn other_events_ask_only_when_egui_wants_a_repaint() {
         assert!(should_request_redraw(&WindowEvent::Focused(true), true));
         assert!(!should_request_redraw(&WindowEvent::Focused(true), false));
+    }
+
+    #[test]
+    fn a_redraw_draws_once_per_turn_until_the_last_frame_is_old() {
+        let now = Instant::now();
+        assert!(may_draw(false, Some(now), now), "the first redraw of a turn draws");
+        assert!(!may_draw(true, Some(now), now + MIN_FRAME_GAP / 2), "another window's redraw right after it does not");
+        assert!(may_draw(true, Some(now), now + MIN_FRAME_GAP), "a turn that never ends, as in a live resize, still draws");
     }
 
     #[test]
