@@ -218,6 +218,7 @@ impl Session {
         let attributes = undecorated(Window::default_attributes()).with_title("gpufx editor").with_inner_size(winit::dpi::LogicalSize::new(1280, 720)).with_min_inner_size(winit::dpi::LogicalSize::new(800, 500));
         let window = Arc::new(event_loop.create_window(attributes).map_err(|e| format!("creating the window failed: {e}"))?);
         crate::dpi_window::install(&window);
+        crate::frame_hit::install(&window);
         let presenter = Presenter::new(&gpu, window.clone())?;
         let producer_gpu = gpu.clone();
         let window_for_scan = window.clone();
@@ -765,11 +766,18 @@ impl Session {
         let mut requests = Vec::new();
         let state = &mut self.state;
         let mut ui_time = Duration::ZERO;
+        let mut caption_hits = Vec::new();
         let delay = self.presenter.render(&self.gpu, |root, preview, pass| {
             let started = Instant::now();
             ui::show_pass(root, state, &mut requests, preview, pass);
+            caption_hits.push((pass.window, ui::window_frame::take_hits(root.ctx()), root.ctx().pixels_per_point()));
             ui_time += started.elapsed();
         })?;
+        for (window, hits, scale) in caption_hits {
+            if let Some(window) = self.any_window(window) {
+                crate::frame_hit::set_hits(window, hits, scale);
+            }
+        }
         self.adopt_tear_offs(event_loop);
         self.sync_floating_windows(event_loop);
         let next_drop = self.tasks.next_file_drop(&mut self.state);
@@ -970,6 +978,7 @@ impl Session {
             let opened = event_loop.create_window(attributes).map_err(|e| format!("creating the window failed: {e}")).and_then(|window| {
                 let window = Arc::new(window);
                 crate::dpi_window::install(&window);
+                crate::frame_hit::install(&window);
                 self.presenter.add_window(&self.gpu, id, window.clone())?;
                 window.request_redraw();
                 Ok(())
@@ -1695,9 +1704,9 @@ impl Session {
         }
     }
 
-    /// Does what the title bar the windows lack did: see `ui::window_frame`.
+    /// Does what the buttons of the title bar the windows lack did: see `ui::window_frame`. Moving
+    /// and resizing are Windows' own (`crate::frame_hit`).
     fn window_command(&mut self, id: Option<u64>, command: ui::WindowCommand) {
-        use winit::window::ResizeDirection;
         if command == ui::WindowCommand::Close {
             match id {
                 // As the close button of the title bar did: the unsaved changes are asked about.
@@ -1716,34 +1725,10 @@ impl Session {
                 None => return,
             },
         };
-        let modal = match command {
-            ui::WindowCommand::Drag => window.drag_window().is_ok(),
-            ui::WindowCommand::Resize(edge) => window
-                .drag_resize_window(match edge {
-                    ui::ResizeEdge::North => ResizeDirection::North,
-                    ui::ResizeEdge::South => ResizeDirection::South,
-                    ui::ResizeEdge::East => ResizeDirection::East,
-                    ui::ResizeEdge::West => ResizeDirection::West,
-                    ui::ResizeEdge::NorthEast => ResizeDirection::NorthEast,
-                    ui::ResizeEdge::NorthWest => ResizeDirection::NorthWest,
-                    ui::ResizeEdge::SouthEast => ResizeDirection::SouthEast,
-                    ui::ResizeEdge::SouthWest => ResizeDirection::SouthWest,
-                })
-                .is_ok(),
-            ui::WindowCommand::Minimize => {
-                window.set_minimized(true);
-                false
-            }
-            ui::WindowCommand::ToggleMaximize => {
-                window.set_maximized(!window.is_maximized());
-                false
-            }
-            ui::WindowCommand::Close => false,
-        };
-        // Windows moves or resizes the window in a loop of its own that eats the release: egui would
-        // think the button still down.
-        if modal {
-            self.presenter.focus_lost(id, &mut self.state);
+        match command {
+            ui::WindowCommand::Minimize => window.set_minimized(true),
+            ui::WindowCommand::ToggleMaximize => window.set_maximized(!window.is_maximized()),
+            ui::WindowCommand::Close => {}
         }
     }
 
@@ -2395,8 +2380,10 @@ mod tests {
     }
 }
 
-/// Attributes for a window without the OS title bar and borders: the editor draws its own bar,
-/// buttons and resize band (`ui::window_frame`). On Windows winit keeps the caption and thick frame
+/// Attributes for a window without the OS title bar and borders: the editor draws its own bar and
+/// buttons (`ui::window_frame`), and tells Windows where they are (`crate::frame_hit`), which moves
+/// and resizes the window as with its own frame. On Windows winit keeps the caption and thick frame
+
 /// styles, so Aero snap, the minimise and maximise animations and the rounded corners stay, and it
 /// fits a maximised window to the work area, above the taskbar; the shadow is asked for.
 fn undecorated(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {

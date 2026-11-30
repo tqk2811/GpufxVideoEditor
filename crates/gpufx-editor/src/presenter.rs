@@ -314,7 +314,7 @@ impl Presenter {
             // windows still draw, without a root pass: egui forgets a child viewport only after a
             // pass of its parent that did not show it, so theirs live on. The first of their passes
             // then does what belongs to the whole frame (`Pass::first`).
-            let pass = crate::ui::Pass { window: target, first: index == 0, last: index + 1 == count, maximized: surface.window.is_maximized() };
+            let pass = crate::ui::Pass { window: target, first: index == 0, last: index + 1 == count, maximized: surface.window.is_maximized(), maximize_hovered: crate::frame_hit::maximize_hovered(&surface.window) };
             let raw_input = surface.state.take_egui_input(&surface.window);
             let mut full_output = context.run_ui(raw_input, |root| {
                 if target.is_none() {

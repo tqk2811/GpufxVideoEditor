@@ -20,14 +20,14 @@ mod timeline_panel;
 mod top_bar;
 mod tracking_inspector;
 mod tracking_overlay;
-mod window_frame;
+pub mod window_frame;
 
 use crate::editor::{EditorState, Status};
 use crate::i18n::{Language, Message};
 use crate::layout::{bands, Bands};
 use crate::presenter::PreviewTexture;
 pub use dock_area::tab_title;
-pub use window_frame::{ResizeEdge, WindowCommand};
+pub use window_frame::WindowCommand;
 use egui::{CornerRadius, Event, Key, Modifiers, Rect, UiBuilder};
 
 /// Seconds Alt + wheel must rest before the track height is saved.
@@ -92,13 +92,15 @@ pub struct Pass {
     pub window: Option<u64>,
     pub first: bool,
     pub last: bool,
-    /// The window is maximised: it shows Restore and has no resize band.
+    /// The window is maximised: it shows Restore.
     pub maximized: bool,
+    /// The pointer is over the Maximize button, which Windows owns (see `crate::frame_hit`).
+    pub maximize_hovered: bool,
 }
 
 impl Pass {
     /// The main window alone.
-    pub const MAIN: Self = Self { window: None, first: true, last: true, maximized: false };
+    pub const MAIN: Self = Self { window: None, first: true, last: true, maximized: false, maximize_hovered: false };
 }
 
 /// Draws the main window as the whole frame.
@@ -108,6 +110,7 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiR
 
 pub fn show_pass(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, pass: Pass) {
     theme::apply(root.ctx(), state.ui.theme);
+    window_frame::set_maximize_hovered(root.ctx(), pass.maximize_hovered);
     if pass.first {
         begin_frame(root.ctx(), state);
     }
@@ -119,10 +122,6 @@ pub fn show_pass(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
         }
         None => editing_panels(root, state, requests, preview, pass.maximized),
         Some(window) => floating_panels(root, state, requests, preview, window, pass.maximized),
-    }
-    if pass.window.is_some() || !state.ui.fullscreen {
-        let screen = root.max_rect();
-        window_frame::resize_borders(root, screen, pass.maximized, pass.window, requests);
     }
     if pass.window.is_none() {
         if state.ui.packages.open {
@@ -204,7 +203,7 @@ fn floating_panels(root: &mut egui::Ui, state: &mut EditorState, requests: &mut 
     let body = Rect::from_min_max(egui::pos2(screen.min.x, bar.max.y), screen.max);
     let language = state.language();
     in_rect(root, "floating-bar", bar, |ui| {
-        window_frame::caption_area(ui, bar, Some(window), requests);
+        window_frame::caption_area(ui, bar);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             window_frame::caption_buttons(ui, language, maximized, Some(window), requests);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -585,7 +584,8 @@ mod tests {
         let viewport_id = egui::ViewportId::from_hash_of(window);
         let mut raw = egui::RawInput { events, viewport_id, ..window_input(640.0, 420.0) };
         raw.viewports.insert(viewport_id, egui::ViewportInfo::default());
-        run_frame(ctx, raw, |ui| show_pass(ui, state, &mut requests, None, Pass { window: Some(window), first: true, last: true, maximized: false }));
+        run_frame(ctx, raw, |ui| show_pass(ui, state, &mut requests, None, Pass { window: Some(window), ..Pass::MAIN }));
+
         requests
     }
 
@@ -1391,45 +1391,57 @@ mod tests {
         assert_eq!(state.project().tracks[0].clips.len(), 1, "S types into the text edit instead of splitting");
     }
 
-    /// Presses at `at`, moves `by` with the button held and lets go, one frame each.
-    fn press_and_move(ctx: &egui::Context, state: &mut EditorState, at: egui::Pos2, by: egui::Vec2) -> (Vec<UiRequest>, CursorIcon) {
-        let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-        let mut requests = Vec::new();
-        let mut cursor = CursorIcon::Default;
-        for (index, events) in [vec![Event::PointerMoved(at)], vec![button(at, true)], vec![Event::PointerMoved(at + by)], vec![button(at + by, false)]].into_iter().enumerate() {
-            let (more, icon) = show_frame_at(ctx, state, index as f64 * 0.05, events);
-            requests.extend(more);
-            if index == 1 {
-                cursor = icon;
-            }
-        }
-        (requests, cursor)
-    }
-
     fn window_commands(requests: &[UiRequest]) -> Vec<(Option<u64>, WindowCommand)> {
         requests.iter().filter_map(|request| if let UiRequest::Window { window, command } = request { Some((*window, *command)) } else { None }).collect()
     }
 
-    #[test]
-    fn dragging_the_empty_top_bar_moves_the_window_and_the_menus_keep_their_presses() {
-        let top = bands(window()).top_bar;
-        let (requests, _) = press_and_move(&egui::Context::default(), &mut state(), egui::pos2(top.center().x, top.center().y), egui::vec2(40.0, 10.0));
-        assert_eq!(window_commands(&requests), vec![(None, WindowCommand::Drag)], "over the project name too");
-        let (requests, _) = press_and_move(&egui::Context::default(), &mut state(), egui::pos2(30.0, top.center().y), egui::vec2(40.0, 10.0));
-        assert!(window_commands(&requests).is_empty(), "the file menu: {requests:?}");
+    /// The bar a pass of `pass` marks for Windows, after a frame to lay it out.
+    fn caption_hits(state: &mut EditorState, pass: Pass, raw: impl Fn() -> egui::RawInput) -> Option<crate::frame_hit::CaptionHits> {
+        let ctx = egui::Context::default();
+        let mut requests = Vec::new();
+        let mut hits = None;
+        for _ in 0..2 {
+            run_frame(&ctx, raw(), |ui| {
+                show_pass(ui, state, &mut requests, None, pass);
+                hits = window_frame::take_hits(ui.ctx());
+            });
+        }
+        hits
+    }
+
+    /// What Windows makes of `at` on a maximised window, which has no resize edges in the way.
+    fn hit_at(hits: &crate::frame_hit::CaptionHits, size: egui::Vec2, at: egui::Pos2) -> crate::frame_hit::Hit {
+        crate::frame_hit::hit_test(at, size, true, 5.0, 16.0, Some(hits))
     }
 
     #[test]
-    fn a_double_click_on_the_empty_top_bar_maximises() {
-        let at = bands(window()).top_bar.center();
-        let ctx = egui::Context::default();
-        let mut state = state();
-        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-        let mut requests = Vec::new();
-        for (index, events) in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![button(true)], vec![button(false)]].into_iter().enumerate() {
-            requests.extend(show_frame_at(&ctx, &mut state, index as f64 * 0.05, events).0);
-        }
-        assert_eq!(window_commands(&requests), vec![(None, WindowCommand::ToggleMaximize)]);
+    fn the_empty_top_bar_moves_the_window_and_its_controls_keep_their_presses() {
+        use crate::frame_hit::Hit;
+        let hits = caption_hits(&mut state(), Pass::MAIN, || window_input(1280.0, 720.0)).expect("the top bar is marked");
+        let top = bands(window()).top_bar;
+        let y = top.center().y;
+        assert_eq!(hit_at(&hits, window(), top.center()), Hit::Caption, "over the project name too");
+        assert_eq!(hit_at(&hits, window(), egui::pos2(30.0, y)), Hit::Client, "the file menu");
+        assert_eq!(hit_at(&hits, window(), egui::pos2(top.right() - 22.0, y)), Hit::Client, "the close button");
+        assert_eq!(hit_at(&hits, window(), egui::pos2(top.right() - 110.0, y)), Hit::Client, "the minimise button");
+        assert_eq!(hit_at(&hits, window(), egui::pos2(top.right() - 66.0, y)), Hit::MaximizeButton, "Windows shows its snap layouts there");
+        assert_eq!(hit_at(&hits, window(), egui::pos2(640.0, 400.0)), Hit::Client, "the panels");
+    }
+
+    #[test]
+    fn the_fullscreen_player_marks_no_bar() {
+        assert_eq!(caption_hits(&mut fullscreen_state(), Pass::MAIN, || window_input(1280.0, 720.0)), None);
+    }
+
+    #[test]
+    fn the_bar_is_marked_in_physical_pixels() {
+        let raw = || {
+            let mut raw = window_input(640.0, 360.0);
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(2.0);
+            raw
+        };
+        let hits = caption_hits(&mut state(), Pass::MAIN, raw).unwrap();
+        assert_eq!(hits.caption.width(), 1280.0, "640 points at two pixels each");
     }
 
     #[test]
@@ -1444,35 +1456,23 @@ mod tests {
     }
 
     #[test]
-    fn the_window_edges_resize_with_the_matching_cursor_unless_maximised() {
-        let (requests, cursor) = press_and_move(&egui::Context::default(), &mut state(), egui::pos2(1.0, 1.0), egui::vec2(-10.0, -10.0));
-        assert_eq!(window_commands(&requests), vec![(None, WindowCommand::Resize(ResizeEdge::NorthWest))]);
-        assert_eq!(cursor, CursorIcon::ResizeNorthWest);
-        let (requests, cursor) = press_and_move(&egui::Context::default(), &mut state(), egui::pos2(1279.0, 400.0), egui::vec2(10.0, 0.0));
-        assert_eq!(window_commands(&requests), vec![(None, WindowCommand::Resize(ResizeEdge::East))], "over the panels too");
-        assert_eq!(cursor, CursorIcon::ResizeEast);
-        let mut state = state();
-        let ctx = egui::Context::default();
-        let mut requests = Vec::new();
-        let at = egui::pos2(1279.0, 400.0);
-        for events in [vec![Event::PointerMoved(at)], vec![Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]] {
-            run_frame(&ctx, egui::RawInput { events, ..window_input(1280.0, 720.0) }, |ui| show_pass(ui, &mut state, &mut requests, None, Pass { maximized: true, ..Pass::MAIN }));
-        }
-        assert!(window_commands(&requests).is_empty(), "a maximised window does not resize: {requests:?}");
-    }
-
-    #[test]
     fn the_floating_bar_moves_its_window_and_closes_it() {
         use crate::dock::Tab;
         let (mut state, id) = torn_off(Tab::Inspector);
         let ctx = egui::Context::default();
-        let at = egui::pos2(320.0, FLOATING_BAR_HEIGHT / 2.0);
         let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-        let mut requests = Vec::new();
-        for events in [vec![Event::PointerMoved(at)], vec![button(at, true)], vec![Event::PointerMoved(at + egui::vec2(30.0, 5.0))], vec![button(at + egui::vec2(30.0, 5.0), false)]] {
-            requests.extend(floating_frame(&ctx, &mut state, id, events));
-        }
-        assert_eq!(window_commands(&requests), vec![(Some(id), WindowCommand::Drag)]);
+        let viewport_id = egui::ViewportId::from_hash_of(id);
+        let raw = || {
+            let mut raw = egui::RawInput { viewport_id, ..window_input(640.0, 420.0) };
+            raw.viewports.insert(viewport_id, egui::ViewportInfo::default());
+            raw
+        };
+        let hits = caption_hits(&mut state, Pass { window: Some(id), ..Pass::MAIN }, raw).expect("the floating bar is marked");
+        let size = egui::vec2(640.0, 420.0);
+        let y = FLOATING_BAR_HEIGHT / 2.0;
+        assert_eq!(hit_at(&hits, size, egui::pos2(400.0, y)), crate::frame_hit::Hit::Caption, "the bar moves its window");
+        assert_eq!(hit_at(&hits, size, egui::pos2(640.0 - 22.0, y)), crate::frame_hit::Hit::Client, "the close button");
+        assert_eq!(hit_at(&hits, size, egui::pos2(640.0 - 66.0, y)), crate::frame_hit::Hit::MaximizeButton);
         let close = egui::pos2(640.0 - 22.0, FLOATING_BAR_HEIGHT / 2.0);
         let mut requests = Vec::new();
         for events in [vec![Event::PointerMoved(close)], vec![button(close, true)], vec![button(close, false)]] {

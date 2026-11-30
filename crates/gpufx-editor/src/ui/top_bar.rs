@@ -17,7 +17,7 @@ const AUTOSAVE_CHOICES: [u64; 6] = [0, 30, 60, 120, 300, 600];
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, maximized: bool) {
     let rect = ui.max_rect();
     // Before the controls, which lie over it.
-    window_frame::caption_area(ui, rect, None, requests);
+    window_frame::caption_area(ui, rect);
     ui.allocate_ui_with_layout(rect.size(), Layout::left_to_right(Align::Center), |ui| {
         ui.add_space(10.0);
         let (language, agent_access) = (state.language(), state.agent_access);
