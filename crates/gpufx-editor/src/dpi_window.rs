@@ -34,7 +34,12 @@ mod imp {
         match message {
             WM_DPICHANGED => {
                 // SAFETY: for WM_DPICHANGED, `lparam` points to the suggested RECT.
-                let suggested = unsafe { *(lparam as *const RECT) };
+                let mut suggested = unsafe { *(lparam as *const RECT) };
+                // A window held by the pointer during a move keeps the held point under it.
+                if let Some([x, y]) = crate::frame_hit::held_origin(hwnd, (wparam & 0xffff) as u32) {
+                    let (width, height) = (suggested.right - suggested.left, suggested.bottom - suggested.top);
+                    suggested = RECT { left: x, top: y, right: x + width, bottom: y + height };
+                }
                 SUGGESTED.set(Some(suggested));
                 let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
                 SUGGESTED.set(None);

@@ -340,7 +340,9 @@ fn resolve_file_drops(ui: &egui::Ui, state: &mut EditorState, timeline_rect: Rec
         return;
     }
     let points = ui.ctx().pixels_per_point();
-    let place = first.map(|at| Pos2::new(at.x / points, at.y / points)).or_else(|| ui.ctx().pointer_latest_pos());
+    // A drop on another window did not fall on the timeline.
+    let same_window = state.ui.files_dropped_viewport == ui.ctx().viewport_id();
+    let place = first.filter(|_| same_window).map(|at| Pos2::new(at.x / points, at.y / points)).or_else(|| ui.ctx().pointer_latest_pos().filter(|_| same_window));
     let Some(pointer) = place.filter(|pointer| timeline_rect.contains(*pointer)) else {
         state.report_info(Message::DropOnTimeline);
         return;

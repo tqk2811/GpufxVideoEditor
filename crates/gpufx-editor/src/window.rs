@@ -46,6 +46,12 @@ use crate::ui::{self, UiRequest};
 
 /// How often the playhead moves while playing.
 const PLAYING_REPAINT: Duration = Duration::from_millis(16);
+/// How long a floating window must rest after a move or resize before its place is saved.
+const DOCK_GEOMETRY_SAVE_DELAY: Duration = Duration::from_millis(500);
+/// The smallest client size of a floating window, in logical pixels (points at 100 % zoom).
+const FLOATING_MIN_SIZE: [f64; 2] = [320.0, 240.0];
+/// How long after a frame a redraw in the same turn of the event loop draws again.
+const MIN_FRAME_GAP: Duration = Duration::from_millis(8);
 /// How often the export bar moves.
 const EXPORT_REPAINT: Duration = Duration::from_millis(100);
 
@@ -186,6 +192,25 @@ struct Session {
     proxy_sources: (Option<(u64, usize)>, Vec<(String, PathBuf)>),
     /// The status revision of the proxies the badges were built from.
     proxy_statuses: Option<u64>,
+    /// When a floating window last moved or was resized; its place is saved once it rests.
+    dock_geometry_changed_at: Option<Instant>,
+    /// The titles now on the floating windows, by id.
+    floating_titles: HashMap<u64, String>,
+    /// Set once this turn of the event loop drew a frame: every window draws in one frame, so the
+    /// redraw events of the other windows in the same turn draw nothing more.
+    drew_this_turn: bool,
+    /// When the last frame was drawn. The Windows move and resize loop may not end the turn, so a
+    /// frame older than [`MIN_FRAME_GAP`] lets a redraw draw again in the same turn.
+    last_draw: Option<Instant>,
+    /// The windows the last frame drew besides the one whose redraw event drew it. The next redraw
+    /// event of each is the one the frame already answered, and draws nothing.
+    answered: Vec<WindowId>,
+    /// When the frame that filled `answered` finished. The OS move loop never ends the turn, so
+    /// the list expires after [`MIN_FRAME_GAP`] instead: a later redraw is a new one.
+    answered_at: Option<Instant>,
+    /// Another frame is due once this turn ends: a redraw that came too soon after a frame, or a
+    /// request of the frame itself. `about_to_wait` asks every window then.
+    redraw_again: bool,
     #[cfg(debug_assertions)]
     smoke: Smoke,
 }
@@ -193,9 +218,10 @@ struct Session {
 impl Session {
     fn open(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<AgentWake>) -> Result<Self, String> {
         let gpu = Arc::new(Gpu::create()?);
-        let attributes = Window::default_attributes().with_title("gpufx editor").with_inner_size(winit::dpi::LogicalSize::new(1280, 720)).with_min_inner_size(winit::dpi::LogicalSize::new(800, 500));
+        let attributes = undecorated(Window::default_attributes()).with_title("gpufx editor").with_inner_size(winit::dpi::LogicalSize::new(1280, 720)).with_min_inner_size(winit::dpi::LogicalSize::new(800, 500));
         let window = Arc::new(event_loop.create_window(attributes).map_err(|e| format!("creating the window failed: {e}"))?);
         crate::dpi_window::install(&window);
+        crate::frame_hit::install(&window);
         let presenter = Presenter::new(&gpu, window.clone())?;
         let producer_gpu = gpu.clone();
         let window_for_scan = window.clone();
@@ -215,6 +241,8 @@ impl Session {
         let mut state = EditorState::default();
         state.set_language(crate::settings::startup_language());
         state.ui.dock = crate::settings::startup_dock_layout();
+        // A saved floating window goes onto a monitor there is now; one that cannot docks back.
+        state.ui.dock.fit_onto(&monitor_rects(event_loop));
         if let Some(height) = crate::settings::startup_track_height() {
             state.view.set_track_height(height);
         }
@@ -316,9 +344,17 @@ impl Session {
             next_proxy_recheck: Instant::now() + crate::proxy::RECHECK_INTERVAL,
             proxy_sources: (None, Vec::new()),
             proxy_statuses: None,
+            dock_geometry_changed_at: None,
+            floating_titles: HashMap::new(),
+            drew_this_turn: false,
+            last_draw: None,
+            answered: Vec::new(),
+            answered_at: None,
+            redraw_again: false,
             #[cfg(debug_assertions)]
             smoke,
         };
+        session.sync_floating_windows(event_loop);
         if crate::settings::startup_agent_access() {
             session.set_agent_access(true);
         }
@@ -711,7 +747,7 @@ impl Session {
         self.surface_error = error;
     }
 
-    fn redraw(&mut self) -> Result<(), String> {
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
         self.collect_catalog();
         self.collect_audio_library();
         self.collect_sticker_library();
@@ -731,14 +767,27 @@ impl Session {
             self.set_surface_error(retried.err());
         }
         self.state.ui.fullscreen = self.presenter.window().fullscreen().is_some();
+        self.finish_window_drags();
         let mut requests = Vec::new();
         let state = &mut self.state;
         let mut ui_time = Duration::ZERO;
-        let delay = self.presenter.render(&self.gpu, |root, preview| {
+        let mut caption_hits = Vec::new();
+        let delay = self.presenter.render(&self.gpu, |root, preview, pass| {
             let started = Instant::now();
-            ui::show(root, state, &mut requests, preview);
-            ui_time = started.elapsed();
+            ui::show_pass(root, state, &mut requests, preview, pass);
+            caption_hits.push((pass.window, ui::window_frame::take_hits(root.ctx()), root.ctx().pixels_per_point()));
+            ui_time += started.elapsed();
         })?;
+        for (window, hits, scale) in caption_hits {
+            if let Some(window) = self.any_window(window) {
+                crate::frame_hit::set_hits(window, hits, scale);
+            }
+        }
+        self.adopt_tear_offs(event_loop);
+        let open_before: Vec<u64> = self.presenter.floating_windows().map(|(id, _)| id).collect();
+        self.sync_floating_windows(event_loop);
+        let opened: Vec<u64> = self.presenter.floating_windows().map(|(id, _)| id).filter(|id| !open_before.contains(id)).collect();
+        self.start_native_moves(&opened);
         let next_drop = self.tasks.next_file_drop(&mut self.state);
         self.perform(next_drop);
         if let Some(clip) = self.state.ui.font_file_request.take() {
@@ -795,9 +844,10 @@ impl Session {
             delay
         };
         self.next_repaint = self.smoke_exit_at().filter(|_| !self.state.is_playing()).or_else(|| Instant::now().checked_add(delay));
-        // A request can change the status line, which only the next frame shows.
+        // A request can change the status line, which only the next frame shows. Asked once the
+        // turn ends: a redraw asked now could be taken for one this frame already answered.
         if !requests.is_empty() {
-            self.window.request_redraw();
+            self.redraw_again = true;
         }
         for request in requests {
             self.handle(request);
@@ -861,6 +911,263 @@ impl Session {
         self.poll_playback();
         self.playback = None;
         self.state.reopen_playback();
+    }
+
+    /// Writes the dock layout to the settings, and remembers it as the one saved.
+    fn save_dock_layout(&mut self) {
+        self.dock_geometry_changed_at = None;
+        self.state.ui.dock_saved = Some(self.state.ui.dock.shape());
+        if let Err(message) = crate::settings::save_dock_layout(&self.state.ui.dock) {
+            self.state.report_error(Message::PanelSizesSaveFailed(message));
+        }
+    }
+
+    /// Saves where the floating windows are if one moved and has rested since, or at once with
+    /// `now`. Returns when to check again while one still moves.
+    fn save_dock_geometry(&mut self, now: bool) -> Option<Instant> {
+        let changed_at = self.dock_geometry_changed_at?;
+        let due = changed_at + DOCK_GEOMETRY_SAVE_DELAY;
+        if now || Instant::now() >= due {
+            self.save_dock_layout();
+            return None;
+        }
+        Some(due)
+    }
+
+    /// The main window (`None`) or floating window `id`.
+    fn any_window(&self, window: Option<u64>) -> Option<&Window> {
+        match window {
+            None => Some(self.presenter.window()),
+            Some(id) => self.presenter.floating_windows().find(|(other, _)| *other == id).map(|(_, window)| window),
+        }
+    }
+
+    /// Gives the tabs dragged out of a dock area this frame windows of their own, where they were
+    /// dropped.
+    fn adopt_tear_offs(&mut self, event_loop: &ActiveEventLoop) {
+        let tear_offs = std::mem::take(&mut self.state.ui.dock.tear_offs);
+        if tear_offs.is_empty() {
+            return;
+        }
+        let monitors = monitor_rects(event_loop);
+        for tear_off in tear_offs {
+            let source = self.any_window(tear_off.from);
+            // The outer corner, as the layout saves and restores: the windows have the same style,
+            // so their client areas lie the same way inside them.
+            let origin = source.and_then(|window| window.outer_position().ok()).map_or([0, 0], |position| [position.x, position.y]);
+            let source_scale = tear_off.pixels_per_point as f64;
+            let zoom = source.map_or(1.0, |window| source_scale / window.scale_factor());
+            let tabs = [origin[0] + (tear_off.at.x as f64 * source_scale) as i32, origin[1] + (tear_off.at.y as f64 * source_scale) as i32];
+            // The new window takes the scale of the monitor the tabs were dropped on.
+            let scale = monitor_scale_at(event_loop, tabs).map_or(source_scale, |scale| scale * zoom);
+            let (position, size) = tear_off_geometry(tabs, tear_off.size, scale);
+            let (position, size) = crate::dock::fit_window(position, size, &monitors).unwrap_or((position, size));
+            // Torn off mid-drag: the window opens with its tab under the pointer, which the OS
+            // then moves it with. Not fitted onto a monitor, or it would leave the pointer.
+            let live = tear_off.live.and_then(|grab| crate::frame_hit::cursor_position().map(|cursor| (cursor, grab)));
+            let position = live.map_or(position, |(cursor, grab)| grabbed_window_position(cursor, grab, scale));
+            let id = self.state.ui.dock.add_window(tear_off.state, position, size);
+            if let Some((_, grab)) = live {
+                self.state.ui.dock.native_moves.push(crate::dock::NativeMove { window: id, from: tear_off.from, grab });
+            }
+        }
+        self.save_dock_layout();
+    }
+
+    /// Hands each floating window a tab drag asked to move to the OS, which moves it with the
+    /// pointer while the button stays down. The window is first put with the grabbed point under
+    /// the pointer. The window the drag began in forgets the press, which the OS now has.
+    ///
+    /// A window `opened` in this frame waits for the next one: it has not drawn yet, and the move
+    /// loop the OS enters right away would leave it white until the button is released.
+    fn start_native_moves(&mut self, opened: &[u64]) {
+        let (moves, waiting) = split_native_moves(std::mem::take(&mut self.state.ui.dock.native_moves), opened);
+        self.state.ui.dock.native_moves = waiting;
+        for crate::dock::NativeMove { window: id, from, grab } in moves {
+            self.presenter.focus_lost(from, &mut self.state);
+            // A release that came before the window did would leave it stuck to the pointer.
+            if !crate::frame_hit::primary_button_down() {
+                continue;
+            }
+            let Some((_, window)) = self.presenter.floating_windows().find(|(other, _)| *other == id) else { continue };
+            // The editor's zoom on top of the scale of the monitor the window is on.
+            let zoom = self.state.ui.dock.area(Some(id)).map_or(1.0, |area| area.pixels_per_point as f64 / window.scale_factor());
+            // The pointer kept moving while the window was opened and drew its first frame, and
+            // the OS keeps the offset it finds when the move starts: put the grabbed point back
+            // under the pointer first, for a window just torn off as for one moving its only tab.
+            if let Some(cursor) = crate::frame_hit::cursor_position() {
+                // A fast drag may have taken the pointer onto a monitor of another scale. Moving
+                // the window there changes its scale on the way, so it is placed a second time
+                // with the scale it then has.
+                for _ in 0..2 {
+                    let [x, y] = grabbed_window_position(cursor, grab, window.scale_factor() * zoom);
+                    window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                }
+            }
+            // The OS keeps its own offset from where the pointer is when its move starts, later.
+            crate::frame_hit::hold(window, Some(window_grab(grab, zoom)));
+            if let Err(error) = window.drag_window() {
+                crate::frame_hit::hold(window, None);
+                eprintln!("moving the floating window failed: {error}");
+            } else if !crate::frame_hit::primary_button_down() {
+                // Released already: the move will not start, and its hold must not wait for one.
+                crate::frame_hit::hold(window, None);
+            }
+        }
+    }
+
+    /// Floating window `id` moved: while the OS moves it, finds the dock area under the pointer,
+    /// whose window then draws the guides.
+    fn track_window_drag(&mut self, id: u64) {
+        let Some((_, window)) = self.presenter.floating_windows().find(|(other, _)| *other == id) else { return };
+        if !crate::frame_hit::is_moving(window) {
+            return;
+        }
+        let over = crate::frame_hit::cursor_position().and_then(|cursor| self.dock_area_under(cursor, id));
+        let drag = Some(crate::dock::WindowDrag { window: id, over });
+        if self.state.ui.dock.window_drag != drag {
+            self.state.ui.dock.window_drag = drag;
+            self.presenter.request_redraw_all();
+        }
+    }
+
+    /// The dock area at `cursor` (physical screen pixels) of the top window there other than
+    /// floating window `except`: the floating windows are taken to lie above the main window.
+    fn dock_area_under(&self, cursor: [i32; 2], except: u64) -> Option<crate::dock::DragOver> {
+        let floating = self.presenter.floating_windows().filter(|(id, _)| *id != except).map(|(id, window)| (Some(id), window));
+        let mut candidates: Vec<(Option<u64>, &Window)> = floating.collect();
+        candidates.reverse();
+        candidates.push((None, self.presenter.window()));
+        let (target, window) = candidates.into_iter().find(|(_, window)| {
+            let (Ok(inner), size) = (window.inner_position(), window.inner_size()) else { return false };
+            window.is_minimized() != Some(true) && (inner.x..inner.x + size.width as i32).contains(&cursor[0]) && (inner.y..inner.y + size.height as i32).contains(&cursor[1])
+        })?;
+        let area = self.state.ui.dock.area(target)?;
+        let inner = window.inner_position().ok()?;
+        let scale = area.pixels_per_point.max(0.01);
+        let pointer = egui::pos2((cursor[0] - inner.x) as f32 / scale, (cursor[1] - inner.y) as f32 / scale);
+        area.rect.contains(pointer).then_some(crate::dock::DragOver { window: target, pointer })
+    }
+
+    /// A floating window the OS moved was let go: over a guide, its tabs dock there and the
+    /// window closes; elsewhere it stays where it was left.
+    fn finish_window_drags(&mut self) {
+        let ended: Vec<u64> = self.presenter.floating_windows().filter(|(_, window)| crate::frame_hit::take_move_end(window)).map(|(id, _)| id).collect();
+        if ended.is_empty() {
+            return;
+        }
+        for id in ended {
+            let over = crate::frame_hit::cursor_position().and_then(|cursor| self.dock_area_under(cursor, id));
+            if self.state.ui.dock.window_drag.is_some_and(|drag| drag.window == id) {
+                self.state.ui.dock.window_drag = None;
+            }
+            let target = over.and_then(|over| Some((over.window, self.state.ui.dock.drop_target(over)?)));
+            if let Some((into, target)) = target {
+                if self.state.ui.dock.dock_window_into(id, into, target) {
+                    self.close_gone_windows();
+                    self.save_dock_layout();
+                    if let Some(window) = self.any_window(into) {
+                        window.focus_window();
+                    }
+                }
+            }
+        }
+        self.presenter.request_redraw_all();
+    }
+
+    /// Opens a real window for each floating window of the layout without one, and closes those
+    /// whose floating window left the layout. A window that cannot open docks its tabs back.
+    fn sync_floating_windows(&mut self, event_loop: &ActiveEventLoop) {
+        self.close_gone_windows();
+        let wanted: Vec<u64> = self.state.ui.dock.windows.iter().map(|window| window.id).collect();
+        let mut failed = false;
+        for id in wanted {
+            if self.presenter.floating_windows().any(|(other, _)| other == id) {
+                continue;
+            }
+            let Some(layout) = self.state.ui.dock.window(id) else { continue };
+            let attributes = undecorated(Window::default_attributes())
+                .with_title("gpufx editor")
+                .with_position(winit::dpi::PhysicalPosition::new(layout.position[0], layout.position[1]))
+                .with_inner_size(winit::dpi::PhysicalSize::new(layout.size[0], layout.size[1]))
+                .with_min_inner_size(winit::dpi::LogicalSize::new(FLOATING_MIN_SIZE[0], FLOATING_MIN_SIZE[1]));
+            let opened = event_loop.create_window(attributes).map_err(|e| format!("creating the window failed: {e}")).and_then(|window| {
+                let window = Arc::new(window);
+                crate::dpi_window::install(&window);
+                crate::frame_hit::install(&window);
+                self.presenter.add_window(&self.gpu, id, window.clone())?;
+                window.request_redraw();
+                Ok(())
+            });
+            if let Err(message) = opened {
+                self.state.ui.dock.dock_back(id);
+                self.state.report_error(Message::FloatingWindowFailed(message));
+                failed = true;
+            }
+        }
+        if failed {
+            self.save_dock_layout();
+        }
+        let language = self.state.language();
+        let titles: Vec<(u64, String)> = self
+            .state
+            .ui
+            .dock
+            .windows
+            .iter()
+            .map(|window| {
+                let tabs: Vec<String> = window.state.iter_all_tabs().map(|(_, tab)| language.t(ui::tab_title(*tab))).collect();
+                (window.id, format!("{} - gpufx editor", tabs.join(", ")))
+            })
+            .collect();
+        for (id, title) in titles {
+            if self.floating_titles.get(&id) != Some(&title) {
+                if let Some((_, window)) = self.presenter.floating_windows().find(|(other, _)| *other == id) {
+                    window.set_title(&title);
+                }
+                self.floating_titles.insert(id, title);
+            }
+        }
+    }
+
+    /// Closes the real windows whose floating window left the layout.
+    fn close_gone_windows(&mut self) {
+        let gone: Vec<u64> = self.presenter.floating_windows().map(|(id, _)| id).filter(|id| self.state.ui.dock.window(*id).is_none()).collect();
+        for id in gone {
+            self.presenter.remove_window(id);
+            self.floating_titles.remove(&id);
+            if self.state.ui.dock.window_drag.is_some_and(|drag| drag.window == id) {
+                self.state.ui.dock.window_drag = None;
+            }
+        }
+    }
+
+    /// The user closed floating window `id`, with its close button or through the OS: its panels
+    /// close, the player goes back.
+    fn close_floating(&mut self, id: u64) {
+        self.state.ui.dock.close_window(id);
+        self.close_gone_windows();
+        self.save_dock_layout();
+        self.presenter.request_redraw_all();
+    }
+
+    /// Floating window `id` moved or was resized.
+    fn floating_geometry_changed(&mut self, id: u64) {
+        let Some((_, window)) = self.presenter.floating_windows().find(|(other, _)| *other == id) else { return };
+        if window.is_minimized() == Some(true) {
+            return;
+        }
+        let position = window.outer_position().ok().map(|position| [position.x, position.y]);
+        let size = window.inner_size();
+        if let Some(layout) = self.state.ui.dock.window_mut(id) {
+            if let Some(position) = position {
+                layout.position = position;
+            }
+            if size.width > 0 && size.height > 0 {
+                layout.size = [size.width, size.height];
+            }
+            self.dock_geometry_changed_at = Some(Instant::now());
+        }
     }
 
     fn sync_title(&mut self) {
@@ -1516,9 +1823,37 @@ impl Session {
         }
     }
 
+    /// Does what the buttons of the title bar the windows lack did: see `ui::window_frame`. Moving
+    /// and resizing are Windows' own (`crate::frame_hit`).
+    fn window_command(&mut self, id: Option<u64>, command: ui::WindowCommand) {
+        if command == ui::WindowCommand::Close {
+            match id {
+                // As the close button of the title bar did: the unsaved changes are asked about.
+                None => {
+                    self.close_requested();
+                    self.presenter.window().request_redraw();
+                }
+                Some(id) => self.close_floating(id),
+            }
+            return;
+        }
+        let window = match id {
+            None => self.presenter.window(),
+            Some(id) => match self.presenter.floating_windows().find(|(other, _)| *other == id) {
+                Some((_, window)) => window,
+                None => return,
+            },
+        };
+        match command {
+            ui::WindowCommand::Minimize => window.set_minimized(true),
+            ui::WindowCommand::ToggleMaximize => window.set_maximized(!window.is_maximized()),
+            ui::WindowCommand::Close => {}
+        }
+    }
+
     /// Runs outside the frame, so what it starts cannot disturb the UI pass.
     fn handle(&mut self, request: UiRequest) {
-        if self.state.is_exporting() && !matches!(request, UiRequest::CancelExport | UiRequest::ToggleFullscreen | UiRequest::SaveDockLayout | UiRequest::SaveTrackHeight | UiRequest::SetAgentAccess(_)) {
+        if self.state.is_exporting() && !matches!(request, UiRequest::CancelExport | UiRequest::ToggleFullscreen | UiRequest::SaveDockLayout | UiRequest::SaveTrackHeight | UiRequest::SetAgentAccess(_) | UiRequest::Window { .. }) {
             return;
         }
         match request {
@@ -1556,11 +1891,7 @@ impl Session {
                     self.state.report_error(Message::PanelSizesSaveFailed(message));
                 }
             }
-            UiRequest::SaveDockLayout => {
-                if let Err(message) = crate::settings::save_dock_layout(&self.state.ui.dock) {
-                    self.state.report_error(Message::PanelSizesSaveFailed(message));
-                }
-            }
+            UiRequest::SaveDockLayout => self.save_dock_layout(),
             UiRequest::SetProxyMode(mode) => {
                 self.state.ui.proxy_mode = mode;
                 self.proxies.set_mode(mode);
@@ -1597,6 +1928,7 @@ impl Session {
             }
             UiRequest::OpenPackFolder { index } => self.open_pack_folder(index),
             UiRequest::RestorePacks => self.restore_packs(),
+            UiRequest::Window { window, command } => self.window_command(window, command),
             // winit restores the placement it saved on entry, maximised or not, on leaving.
             UiRequest::ToggleFullscreen => {
                 let leaving = self.presenter.window().fullscreen().is_some();
@@ -1821,15 +2153,24 @@ impl ApplicationHandler<AgentWake> for EditorApp {
         }
         match Session::open(event_loop, self.proxy.clone()) {
             Ok(session) => {
-                session.presenter.window().request_redraw();
+                session.presenter.request_redraw_all();
                 self.session = Some(session);
             }
             Err(message) => self.fail(event_loop, message),
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _window: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, window: WindowId, event: WindowEvent) {
         let Some(session) = self.session.as_mut() else { return };
+        if window != session.presenter.window().id() {
+            if let Some(id) = session.presenter.floating_id(window) {
+                let failed = session.floating_event(event_loop, id, event).err();
+                if let Some(message) = failed {
+                    self.fail(event_loop, message);
+                }
+            }
+            return;
+        }
         let repaint = session.presenter.on_window_event(&event);
         if should_request_redraw(&event, repaint) {
             session.presenter.window().request_redraw();
@@ -1839,6 +2180,7 @@ impl ApplicationHandler<AgentWake> for EditorApp {
                 session.close_requested();
                 session.presenter.window().request_redraw();
                 if session.exit_accepted {
+                    session.save_dock_geometry(true);
                     event_loop.exit();
                 }
             }
@@ -1847,16 +2189,13 @@ impl ApplicationHandler<AgentWake> for EditorApp {
                 if !session.state.ui.fullscreen {
                     let at = cursor_in_window(session.presenter.window());
                     session.state.ui.files_dropped.push((path, at));
+                    session.state.ui.files_dropped_viewport = egui::ViewportId::ROOT;
                     session.presenter.window().request_redraw();
                 }
             }
-            WindowEvent::Focused(true) => {
-                // A file may have been replaced while another program had the focus.
-                session.proxies.recheck();
-                session.next_proxy_recheck = Instant::now() + crate::proxy::RECHECK_INTERVAL;
-            }
+            WindowEvent::Focused(true) => session.focus_gained(),
             WindowEvent::Focused(false) => {
-                session.presenter.focus_lost(&mut session.state);
+                session.presenter.focus_lost(None, &mut session.state);
                 session.presenter.window().request_redraw();
             }
             WindowEvent::Resized(size) => {
@@ -1867,19 +2206,8 @@ impl ApplicationHandler<AgentWake> for EditorApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Err(message) = session.redraw() {
+                if let Some(message) = session.draw(event_loop, window).err() {
                     self.fail(event_loop, message);
-                } else if session.exit_accepted {
-                    event_loop.exit();
-                } else if session.smoke_finished() {
-                    session.autosave.finish_clean();
-                    #[cfg(debug_assertions)]
-                    {
-                        session.smoke.ui_generating.report("while generating");
-                        session.smoke.ui_idle.report("idle");
-                        session.report_smoke_audio();
-                    }
-                    event_loop.exit();
                 }
             }
             _ => {}
@@ -1888,16 +2216,177 @@ impl ApplicationHandler<AgentWake> for EditorApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(session) = self.session.as_mut() else { return };
-        match session.next_repaint {
+        session.drew_this_turn = false;
+        session.answered.clear();
+        if std::mem::take(&mut session.redraw_again) {
+            session.presenter.request_redraw_all();
+        }
+        session.finish_window_drags();
+        let geometry_due = session.save_dock_geometry(false);
+        let repaint = match session.next_repaint {
             Some(at) if at <= Instant::now() => {
                 session.next_repaint = None;
-                session.presenter.window().request_redraw();
-                event_loop.set_control_flow(ControlFlow::Wait);
+                session.presenter.request_redraw_all();
+                None
             }
+            other => other,
+        };
+        match [repaint, geometry_due].into_iter().flatten().min() {
             Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
+}
+
+impl Session {
+    /// Draws a frame of every window, once per turn of the event loop, and ends the app when the
+    /// frame decided so. `window` is the window whose redraw event this is. A redraw that comes too
+    /// soon after a frame is asked again at the end of the turn.
+    fn draw(&mut self, event_loop: &ActiveEventLoop, window: WindowId) -> Result<(), String> {
+        let mut now = Instant::now();
+        if answered_expired(self.answered_at, now) {
+            self.answered.clear();
+        }
+        if let Some(index) = self.answered.iter().position(|other| *other == window) {
+            self.answered.swap_remove(index);
+            return Ok(());
+        }
+        if !may_draw(self.drew_this_turn, self.last_draw, now) {
+            // The OS move loop never ends the turn, so the redraw asked at its end would wait for
+            // the button to be released: the frame waits out the rest of the gap and draws now.
+            // Otherwise a window opened by a tab torn off stays white while it moves, and the
+            // guides of the window under it do not follow the pointer. Asking the window again
+            // instead would spin a core on the paints the loop keeps sending.
+            if !self.any_window_moving() {
+                self.redraw_again = true;
+                return Ok(());
+            }
+            if let Some(last) = self.last_draw {
+                std::thread::sleep(MIN_FRAME_GAP.saturating_sub(now.saturating_duration_since(last)));
+            }
+            now = Instant::now();
+        }
+        self.drew_this_turn = true;
+        self.last_draw = Some(now);
+        self.answered = std::iter::once(self.presenter.window().id()).chain(self.presenter.floating_windows().map(|(_, other)| other.id())).filter(|other| *other != window).collect();
+        self.redraw(event_loop)?;
+        self.answered_at = Some(Instant::now());
+        if self.exit_accepted {
+            self.save_dock_geometry(true);
+            event_loop.exit();
+        } else if self.smoke_finished() {
+            self.autosave.finish_clean();
+            #[cfg(debug_assertions)]
+            {
+                self.smoke.ui_generating.report("while generating");
+                self.smoke.ui_idle.report("idle");
+                self.report_smoke_audio();
+            }
+            event_loop.exit();
+        }
+        Ok(())
+    }
+
+    /// Whether the OS is moving a window of the app now, in its move loop.
+    fn any_window_moving(&self) -> bool {
+        std::iter::once(self.presenter.window()).chain(self.presenter.floating_windows().map(|(_, window)| window)).any(crate::frame_hit::is_moving)
+    }
+
+    fn focus_gained(&mut self) {
+        // A file may have been replaced while another program had the focus.
+        self.proxies.recheck();
+        self.next_proxy_recheck = Instant::now() + crate::proxy::RECHECK_INTERVAL;
+    }
+
+    /// An event of floating window `id`.
+    fn floating_event(&mut self, event_loop: &ActiveEventLoop, id: u64, event: WindowEvent) -> Result<(), String> {
+        let repaint = self.presenter.on_floating_event(id, &event);
+        let window_redraw = |session: &Self| {
+            if let Some((_, window)) = session.presenter.floating_windows().find(|(other, _)| *other == id) {
+                window.request_redraw();
+            }
+        };
+        if should_request_redraw(&event, repaint) {
+            window_redraw(self);
+        }
+        match event {
+            WindowEvent::CloseRequested => self.close_floating(id),
+            WindowEvent::DroppedFile(path) => {
+                let at = self.presenter.floating_windows().find(|(other, _)| *other == id).and_then(|(_, window)| cursor_in_window(window));
+                self.state.ui.files_dropped.push((path, at));
+                self.state.ui.files_dropped_viewport = crate::presenter::floating_viewport(id);
+                window_redraw(self);
+            }
+            WindowEvent::Focused(true) => self.focus_gained(),
+            WindowEvent::Focused(false) => {
+                self.presenter.focus_lost(Some(id), &mut self.state);
+                window_redraw(self);
+            }
+            WindowEvent::Resized(size) => {
+                // A failure is tried again on the next redraw; the main window's message is not
+                // about this window.
+                let _ = self.presenter.resize_floating(&self.gpu, id, size.width, size.height);
+                self.floating_geometry_changed(id);
+            }
+            WindowEvent::Moved(_) => {
+                self.floating_geometry_changed(id);
+                self.track_window_drag(id);
+            }
+            WindowEvent::RedrawRequested => {
+                let window = self.presenter.floating_windows().find(|(other, _)| *other == id).map(|(_, window)| window.id());
+                if let Some(window) = window {
+                    return self.draw(event_loop, window);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// The monitors as (position, size) in physical pixels.
+fn monitor_rects(event_loop: &ActiveEventLoop) -> Vec<crate::dock::MonitorRect> {
+    event_loop
+        .available_monitors()
+        .map(|monitor| {
+            let (position, size) = (monitor.position(), monitor.size());
+            ([position.x, position.y], [size.width, size.height])
+        })
+        .collect()
+}
+
+/// The scale factor of the monitor that holds `point`, in physical screen pixels.
+fn monitor_scale_at(event_loop: &ActiveEventLoop, point: [i32; 2]) -> Option<f64> {
+    event_loop
+        .available_monitors()
+        .find(|monitor| {
+            let (position, size) = (monitor.position(), monitor.size());
+            (position.x..position.x + size.width as i32).contains(&point[0]) && (position.y..position.y + size.height as i32).contains(&point[1])
+        })
+        .map(|monitor| monitor.scale_factor())
+}
+
+/// The outer position and client size, in physical pixels, of a window for tabs torn off to
+/// `tabs` (the top left corner of their area) with `size` in points, at `scale` pixels per point.
+/// The window's bar goes above the tabs, so they stay where they were dropped; the size is at
+/// least [`FLOATING_MIN_SIZE`], in points as well.
+fn tear_off_geometry(tabs: [i32; 2], size: egui::Vec2, scale: f64) -> ([i32; 2], [u32; 2]) {
+    let bar = ui::FLOATING_BAR_HEIGHT as f64;
+    let logical = [(size.x as f64).max(FLOATING_MIN_SIZE[0]), (size.y as f64 + bar).max(FLOATING_MIN_SIZE[1])];
+    ([tabs[0], tabs[1] - (bar * scale).round() as i32], [(logical[0] * scale).round() as u32, (logical[1] * scale).round() as u32])
+}
+
+/// The outer position, in physical pixels, of a floating window held at `cursor` by the point
+/// `grab` of its dock area (in points from its corner, below the window's own bar), at `scale`
+/// pixels per point: the point of the tab that was pressed stays under the pointer.
+fn grabbed_window_position(cursor: [i32; 2], grab: egui::Vec2, scale: f64) -> [i32; 2] {
+    crate::frame_hit::held_window_origin(cursor, window_grab(grab, 1.0), scale)
+}
+
+/// The point `grab` of a dock area (in points from its corner, below the window's own bar) in
+/// pixels from the window's outer corner at a scale of 1, with the editor's `zoom`.
+fn window_grab(grab: egui::Vec2, zoom: f64) -> [f64; 2] {
+    [grab.x as f64 * zoom, (ui::FLOATING_BAR_HEIGHT + grab.y) as f64 * zoom]
 }
 
 /// Where the pointer is in the window, in physical pixels. During a file drag the window gets no pointer
@@ -1917,6 +2406,25 @@ fn cursor_in_window(window: &winit::window::Window) -> Option<egui::Pos2> {
 #[cfg(not(windows))]
 fn cursor_in_window(_window: &winit::window::Window) -> Option<egui::Pos2> {
     None
+}
+
+/// Whether a redraw event at `now` draws a frame: the first in a turn of the event loop does, and
+/// so does a later one once the last frame is [`MIN_FRAME_GAP`] old. The Windows move and resize
+/// loop dispatches the events of every window without ending the turn, and the windows must still
+/// draw while it runs.
+/// Splits the native moves asked into those to start now and those whose window was `opened` in
+/// this frame, which wait for the next one.
+fn split_native_moves(moves: Vec<crate::dock::NativeMove>, opened: &[u64]) -> (Vec<crate::dock::NativeMove>, Vec<crate::dock::NativeMove>) {
+    moves.into_iter().partition(|native| !opened.contains(&native.window))
+}
+
+/// Whether the windows a frame finished at `answered_at` answered may draw again at `now`.
+fn answered_expired(answered_at: Option<Instant>, now: Instant) -> bool {
+    answered_at.is_some_and(|at| now.saturating_duration_since(at) >= MIN_FRAME_GAP)
+}
+
+fn may_draw(drew_this_turn: bool, last_draw: Option<Instant>, now: Instant) -> bool {
+    !drew_this_turn || last_draw.is_none_or(|last| now.saturating_duration_since(last) >= MIN_FRAME_GAP)
 }
 
 /// Whether an event asks for another frame. egui-winit reports a repaint for the redraw event
@@ -1984,7 +2492,59 @@ mod tests {
     }
 
     #[test]
+    fn a_redraw_draws_once_per_turn_until_the_last_frame_is_old() {
+        let now = Instant::now();
+        assert!(may_draw(false, Some(now), now), "the first redraw of a turn draws");
+        assert!(!answered_expired(None, now));
+        assert!(!answered_expired(Some(now), now + MIN_FRAME_GAP / 2), "the other windows' redraws of the same frame");
+        assert!(answered_expired(Some(now), now + MIN_FRAME_GAP), "a later redraw inside the move loop is a new one");
+        assert!(!may_draw(true, Some(now), now + MIN_FRAME_GAP / 2), "another window's redraw right after it does not");
+        assert!(may_draw(true, Some(now), now + MIN_FRAME_GAP), "a turn that never ends, as in a live resize, still draws");
+    }
+
+    /// A window opened by a live tear-off draws once before the OS move loop takes over.
+    #[test]
+    fn the_move_of_a_window_opened_this_frame_waits_for_the_next_one() {
+        use crate::dock::NativeMove;
+        let fresh = NativeMove { window: 9, from: None, grab: egui::Vec2::ZERO };
+        let lonely = NativeMove { window: 4, from: Some(4), grab: egui::Vec2::ZERO };
+        let (now, waiting) = split_native_moves(vec![fresh, lonely], &[9]);
+        assert_eq!(now, vec![lonely]);
+        assert_eq!(waiting, vec![fresh]);
+        let (now, waiting) = split_native_moves(waiting, &[]);
+        assert_eq!((now, waiting), (vec![fresh], vec![]));
+    }
+
+    #[test]
+    fn a_torn_off_window_puts_its_bar_above_the_tabs_and_keeps_the_minimum_in_points() {
+        let bar = ui::FLOATING_BAR_HEIGHT as f64;
+        let (position, size) = tear_off_geometry([1000, 500], egui::vec2(600.0, 400.0), 1.5);
+        assert_eq!(position, [1000, 500 - (bar * 1.5).round() as i32], "the tabs land where they were dropped");
+        assert_eq!(size, [900, ((400.0 + bar) * 1.5).round() as u32]);
+        let (_, size) = tear_off_geometry([0, 0], egui::vec2(100.0, 50.0), 2.0);
+        assert_eq!(size, [640, 480], "the minimum is in points, as the window's own minimum");
+    }
+
+    #[test]
+    fn a_window_torn_off_mid_drag_has_its_first_tab_under_the_pointer() {
+        let bar = ui::FLOATING_BAR_HEIGHT;
+        let grab = crate::dock::TEAR_OFF_GRAB;
+        assert_eq!(grabbed_window_position([1000, 500], grab, 1.0), [1000 - grab.x as i32, 500 - (bar + grab.y) as i32]);
+        assert_eq!(grabbed_window_position([1000, 500], grab, 2.0), [1000 - 2 * grab.x as i32, 500 - 2 * (bar + grab.y) as i32]);
+    }
+
+    /// The point of the tab that was pressed, not a fixed one, stays under the pointer.
+    #[test]
+    fn a_window_torn_off_mid_drag_keeps_the_pressed_point_under_the_pointer() {
+        let bar = ui::FLOATING_BAR_HEIGHT;
+        let grab = egui::vec2(91.0, 7.0);
+        assert_eq!(grabbed_window_position([1000, 500], grab, 1.0), [909, 500 - (bar + 7.0) as i32]);
+        assert_eq!(grabbed_window_position([1000, 500], grab, 1.5), [1000 - 137, 500 - ((bar + 7.0) * 1.5).round() as i32]);
+    }
+
+    #[test]
     fn only_the_preview_paths_hold_the_proxies() {
+
         let original = PathBuf::from(r"D:\work\a.mp4");
         let proxy = PathBuf::from(r"C:\cache\a-proxy.mp4");
         let (shared, preview) = session_paths(ProjectPaths::new(std::path::Path::new(r"D:\work\p.json"), Vec::new()), HashMap::from([(original.clone(), d3d12_backend::ProxyFile::plain(proxy.clone()))]));
@@ -2018,4 +2578,17 @@ mod tests {
         let found = proxy_sources(&project, &paths);
         assert_eq!(found, vec![("a.mp4".to_owned(), PathBuf::from(r"D:\work\a.mp4")), (r"E:\b.mov".to_owned(), PathBuf::from(r"E:\b.mov"))]);
     }
+}
+
+/// Attributes for a window without the OS title bar and borders: the editor draws its own bar and
+/// buttons (`ui::window_frame`), and tells Windows where they are (`crate::frame_hit`), which moves
+/// and resizes the window as with its own frame. On Windows winit keeps the caption and thick frame
+
+/// styles, so Aero snap, the minimise and maximise animations and the rounded corners stay, and it
+/// fits a maximised window to the work area, above the taskbar; the shadow is asked for.
+fn undecorated(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    let attributes = attributes.with_decorations(false);
+    #[cfg(windows)]
+    let attributes = winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(attributes, true);
+    attributes
 }

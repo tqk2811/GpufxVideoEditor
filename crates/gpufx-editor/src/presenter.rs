@@ -24,27 +24,30 @@ pub struct PreviewTexture {
     pub height: u32,
 }
 
-pub struct Presenter {
+
+/// One window egui draws into: its surface and its egui-winit input.
+struct WindowSurface {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    renderer: egui_wgpu::Renderer,
     state: egui_winit::State,
-    context: egui::Context,
-    frame: Option<PreviewImage>,
-    frame_texture: Option<egui::TextureId>,
+    viewport: egui::ViewportId,
     /// A window size that could not be applied yet; retried on the next resize, Outdated status or redraw.
     wanted_size: Option<(u32, u32)>,
     /// Set after a configure that failed: the redraw retry waits until then. A new resize ignores it.
     retry_after: Option<Instant>,
 }
 
-impl Presenter {
-    pub fn new(gpu: &Gpu, window: Arc<Window>) -> Result<Self, String> {
+impl WindowSurface {
+    fn new(gpu: &Gpu, context: &egui::Context, window: Arc<Window>, viewport: egui::ViewportId, format: Option<wgpu::TextureFormat>) -> Result<Self, String> {
         let surface = gpu.instance.create_surface(window.clone()).map_err(|e| format!("creating the surface failed: {e}"))?;
         let capabilities = surface.get_capabilities(&gpu.adapter);
-        // A non-sRGB format, because egui writes gamma-encoded colours.
-        let format = capabilities.formats.iter().copied().find(|f| !f.is_srgb()).ok_or("the surface has no non-sRGB format")?;
+        // A non-sRGB format, because egui writes gamma-encoded colours. Every window draws with the
+        // one egui renderer, so all must take the format of the main window.
+        let format = match format {
+            Some(format) => capabilities.formats.contains(&format).then_some(format).ok_or("the window surface lacks the main window's format")?,
+            None => capabilities.formats.iter().copied().find(|f| !f.is_srgb()).ok_or("the surface has no non-sRGB format")?,
+        };
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -57,11 +60,123 @@ impl Presenter {
             view_formats: Vec::new(),
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
-        surface.configure(&gpu.device, &config);
-        let renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
+        gpu.configure_surface(gpu.lock_submits(), &surface, &config)?;
+        let state = egui_winit::State::new(context.clone(), viewport, window.as_ref(), Some(window.scale_factor() as f32), window.theme(), None);
+        Ok(Self { window, surface, config, state, viewport, wanted_size: None, retry_after: None })
+    }
+
+    fn resize(&mut self, gpu: &Gpu, width: u32, height: u32) -> Option<Result<(), String>> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        self.wanted_size = Some((width, height));
+        self.retry_after = None;
+        self.apply_wanted_size(gpu)
+    }
+
+    fn retry_resize(&mut self, gpu: &Gpu) -> Option<Result<(), String>> {
+        if is_backing_off(self.retry_after, Instant::now()) {
+            return None;
+        }
+        let result = self.apply_wanted_size(gpu);
+        if let Some(result) = &result {
+            self.retry_after = backoff_after(result, Instant::now());
+        }
+        result
+    }
+
+    /// `None` when there is no wanted size or the preview holds the submit gate; the size stays
+    /// wanted, and the next redraw tries it.
+    fn apply_wanted_size(&mut self, gpu: &Gpu) -> Option<Result<(), String>> {
+        let (width, height) = self.wanted_size?;
+        let gate = gpu.try_lock_submits()?;
+        let surface = &self.surface;
+        let result = apply_resize(&mut self.config, width, height, |config| gpu.configure_surface(gate, surface, config));
+        if result.is_ok() {
+            self.wanted_size = None;
+        }
+        Some(result)
+    }
+
+    /// The texture to draw into, `Ok(None)` when the window cannot take a frame now.
+    fn acquire(&mut self, gpu: &Gpu) -> Result<Option<wgpu::SurfaceTexture>, String> {
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(texture) | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Ok(Some(texture)),
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => Ok(None),
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                surface_loss_error(gpu.device_lost())?;
+                // On failure the status repeats and this runs again on the retry. A wanted size
+                // that is still pending is the one to configure.
+                if self.apply_wanted_size(gpu).is_none() {
+                    if let Some(gate) = gpu.try_lock_submits() {
+                        let _ = gpu.configure_surface(gate, &self.surface, &self.config);
+                    }
+                }
+                Ok(None)
+            }
+            wgpu::CurrentSurfaceTexture::Validation => Err("acquiring the surface texture failed validation".to_owned()),
+        }
+    }
+}
+
+/// The egui viewport of floating window `id`.
+pub fn floating_viewport(id: u64) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("gpufx-floating-window", id))
+}
+
+/// Draws egui into the main window and the floating windows. All windows share one egui context
+/// and one renderer, so a texture (the preview frame, a thumbnail) shows in any of them.
+pub struct Presenter {
+    renderer: egui_wgpu::Renderer,
+    context: egui::Context,
+    main: WindowSurface,
+    floating: Vec<(u64, WindowSurface)>,
+    frame: Option<PreviewImage>,
+    frame_texture: Option<egui::TextureId>,
+}
+
+impl Presenter {
+    pub fn new(gpu: &Gpu, window: Arc<Window>) -> Result<Self, String> {
         let context = egui::Context::default();
-        let state = egui_winit::State::new(context.clone(), egui::ViewportId::ROOT, window.as_ref(), Some(window.scale_factor() as f32), window.theme(), None);
-        Ok(Self { window, surface, config, renderer, state, context, frame: None, frame_texture: None, wanted_size: None, retry_after: None })
+        // The floating windows are real windows this presenter draws, not egui windows.
+        context.set_embed_viewports(false);
+        let main = WindowSurface::new(gpu, &context, window, egui::ViewportId::ROOT, None)?;
+        let renderer = egui_wgpu::Renderer::new(&gpu.device, main.config.format, egui_wgpu::RendererOptions::default());
+        Ok(Self { renderer, context, main, floating: Vec::new(), frame: None, frame_texture: None })
+    }
+
+    /// Starts drawing floating window `id` into `window`.
+    pub fn add_window(&mut self, gpu: &Gpu, id: u64, window: Arc<Window>) -> Result<(), String> {
+        let surface = WindowSurface::new(gpu, &self.context, window, floating_viewport(id), Some(self.main.config.format))?;
+        self.floating.push((id, surface));
+        Ok(())
+    }
+
+    /// Stops drawing floating window `id`; the window closes when its last handle goes.
+    pub fn remove_window(&mut self, id: u64) {
+        self.floating.retain(|(other, _)| *other != id);
+    }
+
+    /// The floating windows drawn, by id.
+    pub fn floating_windows(&self) -> impl Iterator<Item = (u64, &Window)> {
+        self.floating.iter().map(|(id, surface)| (*id, surface.window.as_ref()))
+    }
+
+    /// The floating window shown as `window`, if one is.
+    pub fn floating_id(&self, window: winit::window::WindowId) -> Option<u64> {
+        self.floating.iter().find(|(_, surface)| surface.window.id() == window).map(|(id, _)| *id)
+    }
+
+    fn floating_mut(&mut self, id: u64) -> Option<&mut WindowSurface> {
+        self.floating.iter_mut().find(|(other, _)| *other == id).map(|(_, surface)| surface)
+    }
+
+    /// Asks every window for a frame.
+    pub fn request_redraw_all(&self) {
+        self.main.window.request_redraw();
+        for (_, surface) in &self.floating {
+            surface.window.request_redraw();
+        }
     }
 
     /// Shows `frame` from the next [`Presenter::render`] on and returns the frame it replaces.
@@ -86,151 +201,195 @@ impl Presenter {
     }
 
     pub fn window(&self) -> &Window {
-        &self.window
+        &self.main.window
     }
 
-    /// Passes an event to egui; true when egui wants a redraw.
+    /// Passes an event of the main window to egui; true when egui wants a redraw.
     pub fn on_window_event(&mut self, event: &winit::event::WindowEvent) -> bool {
-        self.state.on_window_event(&self.window, event).repaint
+        self.main.state.on_window_event(&self.main.window, event).repaint
     }
 
-    /// The window lost the focus: cancels what is held. A press still waiting for the next frame
-    /// goes too, or it would put a button down again after the pointer was reset.
-    pub fn focus_lost(&mut self, editor: &mut crate::editor::EditorState) {
-        self.state.egui_input_mut().events.retain(|event| !matches!(event, egui::Event::PointerButton { .. }));
+    /// Passes an event of floating window `id` to egui; true when egui wants a redraw.
+    pub fn on_floating_event(&mut self, id: u64, event: &winit::event::WindowEvent) -> bool {
+        self.floating_mut(id).is_some_and(|surface| surface.state.on_window_event(&surface.window, event).repaint)
+    }
+
+    /// The main window (`None`) or floating window `id` lost the focus: cancels what is held. A
+    /// press still waiting for the next frame goes too, or it would put a button down again after
+    /// the pointer was reset.
+    pub fn focus_lost(&mut self, window: Option<u64>, editor: &mut crate::editor::EditorState) {
+        let surface = match window {
+            None => Some(&mut self.main),
+            Some(id) => self.floating_mut(id),
+        };
+        let Some(surface) = surface else { return };
+        surface.state.egui_input_mut().events.retain(|event| !matches!(event, egui::Event::PointerButton { .. }));
+        let viewport = surface.viewport;
+        // The buttons egui knows are down are those of that window's viewport.
+        let held = self.context.input_mut_for(viewport, |input| {
+            let held = input.pointer.any_down();
+            if held {
+                input.pointer = egui::PointerState::default();
+            }
+            held
+        });
+        if held {
+            self.context.stop_dragging();
+        }
         crate::ui::focus_lost(&self.context, editor);
     }
 
-    /// Reconfigures the surface for a new window size. On failure the old size stays configured but
-    /// the new one is kept as wanted, so the next resize, Outdated status or redraw tries it again.
-    /// `None` when nothing was tried: the window is minimised, or the preview holds the submit gate
-    /// and the size waits for a later redraw. Only `Some(Ok)` means the new size is in place.
+    /// Reconfigures the main surface for a new window size. On failure the old size stays
+    /// configured but the new one is kept as wanted, so the next resize, Outdated status or redraw
+    /// tries it again. `None` when nothing was tried: the window is minimised, or the preview holds
+    /// the submit gate and the size waits for a later redraw. Only `Some(Ok)` means the new size is
+    /// in place.
     pub fn resize(&mut self, gpu: &Gpu, width: u32, height: u32) -> Option<Result<(), String>> {
-        if width == 0 || height == 0 {
-            return None;
-        }
-        self.wanted_size = Some((width, height));
-        self.retry_after = None;
-        self.apply_wanted_size(gpu)
+        self.main.resize(gpu, width, height)
     }
 
-    /// Tries the size a failed resize left wanted. `None` when there is none, when the last try
-    /// failed a moment ago, or when the preview holds the submit gate.
+    /// [`Self::resize`] for floating window `id`.
+    pub fn resize_floating(&mut self, gpu: &Gpu, id: u64, width: u32, height: u32) -> Option<Result<(), String>> {
+        self.floating_mut(id)?.resize(gpu, width, height)
+    }
+
+    /// Tries the size a failed resize of the main window left wanted. `None` when there is none,
+    /// when the last try failed a moment ago, or when the preview holds the submit gate. The
+    /// floating windows retry theirs too; their failures only wait for the next try.
     pub fn retry_resize(&mut self, gpu: &Gpu) -> Option<Result<(), String>> {
-        if is_backing_off(self.retry_after, Instant::now()) {
-            return None;
+        for (_, surface) in &mut self.floating {
+            surface.retry_resize(gpu);
         }
-        let result = self.apply_wanted_size(gpu);
-        if let Some(result) = &result {
-            self.retry_after = backoff_after(result, Instant::now());
-        }
-        result
+        self.main.retry_resize(gpu)
     }
 
     /// Whether a resize still waits, for a busy GPU or after a failure.
     pub fn resize_pending(&self) -> bool {
-        self.wanted_size.is_some()
+        self.main.wanted_size.is_some() || self.floating.iter().any(|(_, surface)| surface.wanted_size.is_some())
     }
 
-    /// `None` when there is no wanted size or the preview holds the submit gate; the size stays
-    /// wanted, and the next redraw tries it.
-    fn apply_wanted_size(&mut self, gpu: &Gpu) -> Option<Result<(), String>> {
-        let (width, height) = self.wanted_size?;
-        let gate = gpu.try_lock_submits()?;
-        let surface = &self.surface;
-        let result = apply_resize(&mut self.config, width, height, |config| gpu.configure_surface(gate, surface, config));
-        if result.is_ok() {
-            self.wanted_size = None;
-        }
-        Some(result)
-    }
-
-    /// Runs the UI and presents. Returns how long egui can wait before the next frame.
+    /// Runs the UI, one pass for each window that can take a frame (the main window first), and
+    /// presents. Returns how long egui can wait before the next frame.
     ///
-    /// The submit gate is held only around the submit and the present. A peek at the start skips the
+    /// The submit gate is held only around each submit and present. A peek at the start skips the
     /// frame while a long holder runs, before anything that could not be undone (taking the input
-    /// from egui); the surface is acquired and the UI run outside the gate, so the preview and the
-    /// export are not held up by them.
-    pub fn render(&mut self, gpu: &Gpu, mut ui: impl FnMut(&mut egui::Ui, Option<PreviewTexture>)) -> Result<Duration, String> {
+    /// from egui); the surfaces are acquired and the UI run outside the gate, so the preview and
+    /// the export are not held up by them.
+    pub fn render(&mut self, gpu: &Gpu, mut ui: impl FnMut(&mut egui::Ui, Option<PreviewTexture>, crate::ui::Pass)) -> Result<Duration, String> {
         if gpu.try_lock_submits().is_none() {
             return Ok(SUBMIT_BUSY_RETRY);
         }
-        let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture) | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return Ok(SURFACE_RETRY),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                surface_loss_error(gpu.device_lost())?;
-                // On failure the status repeats and this runs again on the retry. A wanted size
-                // that is still pending is the one to configure.
-                if self.apply_wanted_size(gpu).is_none() {
-                    if let Some(gate) = gpu.try_lock_submits() {
-                        let _ = gpu.configure_surface(gate, &self.surface, &self.config);
+        let mut targets: Vec<(Option<u64>, wgpu::SurfaceTexture)> = Vec::new();
+        if let Some(texture) = self.main.acquire(gpu)? {
+            targets.push((None, texture));
+        }
+        for (id, surface) in &mut self.floating {
+            // A floating window that fails is skipped; only the main window's failures stop the app.
+            if let Ok(Some(texture)) = surface.acquire(gpu) {
+                targets.push((Some(*id), texture));
+            }
+        }
+        if targets.is_empty() {
+            return Ok(SURFACE_RETRY);
+        }
+        let floating_ids: Vec<u64> = self.floating.iter().map(|(id, _)| *id).collect();
+        let preview = self.preview_texture();
+        let context = self.context.clone();
+        let count = targets.len();
+        // The viewports drawn this frame, and the repaint delays the last pass gave every viewport.
+        // Only the drawn ones count: a window that took no frame (minimised, covered) keeps the
+        // delay of its last pass, which could ask for frames without end.
+        let mut drawn: Vec<egui::ViewportId> = Vec::with_capacity(count);
+        let mut delays: Vec<(egui::ViewportId, Duration)> = Vec::new();
+        let mut freed = Vec::new();
+        for (index, (target, surface_texture)) in targets.into_iter().enumerate() {
+                        let surface = match target {
+                None => &mut self.main,
+                Some(id) => match self.floating.iter_mut().find(|(other, _)| *other == id) {
+                    Some((_, surface)) => surface,
+                    None => continue,
+                },
+            };
+            // When the main window takes no frame (minimised, covered, timed out) the floating
+            // windows still draw, without a root pass: egui forgets a child viewport only after a
+            // pass of its parent that did not show it, so theirs live on. The first of their passes
+            // then does what belongs to the whole frame (`Pass::first`).
+            let pass = crate::ui::Pass { window: target, first: index == 0, last: index + 1 == count, maximized: surface.window.is_maximized(), maximize_hovered: crate::frame_hit::maximize_hovered(&surface.window) };
+            let raw_input = surface.state.take_egui_input(&surface.window);
+            let mut full_output = context.run_ui(raw_input, |root| {
+                if target.is_none() {
+                    // Keeps the floating viewports alive in egui: a child not shown in a pass of
+                    // its parent is forgotten. Their passes are run here, not by egui.
+                    for id in &floating_ids {
+                        root.ctx().show_viewport_deferred(floating_viewport(*id), egui::ViewportBuilder::default(), |_, _| {});
                     }
                 }
-                return Ok(SURFACE_RETRY);
+                ui(root, preview, pass)
+            });
+            drawn.push(surface.viewport);
+            delays = full_output.viewport_output.iter().map(|(id, viewport)| (*id, viewport.repaint_delay)).collect();
+            surface.state.handle_platform_output(&surface.window, std::mem::take(&mut full_output.platform_output));
+            let paint_jobs = context.tessellate(std::mem::take(&mut full_output.shapes), full_output.pixels_per_point);
+            let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [surface.config.width, surface.config.height], pixels_per_point: full_output.pixels_per_point };
+            for (id, deltas) in full_output.textures_delta.set.drain() {
+                for delta in deltas {
+                    self.renderer.update_texture(&gpu.device, &gpu.queue, id, &delta);
+                }
             }
-            wgpu::CurrentSurfaceTexture::Validation => return Err("acquiring the surface texture failed validation".to_owned()),
-        };
+            freed.extend(full_output.textures_delta.free.drain());
 
-        let raw_input = self.state.take_egui_input(&self.window);
-        let preview = self.preview_texture();
-        let mut full_output = self.context.run_ui(raw_input, |root| ui(root, preview));
-        let repaint_delay = full_output.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |viewport| viewport.repaint_delay);
-        self.state.handle_platform_output(&self.window, full_output.platform_output);
-        let paint_jobs = self.context.tessellate(full_output.shapes, full_output.pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [self.config.width, self.config.height],
-            pixels_per_point: full_output.pixels_per_point,
-        };
-        for (id, deltas) in full_output.textures_delta.set.drain() {
-            for delta in deltas {
-                self.renderer.update_texture(&gpu.device, &gpu.queue, id, &delta);
+            // The renderer has one set of buffers: each window is submitted before the next one
+            // writes them.
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("editor egui") });
+            let upload_buffers = self.renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &paint_jobs, &screen);
+            let target_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
+            {
+                let mut render_pass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("editor egui pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                        })],
+                        ..Default::default()
+                    })
+                    .forget_lifetime();
+                self.renderer.render(&mut render_pass, &paint_jobs, &screen);
+            }
+
+            let mut buffers: Vec<wgpu::CommandBuffer> = Vec::with_capacity(upload_buffers.len() + 3);
+            if let Some(frame) = &self.frame {
+                let mut before = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("preview frame state") });
+                frame.image.record_begin_sampling(&mut before);
+                buffers.push(before.finish());
+            }
+            buffers.extend(upload_buffers);
+            buffers.push(encoder.finish());
+            if let Some(frame) = &self.frame {
+                let mut after = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("preview frame state back") });
+                frame.image.record_end_sampling(&mut after);
+                buffers.push(after.finish());
+            }
+            // From here to the end of the present nothing returns: the acquired texture must be presented.
+            let submission = gpu.submit_and_present(gpu.lock_submits(), buffers, surface_texture);
+            if let Some(frame) = &mut self.frame {
+                frame.last_use = Some(submission);
             }
         }
 
-        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("editor egui") });
-        let upload_buffers = self.renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &paint_jobs, &screen);
-        let target = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        {
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("editor egui pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &target,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                    })],
-                    ..Default::default()
-                })
-                .forget_lifetime();
-            self.renderer.render(&mut pass, &paint_jobs, &screen);
-        }
-
-        let mut buffers: Vec<wgpu::CommandBuffer> = Vec::with_capacity(upload_buffers.len() + 3);
-        if let Some(frame) = &self.frame {
-            let mut before = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("preview frame state") });
-            frame.image.record_begin_sampling(&mut before);
-            buffers.push(before.finish());
-        }
-        buffers.extend(upload_buffers);
-        buffers.push(encoder.finish());
-        if let Some(frame) = &self.frame {
-            let mut after = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("preview frame state back") });
-            frame.image.record_end_sampling(&mut after);
-            buffers.push(after.finish());
-        }
-        // From here to the end of the present nothing returns: the acquired texture must be presented.
-        let submission = gpu.submit_and_present(gpu.lock_submits(), buffers, surface_texture);
-        if let Some(frame) = &mut self.frame {
-            frame.last_use = Some(submission);
-        }
-
-        for id in full_output.textures_delta.free.drain() {
+        for id in freed {
             self.renderer.free_texture(&id);
         }
-        Ok(repaint_delay)
+        Ok(drawn_repaint_delay(&drawn, &delays))
     }
+}
+
+/// The shortest repaint delay among the viewports `drawn` this frame, from the `delays` of the last
+/// pass, which hold every viewport's latest.
+fn drawn_repaint_delay(drawn: &[egui::ViewportId], delays: &[(egui::ViewportId, Duration)]) -> Duration {
+    delays.iter().filter(|(id, _)| drawn.contains(id)).map(|(_, delay)| *delay).min().unwrap_or(Duration::MAX)
 }
 
 /// The error for a surface that cannot be acquired on a lost device. Reconfiguring cannot help then,
@@ -313,6 +472,15 @@ mod tests {
         assert!(is_backing_off(Some(now + RESIZE_BACKOFF), now));
         assert!(is_backing_off(Some(now + RESIZE_BACKOFF), now + RESIZE_BACKOFF / 2));
         assert!(!is_backing_off(Some(now + RESIZE_BACKOFF), now + RESIZE_BACKOFF));
+    }
+
+    #[test]
+    fn only_the_viewports_drawn_set_the_repaint_delay() {
+        let floating = floating_viewport(1);
+        let delays = [(egui::ViewportId::ROOT, Duration::from_secs(1)), (floating, Duration::ZERO)];
+        assert_eq!(drawn_repaint_delay(&[egui::ViewportId::ROOT], &delays), Duration::from_secs(1), "a covered window's old zero delay does not keep the loop busy");
+        assert_eq!(drawn_repaint_delay(&[egui::ViewportId::ROOT, floating], &delays), Duration::ZERO);
+        assert_eq!(drawn_repaint_delay(&[], &delays), Duration::MAX);
     }
 
     #[test]

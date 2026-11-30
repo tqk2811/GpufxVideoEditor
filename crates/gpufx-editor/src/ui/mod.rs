@@ -20,15 +20,20 @@ mod timeline_panel;
 mod top_bar;
 mod tracking_inspector;
 mod tracking_overlay;
+pub mod window_frame;
 
 use crate::editor::{EditorState, Status};
 use crate::i18n::{Language, Message};
 use crate::layout::{bands, Bands};
 use crate::presenter::PreviewTexture;
+pub use dock_area::tab_title;
+pub use window_frame::WindowCommand;
 use egui::{CornerRadius, Event, Key, Modifiers, Rect, UiBuilder};
 
 /// Seconds Alt + wheel must rest before the track height is saved.
 const TRACK_HEIGHT_SAVE_DELAY: f64 = 0.5;
+/// The height of the bar atop a floating window.
+pub const FLOATING_BAR_HEIGHT: f32 = 30.0;
 
 /// Work the window does after the frame, outside the UI pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,59 +79,109 @@ pub enum UiRequest {
     OpenPackFolder { index: usize },
     /// Installs the packs the open project needs from the copy saved beside it.
     RestorePacks,
+    /// Moves, resizes, minimises, maximises or closes the main window (`None`) or floating window
+    /// `window`, as the title bar it does not have would.
+    Window { window: Option<u64>, command: WindowCommand },
 }
 
+/// Which window a pass of the UI draws. A frame runs one pass for each window, the main one first;
+/// what belongs to the whole frame happens in its first and last pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pass {
+    /// The floating window drawn, or `None` for the main window.
+    pub window: Option<u64>,
+    pub first: bool,
+    pub last: bool,
+    /// The window is maximised: it shows Restore.
+    pub maximized: bool,
+    /// The pointer is over the Maximize button, which Windows owns (see `crate::frame_hit`).
+    pub maximize_hovered: bool,
+}
+
+impl Pass {
+    /// The main window alone.
+    pub const MAIN: Self = Self { window: None, first: true, last: true, maximized: false, maximize_hovered: false };
+}
+
+/// Draws the main window as the whole frame.
 pub fn show(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>) {
+    show_pass(root, state, requests, preview, Pass::MAIN);
+}
+
+pub fn show_pass(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, pass: Pass) {
     theme::apply(root.ctx(), state.ui.theme);
-    state.visuals.borrow_mut().begin_frame(root.ctx());
-    state.previews.borrow_mut().begin_frame(root.ctx());
-    state.sticker_motion.borrow_mut().begin_frame(root.ctx());
+    window_frame::set_maximize_hovered(root.ctx(), pass.maximize_hovered);
+    if pass.first {
+        begin_frame(root.ctx(), state);
+    }
+    handle_shortcuts(root.ctx(), state, requests);
+    match pass.window {
+        None if state.ui.fullscreen => {
+            let screen = root.max_rect();
+            in_rect(root, "fullscreen-player", screen, |ui| player::show_fullscreen(ui, state, requests, preview));
+        }
+        None => editing_panels(root, state, requests, preview, pass.maximized),
+        Some(window) => floating_panels(root, state, requests, preview, window, pass.maximized),
+    }
+    if pass.window.is_none() {
+        if state.ui.packages.open {
+            package_manager::show(root.ctx(), state, requests);
+        }
+        if !state.ui.recovery_offers.is_empty() {
+            recovery_dialog::show(root.ctx(), state, requests);
+        }
+        // The track height is saved once Alt + wheel has rested, not on every notch.
+        if let Some(changed_at) = state.ui.track_height_changed_at {
+            let now = root.ctx().input(|input| input.time);
+            if now - changed_at >= TRACK_HEIGHT_SAVE_DELAY {
+                state.ui.track_height_changed_at = None;
+                requests.push(UiRequest::SaveTrackHeight);
+            } else {
+                root.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TRACK_HEIGHT_SAVE_DELAY - (now - changed_at)));
+            }
+        }
+    }
+    let (down, released) = root.ctx().input(|input| (input.pointer.any_down(), input.pointer.any_released()));
+    state.ui.frame_pointer_down |= down;
+    state.ui.frame_pointer_released |= released;
+    if pass.last {
+        end_frame(state, requests);
+    }
+}
+
+fn begin_frame(ctx: &egui::Context, state: &mut EditorState) {
+    state.ui.dock_rects = [None; 4];
+    state.ui.frame_pointer_down = false;
+    state.ui.frame_pointer_released = false;
+    state.visuals.borrow_mut().begin_frame(ctx);
+    state.previews.borrow_mut().begin_frame(ctx);
+    state.sticker_motion.borrow_mut().begin_frame(ctx);
     state.visuals.borrow_mut().sync_project(state.revision(), state.project());
     // Finished detections write their beats; running ones need the progress drawn.
     if state.poll_beats() {
-        root.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     // Finished tracker runs write their samples.
     if state.poll_tracking() {
-        root.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
     // Finished face censor jobs write their regions.
     if state.poll_face_censor() {
-        root.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
-    track_fullscreen_activity(root.ctx(), state);
-    handle_shortcuts(root.ctx(), state, requests);
-    if state.ui.fullscreen {
-        let screen = root.max_rect();
-        in_rect(root, "fullscreen-player", screen, |ui| player::show_fullscreen(ui, state, requests, preview));
-    } else {
-        editing_panels(root, state, requests, preview);
-    }
-    if state.ui.packages.open {
-        package_manager::show(root.ctx(), state, requests);
-    }
-    if !state.ui.recovery_offers.is_empty() {
-        recovery_dialog::show(root.ctx(), state, requests);
-    }
+    track_fullscreen_activity(ctx, state);
+}
+
+fn end_frame(state: &mut EditorState, requests: &mut Vec<UiRequest>) {
     // A release ends a held control wherever the pointer went, and a click or key press is
-    // finished in the frame that made it.
-    if !root.ctx().input(|input| input.pointer.any_down()) {
+    // finished in the frame that made it. A button down in any window keeps the hold.
+    if !state.ui.frame_pointer_down {
         state.pointer_released();
     }
     // A drag, a resize or a closed tab ends with a release; the layout is saved then, not while
     // it moves.
-    if root.ctx().input(|input| input.pointer.any_released()) {
+    if state.ui.frame_pointer_released {
         dock_area::save_if_changed(state, requests);
-    }
-    // The track height is saved once Alt + wheel has rested, not on every notch.
-    if let Some(changed_at) = state.ui.track_height_changed_at {
-        let now = root.ctx().input(|input| input.time);
-        if now - changed_at >= TRACK_HEIGHT_SAVE_DELAY {
-            state.ui.track_height_changed_at = None;
-            requests.push(UiRequest::SaveTrackHeight);
-        } else {
-            root.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TRACK_HEIGHT_SAVE_DELAY - (now - changed_at)));
-        }
     }
     // After the panels and the shortcuts: Stop in this frame must release the pool in this frame,
     // because nothing may ask for another one.
@@ -138,6 +193,32 @@ pub fn show(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiR
     previews.end_frame();
     // A decode no tile asked for this frame is cancelled: the pointer left its sticker.
     state.sticker_motion.borrow_mut().end_frame();
+}
+
+/// A floating window: a bar to dock its panels back, and their tree.
+fn floating_panels(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, window: u64, maximized: bool) {
+    let screen = root.max_rect();
+    root.painter().rect_filled(screen, CornerRadius::ZERO, theme::background());
+    let bar = Rect::from_min_size(screen.min, egui::vec2(screen.width(), FLOATING_BAR_HEIGHT));
+    let body = Rect::from_min_max(egui::pos2(screen.min.x, bar.max.y), screen.max);
+    let language = state.language();
+    in_rect(root, "floating-bar", bar, |ui| {
+        window_frame::caption_area(ui, bar);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            window_frame::caption_buttons(ui, language, maximized, Some(window), requests);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                if ui.button(language.t(Message::DockBack)).on_hover_text(language.t(Message::DockBackHint)).clicked() {
+                    state.ui.dock.dock_back(window);
+                    dock_area::save_if_changed(state, requests);
+                }
+                let tabs: Vec<String> = state.ui.dock.window(window).map(|layout| layout.state.iter_all_tabs().map(|(_, tab)| language.t(tab_title(*tab))).collect()).unwrap_or_default();
+                // Not selectable, so a press on the names moves the window.
+                ui.add(egui::Label::new(egui::RichText::new(tabs.join(", ")).color(theme::text_dim())).selectable(false).truncate());
+            });
+        });
+    });
+    in_rect(root, "dock-area", body, |ui| dock_area::show(ui, state, requests, preview, Some(window)));
 }
 
 /// Starts or restarts the time the fullscreen controls stay up. Before the shortcuts, which consume
@@ -153,12 +234,12 @@ fn track_fullscreen_activity(ctx: &egui::Context, state: &mut EditorState) {
     }
 }
 
-fn editing_panels(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>) {
+fn editing_panels(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>, maximized: bool) {
     let screen = root.max_rect();
     let Bands { top_bar, body, status } = bands(screen.size());
     root.painter().rect_filled(screen, CornerRadius::ZERO, theme::background());
-    in_rect(root, "top-bar", top_bar, |ui| top_bar::show(ui, state, requests));
-    in_rect(root, "dock-area", body, |ui| dock_area::show(ui, state, requests, preview));
+    in_rect(root, "top-bar", top_bar, |ui| top_bar::show(ui, state, requests, maximized));
+    in_rect(root, "dock-area", body, |ui| dock_area::show(ui, state, requests, preview, None));
     in_rect(root, "status-line", status, |ui| status_line(ui, state));
 }
 
@@ -485,7 +566,64 @@ mod tests {
             run_frame(&ctx, egui::RawInput { events: vec![button(true)], ..window_input(width, height) }, |ui| show(ui, &mut state, &mut requests, None));
             run_frame(&ctx, egui::RawInput { events: vec![button(false)], ..window_input(width, height) }, |ui| show(ui, &mut state, &mut requests, None));
         }
+        // The two clicks land on the empty top bar: a double click there maximises, as it should.
+        requests.retain(|request| !matches!(request, UiRequest::Window { .. }));
         assert!(requests.is_empty(), "{requests:?}");
+    }
+
+    /// The state with `tab` torn off into a floating window, and that window's id.
+    fn torn_off(tab: crate::dock::Tab) -> (EditorState, u64) {
+        let mut state = state();
+        state.ui.dock.toggle(tab);
+        let id = state.ui.dock.add_window(egui_dock::DockState::new(vec![tab]), [0, 0], [640, 420]);
+        (state, id)
+    }
+
+    fn floating_frame(ctx: &egui::Context, state: &mut EditorState, window: u64, events: Vec<Event>) -> Vec<UiRequest> {
+        let mut requests = Vec::new();
+        let viewport_id = egui::ViewportId::from_hash_of(window);
+        let mut raw = egui::RawInput { events, viewport_id, ..window_input(640.0, 420.0) };
+        raw.viewports.insert(viewport_id, egui::ViewportInfo::default());
+        run_frame(ctx, raw, |ui| show_pass(ui, state, &mut requests, None, Pass { window: Some(window), ..Pass::MAIN }));
+
+        requests
+    }
+
+    #[test]
+    fn a_floating_window_draws_its_panel_and_docks_it_back() {
+        use crate::dock::Tab;
+        let (mut state, id) = torn_off(Tab::Inspector);
+        let ctx = egui::Context::default();
+        floating_frame(&ctx, &mut state, id, vec![]);
+        let drawn = state.ui.dock_rects[2].expect("the inspector is drawn in its window");
+        assert!(drawn.min.y >= FLOATING_BAR_HEIGHT, "below the bar");
+        let at = egui::pos2(30.0, FLOATING_BAR_HEIGHT / 2.0);
+        let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let mut requests = Vec::new();
+        for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            requests.extend(floating_frame(&ctx, &mut state, id, events));
+        }
+        assert!(state.ui.dock.windows.is_empty(), "the window is gone");
+        assert!(state.ui.dock.state.find_tab(&Tab::Inspector).is_some(), "the inspector is back in the main window");
+        assert!(requests.contains(&UiRequest::SaveDockLayout));
+    }
+
+    #[test]
+    fn closing_a_floating_window_unchecks_its_panels_in_the_layout_menu_and_they_reopen() {
+        use crate::dock::Tab;
+        let (mut state, id) = torn_off(Tab::Timeline);
+        let ctx = egui::Context::default();
+        floating_frame(&ctx, &mut state, id, vec![]);
+        // What the app does when the user closes the window.
+        state.ui.dock.close_window(id);
+        show_frame(&ctx, &mut state, vec![]);
+        assert!(!state.ui.dock.is_open(Tab::Timeline), "the layout menu shows it unchecked");
+        let mut requests = Vec::new();
+        dock_area::toggle(&mut state, &mut requests, Tab::Timeline);
+        assert!(state.ui.dock.state.find_tab(&Tab::Timeline).is_some(), "reopened in the main window");
+        assert_eq!(requests, vec![UiRequest::SaveDockLayout]);
+        show_frame(&ctx, &mut state, vec![]);
+        assert!(state.ui.dock_rects[3].is_some(), "and drawn there");
     }
 
     #[test]
@@ -1251,5 +1389,95 @@ mod tests {
         assert!(ctx.text_edit_focused(), "the test must really focus a text edit");
         press_in(&ctx, &mut state, Key::S, Modifiers::NONE, |_| {});
         assert_eq!(state.project().tracks[0].clips.len(), 1, "S types into the text edit instead of splitting");
+    }
+
+    fn window_commands(requests: &[UiRequest]) -> Vec<(Option<u64>, WindowCommand)> {
+        requests.iter().filter_map(|request| if let UiRequest::Window { window, command } = request { Some((*window, *command)) } else { None }).collect()
+    }
+
+    /// The bar a pass of `pass` marks for Windows, after a frame to lay it out.
+    fn caption_hits(state: &mut EditorState, pass: Pass, raw: impl Fn() -> egui::RawInput) -> Option<crate::frame_hit::CaptionHits> {
+        let ctx = egui::Context::default();
+        let mut requests = Vec::new();
+        let mut hits = None;
+        for _ in 0..2 {
+            run_frame(&ctx, raw(), |ui| {
+                show_pass(ui, state, &mut requests, None, pass);
+                hits = window_frame::take_hits(ui.ctx());
+            });
+        }
+        hits
+    }
+
+    /// What Windows makes of `at` on a maximised window, which has no resize edges in the way.
+    fn hit_at(hits: &crate::frame_hit::CaptionHits, size: egui::Vec2, at: egui::Pos2) -> crate::frame_hit::Hit {
+        crate::frame_hit::hit_test(at, size, true, 5.0, 16.0, Some(hits))
+    }
+
+    #[test]
+    fn the_empty_top_bar_moves_the_window_and_its_controls_keep_their_presses() {
+        use crate::frame_hit::Hit;
+        let hits = caption_hits(&mut state(), Pass::MAIN, || window_input(1280.0, 720.0)).expect("the top bar is marked");
+        let top = bands(window()).top_bar;
+        let y = top.center().y;
+        assert_eq!(hit_at(&hits, window(), top.center()), Hit::Caption, "over the project name too");
+        assert_eq!(hit_at(&hits, window(), egui::pos2(30.0, y)), Hit::Client, "the file menu");
+        assert_eq!(hit_at(&hits, window(), egui::pos2(top.right() - 22.0, y)), Hit::Client, "the close button");
+        assert_eq!(hit_at(&hits, window(), egui::pos2(top.right() - 110.0, y)), Hit::Client, "the minimise button");
+        assert_eq!(hit_at(&hits, window(), egui::pos2(top.right() - 66.0, y)), Hit::MaximizeButton, "Windows shows its snap layouts there");
+        assert_eq!(hit_at(&hits, window(), egui::pos2(640.0, 400.0)), Hit::Client, "the panels");
+    }
+
+    #[test]
+    fn the_fullscreen_player_marks_no_bar() {
+        assert_eq!(caption_hits(&mut fullscreen_state(), Pass::MAIN, || window_input(1280.0, 720.0)), None);
+    }
+
+    #[test]
+    fn the_bar_is_marked_in_physical_pixels() {
+        let raw = || {
+            let mut raw = window_input(640.0, 360.0);
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(2.0);
+            raw
+        };
+        let hits = caption_hits(&mut state(), Pass::MAIN, raw).unwrap();
+        assert_eq!(hits.caption.width(), 1280.0, "640 points at two pixels each");
+    }
+
+    #[test]
+    fn the_caption_buttons_minimise_maximise_and_close_the_main_window() {
+        let top = bands(window()).top_bar;
+        let y = top.center().y;
+        let right = top.right();
+        for (x, command) in [(right - 22.0, WindowCommand::Close), (right - 66.0, WindowCommand::ToggleMaximize), (right - 110.0, WindowCommand::Minimize)] {
+            let requests = click(&egui::Context::default(), &mut state(), egui::pos2(x, y));
+            assert_eq!(window_commands(&requests), vec![(None, command)]);
+        }
+    }
+
+    #[test]
+    fn the_floating_bar_moves_its_window_and_closes_it() {
+        use crate::dock::Tab;
+        let (mut state, id) = torn_off(Tab::Inspector);
+        let ctx = egui::Context::default();
+        let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let viewport_id = egui::ViewportId::from_hash_of(id);
+        let raw = || {
+            let mut raw = egui::RawInput { viewport_id, ..window_input(640.0, 420.0) };
+            raw.viewports.insert(viewport_id, egui::ViewportInfo::default());
+            raw
+        };
+        let hits = caption_hits(&mut state, Pass { window: Some(id), ..Pass::MAIN }, raw).expect("the floating bar is marked");
+        let size = egui::vec2(640.0, 420.0);
+        let y = FLOATING_BAR_HEIGHT / 2.0;
+        assert_eq!(hit_at(&hits, size, egui::pos2(400.0, y)), crate::frame_hit::Hit::Caption, "the bar moves its window");
+        assert_eq!(hit_at(&hits, size, egui::pos2(640.0 - 22.0, y)), crate::frame_hit::Hit::Client, "the close button");
+        assert_eq!(hit_at(&hits, size, egui::pos2(640.0 - 66.0, y)), crate::frame_hit::Hit::MaximizeButton);
+        let close = egui::pos2(640.0 - 22.0, FLOATING_BAR_HEIGHT / 2.0);
+        let mut requests = Vec::new();
+        for events in [vec![Event::PointerMoved(close)], vec![button(close, true)], vec![button(close, false)]] {
+            requests.extend(floating_frame(&ctx, &mut state, id, events));
+        }
+        assert_eq!(window_commands(&requests), vec![(Some(id), WindowCommand::Close)]);
     }
 }
