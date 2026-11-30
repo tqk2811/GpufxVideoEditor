@@ -9,7 +9,7 @@ use crate::presenter::PreviewTexture;
 use egui::{Id, Margin, Stroke, WidgetText};
 use egui_dock::{DockArea, DockState, Style, TabViewer};
 
-pub(super) fn tab_title(tab: Tab) -> Message {
+pub fn tab_title(tab: Tab) -> Message {
     match tab {
         Tab::Library => Message::PanelLibrary,
         Tab::Player => Message::PanelPlayer,

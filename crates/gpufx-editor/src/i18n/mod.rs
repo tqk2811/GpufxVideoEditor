@@ -190,6 +190,7 @@ pub enum Message {
     EditInvalid(String),
     LanguageSaveFailed(String),
     PanelSizesSaveFailed(String),
+    FloatingWindowFailed(String),
 
     // Background work.
     DialogOpen,
@@ -865,6 +866,7 @@ impl Message {
         Message::ExpressionDropped => Text::key("expressionDropped"),
         Message::LanguageSaveFailed(detail) => Text::key("languageSaveFailed").arg("detail", detail),
         Message::PanelSizesSaveFailed(detail) => Text::key("panelSizesSaveFailed").arg("detail", detail),
+        Message::FloatingWindowFailed(detail) => Text::key("floatingWindowFailed").arg("detail", detail),
         Message::EditTrackNotFound(number) => Text::key("editTrackNotFound").arg("number", number),
         Message::EditInvalid(detail) => Text::key("editInvalid").arg("detail", detail),
         Message::DialogOpen => Text::key("dialogOpen"),
@@ -1651,6 +1653,7 @@ mod tests {
         Message::EditInvalid(s()),
         Message::LanguageSaveFailed(s()),
         Message::PanelSizesSaveFailed(s()),
+        Message::FloatingWindowFailed(s()),
         Message::DialogOpen,
         Message::LoadRunning,
         Message::LoadDropped,

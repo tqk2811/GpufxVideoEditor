@@ -25,12 +25,13 @@ use crate::editor::{EditorState, Status};
 use crate::i18n::{Language, Message};
 use crate::layout::{bands, Bands};
 use crate::presenter::PreviewTexture;
+pub use dock_area::tab_title;
 use egui::{CornerRadius, Event, Key, Modifiers, Rect, UiBuilder};
 
 /// Seconds Alt + wheel must rest before the track height is saved.
 const TRACK_HEIGHT_SAVE_DELAY: f64 = 0.5;
 /// The height of the bar atop a floating window.
-const FLOATING_BAR_HEIGHT: f32 = 30.0;
+pub const FLOATING_BAR_HEIGHT: f32 = 30.0;
 
 /// Work the window does after the frame, outside the UI pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
