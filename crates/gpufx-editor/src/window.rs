@@ -990,10 +990,15 @@ impl Session {
             // the OS keeps the offset it finds when the move starts: put the grabbed point back
             // under the pointer first, for a window just torn off as for one moving its only tab.
             if let Some(cursor) = crate::frame_hit::cursor_position() {
-                // Points as egui last drew the window, with the zoom.
-                let scale = self.state.ui.dock.area(Some(id)).map_or(window.scale_factor(), |area| area.pixels_per_point as f64);
-                let [x, y] = grabbed_window_position(cursor, grab, scale);
-                window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                // The editor's zoom on top of the scale of the monitor the window is on.
+                let zoom = self.state.ui.dock.area(Some(id)).map_or(1.0, |area| area.pixels_per_point as f64 / window.scale_factor());
+                // A fast drag may have taken the pointer onto a monitor of another scale. Moving
+                // the window there changes its scale on the way, so it is placed a second time
+                // with the scale it then has.
+                for _ in 0..2 {
+                    let [x, y] = grabbed_window_position(cursor, grab, window.scale_factor() * zoom);
+                    window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                }
             }
             if let Err(error) = window.drag_window() {
                 eprintln!("moving the floating window failed: {error}");
