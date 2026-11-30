@@ -106,7 +106,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
         None => Id::unique("main-dock"),
         Some(window) => Id::unique(("floating-dock", window)),
     };
-    tear_off_dropped(ui.ctx(), &mut dock, id, window.is_some());
+    // Read before `egui_dock` draws: the widget ids of the tabs are those of the tree last drawn.
+    let drag = track_dragged_tab(ui.ctx(), &dock, id);
     DockArea::new(&mut dock)
         .id(id)
         .style(style)
@@ -116,6 +117,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
         .show_leaf_collapse_buttons(false)
         .window_bounds(ui.max_rect())
         .show_inside(ui, &mut Viewer { state, requests, preview });
+    // After `egui_dock` acted on the release: it may have moved the tab, which is found by value.
+    tear_off_dropped(ui.ctx(), &mut dock, drag, window.is_some());
     let pointer = ui.ctx().input(|input| input.pointer.latest_pos());
     let torn = DockLayout::take_egui_windows(&mut dock, window, pointer, ui.ctx().pixels_per_point());
     state.ui.dock.tear_offs.extend(torn);
@@ -130,31 +133,59 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
     }
 }
 
-/// Remembers the tab being dragged and, on the frame it is released over no stack (the top bar,
-/// or outside the OS window: winit captures the mouse on Windows, so the release still comes),
-/// tears it off. `egui_dock` names a tab's widget by its place in the tree, and only acts on a
-/// drop inside a stack itself.
-fn tear_off_dropped(ctx: &egui::Context, dock: &mut DockState<Tab>, id: Id, floating: bool) {
-    let key = id.with("dragged-tab");
-    let tab_id = |path: egui_dock::TabPath| id.with((path.surface, "surface")).with((path.node, "node")).with((path.tab.0, "tab"));
-    let (dragging, released, pointer) = ctx.input(|input| (input.pointer.is_decidedly_dragging(), input.pointer.primary_released(), input.pointer.latest_pos()));
-    if let Some(dragged) = ctx.dragged_id().filter(|_| dragging) {
-        let found = dock.iter_all_tabs().map(|(path, _)| path).find(|path| tab_id(*path) == dragged);
-        if let Some(path) = found {
-            ctx.data_mut(|data| data.insert_temp(key, path));
-        }
-    }
-    if !released {
-        return;
-    }
-    let Some(path) = ctx.data_mut(|data| data.remove_temp::<egui_dock::TabPath>(key)) else { return };
-    let Some(pointer) = pointer else { return };
-    let lonely = floating && dock.iter_all_tabs().count() <= 1;
-    DockLayout::detach_dropped(dock, path, pointer, lonely);
+/// The tab drag of a dock area: the tab dragged in the previous frame and the one dragged now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TabDrag {
+    previous: Option<Tab>,
+    current: Option<Tab>,
+    released: bool,
 }
 
-/// Asks to save the layout if it is not the one saved last.
+/// The tab of `dock` whose widget egui is dragging, if a drag is under way.
+///
+/// `egui_dock` does not say which tab it drags, so its widget id is rebuilt here as
+/// `egui_dock` 0.22 makes it (`show/leaf.rs`): the dock area id with the surface, node and tab
+/// index. That scheme is internal, so the crate is pinned exactly and a test drags a real tab.
+fn dragged_tab(ctx: &egui::Context, dock: &DockState<Tab>, id: Id) -> Option<Tab> {
+    let tab_id = |path: egui_dock::TabPath| id.with((path.surface, "surface")).with((path.node, "node")).with((path.tab.0, "tab"));
+    let dragging = ctx.input(|input| input.pointer.is_decidedly_dragging());
+    let dragged = ctx.dragged_id().filter(|_| dragging)?;
+    dock.iter_all_tabs().find(|(path, _)| tab_id(*path) == dragged).map(|(_, tab)| *tab)
+}
+
+/// Finds the tab dragged now and the one dragged in the previous frame, and remembers the one
+/// now for the next frame. Whenever no tab is dragged the memory is cleared, so a drag cut short
+/// (the focus lost mid-drag, no release seen) leaves nothing behind for a later click.
+fn track_dragged_tab(ctx: &egui::Context, dock: &DockState<Tab>, id: Id) -> TabDrag {
+    let key = id.with("dragged-tab");
+    let current = dragged_tab(ctx, dock, id);
+    let released = ctx.input(|input| input.pointer.primary_released());
+    let previous = ctx.data_mut(|data| {
+        let previous = data.remove_temp::<Option<Tab>>(key).flatten();
+        if current.is_some() {
+            data.insert_temp(key, current);
+        }
+        previous
+    });
+    TabDrag { previous, current, released }
+}
+
+/// Tears the dragged tab off on the frame it is released over no stack (the top bar, or outside
+/// the OS window: winit captures the mouse on Windows, so the release still comes). Only a tab
+/// dragged in the previous frame counts. `egui_dock` itself only acts on a drop inside a stack.
+fn tear_off_dropped(ctx: &egui::Context, dock: &mut DockState<Tab>, drag: TabDrag, floating: bool) {
+    let (Some(tab), true) = (drag.previous, drag.released) else { return };
+    let Some(pointer) = ctx.input(|input| input.pointer.latest_pos()) else { return };
+    let lonely = floating && dock.iter_all_tabs().count() <= 1;
+    DockLayout::detach_dropped(dock, tab, pointer, lonely);
+}
+
+/// Asks to save the layout if it is not the one saved last. Not while tabs torn off wait for a
+/// window: the app saves the layout once it gave them one, and saving now would write it twice.
 pub(super) fn save_if_changed(state: &mut EditorState, requests: &mut Vec<UiRequest>) {
+    if !state.ui.dock.tear_offs.is_empty() {
+        return;
+    }
     let shape = state.ui.dock.shape();
     if state.ui.dock_saved.as_ref().is_some_and(|saved| *saved != shape) {
         requests.push(UiRequest::SaveDockLayout);
@@ -173,4 +204,88 @@ pub(super) fn reset(state: &mut EditorState, requests: &mut Vec<UiRequest>) {
     // The floating windows go with their tabs: the app closes them once they leave the layout.
     state.ui.dock.reset();
     save_if_changed(state, requests);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
+
+    struct TestViewer;
+
+    impl TabViewer for TestViewer {
+        type Tab = Tab;
+
+        fn id(&mut self, tab: &mut Tab) -> Id {
+            Id::unique(("dock-tab", *tab))
+        }
+
+        fn title(&mut self, tab: &mut Tab) -> WidgetText {
+            format!("{tab:?}").into()
+        }
+
+        fn ui(&mut self, _ui: &mut egui::Ui, _tab: &mut Tab) {}
+    }
+
+    /// One frame of a dock area holding `dock` with `events`, returning the drag seen before it drew.
+    fn frame(ctx: &egui::Context, dock: &mut DockState<Tab>, events: Vec<Event>) -> TabDrag {
+        let id = Id::unique("test-dock");
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+        let mut drag = TabDrag::default();
+        let mut output = ctx.run_ui(raw, |ui| {
+            drag = track_dragged_tab(ui.ctx(), dock, id);
+            DockArea::new(dock).id(id).show_inside(ui, &mut TestViewer);
+        });
+        output.textures_delta.clear();
+        drag
+    }
+
+    fn button(at: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    /// Presses on the first tab of the only stack and drags it down, leaving the button down.
+    fn start_drag(ctx: &egui::Context, dock: &mut DockState<Tab>) -> (Pos2, TabDrag) {
+        frame(ctx, dock, vec![]);
+        // The tab bar runs along the top; the first tab starts after a button at its left end.
+        let at = egui::pos2(50.0, 12.0);
+        frame(ctx, dock, vec![Event::PointerMoved(at)]);
+        frame(ctx, dock, vec![Event::PointerMoved(at), button(at, true)]);
+        let mut drag = TabDrag::default();
+        let mut end = at;
+        for step in 1..=6 {
+            end = at + egui::vec2(0.0, 20.0 * step as f32);
+            drag = frame(ctx, dock, vec![Event::PointerMoved(end)]);
+        }
+        (end, drag)
+    }
+
+    /// Guards the widget id scheme of `egui_dock` that [`dragged_tab`] rebuilds: when an update
+    /// changes it, no dragged tab is found and this fails.
+    #[test]
+    fn the_dragged_tab_is_found_by_its_widget_id() {
+        let ctx = egui::Context::default();
+        let mut dock = DockState::new(vec![Tab::Library, Tab::Timeline]);
+        let (end, drag) = start_drag(&ctx, &mut dock);
+        assert_eq!(drag.current, Some(Tab::Library), "{drag:?}");
+        assert_eq!(drag.previous, Some(Tab::Library), "{drag:?}");
+        let released = frame(&ctx, &mut dock, vec![button(end, false)]);
+        assert_eq!((released.previous, released.current, released.released), (Some(Tab::Library), None, true));
+        let after = frame(&ctx, &mut dock, vec![]);
+        assert_eq!(after, TabDrag::default(), "forgotten once the drag ended");
+    }
+
+    #[test]
+    fn a_drag_cut_short_leaves_no_tab_for_a_later_release() {
+        let ctx = egui::Context::default();
+        let mut dock = DockState::new(vec![Tab::Library, Tab::Timeline]);
+        let (end, drag) = start_drag(&ctx, &mut dock);
+        assert_eq!(drag.current, Some(Tab::Library));
+        // The focus went away mid-drag: the app stops egui's drag, and no release came.
+        ctx.stop_dragging();
+        let lost = frame(&ctx, &mut dock, vec![Event::PointerMoved(end)]);
+        assert_eq!(lost.current, None);
+        let released = frame(&ctx, &mut dock, vec![button(end, false)]);
+        assert_eq!(released.previous, None, "{released:?}");
+    }
 }

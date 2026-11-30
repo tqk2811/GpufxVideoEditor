@@ -139,15 +139,19 @@ fn read_state(value: &Value) -> Option<DockState<Tab>> {
 }
 
 impl DockLayout {
+    /// Whether `tab` is shown, in a window or in a tear-off still waiting for one.
     pub fn is_open(&self, tab: Tab) -> bool {
-        self.state.find_tab(&tab).is_some() || self.windows.iter().any(|window| window.state.find_tab(&tab).is_some())
+        self.all_tabs().contains(&tab)
     }
 
-    /// Every tab of the layout, the main window's first.
+    /// Every tab of the layout: the main window's first, then the windows' and the tear-offs'.
     pub fn all_tabs(&self) -> Vec<Tab> {
         let mut tabs = tabs_of(&self.state);
         for window in &self.windows {
             tabs.extend(tabs_of(&window.state));
+        }
+        for tear_off in &self.tear_offs {
+            tabs.extend(tabs_of(&tear_off.state));
         }
         tabs
     }
@@ -240,20 +244,28 @@ impl DockLayout {
         tear_offs
     }
 
-    /// Detaches the tab at `dragged` into an `egui_dock` window at `pointer` when a tab drag ended
-    /// over no stack of `state`: `egui_dock` only makes a window when the drop lands inside a
-    /// stack, so a drop on the top bar or outside the OS window would do nothing. A window's only
-    /// tab stays, since tearing it off would only move the window. Returns whether it detached.
-    pub fn detach_dropped(state: &mut DockState<Tab>, dragged: egui_dock::TabPath, pointer: egui::Pos2, lonely: bool) -> bool {
+    /// Detaches `dragged` into an `egui_dock` window at `pointer` when a tab drag ended over no
+    /// stack of `state`: `egui_dock` only makes a window when the drop lands inside a stack, so a
+    /// drop on the top bar or outside the OS window would do nothing. A window's only tab stays,
+    /// since tearing it off would only move the window. Returns whether it detached.
+    ///
+    /// The tab is looked up by value where it is now, so a move `egui_dock` made this frame
+    /// cannot leave a stale path.
+    pub fn detach_dropped(state: &mut DockState<Tab>, dragged: Tab, pointer: egui::Pos2, lonely: bool) -> bool {
         if lonely || state.iter_leaves().any(|(_, leaf)| leaf.rect().contains(pointer)) {
             return false;
         }
-        let Ok(leaf) = state.leaf(dragged.node_path()) else { return false };
-        if dragged.tab.0 >= leaf.tabs.len() {
-            return false;
-        }
+        Self::detach_at(state, dragged, pointer)
+    }
+
+    /// Detaches `tab`, if the main surface of `state` holds it, into an `egui_dock` window at
+    /// `at`, for [`Self::take_egui_windows`] to take.
+    pub fn detach_at(state: &mut DockState<Tab>, tab: Tab, at: egui::Pos2) -> bool {
+        let Some(path) = state.find_tab(&tab).filter(|path| path.surface.is_main()) else { return false };
+        let Ok(leaf) = state.leaf(path.node_path()) else { return false };
         let size = leaf.rect().size();
-        state.detach_tab(dragged, egui::Rect::from_min_size(pointer, size));
+        let size = if size.is_finite() && size.x > 0.0 && size.y > 0.0 { size } else { egui::vec2(640.0, 420.0) };
+        state.detach_tab(path, egui::Rect::from_min_size(at, size));
         true
     }
 
@@ -295,19 +307,30 @@ impl DockLayout {
         json!({"main": stripped_state(&self.state, keys), "windows": windows})
     }
 
-    /// A saved layout, if it can be used: it reads, holds the player, holds no panel twice, and
-    /// every window holds a tab. Where the windows go is checked at startup by [`Self::fit_onto`].
+    /// A saved layout, if it can be used: its main tree reads, it holds the player and no panel
+    /// twice. A window that does not read is left out: its tabs go to the main window if they
+    /// read, a window without tabs is dropped. Where the windows go is checked at startup by
+    /// [`Self::fit_onto`].
     pub fn from_json(value: &Value) -> Option<Self> {
         let state = read_state(value.get("main")?)?;
         let mut layout = Self { state, windows: Vec::new(), tear_offs: Vec::new(), next_id: 1 };
         for window in value.get("windows").and_then(Value::as_array).cloned().unwrap_or_default() {
-            let state = read_state(window.get("tabs")?)?;
+            let Some(state) = window.get("tabs").and_then(read_state) else { continue };
             if state.iter_all_tabs().next().is_none() {
-                return None;
+                continue;
             }
-            let position: [i32; 2] = serde_json::from_value(window.get("position")?.clone()).ok()?;
-            let size: [u32; 2] = serde_json::from_value(window.get("size")?.clone()).ok()?;
-            layout.add_window(state, position, size);
+            let position = window.get("position").and_then(|value| serde_json::from_value::<[i32; 2]>(value.clone()).ok());
+            let size = window.get("size").and_then(|value| serde_json::from_value::<[u32; 2]>(value.clone()).ok());
+            match (position, size) {
+                (Some(position), Some(size)) => {
+                    layout.add_window(state, position, size);
+                }
+                _ => {
+                    for tab in tabs_of(&state) {
+                        place(layout.state.main_surface_mut(), tab);
+                    }
+                }
+            }
         }
         let tabs = layout.all_tabs();
         let unique = Tab::ALL.iter().all(|tab| tabs.iter().filter(|other| *other == tab).count() <= 1);
@@ -413,9 +436,49 @@ mod tests {
         let mut layout = DockLayout::default();
         layout.add_window(torn(vec![Tab::Timeline]), [0, 0], [400, 300]);
         assert!(DockLayout::from_json(&layout.to_json()).is_none(), "a panel in a window and in the main window");
+    }
+
+    #[test]
+    fn a_broken_window_is_left_out_and_the_rest_of_the_layout_kept() {
         let mut empty = DockLayout::default();
         empty.windows.push(FloatingWindow { id: 5, state: torn(Vec::new()), position: [0, 0], size: [400, 300] });
-        assert!(DockLayout::from_json(&empty.to_json()).is_none(), "a window without tabs");
+        let back = DockLayout::from_json(&empty.to_json()).expect("a window without tabs is dropped");
+        assert!(back.windows.is_empty());
+        assert_eq!(back.all_tabs().len(), 4);
+
+        // A window whose place does not read: its tabs go back to the main window.
+        let (layout, _) = with_window(&[Tab::Player, Tab::Timeline]);
+        let mut value = layout.to_json();
+        value["windows"][0]["size"] = json!("big");
+        let back = DockLayout::from_json(&value).expect("usable");
+        assert!(back.windows.is_empty());
+        assert!(back.state.find_tab(&Tab::Player).is_some() && back.state.find_tab(&Tab::Timeline).is_some());
+        assert_eq!(back.all_tabs().len(), 4);
+
+        // A window whose tabs do not read is dropped; one that read is kept.
+        let (mut layout, _) = with_window(&[Tab::Timeline]);
+        layout.add_window(torn(vec![]), [0, 0], [400, 300]);
+        let mut value = layout.to_json();
+        value["windows"][1]["tabs"] = json!(42);
+        let back = DockLayout::from_json(&value).expect("usable");
+        assert_eq!(back.windows.len(), 1);
+        assert_eq!(tabs_of(&back.windows[0].state), vec![Tab::Timeline]);
+
+        // The checks still apply after the recovery: the player held only by a broken window is lost.
+        let (layout, _) = with_window(&[Tab::Player]);
+        let mut value = layout.to_json();
+        value["windows"][0]["tabs"] = json!(42);
+        assert!(DockLayout::from_json(&value).is_none(), "no player left");
+    }
+
+    #[test]
+    fn the_tabs_of_a_tear_off_count_as_open() {
+        let mut layout = DockLayout::default();
+        let path = layout.state.find_tab(&Tab::Inspector).unwrap();
+        layout.state.remove_tab(path);
+        layout.tear_offs.push(TearOff { from: None, state: torn(vec![Tab::Inspector]), at: egui::Pos2::ZERO, size: egui::vec2(100.0, 100.0), pixels_per_point: 1.0 });
+        assert!(layout.is_open(Tab::Inspector));
+        assert_eq!(layout.all_tabs().len(), 4);
     }
 
     #[test]
@@ -487,15 +550,14 @@ mod tests {
     #[test]
     fn a_tab_dropped_over_no_stack_is_torn_off() {
         let mut state = DockLayout::default().state;
-        let path = state.find_tab(&Tab::Inspector).unwrap();
         // Never drawn: every stack's rectangle is empty, so any point is over none.
-        assert!(DockLayout::detach_dropped(&mut state, path, egui::pos2(-200.0, 50.0), false));
+        assert!(DockLayout::detach_dropped(&mut state, Tab::Inspector, egui::pos2(-200.0, 50.0), false));
         let taken = DockLayout::take_egui_windows(&mut state, None, None, 1.0);
         assert_eq!(taken.len(), 1);
         assert_eq!(tabs_of(&taken[0].state), vec![Tab::Inspector]);
         assert!(state.find_tab(&Tab::Inspector).is_none());
-        let path = state.find_tab(&Tab::Library).unwrap();
-        assert!(!DockLayout::detach_dropped(&mut state, path, egui::pos2(0.0, 0.0), true), "a window's only tab stays");
+        assert!(!DockLayout::detach_dropped(&mut state, Tab::Library, egui::pos2(0.0, 0.0), true), "a window's only tab stays");
+        assert!(!DockLayout::detach_dropped(&mut state, Tab::Inspector, egui::pos2(0.0, 0.0), false), "a tab no longer there");
     }
 
     #[test]
