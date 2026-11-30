@@ -16,10 +16,6 @@
 
 Preview dùng file proxy (độ phân giải thấp) thì model chạy trên ảnh proxy, nên mặt nạ khác bản export (luôn đọc file gốc); khoá cache theo file giải mã nên hai bên không trộn lẫn. Preview khớp từng pixel với export chỉ khi không dùng proxy và cùng kích thước output. Nên cân nhắc cho clip có xoá nền đọc file gốc, hoặc ghi chú trong giao diện. Ghi ngày 2026-11-17.
 
-### [Vừa] Giải mã ảnh không huỷ được và ảnh hỏng được giải mã lại mỗi lần render
-
-`crates/d3d12-backend/src/compositor.rs` `load_still` (khối gọi `read_still` và `Image::upload`) và `open_decoder` chạy đồng bộ, bỏ qua cờ abort/closing; `Image::upload` chờ `PollType::Wait` không có timeout. Ảnh lớn hoặc GPU kẹt làm preview và lệnh đóng phải chờ hết. Ảnh hỏng không có negative cache nên mỗi lần render lại đọc và giải mã file từ đầu. Nên kiểm cờ trước khi giải mã, thêm timeout chờ, và nhớ lỗi theo dấu (cỡ + mtime) của file. Ghi ngày 2026-11-10.
-
 ### [Vừa] Project không biết phiên bản gói nó dùng
 
 `crates/gpufx-editor/src/package_import.rs` (`install_zip`) trả về `packages/gpufx/user/<id>.zip`, và project lưu đúng chuỗi đó, không kèm phiên bản. Việc lấy lại gói khi đổi máy đã có tuỳ chọn "Lưu kèm bản sao các gói project dùng" (`crates/gpufx-editor/src/package_manager.rs`, xem `docs/plans/spec-package-manager-vi.md`), nhưng khi hai máy cài hai bản khác nhau của cùng một gói thì vẫn không phân biệt được bản cũ với bản mới. Nên cân nhắc lưu phiên bản trong project và cảnh báo khi lệch. Ghi ngày 2026-11-10, cập nhật 2026-11-17.

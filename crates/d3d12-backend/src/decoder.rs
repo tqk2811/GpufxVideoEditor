@@ -46,6 +46,11 @@ pub fn is_cancelled(message: &str) -> bool {
     message.ends_with(DECODE_CANCELLED)
 }
 
+/// The error of a request stopped before it decoded, which [`is_cancelled`] recognises.
+pub(crate) fn cancelled_error() -> String {
+    DECODE_CANCELLED.to_owned()
+}
+
 /// How long ago a frame may have been published for a newer request to still cancel the decode in
 /// progress. Older than this, the screen is stale, so the decode runs on until it shows something:
 /// a drag over a slow source then gets a picture about every this long, instead of none.
@@ -73,7 +78,7 @@ impl PublishClock {
     }
 
     /// Whether a frame was published within [`PUBLISH_FRESH_WITHIN`].
-    fn is_fresh(&self) -> bool {
+    pub(crate) fn is_fresh(&self) -> bool {
         match self.last.load(Ordering::Relaxed) {
             u64::MAX => false,
             at => (self.origin.elapsed().as_millis() as u64).saturating_sub(at) <= PUBLISH_FRESH_WITHIN.as_millis() as u64,
@@ -84,7 +89,7 @@ impl PublishClock {
 /// Whether a decode that has run for `elapsed` should stop. Closing always stops it. A newer request
 /// stops it once the grace has passed, but only while a frame was published recently: otherwise
 /// every request of a slow drag would be cancelled in turn and nothing would ever be shown.
-fn should_abort(newer_waits: bool, closing: bool, elapsed: Duration, grace: Duration, recently_published: bool) -> bool {
+pub(crate) fn should_abort(newer_waits: bool, closing: bool, elapsed: Duration, grace: Duration, recently_published: bool) -> bool {
     closing || (newer_waits && elapsed >= grace && recently_published)
 }
 

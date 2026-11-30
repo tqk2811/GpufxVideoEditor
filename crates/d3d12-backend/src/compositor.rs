@@ -44,6 +44,9 @@ use sha2::{Digest, Sha256};
 
 const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const MAX_SPARE_IMAGES: usize = 3;
+/// The longest [`Image::upload`] waits for the GPU to take a picture.
+const STILL_UPLOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How much GPU memory stills may keep for reuse: what is on no clip is let go first.
 const STILL_CACHE_BYTES: u64 = 1 << 30;
 /// How many text sizes are remembered before the list starts over; each is a few dozen bytes.
@@ -239,7 +242,8 @@ impl Image {
         Ok(Self { resource, fence, fence_value: 0, barrier_texture, copy_source, view, width, height, premultiplied: false })
     }
 
-    /// Makes an image of `picture` on the GPU and waits until it is there.
+    /// Makes an image of `picture` on the GPU and waits until it is there, at most
+    /// [`STILL_UPLOAD_TIMEOUT`], so a stuck GPU does not hold preview or closing forever.
     fn upload(gpu: &Gpu, picture: &StillPicture) -> Result<Self, String> {
         let (width, height) = (picture.width, picture.height);
         let image = Self::create(gpu, width, height)?;
@@ -265,7 +269,7 @@ impl Image {
             let _gate = gpu.lock_submits();
             gpu.queue.submit([before.finish(), copy.finish(), after.finish()])
         };
-        gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|e| format!("waiting for the GPU failed: {e}"))?;
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(STILL_UPLOAD_TIMEOUT) }).map_err(|e| format!("waiting for the GPU to upload a picture failed: {e}"))?;
         gpu.check_errors()?;
         Ok(image)
     }
@@ -837,6 +841,11 @@ pub struct D3d12Compositor {
     transparent: Option<ImageId>,
     stills: HashMap<StillKey, CachedStill>,
     stills_used: u64,
+    /// How many times an image file was read and decoded.
+    still_decodes: u64,
+    /// The error of each image file that could not be decoded, by its absolute path, with the
+    /// size and modification time it had: it is not decoded again until it changes.
+    failed_stills: HashMap<PathBuf, ((u64, Option<SystemTime>), String)>,
     /// The decoded frames of each animated file a clip has open, by its absolute path, while the
     /// file stays the same; let go with the last clip that shows it.
     animations: HashMap<PathBuf, ((u64, Option<SystemTime>), Weak<AnimatedPicture>)>,
@@ -919,7 +928,7 @@ impl D3d12Compositor {
     pub fn new(gpu: Arc<Gpu>, paths: Arc<ProjectPaths>, width: u32, height: u32) -> Result<Self, String> {
         let overlay = load_overlay(&gpu.context, &paths)?;
         let placer = load_overlay(&gpu.context, &paths)?;
-        Ok(Self { gpu, paths, width, height, images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: None, stills: HashMap::new(), stills_used: 0, animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
+        Ok(Self { gpu, paths, width, height, images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: None, stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
     }
 
     /// Why matting models could not be used, once per model: missing or failing to load. A clip
@@ -1210,9 +1219,21 @@ impl D3d12Compositor {
             return self.load_still(path).map(SourceDecoder::Still);
         }
         let shared = self.animations.get(&absolute).filter(|(seen, _)| *seen == stamp).and_then(|(_, picture)| picture.upgrade());
+        if shared.is_none() {
+            if let Some((seen, message)) = self.failed_stills.get(&absolute) {
+                if *seen == stamp {
+                    return Err(message.clone());
+                }
+            }
+            self.check_still_abort()?;
+        }
         let picture = match shared {
             Some(picture) => picture,
-            None => match read_animation(path)? {
+            None => match {
+                self.still_decodes += 1;
+                let decoded = read_animation(path);
+                self.remember_still_failure(&absolute, stamp, decoded)?
+            } {
                 Some(picture) => {
                     let picture = Arc::new(picture);
                     self.animations.retain(|_, (_, picture)| picture.strong_count() > 0);
@@ -1238,13 +1259,49 @@ impl D3d12Compositor {
                 return Ok(cached.still.clone());
             }
         }
-        let picture = read_still(path)?;
+        self.check_still_abort()?;
+        self.still_decodes += 1;
+        let StillKey::File(absolute) = &key else { unreachable!("a file key") };
+        let absolute = absolute.clone();
+        let decoded = read_still(path);
+        let picture = self.remember_still_failure(&absolute, stamp, decoded)?;
         self.insert_still(key, stamp, picture)
+    }
+
+    /// `decoded`, remembering its error for the file at `absolute` as it is (`stamp`), so a broken
+    /// file is not read and decoded again on every frame; a success forgets an earlier error.
+    fn remember_still_failure<T>(&mut self, absolute: &Path, stamp: (u64, Option<SystemTime>), decoded: Result<T, String>) -> Result<T, String> {
+        match &decoded {
+            Ok(_) => {
+                self.failed_stills.remove(absolute);
+            }
+            Err(message) => {
+                self.failed_stills.insert(absolute.to_path_buf(), (stamp, message.clone()));
+            }
+        }
+        decoded
+    }
+
+    /// Stops before an image file is decoded while the compositor is closing, or while a newer
+    /// preview request waits and a frame was shown lately (the rule of
+    /// [`SequentialDecoder::set_abort`], with no grace: a still is decoded in one go).
+    fn check_still_abort(&self) -> Result<(), String> {
+        let closing = self.closing.as_ref().is_some_and(|closing| closing.load(Ordering::Relaxed));
+        let newer_waits = self.abort.as_ref().is_some_and(|(flag, _)| flag.load(Ordering::Relaxed));
+        if crate::decoder::should_abort(newer_waits, closing, Duration::ZERO, Duration::ZERO, self.publish_clock.is_fresh()) {
+            return Err(crate::decoder::cancelled_error());
+        }
+        Ok(())
     }
 
     /// Draws text clips with `rasterizer` instead of the shared one with the system fonts.
     pub fn set_text_rasterizer(&mut self, rasterizer: Arc<Mutex<TextRasterizer>>) {
         self.text_rasterizer = Some(rasterizer);
+    }
+
+    /// How many times this compositor has read and decoded an image file.
+    pub fn still_decodes(&self) -> u64 {
+        self.still_decodes
     }
 
     /// How many times this compositor has rasterized text.
@@ -3049,6 +3106,51 @@ mod tests {
         let _ = second.wait_idle();
         drop((decoder, second));
         assert!(compositor.animations.values().all(|(_, picture)| picture.strong_count() == 0), "the frames go with the last clip");
+    }
+
+    /// A clip of the image file `path`, as a picture clip of the timeline is.
+    fn image_clip(path: &Path) -> Clip {
+        let mut clip = engine::edit::text_clip(Time::ZERO, Time::from_ticks(270_000), TextContent::new("x", 0.1));
+        clip.text = None;
+        clip.source = path.to_string_lossy().into_owned();
+        clip
+    }
+
+    #[test]
+    fn a_broken_image_is_not_decoded_again_until_the_file_changes() {
+        let Some((gpu, _)) = overlay_on_hardware() else { return };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../external/FFmpegGpuFilter");
+        let mut compositor = D3d12Compositor::new(Arc::new(gpu), Arc::new(ProjectPaths::new(Path::new("project.json"), vec![root])), 320, 180).expect("a compositor");
+        let folder = std::env::temp_dir().join(format!("gpufx-broken-still-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let path = folder.join("broken.png");
+        std::fs::write(&path, b"not a png at all").expect("the broken file");
+        let clip = image_clip(&path);
+        let first = compositor.open_decoder(&clip).err().expect("a broken image fails").0;
+        let decodes = compositor.still_decodes();
+        assert!(decodes > 0);
+        let second = compositor.open_decoder(&clip).err().expect("it still fails").0;
+        assert_eq!(second, first, "the same error");
+        assert_eq!(compositor.still_decodes(), decodes, "the failure is remembered, not decoded again");
+        std::fs::write(&path, b"still not a png, but longer").expect("the changed file");
+        assert!(compositor.open_decoder(&clip).is_err());
+        assert!(compositor.still_decodes() > decodes, "a changed file is decoded again");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn closing_stops_an_image_before_it_is_decoded() {
+        let Some((gpu, _)) = overlay_on_hardware() else { return };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../external/FFmpegGpuFilter");
+        let mut compositor = D3d12Compositor::new(Arc::new(gpu), Arc::new(ProjectPaths::new(Path::new("project.json"), vec![root])), 320, 180).expect("a compositor");
+        let closing = Arc::new(AtomicBool::new(true));
+        compositor.set_closing(closing.clone());
+        let clip = image_clip(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/animated.webp"));
+        let error = compositor.open_decoder(&clip).err().expect("closing stops it").0;
+        assert!(crate::decoder::is_cancelled(&error), "{error}");
+        assert_eq!(compositor.still_decodes(), 0, "nothing was decoded");
+        closing.store(false, Ordering::Relaxed);
+        assert!(compositor.open_decoder(&clip).is_ok(), "a cancel is not remembered as a broken file");
     }
 
     #[test]
