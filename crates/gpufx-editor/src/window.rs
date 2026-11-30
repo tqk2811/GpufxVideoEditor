@@ -971,7 +971,7 @@ impl Session {
     }
 
     /// Hands each floating window a tab drag asked to move to the OS, which moves it with the
-    /// pointer while the button stays down. A window that moves its only tab is first put under
+    /// pointer while the button stays down. The window is first put with the grabbed point under
     /// the pointer. The window the drag began in forgets the press, which the OS now has.
     ///
     /// A window `opened` in this frame waits for the next one: it has not drawn yet, and the move
@@ -986,13 +986,14 @@ impl Session {
                 continue;
             }
             let Some((_, window)) = self.presenter.floating_windows().find(|(other, _)| *other == id) else { continue };
-            if from == Some(id) {
-                if let Some(cursor) = crate::frame_hit::cursor_position() {
-                    // Points as egui last drew the window, with the zoom.
-                    let scale = self.state.ui.dock.area(Some(id)).map_or(window.scale_factor(), |area| area.pixels_per_point as f64);
-                    let [x, y] = grabbed_window_position(cursor, grab, scale);
-                    window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
-                }
+            // The pointer kept moving while the window was opened and drew its first frame, and
+            // the OS keeps the offset it finds when the move starts: put the grabbed point back
+            // under the pointer first, for a window just torn off as for one moving its only tab.
+            if let Some(cursor) = crate::frame_hit::cursor_position() {
+                // Points as egui last drew the window, with the zoom.
+                let scale = self.state.ui.dock.area(Some(id)).map_or(window.scale_factor(), |area| area.pixels_per_point as f64);
+                let [x, y] = grabbed_window_position(cursor, grab, scale);
+                window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
             }
             if let Err(error) = window.drag_window() {
                 eprintln!("moving the floating window failed: {error}");
