@@ -960,11 +960,11 @@ impl Session {
             let (position, size) = crate::dock::fit_window(position, size, &monitors).unwrap_or((position, size));
             // Torn off mid-drag: the window opens with its tab under the pointer, which the OS
             // then moves it with. Not fitted onto a monitor, or it would leave the pointer.
-            let live = tear_off.live.then(crate::frame_hit::cursor_position).flatten();
-            let position = live.map_or(position, |cursor| grabbed_window_position(cursor, scale));
+            let live = tear_off.live.and_then(|grab| crate::frame_hit::cursor_position().map(|cursor| (cursor, grab)));
+            let position = live.map_or(position, |(cursor, grab)| grabbed_window_position(cursor, grab, scale));
             let id = self.state.ui.dock.add_window(tear_off.state, position, size);
-            if live.is_some() {
-                self.state.ui.dock.native_moves.push(crate::dock::NativeMove { window: id, from: tear_off.from });
+            if let Some((_, grab)) = live {
+                self.state.ui.dock.native_moves.push(crate::dock::NativeMove { window: id, from: tear_off.from, grab });
             }
         }
         self.save_dock_layout();
@@ -979,7 +979,7 @@ impl Session {
     fn start_native_moves(&mut self, opened: &[u64]) {
         let (moves, waiting) = split_native_moves(std::mem::take(&mut self.state.ui.dock.native_moves), opened);
         self.state.ui.dock.native_moves = waiting;
-        for crate::dock::NativeMove { window: id, from } in moves {
+        for crate::dock::NativeMove { window: id, from, grab } in moves {
             self.presenter.focus_lost(from, &mut self.state);
             // A release that came before the window did would leave it stuck to the pointer.
             if !crate::frame_hit::primary_button_down() {
@@ -990,7 +990,7 @@ impl Session {
                 if let Some(cursor) = crate::frame_hit::cursor_position() {
                     // Points as egui last drew the window, with the zoom.
                     let scale = self.state.ui.dock.area(Some(id)).map_or(window.scale_factor(), |area| area.pixels_per_point as f64);
-                    let [x, y] = grabbed_window_position(cursor, scale);
+                    let [x, y] = grabbed_window_position(cursor, grab, scale);
                     window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
                 }
             }
@@ -2351,11 +2351,10 @@ fn tear_off_geometry(tabs: [i32; 2], size: egui::Vec2, scale: f64) -> ([i32; 2],
     ([tabs[0], tabs[1] - (bar * scale).round() as i32], [(logical[0] * scale).round() as u32, (logical[1] * scale).round() as u32])
 }
 
-/// The outer position, in physical pixels, of a floating window held at `cursor` by its first tab:
-/// [`crate::dock::TEAR_OFF_GRAB`] into its tab bar, below the window's own bar, at `scale` pixels
-/// per point.
-fn grabbed_window_position(cursor: [i32; 2], scale: f64) -> [i32; 2] {
-    let grab = crate::dock::TEAR_OFF_GRAB;
+/// The outer position, in physical pixels, of a floating window held at `cursor` by the point
+/// `grab` of its dock area (in points from its corner, below the window's own bar), at `scale`
+/// pixels per point: the point of the tab that was pressed stays under the pointer.
+fn grabbed_window_position(cursor: [i32; 2], grab: egui::Vec2, scale: f64) -> [i32; 2] {
     let x = (grab.x as f64 * scale).round() as i32;
     let y = ((ui::FLOATING_BAR_HEIGHT + grab.y) as f64 * scale).round() as i32;
     [cursor[0] - x, cursor[1] - y]
@@ -2470,8 +2469,8 @@ mod tests {
     #[test]
     fn the_move_of_a_window_opened_this_frame_waits_for_the_next_one() {
         use crate::dock::NativeMove;
-        let fresh = NativeMove { window: 9, from: None };
-        let lonely = NativeMove { window: 4, from: Some(4) };
+        let fresh = NativeMove { window: 9, from: None, grab: egui::Vec2::ZERO };
+        let lonely = NativeMove { window: 4, from: Some(4), grab: egui::Vec2::ZERO };
         let (now, waiting) = split_native_moves(vec![fresh, lonely], &[9]);
         assert_eq!(now, vec![lonely]);
         assert_eq!(waiting, vec![fresh]);
@@ -2493,8 +2492,17 @@ mod tests {
     fn a_window_torn_off_mid_drag_has_its_first_tab_under_the_pointer() {
         let bar = ui::FLOATING_BAR_HEIGHT;
         let grab = crate::dock::TEAR_OFF_GRAB;
-        assert_eq!(grabbed_window_position([1000, 500], 1.0), [1000 - grab.x as i32, 500 - (bar + grab.y) as i32]);
-        assert_eq!(grabbed_window_position([1000, 500], 2.0), [1000 - 2 * grab.x as i32, 500 - 2 * (bar + grab.y) as i32]);
+        assert_eq!(grabbed_window_position([1000, 500], grab, 1.0), [1000 - grab.x as i32, 500 - (bar + grab.y) as i32]);
+        assert_eq!(grabbed_window_position([1000, 500], grab, 2.0), [1000 - 2 * grab.x as i32, 500 - 2 * (bar + grab.y) as i32]);
+    }
+
+    /// The point of the tab that was pressed, not a fixed one, stays under the pointer.
+    #[test]
+    fn a_window_torn_off_mid_drag_keeps_the_pressed_point_under_the_pointer() {
+        let bar = ui::FLOATING_BAR_HEIGHT;
+        let grab = egui::vec2(91.0, 7.0);
+        assert_eq!(grabbed_window_position([1000, 500], grab, 1.0), [909, 500 - (bar + 7.0) as i32]);
+        assert_eq!(grabbed_window_position([1000, 500], grab, 1.5), [1000 - 137, 500 - ((bar + 7.0) * 1.5).round() as i32]);
     }
 
     #[test]

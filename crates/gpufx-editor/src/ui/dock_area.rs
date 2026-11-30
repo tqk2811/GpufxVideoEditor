@@ -126,7 +126,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
     let pointer = ui.ctx().input(|input| input.pointer.latest_pos());
     let mut torn = DockLayout::take_egui_windows(&mut dock, window, pointer, ui.ctx().pixels_per_point());
     for tear_off in &mut torn {
-        tear_off.live = live;
+        tear_off.live = live.then(|| held_at(drag));
     }
     state.ui.dock.tear_offs.extend(torn);
     state.ui.dock.set_area(window, area, ui.ctx().pixels_per_point());
@@ -185,11 +185,15 @@ fn remember_tree(ctx: &egui::Context, base: Id, dock: &DockState<Tab>) {
 }
 
 /// The tab drag of a dock area: the tab dragged in the previous frame and the one dragged now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct TabDrag {
     previous: Option<Tab>,
     current: Option<Tab>,
     released: bool,
+    /// Where the press that began the drag was, in points from the top left corner of the dock
+    /// area of a window holding only the dragged tab: the point of the tab that was pressed, as
+    /// if the tab were the first of a stack filling that area.
+    grab: Option<egui::Vec2>,
 }
 
 /// The tab of `dock` whose widget egui is dragging, if a drag is under way.
@@ -198,10 +202,27 @@ struct TabDrag {
 /// `egui_dock` 0.22 makes it (`show/leaf.rs`): the dock area id with the surface, node and tab
 /// index. That scheme is internal, so the crate is pinned exactly and a test drags a real tab.
 fn dragged_tab(ctx: &egui::Context, dock: &DockState<Tab>, id: Id) -> Option<Tab> {
-    let tab_id = |path: egui_dock::TabPath| id.with((path.surface, "surface")).with((path.node, "node")).with((path.tab.0, "tab"));
     let dragging = ctx.input(|input| input.pointer.is_decidedly_dragging());
     let dragged = ctx.dragged_id().filter(|_| dragging)?;
-    dock.iter_all_tabs().find(|(path, _)| tab_id(*path) == dragged).map(|(_, tab)| *tab)
+    dock.iter_all_tabs().find(|(path, _)| tab_widget_id(id, *path) == dragged).map(|(_, tab)| *tab)
+}
+
+/// The widget id `egui_dock` 0.22 gives the title of the tab at `path` in dock area `id`.
+fn tab_widget_id(id: Id, path: egui_dock::TabPath) -> Id {
+    id.with((path.surface, "surface")).with((path.node, "node")).with((path.tab.0, "tab"))
+}
+
+/// Where `tab`, pressed at `press`, is held: the press in points from the corner of the tab's
+/// title, moved by where the first title of a stack lies in its tab bar. A window opened with
+/// only that tab, its dock area at this point under the pointer, keeps the pressed point there.
+/// `None` when the title was not drawn.
+fn tab_grab(ctx: &egui::Context, dock: &DockState<Tab>, id: Id, tab: Tab, press: egui::Pos2) -> Option<egui::Vec2> {
+    let path = dock.find_tab(&tab)?;
+    let title = ctx.read_response(tab_widget_id(id, path))?.rect;
+    let first = ctx.read_response(tab_widget_id(id, egui_dock::TabPath::new(path.surface, path.node, egui_dock::TabIndex(0))))?.rect;
+    let bar = crate::dock::tab_bar_rect(dock, tab)?;
+    let inside = egui::vec2((press.x - title.min.x).clamp(0.0, title.width()), (press.y - title.min.y).clamp(0.0, title.height()));
+    Some(egui::vec2(first.min.x - bar.min.x, title.min.y - bar.min.y) + inside)
 }
 
 /// Finds the tab dragged now and the one dragged in the previous frame, and remembers the one
@@ -210,6 +231,7 @@ fn dragged_tab(ctx: &egui::Context, dock: &DockState<Tab>, id: Id) -> Option<Tab
 fn track_dragged_tab(ctx: &egui::Context, dock: &DockState<Tab>, id: Id) -> TabDrag {
     let key = id.with("dragged-tab");
     let current = dragged_tab(ctx, dock, id);
+    let grab_key = id.with("dragged-tab-grab");
     let released = ctx.input(|input| input.pointer.primary_released());
     let previous = ctx.data_mut(|data| {
         let previous = data.remove_temp::<Option<Tab>>(key).flatten();
@@ -218,7 +240,20 @@ fn track_dragged_tab(ctx: &egui::Context, dock: &DockState<Tab>, id: Id) -> TabD
         }
         previous
     });
-    TabDrag { previous, current, released }
+    // Measured once, when the drag begins: the title may move along its bar while dragged.
+    let grab = match current {
+        None => {
+            ctx.data_mut(|data| data.remove_temp::<Option<egui::Vec2>>(grab_key));
+            None
+        }
+        Some(tab) => {
+            let kept = ctx.data(|data| data.get_temp::<Option<egui::Vec2>>(grab_key)).filter(|_| previous == current).flatten();
+            let grab = kept.or_else(|| ctx.input(|input| input.pointer.press_origin()).and_then(|press| tab_grab(ctx, dock, id, tab, press)));
+            ctx.data_mut(|data| data.insert_temp(grab_key, grab));
+            grab
+        }
+    };
+    TabDrag { previous, current, released, grab }
 }
 
 /// Tears the dragged tab off on the frame it is released over no stack (the top bar, or outside
@@ -245,9 +280,10 @@ fn tear_off_live(ctx: &egui::Context, dock: &mut DockState<Tab>, layout: &mut Do
         return false;
     }
     let lonely = window.is_some() && dock.iter_all_tabs().count() <= 1;
+    let grab = held_at(drag);
     let detached = match window {
         Some(id) if lonely => {
-            layout.native_moves.push(crate::dock::NativeMove { window: id, from: window });
+            layout.native_moves.push(crate::dock::NativeMove { window: id, from: window, grab });
             false
         }
         _ => {
@@ -259,6 +295,12 @@ fn tear_off_live(ctx: &egui::Context, dock: &mut DockState<Tab>, layout: &mut Do
     };
     ctx.stop_dragging();
     detached
+}
+
+/// Where the pointer holds the window a tab of `drag` tears off into, in points from the corner of
+/// its dock area.
+fn held_at(drag: TabDrag) -> egui::Vec2 {
+    drag.grab.unwrap_or(crate::dock::TEAR_OFF_GRAB)
 }
 
 /// The guides of a window dragged over this dock area, with the place the one under the pointer
@@ -378,9 +420,13 @@ mod tests {
 
     /// Presses on the first tab of the only stack and moves it `steps` times by `step`.
     fn start_drag_by(ctx: &egui::Context, dock: &mut DockState<Tab>, step: egui::Vec2, steps: usize) -> (Pos2, TabDrag) {
-        frame(ctx, dock, vec![]);
         // The tab bar runs along the top; the first tab starts after a button at its left end.
-        let at = egui::pos2(50.0, 12.0);
+        start_drag_at(ctx, dock, egui::pos2(50.0, 12.0), step, steps)
+    }
+
+    /// Presses at `at` and moves the pointer `steps` times by `step`.
+    fn start_drag_at(ctx: &egui::Context, dock: &mut DockState<Tab>, at: Pos2, step: egui::Vec2, steps: usize) -> (Pos2, TabDrag) {
+        frame(ctx, dock, vec![]);
         frame(ctx, dock, vec![Event::PointerMoved(at)]);
         frame(ctx, dock, vec![Event::PointerMoved(at), button(at, true)]);
         let mut drag = TabDrag::default();
@@ -433,6 +479,27 @@ mod tests {
         crate::dock::tab_bar_rect(dock, Tab::Library).expect("drawn")
     }
 
+    /// The point of the title pressed is where the torn-off window is held, whichever tab it was.
+    #[test]
+    fn the_drag_remembers_where_the_tab_was_pressed() {
+        let grab_at = |tab_x: f32, dx: f32| {
+            let ctx = egui::Context::default();
+            let mut dock = DockState::new(vec![Tab::Library, Tab::Timeline]);
+            frame(&ctx, &mut dock, vec![]);
+            let titles: Vec<Rect> = dock.iter_all_tabs().map(|(path, _)| ctx.read_response(tab_widget_id(Id::unique("test-dock"), path)).expect("drawn").rect).collect();
+            let title = if tab_x == 0.0 { titles[0] } else { titles[1] };
+            let at = title.min + egui::vec2(dx, 5.0);
+            let (_, drag) = start_drag_at(&ctx, &mut dock, at, egui::vec2(0.0, 20.0), 6);
+            (titles[0], bar(&dock), drag.grab.expect("measured"))
+        };
+        let (first, bar, near) = grab_at(0.0, 4.0);
+        assert_eq!(near, egui::vec2(first.min.x - bar.min.x + 4.0, first.min.y - bar.min.y + 5.0));
+        let (_, _, far) = grab_at(0.0, 20.0);
+        assert_eq!(far - near, egui::vec2(16.0, 0.0), "a press further right holds the window further right");
+        let (_, _, second) = grab_at(1.0, 4.0);
+        assert_eq!(second, near, "the second tab opens as the first of its window");
+    }
+
     #[test]
     fn a_tab_pulled_down_from_its_bar_tears_off_inside_the_window() {
         let mut dock = DockState::new(vec![Tab::Library, Tab::Timeline]);
@@ -464,7 +531,7 @@ mod tests {
         let mut dock = DockState::new(vec![Tab::Player]);
         let (detached, layout, still_dragged) = drag_to(&mut dock, Some(7), egui::pos2(50.0, 12.0 + 40.0));
         assert!(!detached && !still_dragged);
-        assert_eq!(layout.native_moves, vec![crate::dock::NativeMove { window: 7, from: Some(7) }]);
+        assert_eq!(layout.native_moves.iter().map(|moved| (moved.window, moved.from)).collect::<Vec<_>>(), vec![(7, Some(7))]);
         assert_eq!(dock.iter_all_tabs().count(), 1, "the tab stays in its window");
     }
 

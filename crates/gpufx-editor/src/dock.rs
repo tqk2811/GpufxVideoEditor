@@ -55,8 +55,10 @@ pub struct TearOff {
     pub size: egui::Vec2,
     pub pixels_per_point: f32,
     /// Torn off while the tab was still dragged: the window opens under the pointer and the OS
-    /// moves it on with the button still down.
-    pub live: bool,
+    /// moves it on with the button still down. Holds where the pointer holds the new window: in
+    /// points from the top left corner of its dock area, so the point of the tab that was pressed
+    /// stays under the pointer.
+    pub live: Option<egui::Vec2>,
 }
 
 /// A monitor as (position, size) in physical pixels.
@@ -65,7 +67,8 @@ pub type MonitorRect = ([i32; 2], [u32; 2]);
 /// How far, in points, the pointer dragging a tab must go out of the tab bar of its stack before
 /// the tab tears off into a window of its own, as in Visual Studio.
 pub const TEAR_OFF_MARGIN: f32 = 24.0;
-/// Where the pointer holds a window torn off by a drag: in points from the corner of its tab bar.
+/// Where the pointer holds a window torn off by a drag, in points from the corner of its tab bar,
+/// when the point of the tab that was pressed is not known.
 pub const TEAR_OFF_GRAB: egui::Vec2 = egui::vec2(48.0, 12.0);
 
 /// Whether a tab dragged to `pointer` has left the tab bar `bar` of its stack far enough to tear
@@ -258,10 +261,12 @@ pub struct WindowDrag {
 
 /// A floating window the OS is to move with the pointer, the button still down, after a tab of
 /// window `from` (`None` for the main window) was dragged out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NativeMove {
     pub window: u64,
     pub from: Option<u64>,
+    /// Where the pointer holds the window, in points from the top left corner of its dock area.
+    pub grab: egui::Vec2,
 }
 
 #[derive(Debug, Clone)]
@@ -450,7 +455,7 @@ impl DockLayout {
             let (at, size) = if rect.is_finite() && rect.is_positive() { (rect.min, rect.size()) } else { (pointer.unwrap_or_default(), egui::vec2(640.0, 420.0)) };
             let mut torn = DockState::new(Vec::new());
             *torn.main_surface_mut() = tree;
-            tear_offs.push(TearOff { from, state: torn, at, size, pixels_per_point, live: false });
+            tear_offs.push(TearOff { from, state: torn, at, size, pixels_per_point, live: None });
         }
         tear_offs
     }
@@ -736,7 +741,7 @@ mod tests {
         let mut layout = DockLayout::default();
         let path = layout.state.find_tab(&Tab::Inspector).unwrap();
         layout.state.remove_tab(path);
-        layout.tear_offs.push(TearOff { from: None, state: torn(vec![Tab::Inspector]), at: egui::Pos2::ZERO, size: egui::vec2(100.0, 100.0), pixels_per_point: 1.0, live: false });
+        layout.tear_offs.push(TearOff { from: None, state: torn(vec![Tab::Inspector]), at: egui::Pos2::ZERO, size: egui::vec2(100.0, 100.0), pixels_per_point: 1.0, live: None });
         assert!(layout.is_open(Tab::Inspector));
         assert_eq!(layout.all_tabs().len(), 4);
     }
