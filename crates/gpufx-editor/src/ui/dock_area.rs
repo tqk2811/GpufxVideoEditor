@@ -89,6 +89,7 @@ fn style(ui: &egui::Ui) -> Style {
     let mut style = Style::from_egui(ui.style());
     style.tab.tab_body.inner_margin = Margin::ZERO;
     style.tab.tab_body.corner_radius = egui::CornerRadius::ZERO;
+    style.tab_bar.corner_radius = egui::CornerRadius::ZERO;
     style.tab.tab_body.bg_fill = theme::panel();
     style.tab.tab_body.stroke = Stroke::new(1.0, theme::border());
     // The headers are painted under the bar, in the accent colour for the focused stack.
@@ -484,7 +485,7 @@ fn show_tree(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRe
         // Read from this tree: the layout lacks it while it is drawn.
         let lonely = window.is_some() && dock.iter_all_tabs().count() <= 1;
         let header = HeaderState { tab, pinned: true, can_float: !lonely, can_dock: window.is_some() };
-        shapes.push(egui::Shape::rect_filled(bar, egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, header.fill()));
+        shapes.push(egui::Shape::rect_filled(bar, 0.0, header.fill()));
         if let Some(action) = header_controls(ui, bar, header, language) {
             actions.push((tab, action));
         }
