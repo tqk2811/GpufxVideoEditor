@@ -234,6 +234,57 @@ fn insert_tabs(tree: &mut Tree<Tab>, tabs: Vec<Tab>, target: DropTarget) {
     }
 }
 
+/// Puts the whole of `source`, its splits and their fractions kept, into `tree` at `target`,
+/// which [`can_insert`] allowed. A centre target only makes sense for an empty `tree`.
+fn insert_subtree(tree: &mut Tree<Tab>, source: &Tree<Tab>, target: DropTarget) {
+    let Some(first) = source.iter().find_map(|node| node.iter_tabs().next().copied()) else { return };
+    // A stand-in tab opens the place, then the source fills it.
+    let placeholder = vec![first];
+    let at = if tree.num_tabs() == 0 {
+        *tree = Tree::new(placeholder);
+        NodeIndex::root()
+    } else {
+        let node = target.node.unwrap_or(NodeIndex::root());
+        match target.zone {
+            DropZone::Center | DropZone::Left => tree.split_left(node, DOCKED_SHARE, placeholder)[1],
+            DropZone::Right => tree.split_right(node, 1.0 - DOCKED_SHARE, placeholder)[1],
+            DropZone::Top => tree.split_above(node, DOCKED_SHARE, placeholder)[1],
+            DropZone::Bottom => tree.split_below(node, 1.0 - DOCKED_SHARE, placeholder)[1],
+        }
+    };
+    fill_from(tree, at, source, NodeIndex::root());
+}
+
+/// Makes leaf `at` of `tree` hold what node `from` of `source` holds, splitting it as `from` is.
+fn fill_from(tree: &mut Tree<Tab>, at: NodeIndex, source: &Tree<Tab>, from: NodeIndex) {
+    let split = match &source[from] {
+        Node::Horizontal(split) => Some((true, split.fraction)),
+        Node::Vertical(split) => Some((false, split.fraction)),
+        _ => None,
+    };
+    let Some((horizontal, fraction)) = split else {
+        let Ok(leaf) = source.leaf(from) else { return };
+        let (tabs, active) = (leaf.tabs.clone(), leaf.active);
+        if let Ok(target) = tree.leaf_mut(at) {
+            target.tabs = tabs;
+            let _ = target.set_active_tab(active);
+        }
+        return;
+    };
+    let (left, right) = (from.left(), from.right());
+    let first_of = |side: NodeIndex| source.iter().enumerate().filter(|(index, _)| descends(NodeIndex(*index), side)).find_map(|(_, node)| node.iter_tabs().next().copied());
+    let (Some(_), Some(second)) = (first_of(left), first_of(right)) else {
+        // One side is empty: the other takes the whole place.
+        let only = if first_of(left).is_some() { left } else { right };
+        fill_from(tree, at, source, only);
+        return;
+    };
+    // The fraction of a split is the share of the node on the left or on top, which `at` keeps.
+    let [kept, added] = if horizontal { tree.split_right(at, fraction, vec![second]) } else { tree.split_below(at, fraction, vec![second]) };
+    fill_from(tree, kept, source, left);
+    fill_from(tree, added, source, right);
+}
+
 /// Where a dock area was last drawn: `window` `None` for the main window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DrawnArea {
@@ -830,7 +881,8 @@ impl DockLayout {
     }
 
     /// Moves every tab of floating window `id` into the tree of `into` (`None` for the main
-    /// window) at `target`, and removes the window. The tabs go together, as one stack. Returns
+    /// window) at `target`, and removes the window. Beside a stack or an edge the window's splits go in
+    /// whole; into a stack its tabs join that stack. Returns
     /// whether they moved; nothing changes when the target is not there.
     pub fn dock_window_into(&mut self, id: u64, into: Option<u64>, target: DropTarget) -> bool {
         if into == Some(id) {
@@ -841,7 +893,8 @@ impl DockLayout {
         if !usable {
             return false;
         }
-        let tabs = tabs_of(&self.windows.remove(index).state);
+        let window = self.windows.remove(index);
+        let tabs = tabs_of(&window.state);
         if tabs.is_empty() {
             return true;
         }
@@ -849,7 +902,14 @@ impl DockLayout {
             None => &mut self.state,
             Some(other) => &mut self.window_mut(other).expect("checked above").state,
         };
-        insert_tabs(tree.main_surface_mut(), tabs, target);
+        let tree = tree.main_surface_mut();
+        // Into a stack the tabs merge; anywhere else the window's splits go in whole.
+        let merge = target.zone == DropZone::Center && tree.num_tabs() > 0;
+        if merge {
+            insert_tabs(tree, tabs, target);
+        } else {
+            insert_subtree(tree, window.state.main_surface(), target);
+        }
         true
     }
 
@@ -1072,6 +1132,33 @@ mod tests {
         layout.tear_offs.push(TearOff { from: None, state: torn(vec![Tab::Inspector]), at: egui::Pos2::ZERO, size: egui::vec2(100.0, 100.0), pixels_per_point: 1.0, live: None });
         assert!(layout.is_open(Tab::Inspector));
         assert_eq!(layout.all_tabs().len(), 4);
+    }
+
+    #[test]
+    fn a_window_with_splits_docked_beside_a_stack_keeps_its_splits() {
+        let (mut layout, _) = with_window(&[]);
+        layout.windows.clear();
+        for tab in [Tab::Library, Tab::Inspector, Tab::Timeline] {
+            let path = layout.state.find_tab(&tab).unwrap();
+            layout.state.remove_tab(path);
+        }
+        let mut window = torn(vec![Tab::Library]);
+        window.main_surface_mut().split_below(NodeIndex::root(), 0.25, vec![Tab::Inspector, Tab::Timeline]);
+        let id = layout.add_window(window, [0, 0], [800, 600]);
+        let player = layout.state.main_surface().find_tab(&Tab::Player).unwrap().0;
+        assert!(layout.dock_window_into(id, None, DropTarget { node: Some(player), zone: DropZone::Right }));
+        let tree = layout.state.main_surface();
+        let (library, _) = tree.find_tab(&Tab::Library).unwrap();
+        let (inspector, _) = tree.find_tab(&Tab::Inspector).unwrap();
+        assert_ne!(library, inspector, "the window's two stacks stay apart");
+        assert_eq!(tree.find_tab(&Tab::Timeline).unwrap().0, inspector, "a stack keeps its tabs together");
+        let parent = library.parent().unwrap();
+        assert_eq!(inspector.parent(), Some(parent));
+        match &tree[parent] {
+            Node::Vertical(split) => assert_eq!(split.fraction, 0.25),
+            _ => panic!("the window's split is lost"),
+        }
+        assert!(library.is_left(), "the library stays on top");
     }
 
     #[test]
