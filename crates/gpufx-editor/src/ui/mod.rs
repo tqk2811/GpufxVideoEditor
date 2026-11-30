@@ -1480,4 +1480,125 @@ mod tests {
         }
         assert_eq!(window_commands(&requests), vec![(Some(id), WindowCommand::Close)]);
     }
+
+    /// The button `button` of the header of the stack whose active tab is `tab`, as drawn.
+    fn header_button(state: &EditorState, tab: crate::dock::Tab, button: dock_area::HeaderButton) -> Option<Rect> {
+        let bar = crate::dock::tab_bar_rect(&state.ui.dock.state, tab)?;
+        dock_area::header_buttons(bar, tab.closable()).into_iter().find(|(kind, _)| *kind == button).map(|(_, rect)| rect)
+    }
+
+    #[test]
+    fn the_header_buttons_unpin_and_close_their_panel() {
+        use crate::dock::{Tab, TabPlace};
+        use dock_area::HeaderButton;
+        let mut state = state();
+        let ctx = egui::Context::default();
+        show_frame(&ctx, &mut state, vec![]);
+        assert!(header_button(&state, Tab::Player, HeaderButton::Close).is_none(), "the player has no close button");
+        let pin = header_button(&state, Tab::Inspector, HeaderButton::Pin).expect("drawn");
+        let requests = click(&ctx, &mut state, pin.center());
+        assert_eq!(state.ui.dock.place_of(Tab::Inspector), Some(TabPlace::AutoHidden));
+        assert!(requests.contains(&UiRequest::SaveDockLayout), "{requests:?}");
+        show_frame(&ctx, &mut state, vec![]);
+        let close = header_button(&state, Tab::Timeline, HeaderButton::Close).expect("drawn");
+        click(&ctx, &mut state, close.center());
+        assert!(!state.ui.dock.is_open(Tab::Timeline));
+        show_frame(&ctx, &mut state, vec![]);
+        let pin = header_button(&state, Tab::Player, HeaderButton::Pin).expect("drawn");
+        click(&ctx, &mut state, pin.center());
+        assert_eq!(state.ui.dock.place_of(Tab::Player), Some(TabPlace::AutoHidden), "the player auto-hides");
+        assert!(state.ui.dock.is_open(Tab::Player));
+    }
+
+    /// Opens the menu of `tab`'s header and clicks its last item.
+    fn header_menu_last_item(ctx: &egui::Context, state: &mut EditorState, tab: crate::dock::Tab) {
+        show_frame(ctx, state, vec![]);
+        let menu = header_button(state, tab, dock_area::HeaderButton::Menu).expect("drawn");
+        click(ctx, state, menu.center());
+        show_frame(ctx, state, vec![]);
+        assert!(egui::Popup::is_id_open(ctx, dock_area::header_menu_id(tab)), "the menu opened");
+        let area = ctx.memory(|memory| memory.area_rect(dock_area::header_menu_id(tab))).expect("the menu is drawn");
+        click(ctx, state, egui::pos2(area.center().x, area.bottom() - 10.0));
+    }
+
+    #[test]
+    fn the_header_menu_closes_a_panel_but_never_the_player() {
+        use crate::dock::{Tab, TabPlace};
+        let mut state = state();
+        let ctx = egui::Context::default();
+        header_menu_last_item(&ctx, &mut state, Tab::Library);
+        assert!(!state.ui.dock.is_open(Tab::Library), "Close is the last item");
+        // The player's menu ends with Auto Hide: it has no Close.
+        header_menu_last_item(&ctx, &mut state, Tab::Player);
+        assert_eq!(state.ui.dock.place_of(Tab::Player), Some(TabPlace::AutoHidden));
+        assert!(!state.ui.dock.close(Tab::Player) && state.ui.dock.is_open(Tab::Player));
+    }
+
+    #[test]
+    fn hovering_a_strip_tab_slides_its_panel_out_and_leaving_hides_it() {
+        use crate::dock::Tab;
+        let mut state = state();
+        let ctx = egui::Context::default();
+        state.ui.dock.auto_hide(Tab::Library);
+        show_frame(&ctx, &mut state, vec![]);
+        assert!(drawn_rects(&state).left == Rect::NOTHING, "hidden");
+        let tab = ctx.read_response(dock_area::strip_tab_id(Tab::Library)).expect("the strip tab is drawn").rect;
+        assert!(tab.left() < 12.0 && tab.width() <= dock_area::STRIP, "on the left edge: {tab:?}");
+        show_frame(&ctx, &mut state, vec![Event::PointerMoved(tab.center())]);
+        assert_eq!(state.ui.dock.auto_hide_open.map(|open| (open.tab, open.focused)), Some((Tab::Library, false)));
+        assert!(drawn_rects(&state).left.width() > 0.0, "slid out");
+        // Onto the panel slid out: it stays.
+        let out = state.ui.dock.auto_hide_open.and_then(|open| open.rect).expect("drawn");
+        show_frame(&ctx, &mut state, vec![Event::PointerMoved(egui::pos2(out.center().x, out.center().y))]);
+        assert!(state.ui.dock.auto_hide_open.is_some());
+        // Away from both: it hides.
+        show_frame(&ctx, &mut state, vec![Event::PointerMoved(egui::pos2(900.0, 300.0))]);
+        assert!(state.ui.dock.auto_hide_open.is_none());
+        show_frame(&ctx, &mut state, vec![]);
+        assert!(drawn_rects(&state).left == Rect::NOTHING, "hidden again");
+    }
+
+    #[test]
+    fn a_clicked_strip_tab_stays_out_until_a_press_outside_and_pins_back() {
+        use crate::dock::Tab;
+        let mut state = state();
+        let ctx = egui::Context::default();
+        state.ui.dock.auto_hide(Tab::Inspector);
+        show_frame(&ctx, &mut state, vec![]);
+        let tab = ctx.read_response(dock_area::strip_tab_id(Tab::Inspector)).expect("drawn").rect;
+        click(&ctx, &mut state, tab.center());
+        assert_eq!(state.ui.dock.auto_hide_open.map(|open| open.focused), Some(true));
+        show_frame(&ctx, &mut state, vec![Event::PointerMoved(egui::pos2(300.0, 300.0))]);
+        assert!(state.ui.dock.auto_hide_open.is_some(), "clicked: it stays while the pointer is away");
+        click(&ctx, &mut state, egui::pos2(300.0, 300.0));
+        assert!(state.ui.dock.auto_hide_open.is_none(), "a press outside hides it");
+        // Out again, its pin docks it where it was.
+        click(&ctx, &mut state, tab.center());
+        // Until it slid all the way out.
+        for _ in 0..30 {
+            show_frame(&ctx, &mut state, vec![]);
+        }
+        let out = state.ui.dock.auto_hide_open.and_then(|open| open.rect).expect("out");
+        let bar = Rect::from_min_size(out.min, egui::vec2(out.width(), 24.0));
+        let pin = dock_area::header_buttons(bar, true).into_iter().find(|(kind, _)| *kind == dock_area::HeaderButton::Pin).unwrap().1;
+        click(&ctx, &mut state, pin.center());
+        assert!(state.ui.dock.state.find_tab(&Tab::Inspector).is_some(), "pinned back");
+        show_frame(&ctx, &mut state, vec![]);
+        let start = crate::dock::DockLayout::default().shape();
+        assert_eq!(state.ui.dock.shape()["main"], start["main"], "where it was");
+    }
+
+    #[test]
+    fn the_layout_menu_counts_auto_hidden_panels_and_reset_clears_them() {
+        use crate::dock::Tab;
+        let mut state = state();
+        let mut requests = Vec::new();
+        state.ui.dock.auto_hide(Tab::Timeline);
+        assert!(state.ui.dock.is_open(Tab::Timeline), "checked in the layout menu");
+        dock_area::toggle(&mut state, &mut requests, Tab::Timeline);
+        assert!(!state.ui.dock.is_open(Tab::Timeline));
+        state.ui.dock.auto_hide(Tab::Library);
+        dock_area::reset(&mut state, &mut requests);
+        assert!(state.ui.dock.auto_hidden.is_empty());
+    }
 }
