@@ -3,8 +3,8 @@
 use super::icons::{self, Icon};
 use super::numeric::{self, drag_field, speed_field};
 use super::param_widgets;
-use super::{theme, UiRequest};
-use crate::editor::{clip_name, speed_limits, tempo_text, transition_duration_limits, ClipField, ClipTab, EditorState, PictureTab};
+use super::theme;
+use crate::editor::{clip_name, LeftTab, speed_limits, tempo_text, transition_duration_limits, ClipField, ClipTab, EditorState, PictureTab};
 use crate::i18n::{Language, Message};
 use crate::packages::short_name;
 use crate::timecode::{aspect_label, format_fps, format_timecode, from_seconds, to_seconds};
@@ -25,7 +25,7 @@ const SPEED_SNAP_RATIO: f64 = 1.04;
 /// How far the pointer must go from where it was pressed before the slider counts as dragged.
 const SLIDER_MOVE_POINTS: f32 = 2.0;
 
-pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>) {
+pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     let rect = ui.max_rect();
     let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEADER_HEIGHT.min(rect.height())));
     let key = state.selection().filter(|key| clip_of(state, *key).is_some());
@@ -57,7 +57,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
         // The Effects tab scrolls its own lists: its grid fills the height that is left.
         if let Some(key) = effects_tab {
             clip_header(ui, state, key);
-            effects_tab_contents(ui, state, key, requests);
+            effects_tab_contents(ui, state, key);
             return;
         }
         egui::ScrollArea::vertical().id_salt("inspector").auto_shrink([false, false]).show(ui, |ui| match (key, transition) {
@@ -238,6 +238,10 @@ fn clip_header(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey) -> Clip
         ];
         if let Some(tab) = tab_row(ui, &picture_tabs, state.ui.picture_tab, 13.0, false) {
             state.ui.picture_tab = tab;
+            // Once, on the click: the left panel may be switched elsewhere afterwards.
+            if tab == PictureTab::Effects {
+                state.ui.left_tab = LeftTab::Effects;
+            }
         }
         ui.separator();
     } else {
@@ -253,14 +257,23 @@ fn shows_effects_tab(state: &EditorState, key: ClipKey) -> bool {
     shown_clip_tab(state.ui.clip_tab, &tabs) == ClipTab::Picture && state.ui.picture_tab == PictureTab::Effects
 }
 
-/// The Effects tab: the effects on the clip, then the list to add more from, which fills the rest.
-fn effects_tab_contents(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, requests: &mut Vec<UiRequest>) {
+/// Whether the selection is one clip that can take an effect now: its track shows a picture and
+/// is not locked. The Effects tab of the left panel adds only then.
+pub(super) fn selection_takes_effects(state: &EditorState) -> bool {
+    let Some(key) = state.selection() else { return false };
+    clip_of(state, key).is_some() && super::animation_inspector::shows_animation(state.project().tracks[key.track].kind) && !state.is_track_locked(key.track)
+}
+
+/// The Effects tab: the effects on the clip, and the button that opens the effect browser of the
+/// left panel to add more.
+fn effects_tab_contents(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey) {
     let editable = !state.is_track_locked(key.track);
-    // The effects on the clip take at most this share of the height, so the list stays usable.
-    let attached_height = (ui.available_height() * 0.45).max(60.0);
-    egui::ScrollArea::vertical().id_salt("clip-effects").max_height(attached_height).auto_shrink([false, true]).show(ui, |ui| effects(ui, state, key, editable));
-    ui.separator();
-    super::left_panel::picker(ui, state, requests, super::left_panel::PickerFor::Effects, editable);
+    let language = state.language();
+    if icons::label_button(ui, icons::Icon::Plus, &language.t(Message::AddEffect), theme::accent_soft(), theme::accent_text(), Some(ui.available_width())).clicked() {
+        state.ui.left_tab = LeftTab::Effects;
+    }
+    ui.add_space(4.0);
+    egui::ScrollArea::vertical().id_salt("clip-effects").auto_shrink([false, false]).show(ui, |ui| effects(ui, state, key, editable));
 }
 
 fn clip_inspector(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey) {
@@ -1035,7 +1048,7 @@ mod tests {
     use std::path::Path;
 
     fn frame(ctx: &egui::Context, state: &mut EditorState) {
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui, state, &mut Vec::new()));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui, state));
         output.textures_delta.clear();
     }
 
@@ -1049,7 +1062,7 @@ mod tests {
 
     /// Every text one pass of the inspector draws.
     fn drawn_texts(ctx: &egui::Context, state: &mut EditorState) -> Vec<String> {
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui, state, &mut Vec::new()));
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| show(ui, state));
         fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
             match shape {
                 egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
@@ -1081,7 +1094,7 @@ mod tests {
     /// Whether the header's clip name was cut short, `None` when it is not drawn.
     fn name_elided(ctx: &egui::Context, state: &mut EditorState, screen: Option<Rect>) -> Option<bool> {
         let input = egui::RawInput { screen_rect: screen, ..Default::default() };
-        let mut output = ctx.run_ui(input, |ui| show(ui, state, &mut Vec::new()));
+        let mut output = ctx.run_ui(input, |ui| show(ui, state));
         output.textures_delta.clear();
         output.shapes.iter().find_map(|clipped| match &clipped.shape {
             egui::Shape::Text(text) if text.galley.text().starts_with("a-rather") => Some(text.galley.elided),
@@ -1118,7 +1131,111 @@ mod tests {
         state.ui.picture_tab = PictureTab::Effects;
         frame(&ctx, &mut state);
         let effects = drawn_texts(&ctx, &mut state);
-        assert!(effects.contains(&search) && effects.contains(&language.t(Message::ImportPackage)) && !effects.contains(&enter), "{effects:?}");
+        assert!(effects.contains(&language.t(Message::AddEffect)) && !effects.contains(&search) && !effects.contains(&enter), "{effects:?}");
+        assert!(!effects.contains(&language.t(Message::ImportPackage)), "the browser lives in the left panel: {effects:?}");
+    }
+
+    /// Every text one pass of the left panel draws.
+    fn left_panel_texts(ctx: &egui::Context, state: &mut EditorState) -> Vec<String> {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 600.0));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| super::super::left_panel::show(ui, state, &mut Vec::new()));
+        output.textures_delta.clear();
+        fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, texts)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut texts));
+        texts
+    }
+
+    #[test]
+    fn the_effect_browser_is_on_the_effects_tab_of_the_left_panel() {
+        let ctx = egui::Context::default();
+        let mut state = selected_clip();
+        let language = state.language();
+        state.ui.left_tab = LeftTab::Effects;
+        let texts = left_panel_texts(&ctx, &mut state);
+        for message in [Message::SearchEffects, Message::ImportPackage, Message::AddToClip] {
+            assert!(texts.contains(&language.t(message)), "{texts:?}");
+        }
+        assert!(super::selection_takes_effects(&state));
+        state.toggle_track_locked(0);
+        assert!(!super::selection_takes_effects(&state), "a locked track takes no effect");
+        state.select(None);
+        state.toggle_track_locked(0);
+        assert!(!super::selection_takes_effects(&state), "nothing is selected");
+    }
+
+    #[test]
+    fn clicking_the_effects_sub_tab_opens_the_effects_tab_of_the_left_panel_once() {
+        let ctx = egui::Context::default();
+        let mut state = selected_clip();
+        state.ui.clip_tab = ClipTab::Picture;
+        let label = state.language().t(Message::TabEffects);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 500.0));
+        let pass = |events: Vec<egui::Event>, state: &mut EditorState| {
+            let raw = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| show(ui, state));
+            output.textures_delta.clear();
+            output
+        };
+        fn find(shape: &egui::Shape, label: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => *found = Some(text.visual_bounding_rect().center()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, label, found)),
+                _ => {}
+            }
+        }
+        let output = pass(vec![], &mut state);
+        let mut at = None;
+        output.shapes.iter().for_each(|clipped| find(&clipped.shape, &label, &mut at));
+        let at = at.expect("the Effects sub-tab is drawn");
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        pass(vec![egui::Event::PointerMoved(at)], &mut state);
+        pass(vec![button(true)], &mut state);
+        pass(vec![button(false)], &mut state);
+        assert_eq!(state.ui.picture_tab, PictureTab::Effects);
+        assert_eq!(state.ui.left_tab, LeftTab::Effects);
+        state.ui.left_tab = LeftTab::Media;
+        pass(vec![], &mut state);
+        pass(vec![], &mut state);
+        assert_eq!(state.ui.left_tab, LeftTab::Media, "later frames leave the left panel alone");
+    }
+
+    #[test]
+    fn the_add_effect_button_opens_the_effects_tab_of_the_left_panel() {
+        let ctx = egui::Context::default();
+        let mut state = selected_clip();
+        state.ui.clip_tab = ClipTab::Picture;
+        state.ui.picture_tab = PictureTab::Effects;
+        let label = state.language().t(Message::AddEffect);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 500.0));
+        let mut pass = |events: Vec<egui::Event>| {
+            let raw = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| show(ui, &mut state));
+            output.textures_delta.clear();
+            output
+        };
+        fn find(shape: &egui::Shape, label: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => *found = Some(text.visual_bounding_rect().center()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, label, found)),
+                _ => {}
+            }
+        }
+        let output = pass(vec![]);
+        let mut at = None;
+        output.shapes.iter().for_each(|clipped| find(&clipped.shape, &label, &mut at));
+        let at = at.expect("the add effect button is drawn");
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        pass(vec![egui::Event::PointerMoved(at)]);
+        pass(vec![button(true)]);
+        pass(vec![button(false)]);
+        assert_eq!(state.ui.left_tab, LeftTab::Effects);
     }
 
     #[test]
@@ -1277,7 +1394,7 @@ mod tests {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 500.0));
         let mut pass = |events: Vec<egui::Event>| {
             let raw = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
-            let mut output = ctx.run_ui(raw, |ui| show(ui, &mut state, &mut Vec::new()));
+            let mut output = ctx.run_ui(raw, |ui| show(ui, &mut state));
             output.textures_delta.clear();
         };
         let button = |at, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
@@ -1295,18 +1412,17 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_clip_still_imports_packages_from_the_effects_tab() {
+    fn a_locked_clip_still_imports_packages_from_the_effects_tab_of_the_left_panel() {
         let ctx = egui::Context::default();
         let mut state = selected_clip();
         state.toggle_track_locked(0);
-        state.ui.clip_tab = ClipTab::Picture;
-        state.ui.picture_tab = PictureTab::Effects;
+        state.ui.left_tab = LeftTab::Effects;
         let label = state.language().t(Message::ImportPackage);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 500.0));
         let mut pass = |events: Vec<egui::Event>| {
             let mut requests = Vec::new();
             let raw = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
-            let mut output = ctx.run_ui(raw, |ui| show(ui, &mut state, &mut requests));
+            let mut output = ctx.run_ui(raw, |ui| super::super::left_panel::show(ui, &mut state, &mut requests));
             output.textures_delta.clear();
             (output, requests)
         };
@@ -1325,7 +1441,7 @@ mod tests {
         pass(vec![egui::Event::PointerMoved(at)]);
         pass(vec![button(true)]);
         let (_, requests) = pass(vec![button(false)]);
-        assert!(requests.iter().any(|request| matches!(request, UiRequest::ImportPackage)), "{requests:?}");
+        assert!(requests.iter().any(|request| matches!(request, crate::ui::UiRequest::ImportPackage)), "{requests:?}");
     }
 
     #[test]

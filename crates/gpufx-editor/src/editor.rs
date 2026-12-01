@@ -320,6 +320,7 @@ pub enum LeftTab {
     Media,
     Audio,
     Transitions,
+    Effects,
     Stickers,
     Text,
 }
@@ -1013,10 +1014,15 @@ impl EditorState {
         self.set_playhead(start);
     }
 
-    /// Selects the transition `key`, dropping the clip selection.
+    /// Selects the transition `key`, dropping the clip selection. A transition chosen opens the
+    /// Transitions tab of the left panel.
     pub fn select_transition(&mut self, key: Option<TransitionKey>) {
         self.selection = None;
         self.transition_selection = key;
+        // Once, as the transition is chosen: the left panel may be switched elsewhere afterwards.
+        if key.is_some() {
+            self.ui.left_tab = LeftTab::Transitions;
+        }
     }
 
     /// The selected transition while no clip is selected and the transition is still in the project.
@@ -4360,6 +4366,20 @@ mod tests {
         assert_eq!(state.playhead(), start);
         state.select_and_seek(key(5));
         assert_eq!(state.selection(), Some(key(1)), "a missing clip changes nothing");
+    }
+
+    #[test]
+    fn selecting_a_transition_opens_the_transitions_tab_once() {
+        let mut state = two_touching_clips();
+        state.add_transition_package("mix");
+        state.ui.left_tab = LeftTab::Media;
+        state.select_transition(Some(TransitionKey { track: 0, after_clip: 0 }));
+        assert_eq!(state.ui.left_tab, LeftTab::Transitions);
+        state.ui.left_tab = LeftTab::Audio;
+        assert_eq!(state.selected_transition().is_some(), true);
+        assert_eq!(state.ui.left_tab, LeftTab::Audio, "reading the selection does not switch the tab");
+        state.select_transition(None);
+        assert_eq!(state.ui.left_tab, LeftTab::Audio, "clearing it does not either");
     }
 
     #[test]

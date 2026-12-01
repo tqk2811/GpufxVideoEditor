@@ -320,6 +320,7 @@
   "readingPackages": "Đang đọc danh sách gói...",
   "noPackages": "Không tìm thấy gói nào. Đặt biến {variable}.",
   "addToClip": "Thêm vào clip đã chọn",
+  "addEffect": "Thêm hiệu ứng",
   "previewFailed": "Không tạo được ảnh xem trước: {reason}",
   "previewUnavailable": "Không có ảnh xem trước: {reason}",
   "clipTitleVideo": "Video",

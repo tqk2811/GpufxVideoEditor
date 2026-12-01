@@ -321,6 +321,7 @@
   "readingPackages": "Reading the package list...",
   "noPackages": "No packages found. Set {variable}.",
   "addToClip": "Add to selected clip",
+  "addEffect": "Add effect",
   "previewFailed": "The preview could not be made: {reason}",
   "previewUnavailable": "Previews are not available: {reason}",
   "clipTitleVideo": "Video",

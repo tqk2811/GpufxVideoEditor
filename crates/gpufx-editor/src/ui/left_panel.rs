@@ -1,5 +1,5 @@
-//! The panel on the left: imported media, audio and the transition picker. The effect picker
-//! shares its grid but lives on the Effects tab of the clip inspector.
+//! The panel on the left: imported media, audio, and the transition and effect pickers, which
+//! share one grid.
 
 use super::icons::{self, Icon};
 use super::{theme, UiRequest};
@@ -67,6 +67,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
             audio_tab(ui, state, requests);
         }
         LeftTab::Transitions => picker(ui, state, requests, PickerFor::Transitions, true),
+        LeftTab::Effects => {
+            state.ui.tile_hover.clear();
+            let may_add = super::inspector::selection_takes_effects(state);
+            picker(ui, state, requests, PickerFor::Effects, may_add)
+        }
         LeftTab::Stickers => {
             state.ui.tile_hover.clear();
             sticker_tab(ui, state, requests);
@@ -101,6 +106,7 @@ fn rail_tabs(ui: &mut egui::Ui, state: &mut EditorState, rail: Rect) {
         (LeftTab::Media, Icon::Film, Message::TabMedia),
         (LeftTab::Audio, Icon::Music, Message::TabAudio),
         (LeftTab::Transitions, Icon::Transition, Message::Transitions),
+        (LeftTab::Effects, Icon::Sparkle, Message::TabEffects),
         (LeftTab::Stickers, Icon::Sticker, Message::TabStickers),
         (LeftTab::Text, Icon::Text, Message::TabText),
     ];
@@ -710,7 +716,7 @@ fn fit_size(room: Vec2, aspect: f32) -> Vec2 {
 pub(super) enum PickerFor {
     /// The left panel's Transitions tab.
     Transitions,
-    /// The clip inspector's Effects tab.
+    /// The left panel's Effects tab.
     Effects,
 }
 

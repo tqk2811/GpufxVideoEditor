@@ -595,6 +595,8 @@ pub enum Message {
     ReadingPackages,
     NoPackages(String),
     AddToClip,
+    /// The inspector's button that opens the effect browser of the left panel.
+    AddEffect,
     PackageProblems(usize),
     /// The tooltip of a tile whose preview could not be made, with the reason.
     PreviewFailed(String),
@@ -1175,6 +1177,7 @@ impl Message {
         Message::ReadingPackages => Text::key("readingPackages"),
         Message::NoPackages(variable) => Text::key("noPackages").arg("variable", variable),
         Message::AddToClip => Text::key("addToClip"),
+        Message::AddEffect => Text::key("addEffect"),
         Message::PreviewFailed(reason) => Text::key("previewFailed").arg("reason", reason),
         Message::PreviewUnavailable(reason) => Text::key("previewUnavailable").arg("reason", reason),
         Message::ClipTitleVideo => Text::key("clipTitleVideo"),
@@ -2004,6 +2007,7 @@ mod tests {
         Message::ReadingPackages,
         Message::NoPackages(s()),
         Message::AddToClip,
+        Message::AddEffect,
         Message::PackageProblems(2),
         Message::PreviewFailed(s()),
         Message::PreviewUnavailable(s()),

@@ -77,7 +77,7 @@ fn panel_body(ui: &mut egui::Ui, rect: Rect, state: &mut EditorState, requests: 
         }
         Tab::Player => player::show(ui, state, requests, preview),
         Tab::Inspector => {
-            ui.add_enabled_ui(enabled, |ui| inspector::show(ui, state, requests));
+            ui.add_enabled_ui(enabled, |ui| inspector::show(ui, state));
         }
         Tab::Timeline => {
             ui.add_enabled_ui(enabled, |ui| timeline_panel::show(ui, state, requests));
