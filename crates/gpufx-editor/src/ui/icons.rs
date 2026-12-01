@@ -74,6 +74,7 @@ pub enum Icon {
     Eye,
     EyeOff,
     Magnet,
+    FollowPlayhead,
     Warning,
     Marker,
     Minimize,
@@ -248,6 +249,13 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 painter.line_segment([p(x * 0.25, -0.8), p(x * 0.65, -0.8)], stroke);
                 painter.line_segment([p(x * 0.25, -0.4), p(x * 0.65, -0.4)], stroke);
             }
+        }
+        Icon::FollowPlayhead => {
+            // A playhead line with its head, and an arrow to its right: the view moves along.
+            painter.line_segment([p(-0.45, -0.5), p(-0.45, 0.9)], stroke);
+            line(painter, vec![p(-0.75, -0.85), p(-0.15, -0.85), p(-0.45, -0.5), p(-0.75, -0.85)], stroke);
+            painter.line_segment([p(0.0, 0.2), p(0.85, 0.2)], stroke);
+            line(painter, vec![p(0.55, -0.1), p(0.85, 0.2), p(0.55, 0.5)], stroke);
         }
         Icon::Warning => {
             line(painter, vec![p(0.0, -0.85), p(0.95, 0.8), p(-0.95, 0.8), p(0.0, -0.85)], stroke);

@@ -538,6 +538,7 @@
   "trimBefore": "Cắt phần trước đầu phát",
   "trimAfter": "Cắt phần sau đầu phát",
   "snapToggle": "Hút vào mép clip, điểm đánh dấu và nhịp (giữ Shift khi kéo để tạm tắt)",
+  "followPlayheadToggle": "Cuộn dòng thời gian theo con trỏ phát khi đang phát",
   "deleteShortcut": "Xóa clip (Delete)",
   "zoomIn": "Phóng to",
   "zoomOut": "Thu nhỏ",

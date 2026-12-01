@@ -409,6 +409,8 @@ pub struct UiState {
     pub drop_batches: VecDeque<DropBatch>,
     /// Snapping to clip edges is off. The default, false, keeps it on.
     pub snap_off: bool,
+    /// The timeline does not scroll after the playhead during playback. The default, false, follows it.
+    pub follow_playhead_off: bool,
     /// The marker held on the ruler.
     pub marker_drag: Option<MarkerDrag>,
     /// The marker whose menu shows, and the label being typed in it.

@@ -106,6 +106,9 @@ fn toolbar(ui: &mut egui::Ui, state: &mut EditorState, toolbar_rect: Rect) {
         if icons::button(ui, Icon::Magnet, &language.t(Message::SnapToggle), !state.ui.snap_off).clicked() {
             state.ui.snap_off = !state.ui.snap_off;
         }
+        if icons::button(ui, Icon::FollowPlayhead, &language.t(Message::FollowPlayheadToggle), !state.ui.follow_playhead_off).clicked() {
+            state.ui.follow_playhead_off = !state.ui.follow_playhead_off;
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| zoom_controls(ui, state, toolbar_rect));
     });
 }
@@ -138,6 +141,11 @@ fn timeline(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
 
     let area = view_area(state, tracks_rect);
     state.view.clamp_scroll(&area);
+    // While playing, the view follows the playhead a page at a time, unless the user is dragging.
+    if state.is_playing() && !state.ui.follow_playhead_off && state.drag.is_none() {
+        let playhead = state.playhead();
+        state.view.follow(playhead, &area);
+    }
     handle_wheel(ui, state, rect, tracks_rect, &area);
 
     let ruler_response = ui.interact(ruler_rect, ui.scope_id().with("ruler"), Sense::click_and_drag());

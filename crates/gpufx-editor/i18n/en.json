@@ -539,6 +539,7 @@
   "trimBefore": "Trim before the playhead",
   "trimAfter": "Trim after the playhead",
   "snapToggle": "Snap to clip edges, markers and beats (hold Shift while dragging to turn it off)",
+  "followPlayheadToggle": "Scroll the timeline to follow the playhead during playback",
   "deleteShortcut": "Delete clip (Delete)",
   "zoomIn": "Zoom in",
   "zoomOut": "Zoom out",

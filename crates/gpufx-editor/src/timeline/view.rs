@@ -18,6 +18,8 @@ const HEIGHT_SPEED: f64 = 0.2;
 /// Empty space after the last clip, so a clip can be dragged past the end.
 pub const END_PADDING: f64 = 200.0;
 const ZOOM_SPEED: f64 = 0.0025;
+/// Share of the visible width left before the playhead after the view follows it to a new page.
+const FOLLOW_MARGIN: f64 = 0.05;
 
 /// What limits scrolling, measured on the current frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -156,6 +158,20 @@ impl TimelineView {
         changed
     }
 
+    /// Keeps `time` in sight while playing: once it leaves the visible width, the view turns a
+    /// page so `time` sits near the left edge. True when the position changed.
+    pub fn follow(&mut self, time: Time, area: &ViewArea) -> bool {
+        let x = self.time_to_x(time);
+        if x >= 0.0 && x < area.width {
+            return false;
+        }
+        let margin = area.width * FOLLOW_MARGIN;
+        let next = (self.scroll_x + x - margin).clamp(0.0, self.max_scroll_x(area));
+        let changed = next != self.scroll_x;
+        self.scroll_x = next;
+        changed
+    }
+
     /// Multiplies the zoom by `factor`, keeping the time under `cursor_x` in place unless a scroll
     /// limit prevents it. True when the zoom changed.
     pub fn zoom_at(&mut self, factor: f64, cursor_x: f64, area: &ViewArea) -> bool {
@@ -239,6 +255,17 @@ mod tests {
 
     const VIDEO3: [TrackKind; 3] = [TrackKind::Video; 3];
     const ZOOMS: [f64; 5] = [1.0, 7.5, 80.0, 613.0, 2000.0];
+
+    #[test]
+    fn follow_turns_a_page_when_the_time_leaves_the_view() {
+        let area = area();
+        let mut view = view(100.0, 0.0);
+        assert!(!view.follow(Time::from_ticks(5 * TICKS_PER_SECOND), &area));
+        assert!(view.follow(Time::from_ticks(10 * TICKS_PER_SECOND), &area));
+        assert_eq!(view.scroll_x(), 1000.0 - 50.0);
+        assert!(view.follow(Time::from_ticks(2 * TICKS_PER_SECOND), &area));
+        assert_eq!(view.scroll_x(), 150.0);
+    }
 
     fn area() -> ViewArea {
         ViewArea { content_end: Time::from_ticks(3600 * TICKS_PER_SECOND), width: 1000.0, content_height: 3.0 * TRACK_HEIGHT, rows_height: 100.0 }
