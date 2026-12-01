@@ -1,11 +1,12 @@
 //! The censor and tracking tools on a [`FileSession`]: censor_add, track_set_sample,
 //! clip_follow_set, clip_follow_clear, clip_lock_set, clip_lock_clear, track_run and censor_faces.
 
+#[path = "mcp_common/mod.rs"]
 mod common;
 
 use common::*;
 use engine::Project;
-use gpufx_mcp::session::FileSession;
+use gpufx_editor::mcp::session::FileSession;
 use serde_json::json;
 
 fn project_of(session: &mut FileSession) -> Project {

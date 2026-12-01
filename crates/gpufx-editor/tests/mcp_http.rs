@@ -1,64 +1,45 @@
-//! Runs the real `gpufx-mcp` binary over stdio as an MCP client would.
+//! Runs the real `gpufx-editor --mcp-headless` as an MCP client would, over HTTP.
 
+#[path = "mcp_common/mod.rs"]
 mod common;
 
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
 
 use base64::Engine as _;
 use common::*;
 use d3d12_backend::Gpu;
 use serde_json::{json, Value};
 
+/// The headless server and a client of it. Dropping it kills the server.
 struct Client {
     child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_id: u64,
+    mcp: McpClient,
 }
 
 impl Client {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gpufx-mcp")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("start gpufx-mcp");
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut client = Self { child, stdin, stdout, next_id: 1 };
-        client.rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}));
-        client.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        client
+        Self::start_with(&[])
     }
 
-    fn send(&mut self, message: &Value) {
-        writeln!(self.stdin, "{message}").unwrap();
-        self.stdin.flush().unwrap();
+    /// Starts the server on a free port and reads the port from the line it prints.
+    fn start_with(arguments: &[&str]) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gpufx-editor")).args(["--mcp-headless", "--port", "0"]).args(arguments).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().expect("start gpufx-editor --mcp-headless");
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("the server says where it listens");
+        let address = line.trim().rsplit("http://").next().and_then(|rest| rest.strip_suffix("/mcp")).unwrap_or_else(|| panic!("no address in {line:?}")).to_owned();
+        let token = arguments.iter().position(|argument| *argument == "--token").map(|at| arguments[at + 1]);
+        let mcp = McpClient::connect(&address, token);
+        Self { child, mcp }
     }
 
-    fn rpc(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        loop {
-            let mut line = String::new();
-            assert!(self.stdout.read_line(&mut line).unwrap() > 0, "the server closed stdout");
-            let message: Value = serde_json::from_str(&line).expect("one JSON message per line");
-            if message["id"] == json!(id) {
-                assert!(message.get("error").is_none(), "{method}: {message}");
-                return message["result"].clone();
-            }
-        }
-    }
-
-    /// Calls a tool and returns its content blocks and whether it reported an error.
     fn tool(&mut self, name: &str, arguments: Value) -> (Vec<Value>, bool) {
-        let result = self.rpc("tools/call", json!({"name": name, "arguments": arguments}));
-        (result["content"].as_array().expect("content").clone(), result["isError"] == json!(true))
+        self.mcp.tool(name, arguments)
     }
 
     fn ok(&mut self, name: &str, arguments: Value) -> (Value, Vec<Value>) {
-        let (content, error) = self.tool(name, arguments.clone());
-        let body: Value = serde_json::from_str(content[0]["text"].as_str().expect("text first")).expect("JSON text");
-        assert!(!error, "{name} {arguments}: {body}");
-        (body, content)
+        self.mcp.ok(name, arguments)
     }
 }
 
@@ -67,6 +48,20 @@ impl Drop for Client {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn the_headless_server_lists_the_tools_and_needs_its_token() {
+    let mut client = Client::start_with(&["--token", "s3cret"]);
+    let tools = client.mcp.rpc("tools/list", json!({}));
+    let names: Vec<&str> = tools["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+    for name in ["session_status", "frame_capture", "package_install", "package_remove", "package_set_enabled", "package_list"] {
+        assert!(names.contains(&name), "{name} in {names:?}");
+    }
+    let (status, _) = client.ok("session_status", json!({}));
+    assert_eq!(status["mode"], "file");
+    let anonymous = http(&client.mcp.address, "POST", "/mcp", &[("Content-Type", "application/json")], br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+    assert_eq!(anonymous.status, 401);
 }
 
 fn decode_png(block: &Value) -> (u32, u32, Vec<u8>) {
@@ -103,7 +98,7 @@ fn opens_a_project_edits_it_and_captures_by_time_and_by_frame() {
     std::fs::write(&file, project.to_string()).unwrap();
 
     let mut client = Client::start();
-    let tools = client.rpc("tools/list", json!({}));
+    let tools = client.mcp.rpc("tools/list", json!({}));
     let names: Vec<&str> = tools["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"frame_capture") && names.contains(&"clip_add"), "{names:?}");
 
@@ -153,7 +148,7 @@ fn clip_set_speed_changes_what_a_capture_shows() {
     std::fs::write(&file, project.to_string()).unwrap();
 
     let mut client = Client::start();
-    let tools = client.rpc("tools/list", json!({}));
+    let tools = client.mcp.rpc("tools/list", json!({}));
     assert!(tools["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "clip_set_speed"));
     let (opened, _) = client.ok("project_open", json!({"path": file}));
     let (set, _) = client.ok("clip_set_speed", json!({"expected_revision": opened["revision"], "clip": {"track": 0, "clip": 0}, "speed": 2.0}));
@@ -199,7 +194,7 @@ fn clip_set_speed_changes_what_a_capture_shows() {
 }
 
 fn render_tool() -> std::path::PathBuf {
-    let tool = std::path::Path::new(env!("CARGO_BIN_EXE_gpufx-mcp")).with_file_name("gpufx-render.exe");
+    let tool = std::path::Path::new(env!("CARGO_BIN_EXE_gpufx-editor")).with_file_name("gpufx-render.exe");
     assert!(tool.is_file(), "build gpufx-render too: {}", tool.display());
     tool
 }

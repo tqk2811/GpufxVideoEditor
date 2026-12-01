@@ -6,6 +6,15 @@
 use gpufx_shared as _;
 
 fn main() {
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    if arguments.peek().is_some_and(|first| first == gpufx_editor::mcp::headless::SWITCH) {
+        arguments.next();
+        if let Err(message) = gpufx_editor::mcp::headless::run(arguments) {
+            eprintln!("gpufx-editor: {message}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(message) = gpufx_editor::window::run() {
         eprintln!("gpufx-editor: {message}");
         show_error(&message);

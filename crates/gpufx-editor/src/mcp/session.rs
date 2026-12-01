@@ -1,29 +1,33 @@
-//! Where the tools act: a project held in this process, or (see [`LiveSession`]) an open window.
+//! Where the tools act: a project held in this process, or (see [`WindowSession`]) an open window.
 
-use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::time::Duration;
 use std::sync::Arc;
 
 use d3d12_backend::{D3d12Compositor, EncoderChoice, ExportJob, Gpu, ProjectPaths};
 use engine::render::{Compositor, FrameRenderer, RenderError};
 use engine::{frame_count, Project};
-use gpufx_editor::agent::gateway::{self, pipe_name};
-use gpufx_editor::agent::previews::PreviewService;
-use gpufx_editor::agent::{check_export, execute, prepare, AgentError, AgentHost, AgentRequest, AgentResult, Step};
-use gpufx_editor::clip_animation_library::scan_clip_animation_packs;
-use gpufx_editor::text_style_library::scan_text_style_packs;
-use gpufx_editor::font_library::scan_font_packs;
-use gpufx_editor::audio_library::scan_audio_packs;
-use gpufx_editor::sticker_library::scan_sticker_packs;
-use gpufx_editor::editor::{EditorState, Status};
-use gpufx_editor::export::{sibling_render_exe, ExportWorker};
-use gpufx_editor::project_file::package_roots;
+use crate::agent::previews::PreviewService;
+use crate::agent::{check_export, execute, prepare, AgentError, AgentHost, AgentRequest, AgentResult, Prepared, Step};
+use crate::clip_animation_library::scan_clip_animation_packs;
+use crate::text_style_library::scan_text_style_packs;
+use crate::font_library::scan_font_packs;
+use crate::audio_library::scan_audio_packs;
+use crate::sticker_library::scan_sticker_packs;
+use crate::editor::{EditorState, Status};
+use crate::export::{sibling_render_exe, ExportWorker};
+use crate::package_manager::InstalledPack;
+use crate::project_file::{package_roots, user_package_root};
+
+use super::packages::{self, PackageHost, PackageOp};
 
 /// What every tool calls. The tools do not know which session they are on.
 pub trait EditorSession {
     fn call(&mut self, request: AgentRequest) -> AgentResult;
+
+    /// Installs, removes, turns on or off a pack, and reads the libraries again after it.
+    fn package(&mut self, op: PackageOp) -> AgentResult;
 }
 
 /// Answers a preview request in this process, whatever the mode, or gives the request back. A
@@ -41,6 +45,8 @@ fn answer_preview(previews: &mut PreviewService, request: AgentRequest) -> Resul
 pub struct FileSession {
     host: FileHost,
     roots: Vec<PathBuf>,
+    /// Where packs are installed and removed; `None` when `LOCALAPPDATA` is not set.
+    user_root: Option<PathBuf>,
     previews: PreviewService,
 }
 
@@ -159,20 +165,54 @@ impl AgentHost for FileHost {
 
 impl FileSession {
     pub fn new() -> Self {
-        Self::with_roots(package_roots())
+        Self::with_roots_and_user(package_roots(), user_package_root())
     }
 
+    /// A session reading the packs of `roots` that installs none.
     pub fn with_roots(roots: Vec<PathBuf>) -> Self {
-        // There is no window to scan the clip animation packs, so they are read here: a preset of a pack
-        // is checked against the library.
+        Self::with_roots_and_user(roots, None)
+    }
+
+    /// A session reading the packs of `roots` and installing them under `user_root`, which should
+    /// be one of `roots` so an installed pack is found.
+    pub fn with_roots_and_user(roots: Vec<PathBuf>, user_root: Option<PathBuf>) -> Self {
         let mut state = EditorState::default();
-        state.clip_animation_library = scan_clip_animation_packs(&roots);
-        state.text_style_library = scan_text_style_packs(&roots);
-        state.font_library = scan_font_packs(&roots);
-        state.font_paths = ProjectPaths::roots_only(std::path::Path::new(gpufx_editor::editor::FONT_PATHS_FILE), roots.clone());
-        state.audio_library = scan_audio_packs(&roots);
-        state.sticker_library = scan_sticker_packs(&roots);
-        Self { host: FileHost { state, roots: roots.clone(), gpu: None, rig: None, export: None }, previews: PreviewService::new(roots.clone()), roots }
+        scan_libraries(&mut state, &roots);
+        Self { host: FileHost { state, roots: roots.clone(), gpu: None, rig: None, export: None }, previews: PreviewService::new(roots.clone()), roots, user_root }
+    }
+}
+
+/// There is no window to scan the packs, so they are read here: a preset of a pack is checked
+/// against the library.
+fn scan_libraries(state: &mut EditorState, roots: &[PathBuf]) {
+    state.clip_animation_library = scan_clip_animation_packs(roots);
+    state.text_style_library = scan_text_style_packs(roots);
+    state.font_library = scan_font_packs(roots);
+    state.font_paths = ProjectPaths::roots_only(std::path::Path::new(crate::editor::FONT_PATHS_FILE), roots.to_vec());
+    state.audio_library = scan_audio_packs(roots);
+    state.sticker_library = scan_sticker_packs(roots);
+}
+
+impl PackageHost for FileSession {
+    fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    fn user_root(&self) -> Option<PathBuf> {
+        self.user_root.clone()
+    }
+
+    fn reload(&mut self) {
+        scan_libraries(&mut self.host.state, &self.roots);
+        // Captures and previews hold graphs built from the old files.
+        self.host.rig = None;
+        self.previews = PreviewService::new(self.roots.clone());
+    }
+
+    fn uninstall(&mut self, pack: &InstalledPack) -> Result<(), String> {
+        let user_root = self.user_root.clone().ok_or("LOCALAPPDATA is not set")?;
+        self.host.rig = None;
+        crate::package_manager::uninstall(&self.roots, &user_root, pack)
     }
 }
 
@@ -194,69 +234,96 @@ impl EditorSession for FileSession {
             Step::Frame(frame) => frame.finish(),
         }
     }
+
+    fn package(&mut self, op: PackageOp) -> AgentResult {
+        self.host.poll_export();
+        if self.host.export.is_some() {
+            return Err(AgentError::new("busy", "an export is running; packages change after it"));
+        }
+        packages::run(self, op)
+    }
 }
 
-/// An open editor window, reached through its local pipe. Connects when a tool needs it and again
-/// after the window was closed, so a missing window is an error of the tool and not of the server.
-pub struct LiveSession {
-    name: String,
-    connection: Option<BufReader<File>>,
+/// What the server hands the UI thread of an open window, which alone touches the editor state.
+pub enum Inbound {
+    /// A request of a tool; the step goes back to [`WindowSession`], which finishes a capture.
+    Agent { prepared: Prepared, reply: Sender<Step> },
+    /// Packs were installed or turned on or off: every library must be read again.
+    PacksChanged { done: Sender<()> },
+    /// Removes a pack the user installed, once nothing of the window holds its files.
+    RemovePack { pack: InstalledPack, done: Sender<Result<(), String>> },
+}
+
+/// An open editor window. Previews are answered here, every other request goes to the UI thread
+/// through `inbound`, and `wake` tells that thread to look.
+pub struct WindowSession {
+    inbound: Sender<Inbound>,
+    wake: Box<dyn Fn() + Send>,
+    roots: Vec<PathBuf>,
+    user_root: Option<PathBuf>,
     previews: PreviewService,
 }
 
-/// `ERROR_PIPE_BUSY`: the pipe has one instance and a client holds it.
-const PIPE_BUSY: i32 = 231;
-
-fn no_app(error: &std::io::Error) -> AgentError {
-    let message = if error.raw_os_error() == Some(PIPE_BUSY) {
-        format!("another agent is connected to the editor window, and only one can be at a time ({error})")
-    } else if error.kind() == std::io::ErrorKind::PermissionDenied && error.get_ref().is_some() {
-        error.to_string()
-    } else {
-        format!("no editor window is reachable: turn on agent access in its File menu ({error})")
-    };
-    AgentError::new("no_app", message)
+fn window_closed() -> AgentError {
+    AgentError::new("no_app", "the editor window is closing, or its MCP server was turned off")
 }
 
-impl LiveSession {
-    /// The pipe of this user's editor.
-    pub fn new() -> Result<Self, String> {
-        Ok(Self::on_pipe(pipe_name()?))
+impl WindowSession {
+    pub fn new(inbound: Sender<Inbound>, roots: Vec<PathBuf>, user_root: Option<PathBuf>, wake: impl Fn() + Send + 'static) -> Self {
+        Self { inbound, wake: Box::new(wake), previews: PreviewService::new(roots.clone()), roots, user_root }
     }
 
-    pub fn on_pipe(name: String) -> Self {
-        Self { name, connection: None, previews: PreviewService::new(package_roots()) }
-    }
-
-    fn exchange(&mut self, line: &[u8]) -> std::io::Result<AgentResult> {
-        if self.connection.is_none() {
-            let file = gateway::connect(&self.name)?;
-            self.connection = Some(BufReader::new(file));
+    /// Sends `message` to the UI thread and waits for what comes back on `answer`.
+    fn ask<T>(&self, message: Inbound, answer: Receiver<T>) -> Result<T, AgentError> {
+        self.inbound.send(message).map_err(|_| window_closed())?;
+        (self.wake)();
+        loop {
+            match answer.recv_timeout(Duration::from_millis(100)) {
+                Ok(value) => return Ok(value),
+                Err(RecvTimeoutError::Disconnected) => return Err(window_closed()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
         }
-        let connection = self.connection.as_mut().expect("just connected");
-        connection.get_mut().write_all(line)?;
-        let mut answer = String::new();
-        if connection.read_line(&mut answer)? == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        Ok(serde_json::from_str(&answer).unwrap_or_else(|e| Err(AgentError::new("internal", format!("an unreadable answer from the editor: {e}")))))
     }
 }
 
-impl EditorSession for LiveSession {
+impl EditorSession for WindowSession {
     fn call(&mut self, request: AgentRequest) -> AgentResult {
         let request = match answer_preview(&mut self.previews, request) {
             Ok(result) => return result,
             Err(request) => request,
         };
-        let mut line = serde_json::to_vec(&request).map_err(|e| AgentError::new("internal", e.to_string()))?;
-        line.push(b'\n');
-        match self.exchange(&line) {
-            Ok(result) => result,
-            Err(error) => {
-                self.connection = None;
-                Err(no_app(&error))
-            }
+        let prepared = prepare(request, &self.roots);
+        let (reply, step) = channel();
+        // A capture is finished here, off the UI thread.
+        match self.ask(Inbound::Agent { prepared, reply }, step)? {
+            Step::Done(result) => result,
+            Step::Frame(frame) => frame.finish(),
         }
+    }
+
+    fn package(&mut self, op: PackageOp) -> AgentResult {
+        packages::run(self, op)
+    }
+}
+
+impl PackageHost for WindowSession {
+    fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    fn user_root(&self) -> Option<PathBuf> {
+        self.user_root.clone()
+    }
+
+    fn reload(&mut self) {
+        let (done, answer) = channel();
+        let _ = self.ask(Inbound::PacksChanged { done }, answer);
+        self.previews = PreviewService::new(self.roots.clone());
+    }
+
+    fn uninstall(&mut self, pack: &InstalledPack) -> Result<(), String> {
+        let (done, answer) = channel();
+        self.ask(Inbound::RemovePack { pack: pack.clone(), done }, answer).map_err(|error| error.message)?
     }
 }

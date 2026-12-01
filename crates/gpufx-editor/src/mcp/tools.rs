@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use engine::Time;
-use gpufx_editor::agent::protocol::{double_option, ClipRef, KaraokePatch, TextAnimationPatch, TextPatch};
-use gpufx_editor::agent::previews::{self, PreviewFormat};
-use gpufx_editor::agent::{AgentEdit, AgentError, AgentRequest, CaptureTarget};
+use crate::agent::protocol::{double_option, ClipRef, KaraokePatch, TextAnimationPatch, TextPatch};
+use crate::agent::previews::{self, PreviewFormat};
+use crate::agent::{AgentEdit, AgentError, AgentRequest, CaptureTarget};
 use rmcp::model::{JsonObject, Tool};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;

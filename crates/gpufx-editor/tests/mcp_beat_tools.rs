@@ -1,11 +1,12 @@
 //! The beat and marker tools on a [`FileSession`]: beats_detect on a click track written as a WAV
 //! file, the beats following the clip, and the marker tools.
 
+#[path = "mcp_common/mod.rs"]
 mod common;
 
 use common::*;
 use engine::Project;
-use gpufx_mcp::session::FileSession;
+use gpufx_editor::mcp::session::FileSession;
 use serde_json::{json, Value};
 
 const SECOND: i64 = 90_000;
