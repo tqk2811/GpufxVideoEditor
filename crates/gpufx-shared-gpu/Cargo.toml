@@ -1,0 +1,16 @@
+[package]
+name = "gpufx-shared-gpu"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+# gpufx-core with wgpu and naga as a Rust dylib (gpufx_shared_gpu.dll), the first half of the shared code
+# (see crates/gpufx-shared). It is a dylib of its own because a debug build of everything in one exports
+# more than the 65535 symbols an MSVC DLL can have (LNK1189).
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+gpufx-shared-wgpu = { path = "../gpufx-shared-wgpu" }
+gpufx-core = { path = "../../external/FFmpegGpuFilter/crates/gpufx-core" }

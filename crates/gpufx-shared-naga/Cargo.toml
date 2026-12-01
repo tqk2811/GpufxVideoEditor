@@ -1,0 +1,13 @@
+[package]
+name = "gpufx-shared-naga"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+# naga as a Rust dylib, part of the shared code (see crates/gpufx-shared).
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+naga = { version = "30", features = ["wgsl-in", "glsl-in", "hlsl-out"] }

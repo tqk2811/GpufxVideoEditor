@@ -5,13 +5,15 @@ edition.workspace = true
 publish = false
 
 [features]
-ffmpeg-gpl = ["d3d12-backend/ffmpeg-gpl"]
+ffmpeg-gpl = ["gpufx-shared/ffmpeg-gpl", "d3d12-backend/ffmpeg-gpl"]
 
 [[test]]
 name = "fake_render"
 harness = false
 
 [dependencies]
+# The shared code, linked from gpufx_shared.dll (see crates/gpufx-shared).
+gpufx-shared = { path = "../gpufx-shared" }
 engine = { path = "../engine" }
 gpufx-text = { path = "../gpufx-text" }
 d3d12-backend = { path = "../d3d12-backend" }

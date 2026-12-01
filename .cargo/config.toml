@@ -1,0 +1,5 @@
+# std as a DLL for every crate: the shared code is split over several Rust dylibs (crates/gpufx-shared*)
+# and each of them, and every executable, must use the same std-<hash>.dll. crates/gpufx-shared/build.rs
+# copies that DLL next to the executables.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "prefer-dynamic"]

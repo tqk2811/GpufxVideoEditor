@@ -2,6 +2,9 @@
 // for its log lines.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Links the shared crates from gpufx_shared.dll instead of statically (see crates/gpufx-shared).
+use gpufx_shared as _;
+
 fn main() {
     if let Err(message) = gpufx_editor::window::run() {
         eprintln!("gpufx-editor: {message}");

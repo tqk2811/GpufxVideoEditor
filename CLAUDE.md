@@ -20,6 +20,8 @@ The editor's UI text lives in `crates/gpufx-editor/i18n/<code>.json`, not in Rus
 
 The font tests of `gpufx-text` skip themselves when Segoe UI or Arial, or a Windows font file they draw with, is not installed. Set `GPUFX_REQUIRE_FONTS=1` to make them fail instead, on a machine that must have those fonts.
 
+The executables share their code through Rust dylibs instead of each linking it statically. The chain is `gpufx_shared_naga.dll` (naga), then `gpufx_shared_wgpu.dll` (wgpu), then `gpufx_shared_gpu.dll` (gpufx-core), then `gpufx_shared.dll` (engine, gpufx-text, d3d12-backend). Each executable names `gpufx_shared` once in its `main.rs`. It is split this way because a debug build of one DLL exports more than the 65535 symbols MSVC allows (LNK1189). `.cargo/config.toml` sets `-C prefer-dynamic`, so every crate uses the toolchain's `std-<hash>.dll`, which `crates/gpufx-shared/build.rs` copies to `target/<profile>`. A Rust dylib has no stable ABI, so the executables and every DLL in that folder must ship together from the same build and toolchain. The gpufx-editor lib is not in a dylib, because gpufx-mcp is its only other user.
+
 ## Working with the FFmpegGpuFilter session
 
 Another Claude session may be working in `D:\IT\Github\tqk2811\FFmpegGpuFilter`. Run `ListAgents` and look for a session whose name starts with `ffmpeggpufilter`. Message it with `SendMessage`.

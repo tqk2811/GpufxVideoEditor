@@ -1,0 +1,14 @@
+[package]
+name = "gpufx-shared-wgpu"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+# wgpu as a Rust dylib, part of the shared code (see crates/gpufx-shared).
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+gpufx-shared-naga = { path = "../gpufx-shared-naga" }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "metal", "vulkan", "wgsl", "naga-ir", "noop"] }

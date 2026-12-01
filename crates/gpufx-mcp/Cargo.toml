@@ -5,9 +5,11 @@ edition.workspace = true
 publish = false
 
 [features]
-ffmpeg-gpl = ["gpufx-editor/ffmpeg-gpl", "d3d12-backend/ffmpeg-gpl"]
+ffmpeg-gpl = ["gpufx-shared/ffmpeg-gpl", "gpufx-editor/ffmpeg-gpl", "d3d12-backend/ffmpeg-gpl"]
 
 [dependencies]
+# The shared code, linked from gpufx_shared.dll (see crates/gpufx-shared).
+gpufx-shared = { path = "../gpufx-shared" }
 engine = { path = "../engine" }
 d3d12-backend = { path = "../d3d12-backend" }
 gpufx-editor = { path = "../gpufx-editor" }

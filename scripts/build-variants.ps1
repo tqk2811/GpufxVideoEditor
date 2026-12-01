@@ -40,6 +40,11 @@ function Build-Variant {
         $built = Join-Path $TargetDir "release\$name"
         if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "$built was not built" }
     }
+    # The executables load the shared code from Rust dylibs and std from the toolchain's std-<hash>.dll,
+    # all beside them (see crates\gpufx-shared). They must ship together with the executables of this build.
+    foreach ($pattern in 'gpufx_shared.dll', 'gpufx_shared_gpu.dll', 'gpufx_shared_wgpu.dll', 'gpufx_shared_naga.dll', 'std-*.dll') {
+        if (-not (Get-ChildItem -Path (Join-Path $TargetDir "release\$pattern") -File -ErrorAction SilentlyContinue)) { throw "release\$pattern is missing in $TargetDir" }
+    }
     # AI background removal compiles its shaders with DXC: the release carries dxcompiler.dll and its
     # three licences. setup-poc.ps1 puts them only in third_party\ffmpeg\bin, so the GPL variant takes
     # them from there too.

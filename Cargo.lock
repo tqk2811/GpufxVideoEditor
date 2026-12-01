@@ -1558,6 +1558,7 @@ dependencies = [
  "egui_dock",
  "engine",
  "gpufx-core",
+ "gpufx-shared",
  "gpufx-text",
  "png",
  "rfd",
@@ -1585,6 +1586,7 @@ dependencies = [
  "d3d12-backend",
  "engine",
  "gpufx-editor",
+ "gpufx-shared",
  "png",
  "rmcp",
  "schemars",
@@ -1602,12 +1604,46 @@ dependencies = [
  "engine",
  "gpufx-core",
  "gpufx-editor",
+ "gpufx-shared",
  "gpufx-text",
  "png",
  "serde_json",
  "sha2 0.10.9",
  "wgpu",
  "windows",
+]
+
+[[package]]
+name = "gpufx-shared"
+version = "0.1.0"
+dependencies = [
+ "d3d12-backend",
+ "engine",
+ "gpufx-shared-gpu",
+ "gpufx-text",
+]
+
+[[package]]
+name = "gpufx-shared-gpu"
+version = "0.1.0"
+dependencies = [
+ "gpufx-core",
+ "gpufx-shared-wgpu",
+]
+
+[[package]]
+name = "gpufx-shared-naga"
+version = "0.1.0"
+dependencies = [
+ "naga",
+]
+
+[[package]]
+name = "gpufx-shared-wgpu"
+version = "0.1.0"
+dependencies = [
+ "gpufx-shared-naga",
+ "wgpu",
 ]
 
 [[package]]

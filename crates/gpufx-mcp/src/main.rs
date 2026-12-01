@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 use gpufx_editor::agent::{AgentError, AgentRequest, AgentResult};
 use gpufx_mcp::session::{EditorSession, FileSession, LiveSession};
+// Links the shared crates from gpufx_shared.dll instead of statically (see crates/gpufx-shared).
+use gpufx_shared as _;
 use gpufx_mcp::tools::{all_tools, ToolDef};
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult, PaginatedRequestParams, Resource, ServerCapabilities, ServerConfig};
 use rmcp::service::{RequestContext, RoleServer};
