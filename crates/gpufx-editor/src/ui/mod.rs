@@ -4,6 +4,7 @@
 mod icons;
 mod inspector;
 mod left_panel;
+pub mod mcp_settings;
 mod numeric;
 pub mod package_manager;
 mod param_widgets;
@@ -56,7 +57,9 @@ pub enum UiRequest {
     SetTheme(theme::ThemeChoice),
     SaveDockLayout,
     SaveTrackHeight,
-    SetAgentAccess(bool),
+    OpenMcpSettings,
+    /// Saves the settings of the MCP server window and starts, restarts or stops the server.
+    ApplyMcpSettings,
     /// How often to autosave, in seconds; zero is off.
     SetAutosave(u64),
     SetProxyMode(crate::proxy::ProxyMode),
@@ -129,6 +132,9 @@ pub fn show_pass(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
     if pass.window.is_none() {
         if state.ui.packages.open {
             package_manager::show(root.ctx(), state, requests);
+        }
+        if state.ui.mcp.open {
+            mcp_settings::show(root.ctx(), state, requests);
         }
         if !state.ui.recovery_offers.is_empty() {
             recovery_dialog::show(root.ctx(), state, requests);

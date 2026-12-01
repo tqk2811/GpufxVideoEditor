@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use d3d12_backend::{EncoderChoice, ExportControl, ExportError, ExportJob, ExportReport, Gpu, ProgressEvent, ProjectPaths, CANCEL_LINE, PROGRESS_PROTOCOL};
 use engine::{frame_count, Project};
+// Links the shared crates from gpufx_shared.dll instead of statically (see crates/gpufx-shared).
+use gpufx_shared as _;
 
 const USAGE: &str = "usage: gpufx-render <project.json> --out <file.mp4> [--codec <h264|hevc>] [--encoder <name|auto>] [--hashes <file>] [--keyint <frames>] [--packages <dir>]... [--progress <text|json>] [--cancel-on-stdin-eof] [--no-overwrite]\n\
     \n\

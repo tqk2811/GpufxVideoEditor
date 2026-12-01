@@ -22,6 +22,7 @@ pub mod i18n;
 pub mod layout;
 pub mod media;
 pub mod matting_models;
+pub mod mcp;
 pub mod model_download;
 pub mod package_import;
 pub mod gpufx_wrapper_install;

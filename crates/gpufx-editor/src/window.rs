@@ -16,7 +16,6 @@ use engine::Project;
 #[cfg(debug_assertions)]
 use engine::{Time, TrackKind};
 
-use crate::agent::gateway::{pipe_name, AgentGateway};
 use crate::agent::{check_export, execute, AgentError, AgentHost};
 use crate::audio_library::{scan_audio_packs, AudioLibrary};
 use crate::sticker_library::{scan_sticker_packs, StickerLibrary};
@@ -126,7 +125,8 @@ struct AgentWake;
 /// Field order matters: the export, then the worker, stop before the presenter and device are dropped.
 struct Session {
     /// The pipe agents reach this window through, while the user allows it.
-    gateway: Option<AgentGateway>,
+    /// The MCP server, while the user has it on.
+    mcp: Option<crate::mcp::WindowServer>,
     proxy: EventLoopProxy<AgentWake>,
     export: Option<ExportWorker>,
     /// The file the running export writes to.
@@ -303,7 +303,7 @@ impl Session {
         state.ui.recovery_offers = orphans.into_iter().map(|orphan| RecoveryOffer { id: orphan.id, original: orphan.meta.original, saved_at: orphan.meta.saved_at, original_newer: orphan.original_newer }).collect();
         let (arrival_sender, arrivals) = channel();
         let mut session = Self {
-            gateway: None,
+            mcp: None,
             proxy,
             export: None,
             export_out: None,
@@ -358,47 +358,82 @@ impl Session {
             smoke,
         };
         session.sync_floating_windows(event_loop);
-        if crate::settings::startup_agent_access() {
-            session.set_agent_access(true);
-        }
+        let mcp = crate::settings::startup_mcp();
+        session.state.ui.mcp.load(&mcp);
+        session.apply_mcp(&mcp);
         Ok(session)
     }
 
-    /// Opens or closes the pipe. A pipe that cannot open leaves the access off and says why.
-    fn set_agent_access(&mut self, enabled: bool) {
-        self.gateway = None;
-        self.state.agent_connected = false;
-        self.state.agent_access = false;
-        if !enabled {
+    /// Stops the MCP server, then starts it again with `settings` when they turn it on. A server
+    /// that cannot start (a port in use, an address not of this machine) stays off and says why in
+    /// its window.
+    fn apply_mcp(&mut self, settings: &crate::settings::McpSettings) {
+        // The old server lets go of its port before the new one takes it.
+        self.mcp = None;
+        let panel = &mut self.state.ui.mcp;
+        panel.running = None;
+        panel.error = None;
+        if !settings.enabled {
             return;
         }
         let proxy = self.proxy.clone();
         let wake = move || {
             let _ = proxy.send_event(AgentWake);
         };
-        match pipe_name().and_then(|name| AgentGateway::start(&name, self.package_roots.clone(), wake)) {
-            Ok(gateway) => {
-                self.gateway = Some(gateway);
-                self.state.agent_access = true;
+        let started = crate::mcp::HttpOptions::parse(&settings.bind, settings.port, &settings.token).and_then(|options| crate::mcp::WindowServer::start(options, self.package_roots.clone(), user_package_root(), wake));
+        match started {
+            Ok(server) => {
+                self.state.ui.mcp.running = Some(server.http.url());
+                self.mcp = Some(server);
             }
-            Err(message) => self.state.report_error(Message::AgentAccessFailed(message)),
+            Err(message) => {
+                eprintln!("gpufx-editor: the MCP server did not start: {message}");
+                self.state.ui.mcp.error = Some(message);
+            }
         }
     }
 
     /// Runs what the agent asked, on this thread like any other edit, and applies what follows from it.
     fn serve_agent(&mut self) {
-        let Some(gateway) = self.gateway.take() else { return };
-        while let Some(inbound) = gateway.next_request() {
-            let (prepared, reply) = inbound.split();
-            reply.respond(execute(self, prepared));
-            // Before the next request: a capture right after an open needs the paths of the new file.
-            self.sync_project_paths();
-            self.sync_audio_project();
-            self.apply_transport();
+        let Some(server) = self.mcp.take() else { return };
+        while let Ok(inbound) = server.inbound.try_recv() {
+            match inbound {
+                crate::mcp::Inbound::Agent { prepared, reply } => {
+                    let _ = reply.send(execute(self, prepared));
+                    // Before the next request: a capture right after an open needs the paths of the new file.
+                    self.sync_project_paths();
+                    self.sync_audio_project();
+                    self.apply_transport();
+                }
+                crate::mcp::Inbound::PacksChanged { done } => {
+                    self.packs_changed();
+                    let _ = done.send(());
+                }
+                crate::mcp::Inbound::RemovePack { pack, done } => {
+                    let answer = if self.state.is_exporting() { Err("an export is running; packages change after it".to_owned()) } else { self.remove_pack_for_agent(&pack) };
+                    let _ = done.send(answer);
+                }
+                crate::mcp::Inbound::ExportRunning { reply } => {
+                    let _ = reply.send(self.state.is_exporting());
+                }
+            }
         }
-        self.state.agent_connected = gateway.connected();
-        self.gateway = Some(gateway);
+        self.mcp = Some(server);
         self.window.request_redraw();
+    }
+
+    /// Removes a pack as the package manager does, for the MCP tool `package_remove`.
+    fn remove_pack_for_agent(&mut self, pack: &InstalledPack) -> Result<(), String> {
+        let user_root = user_package_root().ok_or("LOCALAPPDATA is not set")?;
+        // A sound being played, or a running playback, holds files of the pack open.
+        self.audio_preview.stop();
+        self.playback = None;
+        self.state.reopen_playback();
+        crate::package_manager::uninstall(&self.package_roots, &user_root, pack)?;
+        if crate::package_manager::is_shader_key(&pack.key) {
+            self.state.previews.get_mut().forget(&format!("packages/{}", pack.key));
+        }
+        Ok(())
     }
 
     fn apply_outcome(&mut self, Outcome { id, result }: Outcome<PreviewImage>) {
@@ -1922,7 +1957,7 @@ impl Session {
 
     /// Runs outside the frame, so what it starts cannot disturb the UI pass.
     fn handle(&mut self, request: UiRequest) {
-        if self.state.is_exporting() && !matches!(request, UiRequest::CancelExport | UiRequest::ToggleFullscreen | UiRequest::SaveDockLayout | UiRequest::SaveTrackHeight | UiRequest::SetAgentAccess(_) | UiRequest::Window { .. }) {
+        if self.state.is_exporting() && !matches!(request, UiRequest::CancelExport | UiRequest::ToggleFullscreen | UiRequest::SaveDockLayout | UiRequest::SaveTrackHeight | UiRequest::OpenMcpSettings | UiRequest::ApplyMcpSettings | UiRequest::Window { .. }) {
             return;
         }
         match request {
@@ -1949,11 +1984,19 @@ impl Session {
             UiRequest::ImportSubtitles => self.begin_task(Request::ImportSubtitles),
             UiRequest::SetLanguage(language) => self.set_language(language),
             UiRequest::SetTheme(choice) => self.set_theme(choice),
-            UiRequest::SetAgentAccess(enabled) => {
-                self.set_agent_access(enabled);
-                if let Err(message) = crate::settings::save_agent_access(self.state.agent_access) {
-                    self.state.report_error(Message::AgentAccessFailed(message));
+            UiRequest::OpenMcpSettings => {
+                let saved = crate::settings::startup_mcp();
+                if !self.state.ui.mcp.open {
+                    self.state.ui.mcp.load(&saved);
                 }
+                self.state.ui.mcp.open = true;
+            }
+            UiRequest::ApplyMcpSettings => {
+                let Some(settings) = self.state.ui.mcp.draft() else { return };
+                if let Err(message) = crate::settings::save_mcp(&settings) {
+                    self.state.report_error(Message::McpSettingFailed(message));
+                }
+                self.apply_mcp(&settings);
             }
             UiRequest::SaveTrackHeight => {
                 if let Err(message) = crate::settings::save_track_height(self.state.view.track_height()) {

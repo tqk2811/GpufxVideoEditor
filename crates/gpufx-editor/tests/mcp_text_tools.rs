@@ -2,13 +2,14 @@
 //! changing its size or colour is one undo step that carries its place along, and what no text can
 //! be is refused with a clear code and changes nothing.
 
+#[path = "mcp_common/mod.rs"]
 mod common;
 
 use std::time::{Duration, Instant};
 
 use common::*;
 use engine::{AnimationGroup, ClipPlacement, FontRef, Project, TextContent};
-use gpufx_mcp::session::FileSession;
+use gpufx_editor::mcp::session::FileSession;
 use serde_json::{json, Value};
 
 const SECOND: i64 = 90_000;
@@ -468,7 +469,7 @@ fn a_style_id_copies_the_style_and_the_other_fields_override_it() {
 
 #[test]
 fn the_schemas_of_the_text_tools_name_every_field_an_agent_may_give() {
-    let tools = gpufx_mcp::tools::all_tools();
+    let tools = gpufx_editor::mcp::tools::all_tools();
     let schema = |name: &str| Value::Object(tools.iter().find(|tool| tool.name == name).unwrap().tool().input_schema.as_ref().clone());
     let set = schema("text_set");
     for field in ["expected_revision", "clip", "content", "font", "size", "color", "outline", "background", "shadow", "glow", "align", "line_spacing", "weight", "italic", "transform", "letter_spacing", "animation", "style_id", "fill", "outlines", "shadows", "inner_shadows", "bloom"] {

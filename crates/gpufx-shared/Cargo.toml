@@ -1,0 +1,23 @@
+[package]
+name = "gpufx-shared"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+# The code gpufx-editor.exe and gpufx-render.exe share, built once as a Rust dylib
+# (gpufx_shared.dll) instead of being linked into each executable. A Rust dylib has no stable ABI: it and
+# the executables must come from the same build. It links std dynamically, so std-<hash>.dll from the
+# toolchain must ship beside it; build.rs copies it to target/<profile>.
+
+[lib]
+crate-type = ["dylib"]
+
+[features]
+ffmpeg-gpl = ["d3d12-backend/ffmpeg-gpl"]
+
+[dependencies]
+engine = { path = "../engine" }
+gpufx-text = { path = "../gpufx-text" }
+d3d12-backend = { path = "../d3d12-backend" }
+# gpufx-core (with wgpu and naga) comes from this second dylib, so it is not linked in here again.
+gpufx-shared-gpu = { path = "../gpufx-shared-gpu" }

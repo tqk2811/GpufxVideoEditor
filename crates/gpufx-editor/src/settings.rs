@@ -14,7 +14,7 @@ const FILE: &str = "settings.json";
 const LANGUAGE_KEY: &str = "language";
 const DOCK_KEY: &str = "dock_layout";
 const THEME_KEY: &str = "theme";
-const AGENT_ACCESS_KEY: &str = "agent_access";
+const MCP_KEY: &str = "mcp_server";
 const AUTOSAVE_KEY: &str = "autosave_seconds";
 const PROXY_KEY: &str = "proxy_preview";
 const TRACK_HEIGHT_KEY: &str = "track_height";
@@ -164,18 +164,51 @@ pub fn save_dock_layout(layout: &DockLayout) -> Result<(), String> {
     write_dock_layout(&file, layout)
 }
 
-/// Whether agents may control the window. Off unless the user turned it on.
-fn saved_agent_access(file: &Path) -> bool {
-    read_settings(file).get(AGENT_ACCESS_KEY).and_then(Value::as_bool).unwrap_or(false)
+/// The MCP server of the window: off until the user turns it on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSettings {
+    pub enabled: bool,
+    /// The IP address it listens on, as typed: `127.0.0.1` keeps it on this machine.
+    pub bind: String,
+    pub port: u16,
+    /// Empty: no authentication. Kept in the settings file as plain text.
+    pub token: String,
 }
 
-pub fn startup_agent_access() -> bool {
-    settings_file().is_some_and(|file| saved_agent_access(&file))
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self { enabled: false, bind: "127.0.0.1".to_owned(), port: crate::mcp::DEFAULT_PORT, token: String::new() }
+    }
 }
 
-pub fn save_agent_access(enabled: bool) -> Result<(), String> {
+impl McpSettings {
+    fn from_json(value: &Value) -> Self {
+        let default = Self::default();
+        let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+        Self {
+            enabled: value.get("enabled").and_then(Value::as_bool).unwrap_or(default.enabled),
+            bind: text("bind").filter(|bind| !bind.trim().is_empty()).unwrap_or(default.bind),
+            port: value.get("port").and_then(Value::as_u64).and_then(|port| u16::try_from(port).ok()).unwrap_or(default.port),
+            token: text("token").unwrap_or(default.token),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({ "enabled": self.enabled, "bind": self.bind, "port": self.port, "token": self.token })
+    }
+}
+
+fn saved_mcp(file: &Path) -> McpSettings {
+    read_settings(file).get(MCP_KEY).map(McpSettings::from_json).unwrap_or_default()
+}
+
+pub fn startup_mcp() -> McpSettings {
+    settings_file().map_or_else(McpSettings::default, |file| saved_mcp(&file))
+}
+
+pub fn save_mcp(settings: &McpSettings) -> Result<(), String> {
     let file = settings_file().ok_or("APPDATA is not set")?;
-    write_setting(&file, AGENT_ACCESS_KEY, json!(enabled))
+    write_setting(&file, MCP_KEY, settings.to_json())
 }
 
 /// How often a changed project is autosaved, in seconds; zero is off. The default until chosen.
@@ -247,11 +280,18 @@ mod tests {
     }
 
     #[test]
-    fn agent_access_is_off_until_chosen() {
-        let file = temp_file("agent");
-        assert!(!saved_agent_access(&file));
-        write_setting(&file, AGENT_ACCESS_KEY, json!(true)).unwrap();
-        assert!(saved_agent_access(&file));
+    fn the_mcp_server_is_off_on_loopback_until_chosen_and_a_choice_is_read_back() {
+        let file = temp_file("mcp");
+        assert_eq!(saved_mcp(&file), McpSettings::default());
+        assert!(!McpSettings::default().enabled);
+        assert_eq!(McpSettings::default().bind, "127.0.0.1");
+        let chosen = McpSettings { enabled: true, bind: "0.0.0.0".to_owned(), port: 50123, token: "secret".to_owned() };
+        write_setting(&file, MCP_KEY, chosen.to_json()).unwrap();
+        write_language(&file, Language::ENGLISH).unwrap();
+        assert_eq!(saved_mcp(&file), chosen, "saving another setting keeps it");
+        write_setting(&file, MCP_KEY, json!({ "enabled": true, "port": 70000, "bind": "" })).unwrap();
+        let partial = saved_mcp(&file);
+        assert_eq!((partial.enabled, partial.port, partial.bind.as_str()), (true, crate::mcp::DEFAULT_PORT, "127.0.0.1"), "unusable fields fall back");
     }
 
     #[test]

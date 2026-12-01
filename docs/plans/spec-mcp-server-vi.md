@@ -10,9 +10,12 @@ Mục tiêu: agent dựng video qua MCP với cùng các lệnh mà giao diện 
 |---|---|---|
 | Chế độ chạy | Cả hai: trên project file không cần mở app, và điều khiển cửa sổ editor đang mở | Đã chốt |
 | Chụp hình | Có, theo thời điểm hoặc frame index | Đã chốt |
-| Crate | `gpufx-mcp` mới, một binary, giao tiếp MCP qua stdio | Đề xuất |
+| Vị trí server | Nằm trong `gpufx-editor` (module `mcp`), giao tiếp MCP Streamable HTTP ở `/mcp`; bỏ stdio và crate `gpufx-mcp` (2026-12-01) | Đã chốt |
 | Thư viện MCP | `rmcp` (SDK Rust chính thức), kiểm phiên bản khi làm | Đề xuất |
-| Nối vào app đang mở | Named pipe cục bộ của user hiện tại, app bật bằng một tuỳ chọn, mặc định tắt | Đề xuất |
+| Nối vào app đang mở | Cửa sổ editor tự chạy server HTTP, bật trong File > MCP server, mặc định tắt; bỏ named pipe | Đã chốt |
+| Địa chỉ, cổng, token | Mặc định `127.0.0.1:47615`, đổi được địa chỉ (cả `0.0.0.0`) và cổng; token tuỳ chọn (`Authorization: Bearer`), không HTTPS | Đã chốt |
+| Chạy không cửa sổ | `gpufx-editor --mcp-headless [--bind ADDR] [--port N] [--token T] [project]`, cùng server HTTP trên `FileSession` | Tạm chọn |
+| Cài gói từ xa | `POST /packages` (zip làm body) rồi tool `package_install`, kèm `package_remove`, `package_set_enabled`, `package_list` | Đã chốt |
 | Chụp khung gốc của file chưa đưa vào timeline | Chưa làm (cần thêm đường dựng project tạm theo kích thước file, ở cả hai chế độ), thêm sau nếu user cần | Đề xuất |
 
 ## Kiến trúc
@@ -23,9 +26,10 @@ Một bộ tool dùng chung cho cả hai chế độ. Tool chỉ gọi một tra
 |---|---|
 | Lớp tool | Khai báo tool, kiểm tham số, đổi lỗi thành kết quả có cấu trúc |
 | `EditorSession` | Đọc project, chạy lệnh sửa, undo, chụp hình, xuất file |
-| `FileSession` | Giữ một `EditorState` không cửa sổ trong tiến trình MCP (chính state mà cửa sổ dùng), tự mở `Gpu` khi cần chụp |
-| `LiveSession` | Gửi lệnh qua named pipe tới app đang mở |
-| `gpufx_editor::agent` | Kiểu yêu cầu chung, `execute` chạy một yêu cầu trên `EditorState`, `gateway` là named pipe. Yêu cầu đi tới luồng UI bằng user event của winit, nên cửa sổ thu nhỏ vẫn nhận |
+| `FileSession` | Giữ một `EditorState` không cửa sổ trong tiến trình (chính state mà cửa sổ dùng), tự mở `Gpu` khi cần chụp; dùng cho `--mcp-headless` |
+| `WindowSession` | Chạy trên luồng session của server, gửi từng yêu cầu (`Inbound`) sang luồng UI của cửa sổ rồi chờ kết quả; chụp hình được hoàn tất ở luồng session, không ở luồng UI |
+| `gpufx_editor::mcp` | `server` (handler rmcp, luồng session), `http` (hyper: `/mcp`, `/packages`, token, kiểm `Host`/`Origin`), `packages` (tool gói), `headless` |
+| `gpufx_editor::agent` | Kiểu yêu cầu chung, `execute` chạy một yêu cầu trên `EditorState`. Yêu cầu đi tới luồng UI bằng user event của winit, nên cửa sổ thu nhỏ vẫn nhận |
 
 Lệnh sửa là các hàm thuần đã có trong `engine::edit`, xuất file chạy `gpufx-render` thành tiến trình con (`ExportWorker`). Hai chế độ cùng đi qua `execute`, nên trait `EditorSession` chỉ có một hàm `call`. Việc đọc đĩa (mở project, probe file nguồn, quét package) nằm ở `prepare`, chạy ngoài luồng UI. Chế độ file không dựng cửa sổ và không mở GPU cho tới tool đầu tiên cần tới nó.
 
@@ -87,7 +91,7 @@ Chế độ file dựng khung qua `FrameRenderer` trên device riêng. Chế đ�
 
 ### `transition_preview` và `asset_preview`
 
-Hai tool giúp agent chọn transition hoặc sticker mà không phải thêm vào timeline rồi chụp. Server MCP tự trả lời cả hai ngay trong tiến trình của nó, ở cả hai chế độ: yêu cầu không đi qua named pipe, nên luồng UI của cửa sổ không bao giờ phải dựng (`crates/gpufx-editor/src/agent/previews.rs`, gọi từ `FileSession` và `LiveSession`).
+Hai tool giúp agent chọn transition hoặc sticker mà không phải thêm vào timeline rồi chụp. Server MCP tự trả lời cả hai ngay trong tiến trình của nó, ở cả hai chế độ: yêu cầu không được chuyển sang luồng UI (server HTTP chạy trên luồng riêng, `WindowSession` chỉ chuyển các yêu cầu khác qua kênh), nên luồng UI của cửa sổ không bao giờ phải dựng (`crates/gpufx-editor/src/agent/previews.rs`, gọi từ `FileSession` và `WindowSession`).
 
 `transition_preview` nhận `id` (gói transition như `packages_list` ghi), `format` = `frames` (mặc định) hoặc `video`, `frames` (2 đến 24, mặc định 6) và `size` (cạnh dài: 144 mặc định, 360 hoặc 720). Id không có trong các package root, hoặc là effect chứ không phải transition, trả `invalid_params`.
 
@@ -209,15 +213,24 @@ Kết quả lỗi có `code`, `message` và dữ liệu kèm theo. `EditError` �
 
 ## An toàn
 
-- Pipe chỉ cho user hiện tại truy cập, không mở cổng mạng.
-- App chỉ nhận lệnh khi user bật tuỳ chọn, và hiện dấu báo đang có agent nối vào.
+- Mặc định server chỉ nghe `127.0.0.1`. Trên địa chỉ loopback, request phải có `Host` là localhost/127.0.0.1/[::1] và `Origin` (nếu có) là trang của chính máy, để trang web không lọt vào qua DNS rebinding.
+- Có token thì cả `/mcp` lẫn `/packages` cần `Authorization: Bearer <token>`. Nghe trên địa chỉ khác loopback mà không đặt token thì cửa sổ thiết lập hiện cảnh báo: ai trong mạng cũng điều khiển được editor và cài hoặc gỡ gói; Windows Firewall hỏi một lần khi server lần đầu mở ra mạng. Token lưu dạng chữ thường trong `%APPDATA%\gpufx-editor\settings.json`.
+- App chỉ nhận lệnh khi user bật server, và thanh trên hiện địa chỉ server khi nó chạy. Cổng bận (vd cửa sổ thứ hai) thì server không chạy và cửa sổ thiết lập báo lỗi.
 - Đường dẫn trong tham số được chuẩn hoá. Lưu, xuất và ghi đè không bao giờ ghi vào file nguồn đang dùng, theo kiểm tra sẵn có của `ExportJob`. `project_save` còn từ chối file đích của lượt xuất đang chạy, và trả `file_exists` với file khác đã có nếu thiếu `overwrite: true`.
 - Lúc app đang mở hộp thoại, prompt hoặc đang tải, lệnh sửa, undo, redo và `export_start` trả `busy`.
 - Package là code shader nạp từ đĩa. Agent chỉ thêm và mở được package từ package root (`ProjectPaths::roots_only`). Ở chế độ live, project do chính user mở bằng tay vẫn dùng được package cạnh project như trước.
 
 ## Cách chạy
 
-`gpufx-mcp.exe` nằm cạnh `gpufx-render.exe`. Mặc định làm việc trên project file (`--project <file>` để mở sẵn). `--live` nối vào cửa sổ đang mở; user bật tại File > cho phép agent điều khiển, tên pipe gắn với SID của user. Server khi chế độ file: tiến trình xuất không nằm trong job object kill-on-close, để stdin đóng thì nó tự dừng sạch.
+- Cửa sổ: File > MCP server, bật, chọn địa chỉ, cổng (mặc định 47615) và token, bấm Apply. Thiết lập lưu ở khoá `mcp_server` của settings.
+- Không cửa sổ: `gpufx-editor.exe --mcp-headless [--bind ADDR] [--port N] [--token T] [project.json]`. Server in dòng `gpufx-editor: MCP server on http://.../mcp` rồi chạy tới khi tiến trình bị dừng. `--port 0` lấy cổng trống. Tiến trình xuất không nằm trong job object kill-on-close, để server chết thì stdin đóng và nó tự dừng sạch.
+- Thêm vào Claude Code: `claude mcp add --transport http gpufx http://127.0.0.1:47615/mcp`; có token thì thêm `--header "Authorization: Bearer <token>"`.
+
+### Tool gói
+
+- `POST /packages`: body là nguyên file zip (tối đa 512 MiB), trả `{upload_id, bytes, expires_in_seconds}`. Upload giữ 1 giờ trong thư mục tạm `gpufx-mcp-uploads`, cài xong (thành công hay không) thì xoá.
+- `package_install`: đúng một trong `upload_id`, `url` (editor tải bằng `curl.exe`), `path` (file trên máy chạy editor) hoặc `data_base64` (tối đa 32 MiB). Cùng luồng kiểm như nút Import package (.zip); gói hỏng trả `package_invalid` kèm lý do, trùng id trả `package_exists` (không ghi đè).
+- `package_remove`, `package_set_enabled`: chỉ gói user cài; gói đi kèm app trả `read_only`. `package_list` liệt kê key để dùng cho hai tool này. Sau mỗi thay đổi editor đọc lại mọi thư viện như cửa sổ quản lý gói.
 
 ## Thứ tự làm
 
@@ -226,7 +239,7 @@ Mỗi bước một commit, build và test xong mới sang bước sau.
 1. Crate `gpufx-mcp`, trait `EditorSession`, `FileSession`, các tool đọc và sửa, undo.
 2. `frame_capture` ở chế độ file, mã hoá PNG.
 3. `export_*` ở chế độ file.
-4. Cổng lệnh trong `gpufx-editor`, `LiveSession`, kiểm tra revision và trạng thái bận.
+4. Cổng lệnh trong `gpufx-editor`, `WindowSession`, kiểm tra revision và trạng thái bận.
 5. `frame_capture` và `export_*` ở chế độ live.
 
 ## Kiểm thử và tiêu chí xong
@@ -235,7 +248,7 @@ Mỗi bước một commit, build và test xong mới sang bước sau.
 |---|---|
 | Tool sửa đúng | Mỗi tool cho cùng project với gọi thẳng lệnh trong `engine` |
 | Revision chống sửa nhầm | Gọi với revision cũ bị từ chối và project không đổi |
-| Hai chế độ giống nhau | Cùng chuỗi lệnh cho project bằng nhau trên `FileSession` và `LiveSession` |
+| Hai chế độ giống nhau | Cùng chuỗi lệnh cho project bằng nhau trên `FileSession` và `WindowSession` |
 | Chụp đúng khung | Hash khung của `frame_capture` trùng hash CLI tại cùng index; `time` và `frame` tương ứng cho cùng ảnh |
 | Chụp live không làm phiền | Đầu phát và khung đang hiển thị không đổi |
 | Xuất qua MCP | Hash trùng CLI, huỷ không để lại file tạm |

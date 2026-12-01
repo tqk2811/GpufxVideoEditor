@@ -1,11 +1,12 @@
 //! The tool table on a [`FileSession`]: each tool gives the project the engine command gives, a
 //! stale revision or a locked track changes nothing, and errors carry stable codes.
 
+#[path = "mcp_common/mod.rs"]
 mod common;
 
 use common::*;
 use engine::{ClipKey, Effect, Project, Time, TrackKind, Transition};
-use gpufx_mcp::session::FileSession;
+use gpufx_editor::mcp::session::FileSession;
 use serde_json::{json, Map, Value};
 
 fn project_of(session: &mut FileSession) -> Project {

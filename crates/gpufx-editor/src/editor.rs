@@ -128,9 +128,6 @@ pub struct EditorState {
     hold_cancelled: bool,
     /// What this session imported and what the open project uses.
     pub library: MediaLibrary,
-    /// Whether agents may reach this window, and whether one is connected now.
-    pub agent_access: bool,
-    pub agent_connected: bool,
     /// The last export an agent started, which it can ask about later.
     agent_export: Option<AgentExport>,
     agent_job_count: u64,
@@ -444,6 +441,8 @@ pub struct UiState {
     pub bundle_progress: Option<(usize, usize)>,
     /// The package manager window.
     pub packages: crate::ui::package_manager::PackageManagerUi,
+    /// The MCP server window, and how the server stands.
+    pub mcp: crate::ui::mcp_settings::McpPanel,
     /// The video clip whose preview takes a box drawn for a new motion track, with its source
     /// file; read it through [`EditorState::track_pick`], which drops a stale one.
     pub tracking_pick: Option<(ClipKey, String)>,
@@ -691,8 +690,6 @@ impl EditorState {
             live: None,
             hold_cancelled: false,
             library: MediaLibrary::default(),
-            agent_access: false,
-            agent_connected: false,
             agent_export: None,
             agent_job_count: 0,
             project_lock: None,

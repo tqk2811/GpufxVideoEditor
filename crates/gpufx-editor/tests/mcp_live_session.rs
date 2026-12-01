@@ -1,11 +1,11 @@
-//! A [`LiveSession`] over a real pipe, against what the window does each frame: the gateway, the
+//! A [`WindowSession`] against what the window does each frame: the hand-off to the UI thread, the
 //! editor state, the preview thread with the real producer and the real export worker. Only the
 //! window itself is absent.
 
+#[path = "mcp_common/mod.rs"]
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,13 +13,12 @@ use std::time::{Duration, Instant};
 use common::*;
 use d3d12_backend::{EncoderChoice, ExportJob, Gpu, ProjectPaths};
 use engine::{frame_count, Project, Time, TrackKind};
-use gpufx_editor::agent::gateway::AgentGateway;
 use gpufx_editor::agent::{execute, AgentError, AgentHost};
 use gpufx_editor::editor::{EditorState, Status};
 use gpufx_editor::export::ExportWorker;
 use gpufx_editor::preview::backend::{D3d12Producer, PreviewImage, PreviewRequest};
 use gpufx_editor::preview::worker::{Outcome, PreviewWorker};
-use gpufx_mcp::session::{EditorSession, FileSession, LiveSession};
+use gpufx_editor::mcp::session::{EditorSession, FileSession, Inbound, WindowSession};
 use serde_json::{json, Value};
 
 /// What the window holds, without the window.
@@ -55,7 +54,7 @@ impl AgentHost for Host {
         let total = frame_count(&project);
         let job = ExportJob { project, project_file: None, paths: self.paths.clone(), out, encoder, hashes: None, keyframe_interval: None, overwrite };
         let released = self.preview.as_ref().expect("a test with a GPU").suspend();
-        let tool = Path::new(env!("CARGO_BIN_EXE_gpufx-mcp")).with_file_name("gpufx-render.exe");
+        let tool = Path::new(env!("CARGO_BIN_EXE_gpufx-editor")).with_file_name("gpufx-render.exe");
         self.state.begin_export(total);
         self.export = Some(ExportWorker::start(job, self.roots.clone(), tool, released, || {}).map_err(|message| AgentError::new("export_failed", message))?);
         Ok(())
@@ -81,28 +80,18 @@ type Poke = Box<dyn FnOnce(&mut Host) + Send>;
 
 /// The loop of the window, on a thread of its own because the state stays on one thread.
 struct App {
-    pipe: String,
+    inbound: Sender<Inbound>,
     pokes: Sender<Poke>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-fn pipe_for_test() -> String {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    format!(r"\\.\pipe\gpufx-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst))
-}
-
 impl App {
     fn start(gpu: Option<Arc<Gpu>>) -> Self {
-        Self::start_on(pipe_for_test(), gpu)
-    }
-
-    fn start_on(pipe: String, gpu: Option<Arc<Gpu>>) -> Self {
         let (pokes, incoming) = channel::<Poke>();
         let (ready, started) = channel();
-        let name = pipe.clone();
+        let (inbound, requests) = channel::<Inbound>();
         let thread = std::thread::spawn(move || {
             let roots = vec![packages_root()];
-            let gateway = AgentGateway::start(&name, roots.clone(), || {}).expect("open the pipe");
             let preview = gpu.as_ref().map(|gpu| {
                 let gpu = gpu.clone();
                 PreviewWorker::spawn(move || D3d12Producer::new(gpu), || {})
@@ -125,20 +114,32 @@ impl App {
                         host.preview.as_ref().unwrap().resume();
                     }
                 }
-                while let Some(inbound) = gateway.next_request() {
-                    let (prepared, reply) = inbound.split();
-                    reply.respond(execute(&mut host, prepared));
+                while let Ok(request) = requests.try_recv() {
+                    match request {
+                        Inbound::Agent { prepared, reply } => {
+                            let _ = reply.send(execute(&mut host, prepared));
+                        }
+                        Inbound::PacksChanged { done } => {
+                            let _ = done.send(());
+                        }
+                        Inbound::RemovePack { done, .. } => {
+                            let _ = done.send(Err("not in this test".to_owned()));
+                        }
+                        Inbound::ExportRunning { reply } => {
+                            let _ = reply.send(host.export.is_some());
+                        }
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
             let _ = host.gpu;
         });
         started.recv().unwrap();
-        Self { pipe, pokes, thread: Some(thread) }
+        Self { inbound, pokes, thread: Some(thread) }
     }
 
-    fn session(&self) -> LiveSession {
-        LiveSession::on_pipe(self.pipe.clone())
+    fn session(&self) -> WindowSession {
+        WindowSession::new(self.inbound.clone(), vec![packages_root()], None, || {})
     }
 
     /// Runs `work` on the loop, as a person's action would, and returns its result.
@@ -240,17 +241,12 @@ fn a_held_control_makes_an_edit_wait_and_a_lock_is_refused_like_in_the_window() 
 }
 
 #[test]
-fn no_window_is_an_error_of_the_tool_and_a_new_window_is_found_again() {
-    let pipe = pipe_for_test();
-    let mut session = LiveSession::on_pipe(pipe.clone());
-    assert_eq!(call_err(&mut session, "session_status", json!({})).code, "no_app");
-    let app = App::start_on(pipe.clone(), None);
+fn a_closed_window_is_an_error_of_the_tool() {
+    let app = App::start(None);
+    let mut session = app.session();
     call_ok(&mut session, "session_status", json!({}));
     drop(app);
     assert_eq!(call_err(&mut session, "session_status", json!({})).code, "no_app");
-    assert!(!Path::new(&pipe).exists());
-    let _app = App::start_on(pipe, None);
-    call_ok(&mut session, "session_status", json!({}));
 }
 
 #[test]
@@ -260,61 +256,6 @@ fn an_agent_cannot_discard_the_unsaved_work_of_the_open_window() {
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
     assert_eq!(call_err(&mut session, "project_new", json!({"discard_changes": true})).code, "unsaved_changes");
     assert_eq!(app.poke(|host| host.state.project().tracks.len()), 1);
-}
-
-#[test]
-fn a_second_agent_is_told_another_one_is_connected() {
-    let app = App::start(None);
-    let mut first = app.session();
-    call_ok(&mut first, "session_status", json!({}));
-    let error = call_err(&mut app.session(), "session_status", json!({}));
-    assert_eq!(error.code, "no_app");
-    assert!(error.message.contains("another agent"), "{}", error.message);
-}
-
-/// A plain client of the pipe, for what `LiveSession` never sends.
-fn raw_client(app: &App) -> std::fs::File {
-    std::fs::OpenOptions::new().read(true).write(true).open(&app.pipe).expect("the pipe is open")
-}
-
-fn answer_of(client: std::fs::File) -> (String, std::io::BufReader<std::fs::File>) {
-    let mut reader = std::io::BufReader::new(client);
-    let mut line = String::new();
-    std::io::BufRead::read_line(&mut reader, &mut line).expect("an answer");
-    (line, reader)
-}
-
-#[test]
-fn a_malformed_line_gets_an_error_and_the_connection_goes_on() {
-    use std::io::Write;
-    let app = App::start(None);
-    let mut client = raw_client(&app);
-    client.write_all(b"this is not json\n").unwrap();
-    let (line, mut reader) = answer_of(client);
-    assert!(line.contains("invalid_request"), "{line}");
-    reader.get_mut().write_all(b"{\"request\":\"session_status\"}\n").unwrap();
-    let mut second = String::new();
-    std::io::BufRead::read_line(&mut reader, &mut second).unwrap();
-    assert!(second.contains("revision"), "{second}");
-}
-
-#[test]
-fn an_oversized_line_ends_the_connection_and_a_new_client_is_served() {
-    use std::io::{Read, Write};
-    let app = App::start(None);
-    let mut client = raw_client(&app);
-    // No newline: the gateway gives up past its limit. Writing fails once it has hung up.
-    let _ = client.write_all(&vec![b'x'; 2 * 1024 * 1024]);
-    let mut rest = Vec::new();
-    let _ = client.read_to_end(&mut rest);
-    assert!(rest.is_empty(), "no answer to a line past the limit: {} bytes", rest.len());
-    drop(client);
-    let mut session = app.session();
-    let began = Instant::now();
-    while call(&mut session, "session_status", json!({})).is_err() {
-        assert!(began.elapsed() < Duration::from_secs(10), "the slot never came back");
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn gpu() -> Option<Arc<Gpu>> {
@@ -386,7 +327,7 @@ fn capture_matches_the_file_mode_and_leaves_playhead_and_preview_alone() {
 }
 
 #[test]
-fn a_capture_larger_than_the_pipe_buffer_arrives_whole() {
+fn a_large_capture_arrives_whole() {
     let _gpu = gpu_lock();
     let Some(device) = gpu() else { return };
     let app = App::start(Some(device));
@@ -394,11 +335,11 @@ fn a_capture_larger_than_the_pipe_buffer_arrives_whole() {
     let (a, _) = clip_paths();
     call_ok(&mut live, "track_add", json!({"expected_revision": 0, "kind": "video"}));
     call_ok(&mut live, "clip_add", json!({"expected_revision": 1, "track": 0, "source": a, "start": 0, "duration": 30 * FRAME}));
-    // Noise, so the PNG does not compress below the pipe buffer.
+    // Noise, so the PNG does not compress much.
     call_ok(&mut live, "effect_add", json!({"expected_revision": 2, "clip": {"track": 0, "clip": 0}, "package": "noise", "params": {"strength": 40}}));
     let capture = call_ok(&mut live, "frame_capture", json!({"frame": 10, "max_width": 1920}));
     let text = capture["png"].as_str().expect("a png");
-    assert!(text.len() > 64 * 1024, "the test needs an answer past the pipe buffer: {}", text.len());
+    assert!(text.len() > 64 * 1024, "the test needs a large answer: {}", text.len());
     assert_eq!(capture["width"], 1920);
     assert!(text.ends_with('=') || text.len() % 4 == 0, "whole base64");
 }
