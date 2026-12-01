@@ -39,6 +39,11 @@ sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 base64 = "0.22"
 getrandom = "0.3"
+# The same version egui reads fonts with: the UI reads the vertical metrics of its fallback fonts
+# to line them up on the main font's baseline.
+skrifa = "0.44"
+# Maps the large fallback font files instead of reading them whole.
+memmap2 = "0.9"
 cpal = "0.18"
 # The MCP server (streamable HTTP, see src/mcp).
 rmcp = { version = "3.9", default-features = false, features = ["server", "transport-streamable-http-server"] }

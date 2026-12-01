@@ -231,6 +231,76 @@ fn font_candidates(windows_dir: Option<&OsStr>) -> Vec<PathBuf> {
     windows.chain(UNIX_FONT_FILES.iter().map(PathBuf::from)).collect()
 }
 
+/// Windows fonts for the scripts Segoe UI lacks (file names, project names, subtitles), in the
+/// order egui tries them for a missing letter. Yu Gothic comes before the Chinese fonts so that
+/// kanji shared by both take the Japanese shapes.
+const WINDOWS_FALLBACK_FONTS: &[&str] = &[
+    "YuGothM.ttc",
+    "msyh.ttc",
+    "msjh.ttc",
+    "malgun.ttf",
+    "Nirmala.ttc",
+    "LeelawUI.ttf",
+    "ebrima.ttf",
+    "gadugi.ttf",
+    "mmrtext.ttf",
+    "himalaya.ttf",
+    "javatext.ttf",
+    "seguihis.ttf",
+    "seguisym.ttf",
+];
+
+/// The same scripts on other systems.
+const UNIX_FALLBACK_FONTS: &[&str] = &[
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+];
+
+/// Where the fallback fonts may be: every one that exists is loaded, not just the first.
+fn fallback_candidates(windows_dir: Option<&OsStr>) -> Vec<PathBuf> {
+    let windows = windows_dir.into_iter().flat_map(|dir| WINDOWS_FALLBACK_FONTS.iter().map(move |file| Path::new(dir).join("Fonts").join(file)));
+    windows.chain(UNIX_FALLBACK_FONTS.iter().map(PathBuf::from)).collect()
+}
+
+/// A font's ascent and line height (ascent - descent + gap) as fractions of its em, as egui
+/// reads them; `None` when the file cannot be parsed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VerticalMetrics {
+    ascent: f32,
+    height: f32,
+}
+
+fn vertical_metrics(bytes: &[u8]) -> Option<VerticalMetrics> {
+    use skrifa::MetadataProvider;
+    let font = skrifa::FontRef::from_index(bytes, 0).ok()?;
+    let metrics = font.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+    let em = f32::from(metrics.units_per_em).max(1.0);
+    Some(VerticalMetrics { ascent: metrics.ascent / em, height: (metrics.ascent - metrics.descent + metrics.leading) / em })
+}
+
+/// How far down, in font sizes, to move a fallback's glyphs so that they sit on the main font's
+/// baseline. egui puts a fallback glyph at its own ascent and centres the difference of the two
+/// line heights, so a CJK font, taller than Segoe UI, would sit lower or higher than the Latin
+/// letters beside it.
+fn baseline_shift(main: VerticalMetrics, fallback: VerticalMetrics) -> f32 {
+    let fallback_baseline = fallback.ascent + 0.5 * (main.height - fallback.height);
+    main.ascent - fallback_baseline
+}
+
+/// A fallback font file mapped into memory rather than read: the CJK collections weigh tens of MB,
+/// and with a mapping only the pages of the glyphs actually drawn are ever loaded, as shared file
+/// cache the system can drop again, so a font no text needs costs next to nothing.
+fn map_font(path: &Path) -> Option<egui::epaint::text::Blob> {
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: the system font files are not written while the editor runs; Windows refuses to
+    // replace a file that is mapped.
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    Some(std::sync::Arc::new(map))
+}
+
 /// The contents of the first candidate that can be read.
 fn first_readable(candidates: &[PathBuf], read: impl Fn(&Path) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
     candidates.iter().find_map(|path| read(path))
@@ -244,6 +314,7 @@ fn install_fonts(ctx: &egui::Context) {
         eprintln!("gpufx-editor: no font with Vietnamese letters was found; tried {candidates:?}");
         return;
     };
+    let main_metrics = vertical_metrics(&bytes);
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("ui".to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
     if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
@@ -251,6 +322,21 @@ fn install_fonts(ctx: &egui::Context) {
     }
     if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
         family.push("ui".to_owned());
+    }
+    // A missing fallback is skipped: its letters stay boxes, as before.
+    for (index, path) in fallback_candidates(std::env::var_os("WINDIR").as_deref()).iter().enumerate() {
+        let Some(fallback) = map_font(path) else { continue };
+        let name = format!("fallback-{index}");
+        let mut data = egui::FontData::from_blob(fallback, 0);
+        if let (Some(main), Some(own)) = (main_metrics, vertical_metrics((*data.font).as_ref())) {
+            data.tweak.y_offset_factor = baseline_shift(main, own);
+        }
+        fonts.font_data.insert(name.clone(), std::sync::Arc::new(data));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            if let Some(list) = fonts.families.get_mut(&family) {
+                list.push(name.clone());
+            }
+        }
     }
     ctx.set_fonts(fonts);
 }
@@ -332,6 +418,24 @@ mod tests {
         assert_eq!(candidates[0], Path::new("D:\\Win").join("Fonts").join("segoeui.ttf"));
         assert!(candidates.iter().any(|path| path.to_string_lossy().contains("NotoSans")));
         assert!(!font_candidates(None).iter().any(|path| path.to_string_lossy().contains("segoeui")));
+    }
+
+    #[test]
+    fn japanese_comes_first_among_the_fallbacks_and_only_with_a_system_folder() {
+        let candidates = fallback_candidates(Some(OsStr::new("D:\\Win")));
+        assert_eq!(candidates[0], Path::new("D:\\Win").join("Fonts").join("YuGothM.ttc"));
+        assert!(candidates.iter().any(|path| path.ends_with("msyh.ttc")) && candidates.iter().any(|path| path.ends_with("malgun.ttf")));
+        assert!(!fallback_candidates(None).iter().any(|path| path.to_string_lossy().contains("YuGoth")));
+    }
+
+    #[test]
+    fn a_fallback_is_moved_onto_the_main_baseline() {
+        let main = VerticalMetrics { ascent: 1.0, height: 1.3 };
+        assert_eq!(baseline_shift(main, main), 0.0);
+        // Taller line, same ascent: egui centres it 0.1 higher, so it moves 0.1 down.
+        assert!((baseline_shift(main, VerticalMetrics { ascent: 1.0, height: 1.5 }) - 0.1).abs() < 1e-6);
+        // Larger ascent, same height: its baseline is 0.2 lower, so it moves 0.2 up.
+        assert!((baseline_shift(main, VerticalMetrics { ascent: 1.2, height: 1.3 }) + 0.2).abs() < 1e-6);
     }
 
     #[test]
