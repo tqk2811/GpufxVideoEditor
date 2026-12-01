@@ -84,7 +84,7 @@ fn header_name(ui: &mut egui::Ui, header: Rect, title_width: f32, name: &str) {
 
 /// A row of tabs: the shown one in the accent colour over an accent bar, the others dim and lit
 /// under the pointer. With `baseline` a line runs under the whole row. Returns the tab clicked.
-fn tab_row<T: PartialEq + Copy>(ui: &mut egui::Ui, tabs: &[(T, String)], shown: T, font_size: f32, baseline: bool) -> Option<T> {
+pub(super) fn tab_row<T: PartialEq + Copy>(ui: &mut egui::Ui, tabs: &[(T, String)], shown: T, font_size: f32, baseline: bool) -> Option<T> {
     let line = ui.painter().add(egui::Shape::Noop);
     let mut clicked = None;
     let row = ui
@@ -239,8 +239,10 @@ fn clip_header(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey) -> Clip
         if let Some(tab) = tab_row(ui, &picture_tabs, state.ui.picture_tab, 13.0, false) {
             state.ui.picture_tab = tab;
             // Once, on the click: the left panel may be switched elsewhere afterwards.
-            if tab == PictureTab::Effects {
-                state.ui.left_tab = LeftTab::Effects;
+            match tab {
+                PictureTab::Effects => state.ui.left_tab = LeftTab::Effects,
+                PictureTab::Animation => state.ui.left_tab = LeftTab::Animations,
+                PictureTab::Properties => {}
             }
         }
         ui.separator();
@@ -1236,6 +1238,107 @@ mod tests {
         pass(vec![button(true)]);
         pass(vec![button(false)]);
         assert_eq!(state.ui.left_tab, LeftTab::Effects);
+    }
+
+    /// Clicks the text `label` that `draw` paints, over a few passes; panics when it is not drawn.
+    fn click_label(ctx: &egui::Context, state: &mut EditorState, label: &str, draw: fn(&mut egui::Ui, &mut EditorState)) {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 600.0));
+        let pass = |events: Vec<egui::Event>, state: &mut EditorState| {
+            let raw = egui::RawInput { events, screen_rect: Some(screen), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| draw(ui, state));
+            output.textures_delta.clear();
+            output
+        };
+        fn find(shape: &egui::Shape, label: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => *found = Some(text.visual_bounding_rect().center()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| find(shape, label, found)),
+                _ => {}
+            }
+        }
+        let output = pass(vec![], state);
+        let mut at = None;
+        output.shapes.iter().for_each(|clipped| find(&clipped.shape, label, &mut at));
+        let at = at.unwrap_or_else(|| panic!("{label} is drawn"));
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        pass(vec![egui::Event::PointerMoved(at)], state);
+        pass(vec![button(true)], state);
+        pass(vec![button(false)], state);
+        state.commit_live();
+    }
+
+    fn draw_left_panel(ui: &mut egui::Ui, state: &mut EditorState) {
+        super::super::left_panel::show(ui, state, &mut Vec::new());
+    }
+
+    fn draw_inspector(ui: &mut egui::Ui, state: &mut EditorState) {
+        show(ui, state);
+    }
+
+    fn enter_of(state: &EditorState) -> Option<String> {
+        state.project().tracks[0].clips[0].animation.enter.as_ref().map(|value| value.preset.clone())
+    }
+
+    /// The first built-in in preset, and its name.
+    fn first_enter_preset(state: &EditorState) -> (&'static str, String) {
+        let id = crate::text_clip::presets_of(engine::AnimationGroup::Enter)[0];
+        (id, state.language().t(Message::AnimationPreset(id)))
+    }
+
+    #[test]
+    fn clicking_an_animation_tile_applies_it_and_none_removes_it() {
+        let ctx = egui::Context::default();
+        let mut state = selected_clip();
+        state.ui.left_tab = LeftTab::Animations;
+        let (id, name) = first_enter_preset(&state);
+        click_label(&ctx, &mut state, &name, draw_left_panel);
+        assert_eq!(enter_of(&state).as_deref(), Some(id));
+        assert!(state.can_undo());
+        let none = state.language().t(Message::AnimationNone);
+        click_label(&ctx, &mut state, &none, draw_left_panel);
+        assert_eq!(enter_of(&state), None);
+        state.undo();
+        assert_eq!(enter_of(&state).as_deref(), Some(id), "each click is one undo step");
+    }
+
+    #[test]
+    fn a_locked_track_takes_no_animation_from_the_tiles() {
+        let ctx = egui::Context::default();
+        let mut state = selected_clip();
+        state.ui.left_tab = LeftTab::Animations;
+        state.toggle_track_locked(0);
+        let (_, name) = first_enter_preset(&state);
+        let texts = left_panel_texts(&ctx, &mut state);
+        assert!(texts.contains(&state.language().t(Message::AnimationsBrowseOnly)), "{texts:?}");
+        click_label(&ctx, &mut state, &name, draw_left_panel);
+        assert_eq!(enter_of(&state), None);
+    }
+
+    #[test]
+    fn clicking_an_animation_card_opens_its_group_in_the_left_panel() {
+        let ctx = egui::Context::default();
+        let mut state = selected_clip();
+        state.ui.clip_tab = ClipTab::Picture;
+        state.ui.picture_tab = PictureTab::Animation;
+        let out = state.language().t(Message::AnimationExit);
+        click_label(&ctx, &mut state, &out, draw_inspector);
+        assert_eq!(state.ui.left_tab, LeftTab::Animations);
+        assert_eq!(state.ui.animation_tab, crate::editor::AnimationTab::Out);
+    }
+
+    #[test]
+    fn clicking_the_animation_sub_tab_opens_the_animations_tab_once() {
+        let ctx = egui::Context::default();
+        let mut state = selected_clip();
+        state.ui.clip_tab = ClipTab::Picture;
+        let label = state.language().t(Message::TabAnimation);
+        click_label(&ctx, &mut state, &label, draw_inspector);
+        assert_eq!(state.ui.picture_tab, PictureTab::Animation);
+        assert_eq!(state.ui.left_tab, LeftTab::Animations);
+        state.ui.left_tab = LeftTab::Media;
+        frame(&ctx, &mut state);
+        frame(&ctx, &mut state);
+        assert_eq!(state.ui.left_tab, LeftTab::Media, "later frames leave the left panel alone");
     }
 
     #[test]

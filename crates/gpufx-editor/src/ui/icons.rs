@@ -51,6 +51,8 @@ pub enum Icon {
     Sticker,
     Text,
     Sparkle,
+    /// A ball with speed lines: clip animations.
+    Motion,
     Transition,
     Upload,
     Plus,
@@ -138,6 +140,12 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             };
             line(painter, star(p(-0.15, 0.1), s * 0.9), stroke);
             line(painter, star(p(0.65, -0.65), s * 0.32), stroke);
+        }
+        Icon::Motion => {
+            painter.circle_stroke(p(0.35, 0.0), s * 0.5, stroke);
+            for (y, from) in [(-0.35, -0.55), (0.0, -0.9), (0.35, -0.55)] {
+                painter.line_segment([p(from, y), p(-0.25, y)], stroke);
+            }
         }
         Icon::Upload => {
             line(painter, vec![p(-0.8, 0.45), p(-0.8, 0.85), p(0.8, 0.85), p(0.8, 0.45)], stroke);

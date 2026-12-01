@@ -597,6 +597,10 @@ pub enum Message {
     AddToClip,
     /// The inspector's button that opens the effect browser of the left panel.
     AddEffect,
+    /// The search box of the left panel's Animations tab.
+    SearchAnimations,
+    /// The Animations tab when no selected clip can take an animation: it only browses.
+    AnimationsBrowseOnly,
     PackageProblems(usize),
     /// The tooltip of a tile whose preview could not be made, with the reason.
     PreviewFailed(String),
@@ -1178,6 +1182,8 @@ impl Message {
         Message::NoPackages(variable) => Text::key("noPackages").arg("variable", variable),
         Message::AddToClip => Text::key("addToClip"),
         Message::AddEffect => Text::key("addEffect"),
+        Message::SearchAnimations => Text::key("searchAnimations"),
+        Message::AnimationsBrowseOnly => Text::key("animationsBrowseOnly"),
         Message::PreviewFailed(reason) => Text::key("previewFailed").arg("reason", reason),
         Message::PreviewUnavailable(reason) => Text::key("previewUnavailable").arg("reason", reason),
         Message::ClipTitleVideo => Text::key("clipTitleVideo"),
@@ -2008,6 +2014,8 @@ mod tests {
         Message::NoPackages(s()),
         Message::AddToClip,
         Message::AddEffect,
+        Message::SearchAnimations,
+        Message::AnimationsBrowseOnly,
         Message::PackageProblems(2),
         Message::PreviewFailed(s()),
         Message::PreviewUnavailable(s()),

@@ -321,6 +321,8 @@
   "noPackages": "Không tìm thấy gói nào. Đặt biến {variable}.",
   "addToClip": "Thêm vào clip đã chọn",
   "addEffect": "Thêm hiệu ứng",
+  "searchAnimations": "Tìm hoạt ảnh",
+  "animationsBrowseOnly": "Chọn một clip có hình trên track không khoá để áp hoạt ảnh.",
   "previewFailed": "Không tạo được ảnh xem trước: {reason}",
   "previewUnavailable": "Không có ảnh xem trước: {reason}",
   "clipTitleVideo": "Video",

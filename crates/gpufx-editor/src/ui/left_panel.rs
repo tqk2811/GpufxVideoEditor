@@ -57,6 +57,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
     if content.width() < 1.0 || content.height() < 1.0 {
         return;
     }
+    if state.ui.left_tab != LeftTab::Animations {
+        state.ui.animation_hover = None;
+    }
     ui.scope_builder(UiBuilder::new().max_rect(content), |ui| match state.ui.left_tab {
         LeftTab::Media => {
             state.ui.tile_hover.clear();
@@ -71,6 +74,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
             state.ui.tile_hover.clear();
             let may_add = super::inspector::selection_takes_effects(state);
             picker(ui, state, requests, PickerFor::Effects, may_add)
+        }
+        LeftTab::Animations => {
+            state.ui.tile_hover.clear();
+            super::animation_panel::show(ui, state);
         }
         LeftTab::Stickers => {
             state.ui.tile_hover.clear();
@@ -107,6 +114,7 @@ fn rail_tabs(ui: &mut egui::Ui, state: &mut EditorState, rail: Rect) {
         (LeftTab::Audio, Icon::Music, Message::TabAudio),
         (LeftTab::Transitions, Icon::Transition, Message::Transitions),
         (LeftTab::Effects, Icon::Sparkle, Message::TabEffects),
+        (LeftTab::Animations, Icon::Motion, Message::TabAnimation),
         (LeftTab::Stickers, Icon::Sticker, Message::TabStickers),
         (LeftTab::Text, Icon::Text, Message::TabText),
     ];

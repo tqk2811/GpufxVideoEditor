@@ -9,6 +9,7 @@ pub mod package_manager;
 mod param_widgets;
 mod placement;
 mod animation_inspector;
+mod animation_panel;
 mod censor_overlay;
 mod dock_area;
 mod text_inspector;
@@ -815,6 +816,8 @@ mod tests {
         assert_eq!(state.ui.left_tab, crate::editor::LeftTab::Effects);
         assert_eq!(state.effect_picker.kind, crate::packages::PackageKind::Effect);
         click(&ctx, &mut state, left_panel::rail_cell_center(left, 4));
+        assert_eq!(state.ui.left_tab, crate::editor::LeftTab::Animations);
+        click(&ctx, &mut state, left_panel::rail_cell_center(left, 5));
         assert_eq!(state.ui.left_tab, crate::editor::LeftTab::Stickers);
     }
 

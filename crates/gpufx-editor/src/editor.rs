@@ -321,8 +321,38 @@ pub enum LeftTab {
     Audio,
     Transitions,
     Effects,
+    Animations,
     Stickers,
     Text,
+}
+
+/// The sub-tab of the left panel's Animations tab: one per animation group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnimationTab {
+    #[default]
+    In,
+    Out,
+    Loop,
+}
+
+impl AnimationTab {
+    pub const ALL: [AnimationTab; 3] = [AnimationTab::In, AnimationTab::Out, AnimationTab::Loop];
+
+    pub fn group(self) -> engine::AnimationGroup {
+        match self {
+            AnimationTab::In => engine::AnimationGroup::Enter,
+            AnimationTab::Out => engine::AnimationGroup::Exit,
+            AnimationTab::Loop => engine::AnimationGroup::Repeat,
+        }
+    }
+
+    pub fn of(group: engine::AnimationGroup) -> Self {
+        match group {
+            engine::AnimationGroup::Enter => AnimationTab::In,
+            engine::AnimationGroup::Exit => AnimationTab::Out,
+            engine::AnimationGroup::Repeat => AnimationTab::Loop,
+        }
+    }
 }
 
 /// What the panels remember between frames.
@@ -357,6 +387,12 @@ pub struct UiState {
     /// The tab of the clip card; it stays when another clip is selected.
     pub clip_tab: ClipTab,
     pub picture_tab: PictureTab,
+    /// The group the Animations tab of the left panel browses.
+    pub animation_tab: AnimationTab,
+    pub animation_search: String,
+    /// The Animations tile the pointer stays on and when it got there, in egui seconds; its
+    /// preview plays from then.
+    pub animation_hover: Option<(String, f64)>,
     pub dock: crate::dock::DockLayout,
     /// The dock tree as last saved, to notice a drag or a close that changed it.
     pub dock_saved: Option<serde_json::Value>,

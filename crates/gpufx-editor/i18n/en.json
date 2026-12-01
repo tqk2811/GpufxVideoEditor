@@ -322,6 +322,8 @@
   "noPackages": "No packages found. Set {variable}.",
   "addToClip": "Add to selected clip",
   "addEffect": "Add effect",
+  "searchAnimations": "Search animations",
+  "animationsBrowseOnly": "Select a clip with a picture on an unlocked track to apply an animation.",
   "previewFailed": "The preview could not be made: {reason}",
   "previewUnavailable": "Previews are not available: {reason}",
   "clipTitleVideo": "Video",
