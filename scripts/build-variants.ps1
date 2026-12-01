@@ -1,4 +1,4 @@
-# Builds gpufx-render, gpufx-editor and gpufx-mcp against both FFmpeg variants and runs the tests of each.
+# Builds gpufx-render and gpufx-editor (which holds the MCP server) against both FFmpeg variants and runs the tests of each.
 # Output: target\release (LGPL) and target\gpl\release (GPL). Each variant needs its own target
 # directory because the FFmpeg DLLs are copied next to the executables.
 [CmdletBinding()]
@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$packages = @('-p', 'engine', '-p', 'd3d12-backend', '-p', 'gpufx-render', '-p', 'gpufx-editor', '-p', 'gpufx-mcp')
+$packages = @('-p', 'engine', '-p', 'd3d12-backend', '-p', 'gpufx-render', '-p', 'gpufx-editor')
 
 # The tests that need effects skip themselves without this folder, and the editor would ship with no effects.
 if (-not (Test-Path -LiteralPath (Join-Path $repoRoot 'external\FFmpegGpuFilter\packages\gpufx') -PathType Container)) {
@@ -34,9 +34,9 @@ function Build-Variant {
     if (-not $SkipTests) {
         Invoke-Cargo (@('test') + $packages + $Features)
     }
-    Invoke-Cargo (@('build', '--release', '-p', 'gpufx-render', '-p', 'gpufx-editor', '-p', 'gpufx-mcp') + $Features)
+    Invoke-Cargo (@('build', '--release', '-p', 'gpufx-render', '-p', 'gpufx-editor') + $Features)
     # The editor runs gpufx-render.exe from its own folder to export.
-    foreach ($name in 'gpufx-render.exe', 'gpufx-editor.exe', 'gpufx-mcp.exe') {
+    foreach ($name in 'gpufx-render.exe', 'gpufx-editor.exe') {
         $built = Join-Path $TargetDir "release\$name"
         if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "$built was not built" }
     }
@@ -64,7 +64,7 @@ function Build-Variant {
 Push-Location $repoRoot
 try {
     Build-Variant -TargetDir (Join-Path $repoRoot 'target') -Features @()
-    Build-Variant -TargetDir (Join-Path $repoRoot 'target\gpl') -Features @('--features', 'gpufx-render/ffmpeg-gpl,gpufx-editor/ffmpeg-gpl,gpufx-mcp/ffmpeg-gpl')
+    Build-Variant -TargetDir (Join-Path $repoRoot 'target\gpl') -Features @('--features', 'gpufx-render/ffmpeg-gpl,gpufx-editor/ffmpeg-gpl')
 }
 finally {
     Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue

@@ -344,27 +344,23 @@ Nguồn PQ/HLG được đưa về SDR BT.709 bằng BT.2390 tới 203 cd/m2, đ
 
 ### [Thấp] Server MCP bị kill giữa lúc xuất để lại project tạm
 
-`crates/gpufx-editor/src/export/child.rs:72` (`TemporaryProject`): tiến trình con tự dừng sạch khi stdin đóng và không để lại file video tạm, nhưng project tạm `gpufx-export.*.tmp.json` trong thư mục temp thì không ai xoá khi `gpufx-mcp` chết. Tiến trình con kẹt quá hạn 30 s (`crates/gpufx-render/src/main.rs:24,119`) tự thoát bằng `process::exit`, nên còn để lại cả file `*.tmp.mp4` cạnh file đích. Nên dọn chung với việc dọn file tạm của editor. Ghi ngày 2026-11-09.
+`crates/gpufx-editor/src/export/child.rs:72` (`TemporaryProject`): tiến trình con tự dừng sạch khi stdin đóng và không để lại file video tạm, nhưng project tạm `gpufx-export.*.tmp.json` trong thư mục temp thì không ai xoá khi server MCP không cửa sổ (`gpufx-editor --mcp-headless`) chết. Tiến trình con kẹt quá hạn 30 s (`crates/gpufx-render/src/main.rs:24,119`) tự thoát bằng `process::exit`, nên còn để lại cả file `*.tmp.mp4` cạnh file đích. Nên dọn chung với việc dọn file tạm của editor. Ghi ngày 2026-11-09.
 
-### [Thấp] Tắt quyền agent trong lúc chụp chặn UI 1 giây và bật lại báo sai lỗi
+### [Thấp] Tắt server MCP lúc đang chạy tool có thể chặn UI 1 giây
 
-`crates/gpufx-editor/src/agent/gateway.rs:312` (`Drop`): luồng pipe đang chờ một lần chụp thì UI đứng tới 1 s, và luồng đó còn giữ pipe nên bật lại ngay sẽ báo lỗi tạo pipe (kiểu "có editor khác đang mở") thay vì nói là chờ một chút. Nên tách việc đóng pipe khỏi việc chờ, hoặc thử lại khi bật. Ghi ngày 2026-11-09.
+`crates/gpufx-editor/src/mcp/http.rs` (`Drop` của `McpHttpServer`): runtime HTTP chưa dừng kịp thì UI chờ tới 1 s rồi bỏ đi, và bật lại ngay sau đó có thể báo cổng đang bận. Nên thử lại khi bật hoặc báo là chờ một chút. Ghi ngày 2026-11-09, cập nhật 2026-12-01 khi bỏ pipe.
 
-### [Thấp] Pipe của agent dùng PIPE_NOWAIT và thăm dò 5 ms
+### [Thấp] Tool MCP chờ cửa sổ không có timeout
 
-`crates/gpufx-editor/src/agent/gateway.rs:126`: `PIPE_NOWAIT` là chế độ Microsoft chỉ giữ để tương thích, và vòng thăm dò đánh thức luồng liên tục kể cả khi không có client. Nên đổi sang overlapped I/O, cũng giúp huỷ được lần ghi/đọc đang chờ. Ghi ngày 2026-11-09.
-
-### [Thấp] Client của pipe đọc không có timeout
-
-`crates/gpufx-mcp/src/session.rs:208`: `LiveSession` chờ câu trả lời vô hạn, nên cửa sổ treo thì tool của agent cũng treo theo. Nên có hạn chờ và trả `no_app`, nhưng phải trừ đủ thời gian cho một lần chụp dài. Ghi ngày 2026-11-09.
+`crates/gpufx-editor/src/mcp/session.rs` (`WindowSession::ask`): chờ luồng UI trả lời vô hạn, nên cửa sổ treo thì tool của agent cũng treo theo. Nên có hạn chờ và trả `no_app`, nhưng phải trừ đủ thời gian cho một lần chụp dài. Ghi ngày 2026-11-09.
 
 ### [Thấp] Hai chương trình tranh nhau file khoá thì cửa sổ vẫn cho sửa
 
 `crates/gpufx-editor/src/window.rs:585` (`sync_project_paths`): nếu không lấy được khoá sau khi project đã đổi (ca hiếm, vì lúc mở đã kiểm trước) thì chỉ hiện thông báo, cửa sổ vẫn sửa và lưu được. Open từ giao diện cũng đi qua nhánh này, nên project đã được thay rồi mới biết khoá thất bại. Nên chuyển sang chỉ đọc hoặc bỏ project nếu ca này gặp thật. Ghi ngày 2026-11-09.
 
-### [Vừa] MCP chưa được thử với client MCP thật và cửa sổ thật
+### [Vừa] MCP chưa được thử với cửa sổ thật
 
-`crates/gpufx-editor/src/window.rs:241` (`serve_agent`): test đã đi qua pipe thật, `EditorState` và luồng preview thật, nhưng không có cửa sổ winit. Bật tuỳ chọn trong menu, dấu báo agent, lệnh tới khi cửa sổ thu nhỏ và preview cập nhật sau lệnh agent mới chỉ thử được bằng tay. Tiêu chí "Dùng thật" của đặc tả vẫn còn mở. Ghi ngày 2026-11-09.
+`crates/gpufx-editor/src/window.rs` (`serve_agent`): test đã đi qua HTTP thật (client MCP tự viết), `WindowSession`, `EditorState` và luồng preview thật, nhưng không có cửa sổ winit. Cửa sổ File > MCP server, dấu báo trên thanh trên, lệnh tới khi cửa sổ thu nhỏ, preview cập nhật sau lệnh agent và Claude Code nối thật mới chỉ thử được bằng tay. Ghi ngày 2026-11-09, cập nhật 2026-12-01.
 
 ### [Thấp] So file cùng một đích qua admin share không nhận ra
 
@@ -372,15 +368,7 @@ Nguồn PQ/HLG được đưa về SDR BT.709 bằng BT.2390 tới 203 cd/m2, đ
 
 ### [Thấp] Capture xếp hàng trước khi luồng preview chết vẫn treo
 
-`crates/gpufx-editor/src/preview/worker.rs:167`: task vào queue trong lúc `make()` đang chạy rồi `make()` panic thì không được trả lời, `PendingFrame::finish` (`crates/gpufx-editor/src/agent/run.rs:57`) chặn luồng pipe tới khi worker bị drop. Nên xả queue khi luồng thoát, ví dụ bằng guard trong closure spawn. Ghi ngày 2026-11-09.
-
-### [Thấp] Hạn 30 giây khi ghi pipe tính trên cả câu trả lời
-
-`crates/gpufx-editor/src/agent/gateway.rs:231`: client vẫn đọc đều mà ảnh rất lớn (PNG base64 khoảng trên 120 MB, ước tính từ đọc code) thì bị cắt và client báo nhầm `no_app`. Nên tính hạn từ lần ghi có tiến triển cuối. Ghi ngày 2026-11-09.
-
-### [Thấp] Editor chạy quyền admin có thể bị MCP thường từ chối
-
-`crates/gpufx-editor/src/agent/gateway.rs:49`, phía client ở `crates/gpufx-mcp/src/session.rs`: kiểm chủ server cần mở token của tiến trình editor, từ medium integrity lên high integrity nhiều khả năng bị từ chối. Đây là fail-closed có thông báo, chưa chạy thử; ghi lại để biết khi gặp. Ghi ngày 2026-11-09.
+`crates/gpufx-editor/src/preview/worker.rs:167`: task vào queue trong lúc `make()` đang chạy rồi `make()` panic thì không được trả lời, `PendingFrame::finish` (`crates/gpufx-editor/src/agent/run.rs:57`) chặn luồng session của server MCP tới khi worker bị drop. Nên xả queue khi luồng thoát, ví dụ bằng guard trong closure spawn. Ghi ngày 2026-11-09.
 
 ### [Vừa] Preview ở tốc độ cao có thể không kịp giải mã
 
@@ -424,7 +412,7 @@ Nguồn PQ/HLG được đưa về SDR BT.709 bằng BT.2390 tới 203 cd/m2, đ
 
 ### [Thấp] Chưa có tool MCP đặt placement của clip
 
-`crates/gpufx-mcp/src/`: agent không đặt hay xoá được `Clip.placement` (vị trí và cỡ clip trong khung); chỉ người dùng làm được bằng khung đỏ trên player và nút Default ở panel Clip. Nên thêm tool theo mẫu các tool sửa clip khác, dùng `set_placement` của engine. Ghi ngày 2026-11-10.
+`crates/gpufx-editor/src/mcp/`: agent không đặt hay xoá được `Clip.placement` (vị trí và cỡ clip trong khung); chỉ người dùng làm được bằng khung đỏ trên player và nút Default ở panel Clip. Nên thêm tool theo mẫu các tool sửa clip khác, dùng `set_placement` của engine. Ghi ngày 2026-11-10.
 
 ### [Thấp] Kẹp file trên 60 fps về 60 fps mà người dùng không biết
 
