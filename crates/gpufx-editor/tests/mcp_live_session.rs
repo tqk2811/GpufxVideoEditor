@@ -125,6 +125,9 @@ impl App {
                         Inbound::RemovePack { done, .. } => {
                             let _ = done.send(Err("not in this test".to_owned()));
                         }
+                        Inbound::ExportRunning { reply } => {
+                            let _ = reply.send(host.export.is_some());
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(1));

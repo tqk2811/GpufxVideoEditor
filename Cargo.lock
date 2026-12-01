@@ -1576,6 +1576,7 @@ dependencies = [
  "egui-winit",
  "egui_dock",
  "engine",
+ "getrandom 0.3.4",
  "gpufx-core",
  "gpufx-shared",
  "gpufx-text",

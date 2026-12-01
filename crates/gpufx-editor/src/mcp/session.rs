@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::sync::Arc;
 
 use d3d12_backend::{D3d12Compositor, EncoderChoice, ExportJob, Gpu, ProjectPaths};
@@ -252,6 +252,8 @@ pub enum Inbound {
     PacksChanged { done: Sender<()> },
     /// Removes a pack the user installed, once nothing of the window holds its files.
     RemovePack { pack: InstalledPack, done: Sender<Result<(), String>> },
+    /// Asks whether an export is running, so a package tool can refuse before it touches the disk.
+    ExportRunning { reply: Sender<bool> },
 }
 
 /// An open editor window. Previews are answered here, every other request goes to the UI thread
@@ -262,7 +264,12 @@ pub struct WindowSession {
     roots: Vec<PathBuf>,
     user_root: Option<PathBuf>,
     previews: PreviewService,
+    /// How long [`WindowSession::ask`] waits for the UI thread.
+    deadline: Duration,
 }
+
+/// The longest the UI thread may take to answer one request.
+pub const ASK_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
 fn window_closed() -> AgentError {
     AgentError::new("no_app", "the editor window is closing, or its MCP server was turned off")
@@ -270,15 +277,25 @@ fn window_closed() -> AgentError {
 
 impl WindowSession {
     pub fn new(inbound: Sender<Inbound>, roots: Vec<PathBuf>, user_root: Option<PathBuf>, wake: impl Fn() + Send + 'static) -> Self {
-        Self { inbound, wake: Box::new(wake), previews: PreviewService::new(roots.clone()), roots, user_root }
+        Self { inbound, wake: Box::new(wake), previews: PreviewService::new(roots.clone()), roots, user_root, deadline: ASK_DEADLINE }
+    }
+
+    /// Replaces the wait limit of a request.
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     /// Sends `message` to the UI thread and waits for what comes back on `answer`.
     fn ask<T>(&self, message: Inbound, answer: Receiver<T>) -> Result<T, AgentError> {
         self.inbound.send(message).map_err(|_| window_closed())?;
         (self.wake)();
+        let started = Instant::now();
         loop {
-            match answer.recv_timeout(Duration::from_millis(100)) {
+            if started.elapsed() >= self.deadline {
+                return Err(AgentError::new("timeout", "the editor window did not answer in time; it may be busy or hung"));
+            }
+            match answer.recv_timeout(Duration::from_millis(100).min(self.deadline)) {
                 Ok(value) => return Ok(value),
                 Err(RecvTimeoutError::Disconnected) => return Err(window_closed()),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -303,7 +320,44 @@ impl EditorSession for WindowSession {
     }
 
     fn package(&mut self, op: PackageOp) -> AgentResult {
+        let (reply, answer) = channel();
+        if self.ask(Inbound::ExportRunning { reply }, answer)? {
+            return Err(AgentError::new("busy", "an export is running; packages change after it"));
+        }
         packages::run(self, op)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window that answers `ExportRunning` with `exporting` and nothing else.
+    fn window(exporting: bool, deadline: Duration) -> (WindowSession, std::thread::JoinHandle<()>) {
+        let (inbound, receiver) = channel();
+        let ui = std::thread::spawn(move || {
+            while let Ok(message) = receiver.recv() {
+                if let Inbound::ExportRunning { reply } = message {
+                    let _ = reply.send(exporting);
+                }
+            }
+        });
+        (WindowSession::new(inbound, Vec::new(), None, || {}).with_deadline(deadline), ui)
+    }
+
+    #[test]
+    fn a_package_tool_is_busy_while_the_window_exports() {
+        let (mut session, _ui) = window(true, ASK_DEADLINE);
+        let error = session.package(PackageOp::SetEnabled { key: "x".into(), enabled: false }).unwrap_err();
+        assert_eq!(error.code, "busy");
+    }
+
+    #[test]
+    fn a_silent_window_ends_in_a_timeout() {
+        let (inbound, _receiver) = channel();
+        let mut session = WindowSession::new(inbound, Vec::new(), None, || {}).with_deadline(Duration::from_millis(250));
+        let error = session.package(PackageOp::List).unwrap_err();
+        assert_eq!(error.code, "timeout");
     }
 }
 

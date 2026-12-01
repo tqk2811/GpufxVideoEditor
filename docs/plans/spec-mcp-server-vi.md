@@ -91,7 +91,7 @@ Chế độ file dựng khung qua `FrameRenderer` trên device riêng. Chế đ�
 
 ### `transition_preview` và `asset_preview`
 
-Hai tool giúp agent chọn transition hoặc sticker mà không phải thêm vào timeline rồi chụp. Server MCP tự trả lời cả hai ngay trong tiến trình của nó, ở cả hai chế độ: yêu cầu không đi qua named pipe, nên luồng UI của cửa sổ không bao giờ phải dựng (`crates/gpufx-editor/src/agent/previews.rs`, gọi từ `FileSession` và `LiveSession`).
+Hai tool giúp agent chọn transition hoặc sticker mà không phải thêm vào timeline rồi chụp. Server MCP tự trả lời cả hai ngay trong tiến trình của nó, ở cả hai chế độ: yêu cầu không được chuyển sang luồng UI (server HTTP chạy trên luồng riêng, `WindowSession` chỉ chuyển các yêu cầu khác qua kênh), nên luồng UI của cửa sổ không bao giờ phải dựng (`crates/gpufx-editor/src/agent/previews.rs`, gọi từ `FileSession` và `WindowSession`).
 
 `transition_preview` nhận `id` (gói transition như `packages_list` ghi), `format` = `frames` (mặc định) hoặc `video`, `frames` (2 đến 24, mặc định 6) và `size` (cạnh dài: 144 mặc định, 360 hoặc 720). Id không có trong các package root, hoặc là effect chứ không phải transition, trả `invalid_params`.
 
@@ -239,7 +239,7 @@ Mỗi bước một commit, build và test xong mới sang bước sau.
 1. Crate `gpufx-mcp`, trait `EditorSession`, `FileSession`, các tool đọc và sửa, undo.
 2. `frame_capture` ở chế độ file, mã hoá PNG.
 3. `export_*` ở chế độ file.
-4. Cổng lệnh trong `gpufx-editor`, `LiveSession`, kiểm tra revision và trạng thái bận.
+4. Cổng lệnh trong `gpufx-editor`, `WindowSession`, kiểm tra revision và trạng thái bận.
 5. `frame_capture` và `export_*` ở chế độ live.
 
 ## Kiểm thử và tiêu chí xong
@@ -248,7 +248,7 @@ Mỗi bước một commit, build và test xong mới sang bước sau.
 |---|---|
 | Tool sửa đúng | Mỗi tool cho cùng project với gọi thẳng lệnh trong `engine` |
 | Revision chống sửa nhầm | Gọi với revision cũ bị từ chối và project không đổi |
-| Hai chế độ giống nhau | Cùng chuỗi lệnh cho project bằng nhau trên `FileSession` và `LiveSession` |
+| Hai chế độ giống nhau | Cùng chuỗi lệnh cho project bằng nhau trên `FileSession` và `WindowSession` |
 | Chụp đúng khung | Hash khung của `frame_capture` trùng hash CLI tại cùng index; `time` và `frame` tương ứng cho cùng ảnh |
 | Chụp live không làm phiền | Đầu phát và khung đang hiển thị không đổi |
 | Xuất qua MCP | Hash trùng CLI, huỷ không để lại file tạm |

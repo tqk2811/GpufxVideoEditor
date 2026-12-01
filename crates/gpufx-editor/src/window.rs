@@ -410,7 +410,11 @@ impl Session {
                     let _ = done.send(());
                 }
                 crate::mcp::Inbound::RemovePack { pack, done } => {
-                    let _ = done.send(self.remove_pack_for_agent(&pack));
+                    let answer = if self.state.is_exporting() { Err("an export is running; packages change after it".to_owned()) } else { self.remove_pack_for_agent(&pack) };
+                    let _ = done.send(answer);
+                }
+                crate::mcp::Inbound::ExportRunning { reply } => {
+                    let _ = reply.send(self.state.is_exporting());
                 }
             }
         }

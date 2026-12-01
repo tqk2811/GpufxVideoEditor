@@ -200,7 +200,10 @@ impl Server {
         let (field, value) = one_source(arguments)?;
         match field {
             "upload_id" => self.uploads.take(&value).map(|file| (file, true)).ok_or_else(|| AgentError::new("upload_not_found", "no upload has this id, or it expired (uploads are kept an hour)")),
-            "path" => Ok((PathBuf::from(value), false)),
+            "path" => {
+                check_local_package_path(&value)?;
+                Ok((PathBuf::from(value), false))
+            }
             "data_base64" => {
                 if value.len() > MAX_INLINE_PACKAGE_BYTES / 3 * 4 + 4 {
                     return Err(invalid("data_base64 is over 32 MiB; upload the zip with POST /packages instead"));
@@ -262,5 +265,29 @@ impl ServerHandler for Server {
             Err(error) => Err(error),
         };
         Ok(tool_output(result).into())
+    }
+}
+
+/// A package file given by `path` must be on a local disk: a network share (`\\server\share`, `//`)
+/// or a device path (`\\?\`, `\\.\`) is refused, as the font and image tools refuse them.
+fn check_local_package_path(path: &str) -> Result<(), AgentError> {
+    let device = [r"\\?\", r"\\.\", "//"].iter().any(|prefix| path.starts_with(prefix));
+    if device || gpufx_text::is_network_or_device_path(path) {
+        return Err(invalid(format!("package path {path} is on a network share or a device; give a file on a local disk")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_package_path_may_not_be_a_share_or_a_device() {
+        for path in [r"\\server\share\a.zip", r"\\?\C:\a.zip", r"\\.\PhysicalDrive0", "//server/share/a.zip"] {
+            let error = check_local_package_path(path).unwrap_err();
+            assert!(error.code == "invalid_params" && error.message.contains("network share"), "{path}: {}", error.message);
+        }
+        assert!(check_local_package_path(r"C:\packs\a.zip").is_ok());
     }
 }
