@@ -54,10 +54,6 @@ Lưu bố cục track, chữ, hiệu ứng làm mẫu rồi thay media vào; age
 
 Mẫu chia 2, 3, 4 ô; kéo clip vào từng ô, mỗi ô có viền, bo góc, khung cắt riêng. Ghi ngày 2026-12-01.
 
-## Ken Burns cho ảnh tĩnh
-
-Tự zoom và pan nhẹ, có thể nhắm vào khuôn mặt hoặc vùng được chọn. Ghi ngày 2026-12-01.
-
 ## ghi keyframe trực tiếp trên preview
 
 Vừa phát vừa kéo vị trí/scale, editor rải keyframe theo chuyển động tay rồi làm mượt. Ghi ngày 2026-12-01.

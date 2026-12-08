@@ -181,6 +181,8 @@ pub enum AgentEdit {
     ClipSetMatte { clip: ClipRef, model: Option<engine::MatteModel>, threshold: Option<f64>, feather: Option<f64>, edge: Option<f64>, invert: Option<bool>, temporal: Option<u32> },
     /// Sets the motion path of a clip, or removes it with `None`.
     ClipSetPath { clip: ClipRef, path: Option<engine::MotionPath> },
+    /// Gives a still image a slow zoom or pan; `seed` of `None` is the clip's own.
+    ClipKenBurns { clip: ClipRef, preset: engine::KenBurnsPreset, strength: f64, seed: Option<u64> },
     /// Sets the pitch shift and voice effect of a clip; `None` keeps the clip's current value.
     ClipSetVoice { clip: ClipRef, semitones: Option<f64>, effect: Option<engine::VoiceEffect> },
     /// Sets the static place, opacity and rotation of a clip; `None` leaves that one alone.
@@ -388,6 +390,8 @@ pub fn edit_error_code(error: &EditError) -> &'static str {
         EditError::NotFollowing { .. } => "not_following",
         EditError::BakePerspective { .. } => "bake_perspective",
         EditError::NotLocked { .. } => "not_locked",
+        EditError::NotImage { .. } => "not_image",
+        EditError::KenBurnsStrength { .. } => "out_of_range",
         EditError::MarkerNotFound { .. } => "marker_not_found",
         EditError::Invalid(_) => "invalid_project",
     }
