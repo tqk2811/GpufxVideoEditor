@@ -24,6 +24,22 @@ const DECODE_SHARE: f32 = 0.6;
 /// sound of its file (about 170 MB for an hour), so few run together.
 pub const WORKERS: usize = 2;
 
+/// The timeline times of the beats every clip of `project` plays, except those of track `skip`
+/// (the clips about to be laid out on them), sorted and without repeats.
+pub fn timeline_beats(project: &engine::Project, skip: usize) -> Vec<engine::Time> {
+    let mut times: Vec<engine::Time> = project
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != skip)
+        .flat_map(|(_, track)| track.clips.iter())
+        .flat_map(|clip| project.clip_beat_times(clip).map(|(at, _)| at).collect::<Vec<_>>())
+        .collect();
+    times.sort_unstable();
+    times.dedup();
+    times
+}
+
 /// Where the detection of a file stands.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BeatStatus {

@@ -148,6 +148,10 @@ pub struct EditorState {
     /// Detections the user started from a clip, whose beats go to the clip's source when they are
     /// ready; at most one per source.
     beat_requests: Vec<BeatRequest>,
+    /// Scene cut detection of video files, in the background.
+    pub scenes: crate::scenes::SceneDetector,
+    /// The detection the user started from a clip, applied to it when ready; one at a time.
+    scene_request: Option<SceneRequest>,
     /// Object tracker runs in the background; the samples of a finished one are written as one
     /// undo step by [`Self::poll_tracking`].
     pub tracking: crate::tracking::TrackRunner,
@@ -211,6 +215,16 @@ pub struct MarkerDrag {
     pub moved: bool,
     /// The revision when the press began: the snap points of the drag are built once for it.
     pub revision: u64,
+}
+
+/// A scene detection started on clip `key`, as it was then; the result is applied only while the
+/// clip is still the same.
+#[derive(Debug, Clone, PartialEq)]
+struct SceneRequest {
+    key: ClipKey,
+    clip: Clip,
+    range: crate::scenes::SceneRange,
+    markers_only: bool,
 }
 
 /// A detection started for the beats of `source`, resolved to `path`.
@@ -465,6 +479,9 @@ pub struct UiState {
     /// The video clip whose faces the inspector asked to censor; the window starts the job with
     /// the preview's paths.
     pub face_censor_request: Option<ClipKey>,
+    /// The video clip whose scene cuts the clip menu asked for, and whether only markers go there
+    /// (else the clip is split); the window starts the detection with the preview's paths.
+    pub scene_request: Option<(ClipKey, bool)>,
     /// The tracker the inspector's runs use.
     pub track_mode: crate::tracking::TrackMode,
     /// A model of tracking is to be imported from a zip the user picks (which one is read from the zip).
@@ -703,6 +720,8 @@ impl EditorState {
             language: Language::default(),
             beats: BeatDetector::default(),
             beat_requests: Vec::new(),
+            scenes: crate::scenes::SceneDetector::default(),
+            scene_request: None,
             tracking: crate::tracking::TrackRunner::default(),
             faces: crate::face_censor::FaceCensorJobs::default(),
             track_reports: std::collections::BTreeMap::new(),
@@ -850,6 +869,7 @@ impl EditorState {
         for request in std::mem::take(&mut self.beat_requests) {
             self.beats.cancel(&request.path);
         }
+        self.cancel_scenes();
         self.history = EditHistory::new(project, UNDO_DEPTH);
         self.project_generation += 1;
         self.revision += 1;
@@ -2033,6 +2053,107 @@ impl EditorState {
             }
         }
         self.beats.running()
+    }
+
+    /// Starts detecting the scene cuts of video clip `key`, reading `decode_path` (its file or the
+    /// proxy); when found, the clip is split at them, or with `markers_only` markers are added
+    /// there, as one undo step. One detection runs at a time: a new one replaces it.
+    pub fn detect_scenes(&mut self, decode_path: PathBuf, key: ClipKey, markers_only: bool) {
+        let Ok(clip) = clip_in(self.project(), key) else { return };
+        if clip.is_still() || !self.project().tracks[key.track].kind.shows_picture() {
+            return;
+        }
+        if !markers_only && self.is_track_locked(key.track) {
+            self.refuse(&EditError::TrackLocked { track: key.track });
+            return;
+        }
+        let clip = clip.clone();
+        self.cancel_scenes();
+        let range = crate::scenes::SceneRange { path: decode_path, from: clip.source_in, to: clip.source_end() };
+        self.scenes.start(&range);
+        self.scene_request = Some(SceneRequest { key, clip, range, markers_only });
+        self.poll_scenes();
+    }
+
+    /// Stops the running scene detection.
+    pub fn cancel_scenes(&mut self) {
+        if let Some(request) = self.scene_request.take() {
+            self.scenes.cancel(&request.range);
+        }
+    }
+
+    /// The clip of the running scene detection and how far it is, from 0 to 1.
+    pub fn scene_progress(&self) -> Option<(ClipKey, f32)> {
+        let request = self.scene_request.as_ref()?;
+        match self.scenes.status(&request.range) {
+            crate::scenes::SceneStatus::Running(progress) => Some((request.key, progress)),
+            _ => None,
+        }
+    }
+
+    /// Applies a finished scene detection, and says whether one still runs or waits. While edits
+    /// wait (a drag or an export) the result waits too.
+    pub fn poll_scenes(&mut self) -> bool {
+        use crate::scenes::SceneStatus;
+        let Some(request) = self.scene_request.clone() else { return false };
+        let status = self.scenes.status(&request.range);
+        if matches!(status, SceneStatus::Running(_)) || ((self.export.is_some() || self.is_holding()) && !matches!(status, SceneStatus::Idle)) {
+            return true;
+        }
+        self.cancel_scenes();
+        match status {
+            SceneStatus::Ready(cuts) => self.apply_scene_cuts(&request, &cuts),
+            SceneStatus::Failed(message) => self.status = Status::Error(Message::ScenesFailed(message)),
+            _ => {}
+        }
+        false
+    }
+
+    /// Splits the clip of `request` at `cuts` (source times), or adds markers there: one undo step.
+    fn apply_scene_cuts(&mut self, request: &SceneRequest, cuts: &[Time]) {
+        if clip_in(self.project(), request.key).ok() != Some(&request.clip) {
+            self.status = Status::Info(Message::ScenesStale);
+            return;
+        }
+        let times = crate::scenes::timeline_cuts(&request.clip, cuts);
+        if times.is_empty() {
+            self.status = Status::Info(Message::ScenesNone);
+            return;
+        }
+        if request.markers_only {
+            let count = times.len();
+            if self.run(|project| times.iter().try_fold(project.clone(), |next, &at| engine::add_marker(&next, engine::Marker::at(at)))) {
+                self.status = Status::Info(Message::ScenesMarked { count });
+            }
+        } else {
+            let mut count = 0;
+            let key = request.key;
+            if self.run(|project| engine::split_clip_at_times(project, key, &times).map(|(next, made)| {
+                count = made;
+                next
+            })) {
+                self.status = Status::Info(Message::ScenesSplit { count });
+            }
+        }
+    }
+
+    /// Lays the clips of the track of `key`, from that clip on, out on the beats the clips of the
+    /// other tracks play, a cut every `every` beats (see [`engine::arrange_on_beats`]): one undo
+    /// step. Without such beats the status line says so.
+    pub fn arrange_on_beats(&mut self, key: ClipKey, every: usize) {
+        if self.is_track_locked(key.track) {
+            self.refuse(&EditError::TrackLocked { track: key.track });
+            return;
+        }
+        let beats = crate::beats::timeline_beats(self.project(), key.track);
+        if beats.is_empty() {
+            self.status = Status::Info(Message::ArrangeNoBeats);
+            return;
+        }
+        let count = self.project().tracks.get(key.track).map_or(0, |track| track.clips.len().saturating_sub(key.clip));
+        if self.run(|project| engine::arrange_on_beats(project, key.track, key.clip, &beats, every)) {
+            self.status = Status::Info(Message::ArrangedOnBeats { count });
+        }
     }
 
     /// Starts tracking motion track `track_id` from its sample at `from` (see
@@ -5672,6 +5793,61 @@ lines"));
         state.detect_beats(key(0));
         assert!(matches!(state.status(), Status::Refused(_)));
         assert_eq!(state.beat_progress(key(0)), None);
+    }
+
+    fn scene_request(state: &EditorState, markers_only: bool) -> SceneRequest {
+        let clip = state.project().tracks[0].clips[0].clone();
+        let range = crate::scenes::SceneRange { path: PathBuf::from("C:/media/a.mp4"), from: clip.source_in, to: clip.source_end() };
+        SceneRequest { key: key(0), clip, range, markers_only }
+    }
+
+    #[test]
+    fn scene_cuts_split_the_clip_as_one_undo_step() {
+        let mut state = state_with_clip();
+        let before = state.project().clone();
+        let request = scene_request(&state, false);
+        state.apply_scene_cuts(&request, &[seconds(1), seconds(3)]);
+        assert_eq!(state.status(), &Status::Info(Message::ScenesSplit { count: 2 }));
+        let starts: Vec<(Time, Time)> = state.project().tracks[0].clips.iter().map(|clip| (clip.start, clip.source_in)).collect();
+        assert_eq!(starts, vec![(Time::ZERO, Time::ZERO), (seconds(1), seconds(1)), (seconds(3), seconds(3))]);
+        state.undo();
+        assert_eq!(state.project(), &before);
+    }
+
+    #[test]
+    fn scene_cuts_can_only_add_markers_and_skip_a_changed_clip() {
+        let mut state = state_with_clip();
+        let request = scene_request(&state, true);
+        state.apply_scene_cuts(&request, &[seconds(2)]);
+        assert_eq!(state.project().markers.iter().map(|marker| marker.at).collect::<Vec<_>>(), vec![seconds(2)]);
+        assert_eq!(state.project().tracks[0].clips.len(), 1);
+        state.history.apply(|project| engine::trim_end(project, key(0), seconds(3))).unwrap();
+        let markers = state.project().markers.len();
+        state.apply_scene_cuts(&scene_request_of(request), &[seconds(1)]);
+        assert_eq!(state.status(), &Status::Info(Message::ScenesStale));
+        assert_eq!(state.project().markers.len(), markers);
+    }
+
+    fn scene_request_of(request: SceneRequest) -> SceneRequest {
+        SceneRequest { markers_only: false, ..request }
+    }
+
+    #[test]
+    fn clips_are_laid_out_on_the_beats_of_the_other_tracks_as_one_undo_step() {
+        let mut state = state_with_two_clips();
+        let mut song: Clip = serde_json::from_str(r#"{"source":"C:/media/song.mp3","start":0,"source_in":0,"duration":1}"#).unwrap();
+        song.duration = seconds(30);
+        state.history.apply(|project| engine::add_clip(project, 1, song)).unwrap();
+        state.arrange_on_beats(key(0), 1);
+        assert_eq!(state.status(), &Status::Info(Message::ArrangeNoBeats), "no beats yet");
+        let beats = engine::ClipBeats { tempo: 30.0, beats: (0..15).map(|i| engine::Beat { at: seconds(i * 2), downbeat: false }).collect() };
+        state.history.apply(|project| engine::set_beats(project, ClipKey { track: 1, clip: 0 }, beats)).unwrap();
+        let before = state.project().clone();
+        state.arrange_on_beats(key(0), 1);
+        assert_eq!(state.status(), &Status::Info(Message::ArrangedOnBeats { count: 2 }));
+        assert_eq!(clips(state.project(), 0), vec![(Time::ZERO, seconds(2)), (seconds(2), seconds(2))]);
+        state.undo();
+        assert_eq!(state.project(), &before);
     }
 
     #[test]

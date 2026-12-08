@@ -487,6 +487,13 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
         let mut clear = false;
         let reversed = state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).map(|clip| clip.reverse);
         let mut reverse = None;
+        let shows_video = has_sound && state.project().tracks.get(key.track).is_some_and(|track| track.kind.shows_picture());
+        let scene_progress = state.scene_progress().filter(|(running, _)| *running == key).map(|(_, progress)| progress);
+        let mut scenes = None;
+        let mut cancel_scenes = false;
+        let mut arrange = None;
+        // Laying clips on beats needs beats on another track.
+        let can_arrange = !crate::beats::timeline_beats(state.project(), key.track).is_empty();
         response.context_menu(|ui| {
             let enabled = |ui: &mut egui::Ui, message: Message, flag: &mut bool| {
                 let button = ui.add_enabled(!locked, egui::Button::new(language.t(message)));
@@ -511,7 +518,49 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
                     enabled(ui, Message::ClearBeats, &mut clear);
                 }
             }
+            if let Some(progress) = scene_progress {
+                if ui.button(language.t(Message::CancelScenes((progress * 100.0).round() as u32))).clicked() {
+                    cancel_scenes = true;
+                    ui.close();
+                }
+            } else if shows_video {
+                ui.menu_button(language.t(Message::SceneCuts), |ui| {
+                    let mut split = false;
+                    enabled(ui, Message::SplitAtScenes, &mut split);
+                    if ui.button(language.t(Message::MarkScenes)).clicked() {
+                        scenes = Some(true);
+                        ui.close();
+                    }
+                    if split {
+                        scenes = Some(false);
+                    }
+                });
+            }
+            if can_arrange {
+                ui.add_enabled_ui(!locked, |ui| {
+                    ui.menu_button(language.t(Message::ArrangeOnBeats), |ui| {
+                        for every in [1, 2, 4] {
+                            if ui.button(language.t(Message::ArrangeEvery(every))).on_hover_text(language.t(Message::ArrangeOnBeatsHint)).clicked() {
+                                arrange = Some(every);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
         });
+        if cancel_scenes {
+            state.ui.clip_menu = None;
+            state.cancel_scenes();
+        }
+        if let Some(markers_only) = scenes {
+            state.ui.clip_menu = None;
+            state.ui.scene_request = Some((key, markers_only));
+        }
+        if let Some(every) = arrange {
+            state.ui.clip_menu = None;
+            state.arrange_on_beats(key, every as usize);
+        }
         if delete || detect || clear || reverse.is_some() {
             state.ui.clip_menu = None;
             state.select(Some(key));

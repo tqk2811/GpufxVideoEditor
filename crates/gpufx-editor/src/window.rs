@@ -283,6 +283,8 @@ impl Session {
         state.tracking.set_waker(Arc::new(move || tracking_window.request_redraw()));
         let faces_window = session_window.clone();
         state.faces.set_waker(Arc::new(move || faces_window.request_redraw()));
+        let scenes_window = session_window.clone();
+        state.scenes.set_waker(Arc::new(move || scenes_window.request_redraw()));
         let previews_window = session_window.clone();
         state.previews.get_mut().start_for_editor(package_roots.clone(), Arc::new(move || previews_window.request_redraw()));
         let audio_library = spawn_audio_scan(package_roots.clone(), window_for_scan.clone());
@@ -866,6 +868,14 @@ impl Session {
             });
             if let Err(message) = started {
                 self.state.report_error(Message::FaceCensorFailed(message));
+            }
+        }
+        if let Some((key, markers_only)) = self.state.ui.scene_request.take() {
+            // The preview's paths: the cuts are found on the proxy when there is one.
+            let source = self.state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).map(|clip| clip.source.clone());
+            if let Some(source) = source {
+                let path = self.preview_paths.video_decode_path(&source);
+                self.state.detect_scenes(path, key, markers_only);
             }
         }
         if let Some(track) = self.state.ui.subtitle_export_request.take() {

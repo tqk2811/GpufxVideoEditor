@@ -78,14 +78,6 @@ Nội suy khung khi làm chậm sâu (vd 0.25x); model có thể chạy ngoài n
 
 Chồng vài khung trước lên khung hiện tại tạo vệt bóng mờ. Ghi ngày 2026-12-01.
 
-## cắt theo cảnh (scene detection)
-
-Dò điểm chuyển cảnh trong video dài rồi tự chia thành nhiều clip. Ghi ngày 2026-12-01.
-
-## rải clip theo marker nhịp
-
-Dò nhịp đã có; thêm lệnh xếp các clip đã chọn khớp marker nhịp. Ghi ngày 2026-12-01.
-
 ## sao chép và dán thuộc tính clip
 
 Chép effect, màu, transform, keyframe của một clip sang nhiều clip khác. Ghi ngày 2026-12-01.

@@ -1365,6 +1365,84 @@ pub fn add_marker(project: &Project, marker: Marker) -> Result<Project, EditErro
     add_marker_report(project, marker).map(|(next, _)| next)
 }
 
+/// Splits clip `key` at each of `times` (timeline times, any order) as one edit, and gives the
+/// project with the number of cuts made. A time a single [`split_clip`] refuses (outside the clip,
+/// inside a fade, hold or transition) is skipped, so the scene cuts that can be made still are.
+/// The cuts go from the last to the first, so `key` stays the first piece.
+pub fn split_clip_at_times(project: &Project, key: ClipKey, times: &[Time]) -> Result<(Project, usize), EditError> {
+    unlocked(project, key.track)?;
+    clip_of(project, key)?;
+    let mut sorted = times.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut next = project.clone();
+    let mut count = 0;
+    for &at in sorted.iter().rev() {
+        if let Ok(split) = split_clip(&next, key, at) {
+            next = split;
+            count += 1;
+        }
+    }
+    finish(project, next).map(|next| (next, count))
+}
+
+/// Where [`arrange_on_beats`] puts each clip: `(start, duration)` per clip from the first one, in
+/// order. Each clip starts on a beat (on the first beat at or after the start of the first clip,
+/// then on the beat `every` beats later) and is cut to end on that next beat; a clip shorter than
+/// that keeps its length and the next one starts on the first beat at or after its end. Once the
+/// beats run out the rest follow one another with no gap. `beats` must be sorted.
+pub fn beat_layout(durations: &[Time], first_start: Time, beats: &[Time], every: usize) -> Vec<(Time, Time)> {
+    let every = every.max(1);
+    let mut index = beats.partition_point(|&beat| beat < first_start);
+    let mut cursor = first_start;
+    let mut placed = Vec::with_capacity(durations.len());
+    for &duration in durations {
+        let Some(&start) = beats.get(index) else {
+            placed.push((cursor, duration));
+            cursor = cursor.saturating_add(duration);
+            continue;
+        };
+        let length = match beats.get(index + every) {
+            Some(&next) => duration.min(next.saturating_sub(start)),
+            None => duration,
+        };
+        let end = start.saturating_add(length);
+        placed.push((start, length));
+        cursor = end;
+        index = (index + every).max(beats.partition_point(|&beat| beat < end));
+    }
+    placed
+}
+
+/// Lays the clips of `track` from clip `from` on out one after another on the beats of `beats`
+/// (timeline times, sorted), see [`beat_layout`], as one edit. A clip cut shorter loses its end, as
+/// [`trim_end`] would. The transitions touching those clips are removed, since the clips no longer
+/// meet.
+pub fn arrange_on_beats(project: &Project, track: usize, from: usize, beats: &[Time], every: usize) -> Result<Project, EditError> {
+    unlocked(project, track)?;
+    let clips = &track_of(project, track)?.clips;
+    if from >= clips.len() {
+        return Err(EditError::ClipNotFound { key: ClipKey { track, clip: from } });
+    }
+    let durations: Vec<Time> = clips[from..].iter().map(|clip| clip.duration).collect();
+    let layout = beat_layout(&durations, clips[from].start, beats, every);
+    let mut next = project.clone();
+    next.tracks[track].transitions.retain(|tr| tr.after_clip.saturating_add(1) < from);
+    for (offset, &(_, length)) in layout.iter().enumerate() {
+        let key = ClipKey { track, clip: from + offset };
+        let clip = clip_of(&next, key)?;
+        if length < clip.duration {
+            let end = clip.start.checked_add(length).ok_or(EditError::TimeOverflow { key })?;
+            next = trim_end(&next, key, end)?;
+        }
+    }
+    // Starts only grow earlier or stay in order, so setting them in place keeps the track sorted.
+    for (offset, &(start, _)) in layout.iter().enumerate() {
+        next.tracks[track].clips[from + offset].start = start;
+    }
+    finish(project, next)
+}
+
 /// Removes marker `marker`.
 pub fn remove_marker(project: &Project, marker: usize) -> Result<Project, EditError> {
     if marker >= project.markers.len() {

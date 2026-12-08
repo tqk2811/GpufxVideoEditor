@@ -39,6 +39,7 @@ pub mod project_zip;
 pub mod proxy;
 pub mod recovery;
 pub mod save_dialog;
+pub mod scenes;
 pub mod search;
 pub mod settings;
 pub mod clip_animation_install;
