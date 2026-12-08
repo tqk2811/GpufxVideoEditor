@@ -388,6 +388,11 @@ pub struct UiState {
     pub paste_attributes: Option<crate::clip_attrs::AttrGroups>,
     /// The groups ticked the last time attributes were pasted, which the dialog opens with.
     pub paste_groups: crate::clip_attrs::AttrGroups,
+    /// The before/after comparison of the preview.
+    pub compare: crate::preview::CompareMode,
+    /// Where the divider of [`crate::preview::CompareMode::Split`] is, in parts of the picture
+    /// width from its left edge; `None` is the middle.
+    pub compare_split: Option<f32>,
     /// The clip the inspector showed last, to notice when that changes.
     pub inspector_clip: Option<(ClipKey, String, i64)>,
     /// The tab of the clip card; it stays when another clip is selected.

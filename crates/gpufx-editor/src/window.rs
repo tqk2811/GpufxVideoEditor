@@ -144,7 +144,7 @@ struct Session {
     playback_frames: PlaybackFrames,
     /// The request behind the frame on screen.
     shown: Option<RequestId>,
-    snapshot: Option<(u64, Arc<Project>)>,
+    snapshot: Option<(u64, Arc<Project>, Option<Arc<Project>>)>,
     /// A surface or resize failure that still applies; a following preview frame must not clear it.
     surface_error: Option<String>,
     /// Whether playback ran at the last redraw, to trim the preview once it stops.
@@ -757,19 +757,28 @@ impl Session {
         if self.state.is_exporting() {
             return;
         }
-        let revision = self.state.revision();
+        let compare = self.state.ui.compare;
+        // Each comparison mode is a project state of its own for the requests.
+        let revision = crate::preview::compare_revision(self.state.revision(), compare);
         let due = frame_index(self.state.project(), self.state.playhead());
         let run = self.playback.as_ref().filter(|_| self.state.is_playing()).map(|playback| PlaybackRun { started: playback.thread().shared().run(), revision });
         let frame = self.playback_frames.pick(run, due);
         if !self.tracker.should_send(revision, frame) {
             return;
         }
-        let stale = self.snapshot.as_ref().is_none_or(|(known, _)| *known != revision);
+        let stale = self.snapshot.as_ref().is_none_or(|(known, _, _)| *known != revision);
         if stale {
-            self.snapshot = Some((revision, Arc::new(self.state.project().clone())));
+            let project = self.state.project();
+            // Preview only: the export takes the project from the state, never from here.
+            let (shown, original) = match compare {
+                crate::preview::CompareMode::Off => (project.clone(), None),
+                crate::preview::CompareMode::Bypass => (crate::preview::without_clip_effects(project), None),
+                crate::preview::CompareMode::Split => (project.clone(), Some(Arc::new(crate::preview::without_clip_effects(project)))),
+            };
+            self.snapshot = Some((revision, Arc::new(shown), original));
         }
-        if let Some((_, project)) = &self.snapshot {
-            self.preview.request(PreviewRequest { revision, project: project.clone(), paths: self.preview_paths.clone(), frame });
+        if let Some((_, project, original)) = &self.snapshot {
+            self.preview.request(PreviewRequest { revision, project: project.clone(), paths: self.preview_paths.clone(), frame, original: original.clone() });
         }
     }
 

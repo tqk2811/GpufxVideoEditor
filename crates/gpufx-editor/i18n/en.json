@@ -739,5 +739,11 @@
   "attributesCopied": "Attributes copied",
   "noAttributesCopied": "Copy the attributes of a clip first (Ctrl+Alt+C)",
   "attributesPasted.one": "Pasted attributes onto {count} clip",
-  "attributesPasted.other": "Pasted attributes onto {count} clips"
+  "attributesPasted.other": "Pasted attributes onto {count} clips",
+  "compareOff": "Compare: off",
+  "compareBypass": "Compare: without effects",
+  "compareSplit": "Compare: split",
+  "compareHint": "Before/after: shows the preview without clip effects, or split with the original on the left. The export is not affected.",
+  "compareOriginal": "Original",
+  "compareEdited": "With effects"
 }

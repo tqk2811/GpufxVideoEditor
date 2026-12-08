@@ -716,5 +716,11 @@
   "paste": "Dán",
   "attributesCopied": "Đã sao chép thuộc tính",
   "noAttributesCopied": "Hãy sao chép thuộc tính của một clip trước (Ctrl+Alt+C)",
-  "attributesPasted.other": "Đã dán thuộc tính lên {count} clip"
+  "attributesPasted.other": "Đã dán thuộc tính lên {count} clip",
+  "compareOff": "So sánh: tắt",
+  "compareBypass": "So sánh: bỏ hiệu ứng",
+  "compareSplit": "So sánh: chia đôi",
+  "compareHint": "Trước/sau: xem preview không có hiệu ứng clip, hoặc chia đôi với bản gốc ở bên trái. Không ảnh hưởng tới xuất video.",
+  "compareOriginal": "Gốc",
+  "compareEdited": "Có hiệu ứng"
 }

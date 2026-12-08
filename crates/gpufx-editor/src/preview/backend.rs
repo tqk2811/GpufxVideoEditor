@@ -23,11 +23,16 @@ pub struct PreviewRequest {
     pub project: Arc<Project>,
     pub paths: Arc<ProjectPaths>,
     pub frame: i64,
+    /// For the split view of the before/after comparison: the project without clip effects, drawn
+    /// as well into [`PreviewImage::original`]. Preview only.
+    pub original: Option<Arc<Project>>,
 }
 
 /// A published frame and the last UI submission that drew it.
 pub struct PreviewImage {
     pub image: SharedImage,
+    /// The same frame without clip effects, when the request asked for it.
+    pub original: Option<SharedImage>,
     pub last_use: Option<wgpu::SubmissionIndex>,
 }
 
@@ -42,6 +47,9 @@ pub struct D3d12Producer {
     paths: Option<Arc<ProjectPaths>>,
     compositor: Option<Sized>,
     renderer: FrameRenderer<D3d12Compositor>,
+    /// The renderer of [`PreviewRequest::original`], with decoders of its own so the two pictures
+    /// of one frame do not make each other seek.
+    original_renderer: FrameRenderer<D3d12Compositor>,
     abort: Option<Arc<AtomicBool>>,
     closing: Option<Arc<AtomicBool>>,
 }
@@ -57,7 +65,7 @@ fn classify(message: String) -> ProduceError {
 
 impl D3d12Producer {
     pub fn new(gpu: Arc<Gpu>) -> Self {
-        Self { gpu, paths: None, compositor: None, renderer: FrameRenderer::default(), abort: None, closing: None }
+        Self { gpu, paths: None, compositor: None, renderer: FrameRenderer::default(), original_renderer: FrameRenderer::default(), abort: None, closing: None }
     }
 
     /// A compositor and decoders resolved files through the old paths, so they go with them.
@@ -65,6 +73,7 @@ impl D3d12Producer {
         if !self.paths.as_ref().is_some_and(|current| Arc::ptr_eq(current, paths)) {
             self.compositor = None;
             self.renderer = FrameRenderer::default();
+            self.original_renderer = FrameRenderer::default();
             self.paths = Some(paths.clone());
         }
     }
@@ -135,15 +144,28 @@ impl FrameProducer for D3d12Producer {
         let output = &request.project.output;
         let (width, height) = (output.width, output.height);
         let mut renderer = std::mem::take(&mut self.renderer);
+        let mut original_renderer = std::mem::take(&mut self.original_renderer);
         let compositor = self.compositor_for(width, height);
         let result = compositor.and_then(|compositor| {
-            renderer
+            let image = renderer
                 .render_frame(&request.project, compositor, request.frame, |compositor, image| compositor.publish(image).map_err(RenderError))
-                .map_err(|e| e.0)
+                .map_err(|e| e.0)?;
+            let Some(original) = &request.original else { return Ok(image.map(|image| (image, None))) };
+            match original_renderer.render_frame(original, compositor, request.frame, |compositor, image| compositor.publish(image).map_err(RenderError)) {
+                // A frame with only effects drawing over a blank keeps the blank as its original.
+                Ok(before) => Ok(image.map(|image| (image, before))),
+                Err(e) => {
+                    if let Some(image) = image {
+                        compositor.recycle(image);
+                    }
+                    Err(e.0)
+                }
+            }
         });
         self.renderer = renderer;
+        self.original_renderer = original_renderer;
         match result {
-            Ok(image) => Ok(image.map(|image| PreviewImage { image, last_use: None })),
+            Ok(image) => Ok(image.map(|(image, original)| PreviewImage { image, original, last_use: None })),
             Err(message) => match classify(message) {
                 ProduceError::Cancelled => {
                     // A layer that ran before the cancel may have left a wgpu error; it must not be blamed on the next frame.
@@ -167,12 +189,16 @@ impl FrameProducer for D3d12Producer {
         }
         if let Some(sized) = &mut self.compositor {
             sized.compositor.recycle(frame.image);
+            if let Some(original) = frame.original {
+                sized.compositor.recycle(original);
+            }
         }
     }
 
     fn reset(&mut self) {
         self.compositor = None;
         self.renderer = FrameRenderer::default();
+        self.original_renderer = FrameRenderer::default();
     }
 
     fn set_abort(&mut self, abort: Arc<AtomicBool>) {

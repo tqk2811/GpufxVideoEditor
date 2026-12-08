@@ -6,6 +6,7 @@ use crate::editor::{EditorState, Status, OUTPUT_FRAME_RATES, OUTPUT_PRESETS};
 use crate::i18n::Message;
 use crate::presenter::PreviewTexture;
 use crate::preview::plan::fit_size;
+use crate::preview::CompareMode;
 use crate::timecode::{aspect_label, format_fps, format_timecode};
 use engine::FrameRate;
 use crate::timeline::view::content_end;
@@ -30,7 +31,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
 
     let painter = ui.painter_at(rect);
     // The dock header names the panel: the picture starts right under it.
-    draw_picture(ui, area, preview);
+    draw_picture(ui, area, preview, split_of(state));
     let output = &state.project().output;
     let frame = picture_rect(area, (output.width, output.height));
     // While a box is drawn for a new motion track, the placement frame steps aside.
@@ -45,6 +46,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
         // The points of a polygon region sit over the frame of its clip, so they take the pointer first.
         super::censor_overlay::show(ui, state, area, frame);
     }
+    compare_divider(ui, state, area, preview);
     handle_picture_drop(ui, state, frame);
     painter.hline(rect.x_range(), controls.top(), Stroke::new(1.0, theme::border()));
     ui.scope_builder(UiBuilder::new().max_rect(controls.shrink2(Vec2::new(10.0, 0.0))), |ui| transport(ui, state, requests, controls));
@@ -120,7 +122,7 @@ fn draw_fullscreen_errors(ui: &egui::Ui, bar: Rect, screen: Rect, errors: String
 /// pointer has been still for a while. A failure stays on screen with the controls until it is over.
 pub fn show_fullscreen(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>, preview: Option<PreviewTexture>) {
     let screen = ui.max_rect();
-    draw_picture(ui, screen, preview);
+    draw_picture(ui, screen, preview, split_of(state));
     let bar = fullscreen_bar(screen);
     let (now, pointer) = ui.ctx().input(|input| (input.time, input.pointer.latest_pos()));
     let idle = state.ui.fullscreen_activity.map_or(0.0, |at| now - at);
@@ -146,13 +148,80 @@ fn picture_rect(area: Rect, size: (u32, u32)) -> Rect {
     Rect::from_center_size(area.center(), Vec2::new(width, height))
 }
 
-fn draw_picture(ui: &egui::Ui, rect: Rect, preview: Option<PreviewTexture>) {
+/// Where the divider of the split comparison stands, in parts of the picture width, while the
+/// split view is on.
+fn split_of(state: &EditorState) -> Option<f32> {
+    (state.ui.compare == CompareMode::Split).then(|| state.ui.compare_split.unwrap_or(0.5).clamp(0.0, 1.0))
+}
+
+/// Paints the frame letterboxed in `rect`. With `split`, the frame without effects covers the
+/// part left of the divider.
+fn draw_picture(ui: &egui::Ui, rect: Rect, preview: Option<PreviewTexture>, split: Option<f32>) {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
     let Some(texture) = preview else { return };
     let picture = picture_rect(rect, (texture.width, texture.height));
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     painter.image(texture.id, picture, uv, Color32::WHITE);
+    if let (Some(split), Some(original)) = (split, texture.original) {
+        let (left, left_uv) = split_left(picture, split);
+        painter.image(original, left, left_uv, Color32::WHITE);
+        painter.vline(left.right(), picture.y_range(), Stroke::new(2.0, Color32::WHITE));
+    }
+}
+
+/// The part of `picture` left of a divider at `split` (parts of its width) and the part of the
+/// texture it shows.
+fn split_left(picture: Rect, split: f32) -> (Rect, Rect) {
+    let split = split.clamp(0.0, 1.0);
+    let left = Rect::from_min_max(picture.min, Pos2::new(picture.left() + picture.width() * split, picture.bottom()));
+    (left, Rect::from_min_max(Pos2::ZERO, Pos2::new(split, 1.0)))
+}
+
+/// The handle of the split comparison: names both sides and moves the divider when dragged.
+fn compare_divider(ui: &egui::Ui, state: &mut EditorState, area: Rect, preview: Option<PreviewTexture>) {
+    let Some(split) = split_of(state) else { return };
+    let Some(texture) = preview.filter(|texture| texture.original.is_some()) else { return };
+    let picture = picture_rect(area, (texture.width, texture.height));
+    let x = picture.left() + picture.width() * split;
+    let language = state.language();
+    let painter = ui.painter_at(picture);
+    let font = FontId::proportional(12.0);
+    let label = |pos: Pos2, align: egui::Align2, text: String| {
+        let galley = painter.layout_no_wrap(text, font.clone(), Color32::WHITE);
+        let rect = align.anchor_size(pos, galley.size()).expand(3.0);
+        painter.rect_filled(rect, CornerRadius::same(3), Color32::from_black_alpha(160));
+        painter.galley(rect.min + Vec2::splat(3.0), galley, Color32::WHITE);
+    };
+    label(picture.left_top() + Vec2::new(8.0, 8.0), egui::Align2::LEFT_TOP, language.t(Message::CompareOriginal));
+    label(picture.right_top() + Vec2::new(-8.0, 8.0), egui::Align2::RIGHT_TOP, language.t(Message::CompareEdited));
+    let knob = Pos2::new(x, picture.center().y);
+    painter.circle(knob, 8.0, theme::accent(), Stroke::new(2.0, Color32::WHITE));
+    let hit = Rect::from_center_size(Pos2::new(x, picture.center().y), Vec2::new(16.0, picture.height()));
+    let response = ui.interact(hit, ui.scope_id().with("compare-divider"), Sense::drag());
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if response.dragged() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            state.ui.compare_split = Some(((pointer.x - picture.left()) / picture.width().max(1.0)).clamp(0.0, 1.0));
+        }
+    }
+}
+
+/// The button that steps through the before/after comparison modes.
+fn compare_button(ui: &mut egui::Ui, state: &mut EditorState) {
+    let mode = state.ui.compare;
+    let text = match mode {
+        CompareMode::Off => Message::CompareOff,
+        CompareMode::Bypass => Message::CompareBypass,
+        CompareMode::Split => Message::CompareSplit,
+    };
+    let language = state.language();
+    let button = egui::Button::new(language.t(text)).small().selected(mode != CompareMode::Off);
+    if ui.add(button).on_hover_text(language.t(Message::CompareHint)).clicked() {
+        state.ui.compare = mode.next();
+    }
 }
 
 /// Which optional parts of the transport fit beside the centred play button: the total time on the
@@ -183,6 +252,7 @@ fn transport(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRe
             }
             if show_aspect {
                 output_size_menu(ui, state, size);
+                compare_button(ui, state);
             }
         });
     });

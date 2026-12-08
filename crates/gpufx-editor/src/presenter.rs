@@ -22,6 +22,8 @@ pub struct PreviewTexture {
     pub id: egui::TextureId,
     pub width: u32,
     pub height: u32,
+    /// The same frame without clip effects, for the split view of the before/after comparison.
+    pub original: Option<egui::TextureId>,
 }
 
 
@@ -133,6 +135,8 @@ pub struct Presenter {
     floating: Vec<(u64, WindowSurface)>,
     frame: Option<PreviewImage>,
     frame_texture: Option<egui::TextureId>,
+    /// The texture of [`PreviewImage::original`], registered once it is first needed.
+    original_texture: Option<egui::TextureId>,
 }
 
 impl Presenter {
@@ -142,7 +146,7 @@ impl Presenter {
         context.set_embed_viewports(false);
         let main = WindowSurface::new(gpu, &context, window, egui::ViewportId::ROOT, None)?;
         let renderer = egui_wgpu::Renderer::new(&gpu.device, main.config.format, egui_wgpu::RendererOptions::default());
-        Ok(Self { renderer, context, main, floating: Vec::new(), frame: None, frame_texture: None })
+        Ok(Self { renderer, context, main, floating: Vec::new(), frame: None, frame_texture: None, original_texture: None })
     }
 
     /// Starts drawing floating window `id` into `window`.
@@ -186,6 +190,12 @@ impl Presenter {
                 Some(id) => self.renderer.update_egui_texture_from_wgpu_texture(&gpu.device, new.image.view(), wgpu::FilterMode::Linear, id),
                 None => self.frame_texture = Some(self.renderer.register_native_texture(&gpu.device, new.image.view(), wgpu::FilterMode::Linear)),
             }
+            if let Some(original) = &new.original {
+                match self.original_texture {
+                    Some(id) => self.renderer.update_egui_texture_from_wgpu_texture(&gpu.device, original.view(), wgpu::FilterMode::Linear, id),
+                    None => self.original_texture = Some(self.renderer.register_native_texture(&gpu.device, original.view(), wgpu::FilterMode::Linear)),
+                }
+            }
         }
         std::mem::replace(&mut self.frame, frame)
     }
@@ -197,7 +207,8 @@ impl Presenter {
 
     fn preview_texture(&self) -> Option<PreviewTexture> {
         let frame = self.frame.as_ref()?;
-        Some(PreviewTexture { id: self.frame_texture?, width: frame.image.width(), height: frame.image.height() })
+        let original = frame.original.as_ref().and(self.original_texture);
+        Some(PreviewTexture { id: self.frame_texture?, width: frame.image.width(), height: frame.image.height(), original })
     }
 
     pub fn window(&self) -> &Window {
@@ -363,6 +374,9 @@ impl Presenter {
             if let Some(frame) = &self.frame {
                 let mut before = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("preview frame state") });
                 frame.image.record_begin_sampling(&mut before);
+                if let Some(original) = &frame.original {
+                    original.record_begin_sampling(&mut before);
+                }
                 buffers.push(before.finish());
             }
             buffers.extend(upload_buffers);
@@ -370,6 +384,9 @@ impl Presenter {
             if let Some(frame) = &self.frame {
                 let mut after = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("preview frame state back") });
                 frame.image.record_end_sampling(&mut after);
+                if let Some(original) = &frame.original {
+                    original.record_end_sampling(&mut after);
+                }
                 buffers.push(after.finish());
             }
             // From here to the end of the present nothing returns: the acquired texture must be presented.
