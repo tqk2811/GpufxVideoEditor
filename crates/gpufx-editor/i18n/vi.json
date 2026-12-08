@@ -702,5 +702,19 @@
   "entryProblem.trailingDotOrSpace": "tên kết thúc bằng dấu chấm hoặc dấu cách",
   "entryProblem.duplicate": "có mục khác trùng tên, không tính hoa thường",
   "entryProblem.encrypted": "mục này được mã hoá",
-  "entryProblem.extensionNotAllowed": "gói loại này không được chứa kiểu file này"
+  "entryProblem.extensionNotAllowed": "gói loại này không được chứa kiểu file này",
+  "selectClip.copyAttributes": "Chọn một clip để sao chép thuộc tính",
+  "selectClip.pasteAttributes": "Chọn các clip để dán thuộc tính",
+  "copyAttributesShortcut": "Sao chép thuộc tính (Ctrl+Alt+C)",
+  "pasteAttributesShortcut": "Dán thuộc tính… (Ctrl+Alt+V)",
+  "pasteAttributesTitle": "Dán thuộc tính",
+  "pasteAttributesHint": "Thay các nhóm được đánh dấu trên mọi clip đang chọn. Ctrl + click trên timeline để chọn thêm clip.",
+  "attrGroupEffects": "Hiệu ứng",
+  "attrGroupColor": "Chỉnh màu",
+  "attrGroupTransform": "Vị trí, kích thước, góc xoay và độ mờ",
+  "attrGroupAnimation": "Animation và keyframe",
+  "paste": "Dán",
+  "attributesCopied": "Đã sao chép thuộc tính",
+  "noAttributesCopied": "Hãy sao chép thuộc tính của một clip trước (Ctrl+Alt+C)",
+  "attributesPasted.other": "Đã dán thuộc tính lên {count} clip"
 }
