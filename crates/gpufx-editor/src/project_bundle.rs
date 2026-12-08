@@ -46,7 +46,7 @@ pub fn media_subfolder(path: &Path) -> &'static str {
 /// and the texture files of text clips, and the media of the motion tracks. An `asset:` source,
 /// a text or a censor clip names no file and is left out.
 fn for_each_path(project: &mut Project, mut visit: impl FnMut(&mut String)) {
-    for clip in project.tracks.iter_mut().flat_map(|track| &mut track.clips) {
+    for clip in project.all_clips_mut() {
         if let Some(FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
             visit(path);
         }

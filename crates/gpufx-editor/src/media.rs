@@ -111,7 +111,7 @@ impl MediaLibrary {
 
     /// Adds every source the clips of `project` use and the library does not have yet.
     pub fn adopt_project_media(&mut self, project: &Project) {
-        for track in &project.tracks {
+        for track in project.tracks.iter().chain(project.compounds.iter().flat_map(|compound| &compound.tracks)) {
             let kind = if track.is_audio() { MediaKind::Audio } else { MediaKind::Video };
             // A text or censor clip names no file, so it is no media item.
             for clip in track.clips.iter().filter(|clip| clip.names_file()) {

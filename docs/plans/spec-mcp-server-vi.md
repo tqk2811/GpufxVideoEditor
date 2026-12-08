@@ -67,6 +67,7 @@ Thời gian luôn là số nguyên tick 1/90000 giây, giống project JSON.
 | `clip_set_gain`, `clip_set_muted`, `clip_set_fades` | Âm lượng và fade |
 | `clip_set_speed` | Tốc độ phát một clip, xem mục dưới |
 | `clip_set_reverse` | Phát ngược một clip, xem mục dưới |
+| `compound_make`, `compound_break` | Gộp nhiều clip thành một clip gộp và tách ra lại, xem mục dưới |
 | `clip_set_denoise`, `clip_set_voice` | Khử nhiễu và đổi giọng của clip, xem mục dưới |
 | `beats_detect`, `clip_beats_clear` | Dò nhịp của âm thanh nguồn của một clip và lưu theo nguồn, hoặc gỡ nhịp, xem mục dưới |
 | `marker_add`, `marker_remove`, `marker_move`, `markers_list` | Điểm đánh dấu trên thước thời gian, và liệt kê chúng cùng nhịp của mọi clip, xem mục dưới |
@@ -130,6 +131,12 @@ Mã lỗi của hai tool: `invalid_params`, `package_unreadable`, `preview_unava
 ### `clip_set_reverse`
 
 `clip_set_reverse` nhận `clip`, `reverse` (`true` phát ngược, `false` phát xuôi lại) và `expected_revision`. Clip giữ nguyên vị trí, thời lượng, đoạn nguồn (`source_in` đến `source_in + phần nguồn đã dùng`) và keyframe (keyframe tính theo thời gian timeline nên không lật); chỉ thứ tự khung hình và âm thanh bị đảo: khung đầu clip là khung cuối của đoạn nguồn. Giữ khung đầu (`hold_start`) hiện khung cuối của đoạn nguồn, giữ khung cuối hiện khung tại `source_in`. Trên clip phát ngược, `clip_trim_start` đổi đỉnh đoạn nguồn và giữ `source_in`, `clip_trim_end` đổi `source_in` (lỗi `before_source_start` khi kéo quá đầu nguồn), `clip_split` cho nửa đầu phần trên của đoạn nguồn. Âm thanh được đảo trước, rồi mới khử nhiễu, kéo giãn/đổi cao độ và hiệu ứng giọng, nên mọi hiệu ứng nghe trên âm thanh đã đảo. Lỗi: `reverse_of_still` với clip ảnh hoặc chữ, `track_locked` trên track khoá. `project_get` trả `reverse: true` khi bật, bỏ trống khi tắt. Mỗi lần gọi là một bước hoàn tác.
+
+### `compound_make` và `compound_break`
+
+`compound_make` nhận `clips` (danh sách `{track, clip}`, trên track video, sticker hoặc chữ, không nhận track âm thanh) và `expected_revision`. Các clip chuyển vào một compound mới trong `compounds` của project (một timeline con có `id`, `tracks`, cùng khung và fps với project, thời điểm 0 là đầu clip sớm nhất, mỗi clip giữ track của nó), và một clip gộp `source: "compound:<id>"` phủ khoảng của chúng nằm trên track video cao nhất trong số các track có clip được chọn (track video mới phía trên nếu không có). Transition giữa hai clip cùng được chọn đi vào trong; transition nối một clip được chọn với một clip không chọn bị từ chối (`compound_refused`). Trả `clip` là clip gộp mới. Clip gộp được vẽ từ compound tại thời điểm nguồn của nó rồi xử lý như clip thường (effect, transform, speed, trim, transition). Compound lồng tối đa 4 cấp, không được tự chứa mình (lỗi `invalid_project`). Clip gộp chưa có tiếng.
+
+`compound_break` nhận `clip` và `expected_revision`, đặt lại phần của từng clip trong compound mà clip gộp đang hiện (trong vùng trim), dời theo `start` của clip gộp; mỗi track của compound về track cùng loại còn chỗ gần track của clip gộp nhất (track trên cùng trước, các track sau nằm dưới track trước), không có thì tạo track mới. Từ chối (`compound_refused`) khi clip gộp có effect, speed, transform, fade hoặc transition; `not_compound` khi clip không phải clip gộp. Compound bị xoá khi không còn clip nào hiện nó. Mỗi lần gọi là một bước hoàn tác.
 
 ### `clip_set_denoise` và `clip_set_voice`
 

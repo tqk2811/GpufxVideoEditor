@@ -38,7 +38,7 @@ pub fn sibling_render_exe() -> PathBuf {
 /// A package that is not found stays as it is: only a hidden track can get here with one.
 fn absolute_project(project: &Project, paths: &ProjectPaths) -> Project {
     let mut stored = project.clone();
-    for track in &mut stored.tracks {
+    for track in stored.tracks.iter_mut().chain(stored.compounds.iter_mut().flat_map(|compound| &mut compound.tracks)) {
         for clip in &mut track.clips {
             // A pack that cannot be found stays as it is, so the render reports which one it needs.
             if let Some(engine::FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {

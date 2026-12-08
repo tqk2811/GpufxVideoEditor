@@ -103,7 +103,7 @@ pub(crate) fn texture_files(clip: &mut engine::Clip) -> Vec<&mut String> {
 pub fn with_relative_sources(project: &Project, file: &Path) -> Project {
     let folder = file.parent().unwrap_or_else(|| Path::new("."));
     let mut stored = project.clone();
-    for clip in stored.tracks.iter_mut().flat_map(|track| &mut track.clips) {
+    for clip in stored.all_clips_mut() {
         if let Some(engine::FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
             if let Some(relative) = relative_under(folder, Path::new(path.as_str())) {
                 *path = relative;
@@ -134,7 +134,7 @@ pub fn with_relative_sources(project: &Project, file: &Path) -> Project {
 /// `project`, read from `file`, with every source absolute.
 pub fn with_absolute_sources(mut project: Project, file: &Path) -> Project {
     let folder = file.parent().unwrap_or_else(|| Path::new("."));
-    for clip in project.tracks.iter_mut().flat_map(|track| &mut track.clips) {
+    for clip in project.all_clips_mut() {
         if let Some(engine::FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
             if Path::new(path.as_str()).is_relative() {
                 let joined = folder.join(path.as_str());

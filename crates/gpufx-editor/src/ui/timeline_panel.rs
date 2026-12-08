@@ -492,6 +492,9 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
         let mut clear = false;
         let reversed = state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).map(|clip| clip.reverse);
         let mut reverse = None;
+        let (is_compound, on_audio) = (state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).is_some_and(|clip| clip.is_compound()), state.project().tracks.get(key.track).is_some_and(|track| track.is_audio()));
+        let mut make_compound = false;
+        let mut break_compound = false;
         response.context_menu(|ui| {
             let enabled = |ui: &mut egui::Ui, message: Message, flag: &mut bool| {
                 let button = ui.add_enabled(!locked, egui::Button::new(language.t(message)));
@@ -502,6 +505,16 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
                 }
             };
             enabled(ui, Message::DeleteShortcut, &mut delete);
+            if !on_audio {
+                let button = ui.add_enabled(!locked, egui::Button::new(language.t(Message::MakeCompound))).on_hover_text(language.t(Message::MakeCompoundHint));
+                if button.clicked() {
+                    make_compound = true;
+                    ui.close();
+                }
+            }
+            if is_compound {
+                enabled(ui, Message::BreakCompound, &mut break_compound);
+            }
             // A still has no frames to play backwards.
             if let Some(mut on) = reversed.filter(|_| has_sound) {
                 if ui.add_enabled(!locked, egui::Checkbox::new(&mut on, language.t(Message::Reverse))).clicked() {
@@ -517,11 +530,15 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
                 }
             }
         });
-        if delete || detect || clear || reverse.is_some() {
+        if delete || detect || clear || reverse.is_some() || make_compound || break_compound {
             state.ui.clip_menu = None;
             state.select(Some(key));
         }
-        if let Some(on) = reverse {
+        if make_compound {
+            state.make_compound_from(key);
+        } else if break_compound {
+            state.break_compound_at(key);
+        } else if let Some(on) = reverse {
             state.set_reverse(on);
         } else if delete {
             state.delete_selected();
@@ -670,7 +687,13 @@ pub fn draw_clip(painter: &egui::Painter, paint: &ClipPaint<'_>) {
         icons::paint(&text, Rect::from_min_size(name_at - Vec2::new(0.0, TEXT_ICON_SIDE / 2.0), Vec2::splat(TEXT_ICON_SIDE)), Icon::Text, theme::on_clip());
         name_at.x += TEXT_ICON_SIDE + 4.0;
     }
-    let name = if paint.clip.is_adjustment() { paint.language.t(Message::AdjustmentLayer).into() } else { clip_name(paint.clip) };
+    let name = if paint.clip.is_adjustment() {
+        paint.language.t(Message::AdjustmentLayer).into()
+    } else if let Some(id) = paint.clip.compound_id() {
+        format!("{} {id}", paint.language.t(Message::CompoundClip)).into()
+    } else {
+        clip_name(paint.clip)
+    };
     text.text(name_at, Align2::LEFT_CENTER, name, FontId::proportional(11.0), theme::on_clip());
     if paint.clip.has_speed() {
         let at = strip.right_center() - Vec2::new(6.0, 0.0);

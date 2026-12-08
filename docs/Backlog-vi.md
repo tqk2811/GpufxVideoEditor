@@ -1,5 +1,15 @@
 # Backlog
 
+### [Vừa] Clip gộp (compound clip): chưa có tiếng, chưa mở để sửa bên trong
+
+Clip gộp (`compound:<id>`, `Project::compounds`, `engine::make_compound`/`break_compound`) đã vẽ được, gộp và tách được từ menu chuột phải của clip và qua MCP. Còn thiếu:
+- Âm thanh: `audio_segments_with` (`crates/engine/src/audio_schedule.rs`) bỏ qua clip gộp, nên tiếng của clip video bên trong bị mất; cần trộn tiếng của timeline con theo speed/trim của clip gộp. Vì vậy "Tạo clip gộp" không nhận clip của track âm thanh.
+- Mở timeline con trên bảng timeline (nhấp đúp, breadcrumb "Project > Compound N" để quay lại): chưa làm; muốn sửa bên trong phải tách ra rồi gộp lại.
+- Chọn clip: editor chưa có chọn nhiều clip, nên "Tạo clip gộp" lấy clip đang chọn cùng các clip của track video/sticker/chữ khác (hiện, không khoá) nằm trọn trong khoảng thời gian của nó (`compound_selection` trong `crates/gpufx-editor/src/editor.rs`, lựa chọn tạm).
+- Trim phải của clip gộp không bị chặn ở độ dài compound (quá đó hiện trong suốt).
+- Matte (xoá nền) trên clip gộp bị bỏ qua. Project bên trong được dựng lại (clone) mỗi khi project đổi, so sánh tracks mỗi khung.
+Ghi ngày 2026-12-09.
+
 ### [Thấp] Lưu kèm gói: tệp đóng gói vẫn ghi trên luồng UI, tiến độ chỉ theo số tệp
 
 Chép media và gói của "Lưu kèm gói" đã chạy nền (`BundleJob` trong `crates/gpufx-editor/src/project_bundle.rs`), huỷ được giữa hai khối 4 MiB. Còn lại: `project_zip::write_packed` (tuỳ chọn tệp `.zip.gpufxproj`) vẫn chạy đồng bộ trên luồng UI sau khi ghi JSON; thanh tiến độ chỉ tính theo số tệp nên đứng yên khi chép một tệp lớn sang ổ khác. Ghi ngày 2026-11-20, cập nhật 2026-11-30.

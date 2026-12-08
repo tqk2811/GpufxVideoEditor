@@ -208,6 +208,11 @@ pub enum AgentEdit {
     /// An adjustment clip, with no effects yet, from `start` for `duration` on video track
     /// `track`, or on the top track when it is a video track with room, or a new video track on top.
     AdjustmentAdd { track: Option<usize>, start: Time, duration: Time },
+    /// Moves `clips` into a new compound and puts one compound clip in their place (see
+    /// [`engine::make_compound`]).
+    CompoundMake { clips: Vec<ClipRef> },
+    /// Puts the clips of compound clip `clip` back on the timeline (see [`engine::break_compound`]).
+    CompoundBreak { clip: ClipRef },
     /// Makes `clip` follow motion track `track_id` through `reference`, the clip that shows the
     /// tracked file, anchored at the source time `reference` shows at timeline time `at` (its start
     /// when absent): there the clip stands where it is placed.

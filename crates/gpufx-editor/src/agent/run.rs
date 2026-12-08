@@ -594,6 +594,19 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 .map_err(refused)?;
             result.insert("clip".to_owned(), clip_json(clip_at(state.project(), track, start)));
         }
+        AgentEdit::CompoundMake { clips } => {
+            let keys: Vec<ClipKey> = clips.into_iter().map(Into::into).collect();
+            let made = std::cell::Cell::new(None);
+            state
+                .apply_agent_command(|project| {
+                    let (next, at) = engine::make_compound(project, &keys)?;
+                    made.set(Some(at));
+                    Ok(next)
+                })
+                .map_err(refused)?;
+            result.insert("clip".to_owned(), clip_json(made.get()));
+        }
+        AgentEdit::CompoundBreak { clip } => state.apply_agent_command(|project| engine::break_compound(project, clip.into())).map_err(refused)?,
         AgentEdit::AdjustmentAdd { track, start, duration } => {
             let named = track.or_else(|| crate::editor::adjustment_track(state.project(), start, duration));
             let track = named.unwrap_or(state.project().tracks.len());
