@@ -667,6 +667,21 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let (aspect, locked) = current_clip(state.project(), clip).map(|shown| (state.clip_aspect(shown), shown.follow.is_none() && shown.lock.is_some())).map_err(|error| AgentError::from_edit(&error))?;
             state.apply_agent_command(|project| if locked { engine::bake_lock(project, clip.into(), aspect) } else { engine::bake_follow(project, clip.into(), aspect) }).map_err(refused)?
         }
+        AgentEdit::AutoReframe { clip, track_id, aspect, set_output } => {
+            let aspect = match aspect.as_deref() {
+                None => crate::track_edit::ReframeAspect::default(),
+                Some(name) => crate::track_edit::ReframeAspect::from_name(name).ok_or_else(|| AgentError::new("invalid_params", format!("aspect {name} is not 9:16, 1:1 or 4:5")))?,
+            };
+            let source = current_clip(state.project(), clip).map(|shown| shown.source.clone()).map_err(|error| AgentError::from_edit(&error))?;
+            let track_id = match track_id {
+                Some(id) => id,
+                None => state.project().motion_tracks.iter().find(|track| track.media_path == source).map(|track| track.id).ok_or_else(|| AgentError::new("invalid_params", "the clip's file has no motion track; make one with track_create and track_run"))?,
+            };
+            let options = engine::ReframeOptions::new(aspect.ratio());
+            let output = &state.project().output;
+            let size = set_output.unwrap_or_else(|| crate::track_edit::reframe_sets_output_by_default(state.project())).then(|| engine::reframe::output_size_for(output.width, output.height, aspect.ratio()));
+            state.apply_agent_command(|project| engine::auto_reframe(project, clip.into(), track_id, &options, size)).map_err(refused)?
+        }
         AgentEdit::TransitionAdd { track, after_clip, package, duration, params } => {
             let transition = Transition { after_clip, package, duration: duration.unwrap_or(DEFAULT_TRANSITION_DURATION), params };
             let mut released = Vec::new();

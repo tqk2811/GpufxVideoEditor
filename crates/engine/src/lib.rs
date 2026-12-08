@@ -27,6 +27,7 @@ pub mod karaoke;
 pub mod keyframe;
 pub mod motion_path;
 pub mod project;
+pub mod reframe;
 pub mod render;
 pub mod schedule;
 pub mod srt;
@@ -77,5 +78,6 @@ pub use srt::{format_timestamp, parse_srt, strip_tags, write_srt, SrtCue, SrtDoc
 pub use frame_rate::FrameRate;
 pub use time::{Time, TICKS_PER_SECOND};
 pub use motion_path::{MotionPath, PathField, PathPreset};
+pub use reframe::{auto_reframe, ReframeOptions};
 pub use tracking::{box_corners, follow_region, follow_region_quad, Follow, FollowPose, FrameMapping, MotionTrack, Quad, RegionBox, TrackLink, TrackLock, TrackPoint, TrackSample, MAX_FOLLOW_OFFSET, MAX_FOLLOW_SMOOTH, MAX_LOCK_ZOOM, MIN_LOCK_ZOOM, MAX_QUAD_COORDINATE, MAX_TRACK_SAMPLES};
 pub use validate::{text_style_problems, validate, AcceptAll, Resolver, TextStyleProblem, ValidationError};

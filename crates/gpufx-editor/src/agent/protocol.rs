@@ -229,6 +229,10 @@ pub enum AgentEdit {
     /// Turns the follow of `clip`, or its lock when it has one, into keyframes and drops it.
 
     TrackBakeKeyframes { clip: ClipRef },
+    /// Reframes `clip` to `aspect` (9:16, 1:1 or 4:5) following motion track `track_id` (the first
+    /// track of its file when absent); `set_output` (default: when the output is landscape) first
+    /// gives the output that shape.
+    AutoReframe { clip: ClipRef, track_id: Option<u32>, aspect: Option<String>, set_output: Option<bool> },
 }
 
 /// Which output frame to capture.

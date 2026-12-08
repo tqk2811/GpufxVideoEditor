@@ -22,10 +22,6 @@ Clip trên track áp effect/LUT cho mọi track bên dưới trong khoảng th�
 
 Chọn nhiều clip gộp lại, rồi cắt, đổi tốc độ, gắn effect như clip thường. Ghi ngày 2026-12-01.
 
-## tự đổi khung sang 9:16 (auto reframe)
-
-Dùng object tracking đã có để giữ chủ thể trong khung dọc khi chuyển video ngang. Ghi ngày 2026-12-01.
-
 ## scopes chỉnh màu
 
 Waveform, vectorscope, histogram tính trên GPU. Ghi ngày 2026-12-01.

@@ -205,7 +205,7 @@ impl fmt::Display for EditError {
 
 impl std::error::Error for EditError {}
 
-fn finish(before: &Project, mut project: Project) -> Result<Project, EditError> {
+pub(crate) fn finish(before: &Project, mut project: Project) -> Result<Project, EditError> {
     // Follows are kept on their reference by the source time of their anchor, whatever the command
     // did to the clip indices (see [`Project::repair_follows`]).
     project.repair_follows(before);
@@ -226,7 +226,7 @@ fn track_mut(project: &mut Project, track: usize) -> Result<&mut Track, EditErro
 }
 
 /// Refuses a command that would change `track` while it is locked.
-fn unlocked(project: &Project, track: usize) -> Result<(), EditError> {
+pub(crate) fn unlocked(project: &Project, track: usize) -> Result<(), EditError> {
     if track_of(project, track)?.locked {
         Err(EditError::TrackLocked { track })
     } else {
@@ -234,14 +234,14 @@ fn unlocked(project: &Project, track: usize) -> Result<(), EditError> {
     }
 }
 
-fn clip_of(project: &Project, key: ClipKey) -> Result<&Clip, EditError> {
+pub(crate) fn clip_of(project: &Project, key: ClipKey) -> Result<&Clip, EditError> {
     track_of(project, key.track)?
         .clips
         .get(key.clip)
         .ok_or(EditError::ClipNotFound { key })
 }
 
-fn clip_mut(project: &mut Project, key: ClipKey) -> Result<&mut Clip, EditError> {
+pub(crate) fn clip_mut(project: &mut Project, key: ClipKey) -> Result<&mut Clip, EditError> {
     track_mut(project, key.track)?
         .clips
         .get_mut(key.clip)
