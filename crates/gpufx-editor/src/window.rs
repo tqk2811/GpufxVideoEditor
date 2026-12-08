@@ -141,6 +141,8 @@ struct Session {
     state: EditorState,
     next_repaint: Option<Instant>,
     tracker: RequestTracker,
+    /// Whether the last preview wish was made while playing.
+    preview_playing: bool,
     playback_frames: PlaybackFrames,
     /// The request behind the frame on screen.
     shown: Option<RequestId>,
@@ -316,6 +318,7 @@ impl Session {
             state,
             next_repaint: None,
             tracker: RequestTracker::default(),
+            preview_playing: false,
             playback_frames: PlaybackFrames::default(),
             shown: None,
             snapshot: None,
@@ -761,6 +764,11 @@ impl Session {
         let due = frame_index(self.state.project(), self.state.playhead());
         let run = self.playback.as_ref().filter(|_| self.state.is_playing()).map(|playback| PlaybackRun { started: playback.thread().shared().run(), revision });
         let frame = self.playback_frames.pick(run, due);
+        // While playing, a fast clip may show only keyframes; when playback stops the frame under
+        // the playhead is asked for again, so the exact frame replaces the approximate one.
+        if std::mem::replace(&mut self.preview_playing, run.is_some()) && run.is_none() {
+            self.tracker = RequestTracker::default();
+        }
         if !self.tracker.should_send(revision, frame) {
             return;
         }
@@ -769,7 +777,7 @@ impl Session {
             self.snapshot = Some((revision, Arc::new(self.state.project().clone())));
         }
         if let Some((_, project)) = &self.snapshot {
-            self.preview.request(PreviewRequest { revision, project: project.clone(), paths: self.preview_paths.clone(), frame });
+            self.preview.request(PreviewRequest { revision, project: project.clone(), paths: self.preview_paths.clone(), frame, playing: run.is_some() });
         }
     }
 

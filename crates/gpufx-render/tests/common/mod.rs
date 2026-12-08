@@ -144,6 +144,34 @@ pub fn longer_gop_clip() -> PathBuf {
     .clone()
 }
 
+/// A 4K clip of 300 frames (10 s at 30 fps) of moving test pictures with a keyframe every 60
+/// frames, heavy enough to time decoding. Made once per target directory.
+pub fn heavy_clip() -> PathBuf {
+    static CLIP: OnceLock<PathBuf> = OnceLock::new();
+    CLIP.get_or_init(|| {
+        let dir = clips_dir();
+        std::fs::create_dir_all(&dir).expect("create the clips directory");
+        let (tool, codec, mut options) = encoder_tool();
+        for pair in options.chunks_exact_mut(2) {
+            if pair[0] == "-g" {
+                pair[1] = "60".into();
+            }
+        }
+        let path = dir.join(format!("clip-heavy-4k-g60-{codec}.mp4"));
+        if !path.is_file() {
+            let status = Command::new(tool)
+                .args(["-hide_banner", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=30:d=10", "-c:v", codec, "-pix_fmt", "yuv420p"])
+                .args(options)
+                .arg(&path)
+                .status()
+                .expect("ffmpeg runs");
+            assert!(status.success(), "generating {} failed", path.display());
+        }
+        path
+    })
+    .clone()
+}
+
 /// Frames of each part of [`resolution_change_clip`].
 pub const RESIZED_PART_FRAMES: i64 = 90;
 /// The size of the second part of [`resolution_change_clip`]: 4:3 where the first part is 16:9.

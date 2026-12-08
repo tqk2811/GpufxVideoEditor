@@ -93,6 +93,27 @@ pub(crate) fn should_abort(newer_waits: bool, closing: bool, elapsed: Duration, 
     closing || (newer_waits && elapsed >= grace && recently_published)
 }
 
+/// Source frames a request must move past the previous one, while the preview plays, to switch to
+/// decoding keyframes only (see [`SequentialDecoder::set_fast_preview`]).
+const INTRA_ENTER_FRAMES: u64 = 4;
+/// Source frames below which a playing preview goes back to decoding every frame. Between the two
+/// the mode stays as it is, so a step near the limit does not flip it on every request.
+const INTRA_LEAVE_FRAMES: u64 = 3;
+
+/// Whether the next request decodes keyframes only, given the current mode, whether the preview
+/// plays, how far the request moved from the previous one and the stream's frame step.
+fn intra_wanted(current: bool, playing: bool, step: Option<u64>, frame_step: i64) -> bool {
+    let Ok(frame_step) = u64::try_from(frame_step) else { return false };
+    if !playing || frame_step == 0 {
+        return false;
+    }
+    match step {
+        Some(step) if step > INTRA_ENTER_FRAMES * frame_step => true,
+        Some(step) if step < INTRA_LEAVE_FRAMES * frame_step => false,
+        _ => current,
+    }
+}
+
 /// What `seek_target` should be after a request ended with `held` empty or not. A seek that
 /// decoded no frame must not leave its target behind: the next request would take it for a landing
 /// to continue from and report that no frame could be decoded.
@@ -458,6 +479,12 @@ pub struct SequentialDecoder {
     /// The queue that reads the frames (the compositor's). When set, [`Decoder::wait_idle`] makes
     /// that queue wait on the GPU instead of blocking the CPU.
     wait_queue: Option<ID3D12CommandQueue>,
+    /// Set by the preview while it plays; see [`Self::set_fast_preview`]. Absent for the export path.
+    fast_preview: Option<Arc<AtomicBool>>,
+    /// Decoding keyframes only: the codec discards every other frame.
+    intra: bool,
+    /// The target of the previous request, to measure how far requests move.
+    last_request: Option<i64>,
 }
 
 /// The step between two frames in `time_base` units for the first of the frame rates that is valid; 0 if none.
@@ -513,6 +540,9 @@ impl SequentialDecoder {
             native_av1: false,
             proxy: None,
             converter: None,
+            fast_preview: None,
+            intra: false,
+            last_request: None,
         };
         // SAFETY: on error, Drop releases whatever has been created so far.
         unsafe { decoder.initialize(&c_path, device, &mut |size| EXTRA_HW_FRAMES + held(size)) }.map_err(|e| format!("{path_text}: {e}"))?;
@@ -602,6 +632,36 @@ impl SequentialDecoder {
     /// goes on decoding. Only for a queue that every later reader of the frames submits to.
     pub fn set_wait_queue(&mut self, queue: ID3D12CommandQueue) {
         self.wait_queue = Some(queue);
+    }
+
+    /// Lets the preview trade exact frames for speed while `playing` is set: when requests move more
+    /// than a few source frames each (a fast clip), only keyframes are decoded and the frame shown
+    /// is the last keyframe not after the time asked for. Once requests slow down or `playing` is
+    /// cleared, the next request seeks and decodes the exact frame again. Never set for export.
+    pub fn set_fast_preview(&mut self, playing: Arc<AtomicBool>) {
+        self.fast_preview = Some(playing);
+    }
+
+    /// Switches between decoding keyframes only and every frame for a request of `target`.
+    fn choose_mode(&mut self, target: i64) {
+        let playing = self.fast_preview.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let step = self.last_request.map(|last| target.abs_diff(last));
+        self.last_request = Some(target);
+        let wanted = intra_wanted(self.intra, playing, step, self.frame_step);
+        if wanted != self.intra {
+            self.set_intra(wanted);
+        }
+    }
+
+    fn set_intra(&mut self, intra: bool) {
+        self.intra = intra;
+        // SAFETY: the codec context is valid after open; skip_frame is read at each packet.
+        unsafe { (*self.codec_context).skip_frame = if intra { ffi::AVDISCARD_NONKEY } else { ffi::AVDISCARD_DEFAULT } };
+        if !intra {
+            // The frames skipped meanwhile are references of what follows: only a seek to a
+            // keyframe gives a correct picture again.
+            self.seek_target = None;
+        }
     }
 
     fn check_abort(&self) -> Result<(), String> {
@@ -887,7 +947,16 @@ impl SequentialDecoder {
         self.request_started = Instant::now();
         let time = self.proxy.as_ref().and_then(|proxy| proxy.timing).map_or(time, |timing| timing.proxy_time(time));
         let target = self.target_pts(time);
-        self.frame_at_target(target)
+        self.choose_mode(target);
+        match self.frame_at_target(target) {
+            // A stream whose keyframes the codec does not recognise gives nothing in that mode:
+            // decode every frame instead.
+            Err(message) if self.intra && self.held.is_none() && !is_cancelled(&message) => {
+                self.set_intra(false);
+                self.frame_at_target(target)
+            }
+            other => other,
+        }
     }
 
     fn frame_at_target(&mut self, target: i64) -> Result<DecodedFrame, String> {
@@ -1034,6 +1103,18 @@ mod tests {
         assert!(pays(5000, 8000, Some(5001), Some(3000)));
         assert!(!pays(5000, 8000, Some(5000), Some(1)), "the index says behind: no seek");
         assert!(!pays(5000, 8000, None, Some(3000)), "no index, so the learned distance decides");
+    }
+
+    #[test]
+    fn keyframes_only_while_playing_requests_that_skip_many_frames() {
+        assert!(intra_wanted(false, true, Some(10 * 3000), 3000), "10x");
+        assert!(!intra_wanted(false, true, Some(2 * 3000), 3000), "2x decodes every frame");
+        assert!(!intra_wanted(true, false, Some(10 * 3000), 3000), "paused or exporting: exact frames");
+        assert!(!intra_wanted(true, true, Some(3000), 3000), "slowing down leaves the mode");
+        assert!(intra_wanted(true, true, Some(4 * 3000), 3000), "between the limits the mode stays");
+        assert!(!intra_wanted(false, true, Some(4 * 3000), 3000), "between the limits the mode stays");
+        assert!(intra_wanted(true, true, None, 3000), "a first request keeps the mode");
+        assert!(!intra_wanted(false, true, Some(i64::MAX as u64), 0), "no frame rate, no guess");
     }
 
     #[test]

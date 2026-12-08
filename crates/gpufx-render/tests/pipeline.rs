@@ -4,6 +4,7 @@
 mod common;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use common::*;
@@ -301,6 +302,67 @@ fn a_reversed_decoder_seeks_to_a_far_later_frame_instead_of_decoding_up_to_it() 
     assert!(decoded <= 40, "{decoded} frames decoded to go 120 frames forward");
     let mut forward = SequentialDecoder::open(&a, gpu.raw_device()).expect("open the clip");
     assert_eq!(later, forward.frame_at(at(150)).expect("frame 150").pts, "the same frame");
+}
+
+#[test]
+fn a_fast_playing_preview_shows_keyframes_and_the_exact_frame_once_stopped() {
+    let _lock = gpu_lock();
+    let (a, _) = test_clips();
+    let Some(gpu) = gpu() else { return };
+    let at = |n: i64| Time::from_ticks(n * FRAME);
+    let mut exact = SequentialDecoder::open(&a, gpu.raw_device()).expect("open the clip");
+    let first = exact.frame_at(at(0)).expect("frame 0").pts;
+    let step = exact.frame_step_pts().expect("a frame rate");
+    let index = |pts: i64| (pts - first) / step;
+    let playing = Arc::new(AtomicBool::new(true));
+    let mut decoder = SequentialDecoder::open(&a, gpu.raw_device()).expect("open the clip");
+    decoder.set_fast_preview(playing.clone());
+    // 10x: each request moves ten source frames. The clip has a keyframe every 30 frames.
+    for frame in (0..CLIP_FRAMES).step_by(10) {
+        let shown = index(decoder.frame_at(at(frame)).expect("a frame").pts);
+        assert!(shown <= frame && frame - shown < 30, "frame {frame} showed {shown}");
+        // Frames already in the decoder when the mode changed still come out, as correct pictures.
+        assert!(frame < 30 || shown % 30 == 0, "frame {frame} showed {shown}, not the keyframe before it");
+    }
+    playing.store(false, Ordering::Relaxed);
+    assert_eq!(decoder.frame_at(at(175)).expect("frame 175").pts, exact.frame_at(at(175)).expect("frame 175").pts, "stopped: the exact frame");
+    playing.store(true, Ordering::Relaxed);
+    // A seek while playing jumps far, so it may show a keyframe; then playback goes at 1x.
+    decoder.frame_at(at(100)).expect("frame 100");
+    for frame in [101, 102, 103] {
+        assert_eq!(decoder.frame_at(at(frame)).expect("a frame").pts, exact.frame_at(at(frame)).expect("a frame").pts, "1x while playing: every frame, frame {frame}");
+    }
+}
+
+#[test]
+#[ignore = "timing, for reading the printed numbers"]
+fn times_a_10x_preview_with_and_without_keyframes_only() {
+    let _lock = gpu_lock();
+    let clip = heavy_clip();
+    let Some(gpu) = gpu() else { return };
+    let mut lines = Vec::new();
+    for fast in [false, true] {
+        for _ in 0..2 {
+            let mut decoder = SequentialDecoder::open(&clip, gpu.raw_device()).expect("open the clip");
+            decoder.set_fast_preview(Arc::new(AtomicBool::new(fast)));
+            let mut steps = Vec::new();
+            let started = std::time::Instant::now();
+            // 10x at 30 fps: a request every ten source frames, waiting for the GPU each time.
+            for frame in (0..300).step_by(10) {
+                let request = std::time::Instant::now();
+                decoder.frame_at(Time::from_ticks(frame * FRAME)).expect("a frame");
+                decoder.wait_idle().expect("idle");
+                steps.push(request.elapsed().as_secs_f64() * 1000.0);
+            }
+            let total = started.elapsed().as_secs_f64() * 1000.0;
+            steps.sort_by(f64::total_cmp);
+            let at = |q: f64| steps[((steps.len() - 1) as f64 * q).round() as usize];
+            lines.push(format!("keyframes only {fast}: total {total:.0} ms for 30 requests, p50 {:.1} ms, p90 {:.1} ms, max {:.1} ms", at(0.5), at(0.9), at(1.0)));
+        }
+    }
+    println!("4K, GOP 60, 10x preview:
+{}", lines.join("
+"));
 }
 
 /// Asks a reversed decoder for the first `frames` frames of `clip` from the last to the first,
