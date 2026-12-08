@@ -239,6 +239,45 @@ fn half_speed_repeats_source_frames() {
     assert_eq!(capture.hashes[0], capture.hashes[1], "a repeated frame is the same picture");
 }
 
+#[test]
+fn a_ramped_clip_shows_the_source_frames_of_its_curve() {
+    let _lock = gpu_lock();
+    let (a, _) = test_clips();
+    let Some(gpu) = gpu() else { return };
+    let ramp = r#""ramp":{"points":[{"at":0,"speed":0.5,"ease":"inOutSine"},{"at":0.5,"speed":3,"ease":"linear"},{"at":1,"speed":1}]}"#;
+    let clip = format!(r#"{{"source":"{}","start":0,"source_in":{},"duration":{},{ramp}}}"#, json_path(&a), 10 * FRAME, 40 * FRAME);
+    let json = project_json(W, H, &format!(r#"{{"clips":[{clip}]}}"#));
+    let project = Project::from_json(&json).expect("project parses");
+    let parsed = &project.tracks[0].clips[0];
+    let wanted: Vec<i64> = (0..40).collect();
+    let mut capture = Capture::new(&wanted);
+    render_project(&gpu, &json, &mut capture).expect("render");
+    assert_eq!(capture.hashes.len(), 40);
+    let mut steps = std::collections::BTreeSet::new();
+    for frame in wanted {
+        // The decoder rounds the time to the nearest stream timestamp (1/15360 s, under 6 ticks),
+        // so a time a few ticks before a frame shows that frame.
+        let expected = (parsed.source_time_at(Time::from_ticks(frame * FRAME)).ticks() + 3) / FRAME;
+        assert_eq!(read_frame_number(capture.frame(frame), W), expected, "output frame {frame}");
+        steps.insert(parsed.source_time_at(Time::from_ticks((frame + 1) * FRAME)).ticks() / FRAME - expected);
+    }
+    assert!(steps.len() > 1, "the speed changes along the clip: {steps:?}");
+}
+
+#[test]
+fn a_freeze_frame_shows_one_source_frame_throughout() {
+    let _lock = gpu_lock();
+    let (a, _) = test_clips();
+    let Some(gpu) = gpu() else { return };
+    let tracks = format!(r#"{{"clips":[{{"source":"{}","start":0,"source_in":{},"duration":{},"freeze":true}}]}}"#, json_path(&a), 17 * FRAME, 10 * FRAME);
+    let wanted: Vec<i64> = (0..10).collect();
+    let mut capture = Capture::new(&wanted);
+    render_project(&gpu, &project_json(W, H, &tracks), &mut capture).expect("render");
+    for frame in wanted {
+        assert_eq!(read_frame_number(capture.frame(frame), W), 17, "output frame {frame}");
+    }
+}
+
 /// A reversed clip, in frames of the output, at `speed`.
 fn reversed_clip_json(source: &Path, start: i64, source_in: i64, duration: i64, speed: f64) -> String {
     format!(r#"{{"source":"{}","start":{},"source_in":{},"duration":{},"speed":{speed},"reverse":true}}"#, json_path(source), start * FRAME, source_in * FRAME, duration * FRAME)

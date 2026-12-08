@@ -1,5 +1,9 @@
 # Backlog
 
+### [Thấp] Speed ramp: clip có ramp phát không tiếng, chưa tách được
+
+Clip có `ramp` (`crates/engine/src/speed_ramp.rs`) bị bỏ khỏi bộ trộn tiếng (`audio_schedule.rs`), vì bộ kéo giãn WSOLA (`stretch.rs`) chỉ nhận một tốc độ cố định mỗi clip. Muốn có tiếng cần kéo giãn tốc độ thay đổi theo từng khối. Tách (`split_clip`) và đóng băng (`freeze_frame`) clip có ramp đang bị từ chối (`RampedClip`); cần cắt đường cong thành hai phần (ease bị cắt giữa chừng không biểu diễn đúng bằng ease cùng loại). Ghi ngày 2026-12-09.
+
 ### [Thấp] Lưu kèm gói: tệp đóng gói vẫn ghi trên luồng UI, tiến độ chỉ theo số tệp
 
 Chép media và gói của "Lưu kèm gói" đã chạy nền (`BundleJob` trong `crates/gpufx-editor/src/project_bundle.rs`), huỷ được giữa hai khối 4 MiB. Còn lại: `project_zip::write_packed` (tuỳ chọn tệp `.zip.gpufxproj`) vẫn chạy đồng bộ trên luồng UI sau khi ghi JSON; thanh tiến độ chỉ tính theo số tệp nên đứng yên khi chép một tệp lớn sang ổ khác. Ghi ngày 2026-11-20, cập nhật 2026-11-30.

@@ -67,6 +67,8 @@ Thời gian luôn là số nguyên tick 1/90000 giây, giống project JSON.
 | `clip_set_gain`, `clip_set_muted`, `clip_set_fades` | Âm lượng và fade |
 | `clip_set_speed` | Tốc độ phát một clip, xem mục dưới |
 | `clip_set_reverse` | Phát ngược một clip, xem mục dưới |
+| `clip_set_speed_ramp` | Đường cong tốc độ (speed ramp) của một clip, xem mục dưới |
+| `clip_freeze_frame` | Đóng băng khung hình tại một thời điểm, xem mục dưới |
 | `clip_set_denoise`, `clip_set_voice` | Khử nhiễu và đổi giọng của clip, xem mục dưới |
 | `beats_detect`, `clip_beats_clear` | Dò nhịp của âm thanh nguồn của một clip và lưu theo nguồn, hoặc gỡ nhịp, xem mục dưới |
 | `marker_add`, `marker_remove`, `marker_move`, `markers_list` | Điểm đánh dấu trên thước thời gian, và liệt kê chúng cùng nhịp của mọi clip, xem mục dưới |
@@ -130,6 +132,14 @@ Mã lỗi của hai tool: `invalid_params`, `package_unreadable`, `preview_unava
 ### `clip_set_reverse`
 
 `clip_set_reverse` nhận `clip`, `reverse` (`true` phát ngược, `false` phát xuôi lại) và `expected_revision`. Clip giữ nguyên vị trí, thời lượng, đoạn nguồn (`source_in` đến `source_in + phần nguồn đã dùng`) và keyframe (keyframe tính theo thời gian timeline nên không lật); chỉ thứ tự khung hình và âm thanh bị đảo: khung đầu clip là khung cuối của đoạn nguồn. Giữ khung đầu (`hold_start`) hiện khung cuối của đoạn nguồn, giữ khung cuối hiện khung tại `source_in`. Trên clip phát ngược, `clip_trim_start` đổi đỉnh đoạn nguồn và giữ `source_in`, `clip_trim_end` đổi `source_in` (lỗi `before_source_start` khi kéo quá đầu nguồn), `clip_split` cho nửa đầu phần trên của đoạn nguồn. Âm thanh được đảo trước, rồi mới khử nhiễu, kéo giãn/đổi cao độ và hiệu ứng giọng, nên mọi hiệu ứng nghe trên âm thanh đã đảo. Lỗi: `reverse_of_still` với clip ảnh hoặc chữ, `track_locked` trên track khoá. `project_get` trả `reverse: true` khi bật, bỏ trống khi tắt. Mỗi lần gọi là một bước hoàn tác.
+
+### `clip_set_speed_ramp`
+
+`clip_set_speed_ramp` nhận `clip`, `expected_revision` và MỘT trong hai: `preset` (`rampUp`, `rampDown`, `slowMiddle`, `fastMiddle`; `none` bỏ ramp, clip quay về `speed` cố định) hoặc `points` (ít nhất 2 điểm `{at, speed, ease}`, `at` từ 0 ở khung đầu phần chạy tới 1 ở cuối, tăng dần; `speed` 0,1 đến 10; `ease` là tên ease như `linear`, `inOutSine`, `outCubic`, mặc định `linear`). Đường cong thay `speed` cố định; vị trí nguồn là tích phân tốc độ theo thời gian clip. Giữ nguyên đoạn nguồn nên thời lượng thành `đoạn nguồn / tốc độ trung bình`. Clip có ramp phát không tiếng, không tách hay đóng băng được (`ramped_clip`). Lỗi khác như `clip_set_speed` (`speed_overlap`, `transition_on_edge`); đường cong sai thì `out_of_range` hoặc `invalid_params`.
+
+### `clip_freeze_frame`
+
+`clip_freeze_frame` nhận `clip`, `time` (tick trên timeline của khung cần giữ), `duration` (tick, mặc định 2 giây) và `expected_revision`. Tách clip tại `time` (như `clip_split`; tại điểm đầu clip thì không tách) và chèn giữa hai nửa một clip đóng băng (`freeze: true`) cùng nguồn, giữ khung đó, không tiếng; nửa sau và các clip sau trên cùng track lùi `duration`. Một bước undo. Lỗi: `freeze_of_still` (ảnh, chữ, clip đã đóng băng, track audio), `ramped_clip`, `freeze_length`, và các lỗi của `clip_split`.
 
 ### `clip_set_denoise` và `clip_set_voice`
 

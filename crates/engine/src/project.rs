@@ -244,6 +244,14 @@ pub struct Clip {
     /// the file when 1.
     #[serde(default = "default_speed", skip_serializing_if = "is_unit_speed")]
     pub speed: f64,
+    /// A speed curve that replaces `speed` while present: the speed changes along the clip. See
+    /// [`crate::speed_ramp`]. Its sound is silent. Left out of the file when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ramp: Option<crate::speed_ramp::SpeedRamp>,
+    /// A freeze frame: the clip shows the frame at `source_in` for its whole length, silent, as
+    /// made by [`crate::edit::freeze_frame`]. Left out of the file when off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub freeze: bool,
     /// Where the picture sits in the frame. Absent: as large as fits, centred, in its own shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<ClipPlacement>,
@@ -1731,13 +1739,19 @@ impl Clip {
 
     /// Whether the clip plays at anything but its original speed.
     pub fn has_speed(&self) -> bool {
-        self.speed_milli() != SPEED_SCALE
+        self.ramp.is_some() || self.speed_milli() != SPEED_SCALE
     }
 
     /// The source ticks played in `offset` timeline ticks from the start of the clip:
     /// `floor(offset * speed)`, exact in integers, so picture and sound never drift. `offset` may be
     /// negative, inside a transition window.
     pub fn source_offset(&self, offset: Time) -> Time {
+        if self.freeze {
+            return Time::ZERO;
+        }
+        if let Some(ramp) = &self.ramp {
+            return Time::from_ticks(ramp.source_offset(offset.ticks(), self.media_duration().ticks()));
+        }
         Time::from_ticks(scale_floor(offset.ticks(), self.speed_milli(), SPEED_SCALE))
     }
 
@@ -1757,6 +1771,12 @@ impl Clip {
 
     /// The timeline ticks that play `source` source ticks, rounded down.
     pub fn timeline_ticks(&self, source: Time) -> Time {
+        if self.freeze {
+            return Time::ZERO;
+        }
+        if let Some(ramp) = &self.ramp {
+            return Time::from_ticks(ramp.timeline_offset(source.ticks(), self.media_duration().ticks()));
+        }
         Time::from_ticks(scale_floor(source.ticks(), SPEED_SCALE, self.speed_milli()))
     }
 
@@ -1764,6 +1784,9 @@ impl Clip {
     /// so that an edit at a multiple of it keeps every source position exactly. 1 at normal speed
     /// and at most [`SPEED_SCALE`] ticks (11 ms) otherwise.
     pub fn speed_grid(&self) -> i64 {
+        if self.freeze || self.ramp.is_some() {
+            return 1;
+        }
         SPEED_SCALE / gcd(self.speed_milli(), SPEED_SCALE)
     }
 
@@ -1826,7 +1849,7 @@ pub(crate) mod tests_support {
 
     /// A plain clip of one second at the start of the timeline.
     pub(crate) fn clip() -> Clip {
-        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None }
+        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
     }
 }
 

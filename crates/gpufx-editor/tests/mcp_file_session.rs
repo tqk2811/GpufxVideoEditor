@@ -162,6 +162,22 @@ fn each_edit_tool_gives_what_the_engine_command_gives() {
         step(&mut session, "clip_add", json!({"track": 0, "source": a, "start": 20 * SECOND, "duration": SECOND}), next)
     };
     expected = {
+        let last = expected.tracks[0].clips.len() - 1;
+        let next = engine::freeze_frame(&expected, key(0, last), t(20.5), t(0.5)).unwrap();
+        step(&mut session, "clip_freeze_frame", json!({"clip": {"track": 0, "clip": last}, "time": 20 * SECOND + SECOND / 2, "duration": SECOND / 2}), next)
+    };
+    expected = {
+        let last = expected.tracks[0].clips.len() - 1;
+        let next = engine::set_speed_ramp(&expected, key(0, last), Some(engine::RampPreset::RampUp.ramp())).unwrap();
+        step(&mut session, "clip_set_speed_ramp", json!({"clip": {"track": 0, "clip": last}, "preset": "rampUp"}), next)
+    };
+    expected = {
+        let last = expected.tracks[0].clips.len() - 1;
+        let ramp = engine::SpeedRamp::new(vec![engine::RampPoint { at: 0.0, speed: 2.0, ease: engine::Ease::OutCubic }, engine::RampPoint { at: 1.0, speed: 1.0, ease: engine::Ease::Linear }]);
+        let next = engine::set_speed_ramp(&expected, key(0, last), Some(ramp)).unwrap();
+        step(&mut session, "clip_set_speed_ramp", json!({"clip": {"track": 0, "clip": last}, "points": [{"at": 0.0, "speed": 2.0, "ease": "outCubic"}, {"at": 1.0, "speed": 1.0}]}), next)
+    };
+    expected = {
         let next = engine::set_track_hidden(&expected, 0, true).unwrap();
         step(&mut session, "track_set_hidden", json!({"track": 0, "hidden": true}), next)
     };

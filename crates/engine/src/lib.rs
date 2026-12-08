@@ -29,6 +29,7 @@ pub mod motion_path;
 pub mod project;
 pub mod render;
 pub mod schedule;
+pub mod speed_ramp;
 pub mod srt;
 pub mod stretch;
 pub mod clip_animation;
@@ -52,7 +53,7 @@ pub use edit::{
     add_censor_clip, censor_clip, set_censor, set_follow, set_lock, set_effect_region, set_motion_track, remove_motion_track, set_track_sample, set_track_smooth, bake_follow, bake_lock, MAX_BAKED_KEYFRAMES, apply_track_run, fit_track_run, TrackRun,
     add_clip, add_effect, add_subtitle_track, add_text_clip, restyle_track, text_clip, ClipRestyle, set_text, set_animation, add_track, remove_track, add_transition, add_transition_report, set_animation_report, ReleasedHold, clip_at, delete_clip, move_clip,
     nearest_free_start, remove_effect, remove_keyframe, remove_transition, set_effect_params, set_effect_params_at, set_fades, set_gain, set_denoise, set_matte, set_voice, add_marker, add_marker_report, remove_marker, move_marker, move_marker_report, set_marker, set_beats, set_source_beats,
-    set_frame_rate, set_keyframe, set_motion_path, set_motion_value, set_muted, set_opacity, set_output_size, set_placement, set_placement_at, set_reverse, set_rotation, set_speed, set_track_hidden, set_track_locked, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, EditError, EditHistory,
+    set_frame_rate, set_keyframe, set_motion_path, set_motion_value, set_muted, set_opacity, set_output_size, set_placement, set_placement_at, set_reverse, set_rotation, set_speed, set_speed_ramp, freeze_frame, FREEZE_FRAME_LENGTH, set_track_hidden, set_track_locked, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, EditError, EditHistory,
 };
 pub use karaoke::{clip_words, karaoke_problem, KaraokeLook, KaraokeMode, KaraokeWord, TextKaraoke, WordState, WordStyle, MAX_KARAOKE_SCALE};
 pub use keyframe::{
@@ -75,6 +76,7 @@ pub use clip_animation::{animation_effects, animation_has_per_unit, animation_ma
 pub use per_unit::{check_per_unit, line_ranges, unit_ranges, PerUnit, RangeSelector, SelectorShape, TextUnit, UnitOrder};
 pub use srt::{format_timestamp, parse_srt, strip_tags, write_srt, SrtCue, SrtDocument, SrtWarning, SrtWarningKind};
 pub use frame_rate::FrameRate;
+pub use speed_ramp::{RampPoint, RampPreset, SpeedRamp, MAX_RAMP_POINTS};
 pub use time::{Time, TICKS_PER_SECOND};
 pub use motion_path::{MotionPath, PathField, PathPreset};
 pub use tracking::{box_corners, follow_region, follow_region_quad, Follow, FollowPose, FrameMapping, MotionTrack, Quad, RegionBox, TrackLink, TrackLock, TrackPoint, TrackSample, MAX_FOLLOW_OFFSET, MAX_FOLLOW_SMOOTH, MAX_LOCK_ZOOM, MIN_LOCK_ZOOM, MAX_QUAD_COORDINATE, MAX_TRACK_SAMPLES};

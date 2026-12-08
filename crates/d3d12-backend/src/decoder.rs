@@ -1118,6 +1118,15 @@ mod tests {
     }
 
     #[test]
+    fn a_speed_ramp_switches_the_mode_by_each_step() {
+        // A ramp from 0.5x up to 8x and down again, frame by frame; a freeze frame steps 0.
+        let steps = [0.5, 1.0, 2.0, 3.5, 5.0, 8.0, 8.0, 4.5, 3.5, 2.0, 1.0, 0.0, 0.0];
+        let mut intra = false;
+        let modes: Vec<bool> = steps.iter().map(|speed| { intra = intra_wanted(intra, true, Some((speed * 3000.0) as u64), 3000); intra }).collect();
+        assert_eq!(modes, [false, false, false, false, true, true, true, true, true, false, false, false, false]);
+    }
+
+    #[test]
     fn a_cancellation_is_recognised_under_added_context() {
         assert!(is_cancelled(&format!("frame 3, track 0: c:/a.mp4: {DECODE_CANCELLED}")));
         assert!(!is_cancelled("frame 3: avcodec_receive_frame failed"));

@@ -211,7 +211,7 @@ pub fn audio_segments_with<'a>(
     for (t, track) in project.tracks.iter().enumerate().filter(|(_, track)| !track.hidden) {
         for (c, clip) in track.clips.iter().enumerate() {
             // A still image or text has nothing to play, and its source is no audio file to open.
-            if clip.muted || clip.is_still() {
+            if clip.muted || clip.is_still() || clip.freeze || clip.ramp.is_some() {
                 continue;
             }
             let crossfade_in = c
