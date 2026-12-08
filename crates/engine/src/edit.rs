@@ -53,7 +53,7 @@ use crate::audio_schedule::sample_position;
 use crate::frame_rate::FrameRate;
 use crate::keyframe::{keyframe_tolerance, nearest_keyframe_inside, sample_keyframes, upsert_keyframe, ClipProperty, Easing, Keyframe, KeyframeTarget};
 use crate::keyframe::ClipMotion;
-use crate::project::{PlacedRect, ClipPlacement, speed_in_range, speed_milli, Clip, ClipAnimation, ClipBeats, ClipDenoise, ClipMatte, ClipVoice, Effect, Marker, Project, SubtitleTrack, TextContent, Track, TrackKind, Transition, SPEED_SCALE, TEXT_SOURCE, CensorContent, EffectRegion, CENSOR_SOURCE, MAX_PLACEMENT_OFFSET, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH};
+use crate::project::{PlacedRect, ClipPlacement, speed_in_range, speed_milli, Clip, ClipAnimation, ClipBeats, ClipDenoise, ClipMatte, ClipVoice, Effect, Marker, Project, SubtitleTrack, TextContent, Track, TrackKind, Transition, SPEED_SCALE, TEXT_SOURCE, CensorContent, EffectRegion, CENSOR_SOURCE, ADJUSTMENT_SOURCE, MAX_PLACEMENT_OFFSET, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH};
 use crate::tracking::{Follow, MotionTrack, TrackLock, TrackSample};
 use crate::render::ClipKey;
 use crate::time::Time;
@@ -1431,6 +1431,16 @@ pub fn set_source_beats(project: &Project, source: &str, beats: ClipBeats) -> Re
 /// A censor clip hiding with `censor` from `start` for `duration`, its box at `placement`.
 pub fn censor_clip(start: Time, duration: Time, censor: CensorContent, placement: Option<ClipPlacement>) -> Clip {
     Clip { source: CENSOR_SOURCE.to_owned(), placement, text: None, censor: Some(censor), ..text_clip(start, duration, TextContent::new("", 1.0)) }
+}
+
+/// An adjustment clip from `start` for `duration`, with no effects yet.
+pub fn adjustment_clip(start: Time, duration: Time) -> Clip {
+    Clip { source: ADJUSTMENT_SOURCE.to_owned(), text: None, ..text_clip(start, duration, TextContent::new("", 1.0)) }
+}
+
+/// Adds an adjustment clip to `track` (a video track), refused like [`add_clip`].
+pub fn add_adjustment_clip(project: &Project, track: usize, start: Time, duration: Time) -> Result<Project, EditError> {
+    add_clip(project, track, adjustment_clip(start, duration))
 }
 
 /// Adds a censor clip to `track` (a sticker track), refused like [`add_clip`].

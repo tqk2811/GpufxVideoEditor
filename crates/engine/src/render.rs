@@ -131,6 +131,16 @@ pub trait Compositor {
         Err(RenderError("censor regions are not supported by this compositor".to_owned()))
     }
 
+    /// Runs `effects` on `base`, the picture of the tracks below an adjustment clip, and returns
+    /// that picture mixed with `base` by the opacity of `transform` (placed as `transform` says, so a
+    /// clip with no placement covers the frame), as a new image; the caller still releases `base`.
+    /// `base` may be the image of [`Compositor::blank`]. The default refuses, for a backend without
+    /// adjustment clips.
+    #[allow(clippy::too_many_arguments)]
+    fn adjust(&mut self, _key: ClipKey, _base: Self::Image, _effects: &[Effect], _transform: ClipTransform, _clock: ClipClock, _at: FrameContext) -> Result<Self::Image, RenderError> {
+        Err(RenderError("adjustment clips are not supported by this compositor".to_owned()))
+    }
+
     /// Draws `top` over `base`.
     fn composite(
         &mut self,
@@ -502,6 +512,20 @@ impl<C: Compositor> FrameRenderer<C> {
                     canvas = Some(hidden.map_err(failed)?);
                     continue;
                 }
+                // Nor does an adjustment clip: its effects change what the tracks below made.
+                if sample.model.is_adjustment() {
+                    let base = match canvas {
+                        Some(base) => base,
+                        None => compositor.blank().map_err(failed)?,
+                    };
+                    let key = ClipKey { track: layer.track, clip: sample.clip };
+                    let own = regions_now(project, sample, effects_at(sample.effects, sample.offset), at.time);
+                    let added = animation_effects(&sample.model.animation, sample.clock, project.output.frame_rate);
+                    let adjusted = with_preset_fallback(&own, added, |effects| compositor.adjust(key, base, effects, sample.transform, sample.clock, at));
+                    compositor.release(base);
+                    canvas = Some(adjusted.map_err(failed)?);
+                    continue;
+                }
             }
             let image = match render_layer(compositor, &mut self.decoders, &mut kept, layer.track, &layer.content, at, project) {
                 Ok(image) => image,
@@ -660,6 +684,14 @@ mod tests {
             let mut journal = self.journal.borrow_mut();
             journal.acquired += 1;
             journal.events.push(format!("f{} censor {:?} x{:.2}", at.index, region.mode, region.rect.x));
+            Ok(journal.acquired)
+        }
+
+        fn adjust(&mut self, key: ClipKey, _base: usize, effects: &[Effect], transform: ClipTransform, _clock: ClipClock, at: FrameContext) -> Result<usize, RenderError> {
+            let mut journal = self.journal.borrow_mut();
+            journal.acquired += 1;
+            let packages: Vec<&str> = effects.iter().map(|effect| effect.package.as_str()).collect();
+            journal.events.push(format!("f{} adjust {}:{} {packages:?} x{:.2}", at.index, key.track, key.clip, transform.opacity));
             Ok(journal.acquired)
         }
 
@@ -1193,6 +1225,24 @@ mod tests {
         assert_eq!(journal.events.iter().filter(|event| event.contains("censor Pixelate")).count(), 2, "{:?}", journal.events);
         // With nothing below, the region changes the blank frame.
         assert_eq!(journal.events[0], "blank");
+        assert_eq!(journal.acquired, journal.released, "every image is given back");
+    }
+
+    const ADJUSTMENT: &str = r#"{"version":1,"output":{"width":16,"height":16,"frame_rate":{"num":900,"den":1}},"tracks":[
+        {"clips":[{"source":"a","start":0,"source_in":0,"duration":300}]},
+        {"clips":[{"source":"adjustment:","start":100,"source_in":0,"duration":100,"motion":{"opacity":0.5},"effects":[{"package":"invert","params":{}}]}]},
+        {"clips":[{"source":"b","start":0,"source_in":0,"duration":300}]}]}"#;
+
+    #[test]
+    fn an_adjustment_clip_changes_the_tracks_below_inside_its_range_and_opens_no_decoder() {
+        let (journal, summary) = run(ADJUSTMENT);
+        assert_eq!(summary.frames, 3);
+        assert!(!journal.events.iter().any(|event| event.contains("adjustment:")), "no decoder for the clip: {:?}", journal.events);
+        let adjusted: Vec<&String> = journal.events.iter().filter(|event| event.contains(" adjust ")).collect();
+        assert_eq!(adjusted, vec![&"f1 adjust 1:0 [\"invert\"] x0.50".to_owned()], "{:?}", journal.events);
+        // Drawn after the track below and before the track above.
+        let at = |needle: &str| journal.events.iter().position(|event| event.starts_with(needle)).unwrap_or_else(|| panic!("{needle}: {:?}", journal.events));
+        assert!(at("f1 clip 0:0") < at("f1 adjust") && at("f1 adjust") < at("f1 clip 2:0"), "{:?}", journal.events);
         assert_eq!(journal.acquired, journal.released, "every image is given back");
     }
 

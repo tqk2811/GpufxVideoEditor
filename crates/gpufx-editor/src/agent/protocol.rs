@@ -205,6 +205,9 @@ pub enum AgentEdit {
     /// sticker track with room or a new one. `placement` absent: a third of the frame wide in the
     /// middle.
     CensorAdd { track: Option<usize>, start: Time, duration: Time, placement: Option<ClipPlacement>, censor: engine::CensorContent },
+    /// An adjustment clip, with no effects yet, from `start` for `duration` on video track
+    /// `track`, or on the top track when it is a video track with room, or a new video track on top.
+    AdjustmentAdd { track: Option<usize>, start: Time, duration: Time },
     /// Makes `clip` follow motion track `track_id` through `reference`, the clip that shows the
     /// tracked file, anchored at the source time `reference` shows at timeline time `at` (its start
     /// when absent): there the clip stands where it is placed.

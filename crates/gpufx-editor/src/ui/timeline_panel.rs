@@ -397,6 +397,11 @@ fn add_track_menu(ui: &mut egui::Ui, state: &mut EditorState, rect: Rect) {
                 state.add_track(TrackKind::Text);
                 ui.close();
             }
+            ui.separator();
+            if ui.button(language.t(Message::AddAdjustmentLayer)).on_hover_text(language.t(Message::AddAdjustmentLayerHint)).clicked() {
+                state.add_adjustment_at_playhead();
+                ui.close();
+            }
         });
     });
 }
@@ -602,7 +607,7 @@ fn draw_rows(ui: &egui::Ui, state: &EditorState, tracks_rect: Rect) {
             let rect = span_rect(state, tracks_rect, row, clip.start, clip.start.saturating_add(clip.duration));
             if rect.intersects(tracks_rect) {
                 let dragged = state.drag.is_some_and(|drag| drag.key == key);
-                draw_clip(&painter, &ClipPaint { clip, kind: track.kind, rect, clip_area: tracks_rect, selected: state.selection() == Some(key), dragged, hidden: track.hidden, visuals: Some(&state.visuals), pixels_per_second: state.view.pixels_per_second(), beats: state.project().clip_beats(clip), motion: state.motion_track_for(key) });
+                draw_clip(&painter, &ClipPaint { clip, kind: track.kind, language: state.language(), rect, clip_area: tracks_rect, selected: state.selection() == Some(key), dragged, hidden: track.hidden, visuals: Some(&state.visuals), pixels_per_second: state.view.pixels_per_second(), beats: state.project().clip_beats(clip), motion: state.motion_track_for(key) });
             }
         }
         draw_transitions(&painter, state, tracks_rect, row, t, track);
@@ -614,6 +619,8 @@ fn draw_rows(ui: &egui::Ui, state: &EditorState, tracks_rect: Rect) {
 pub struct ClipPaint<'a> {
     pub clip: &'a Clip,
     pub kind: TrackKind,
+    /// The language of the name of an adjustment clip, which names no file.
+    pub language: Language,
     pub rect: Rect,
     /// The part of the screen clips may draw in.
     pub clip_area: Rect,
@@ -648,6 +655,7 @@ pub fn draw_clip(painter: &egui::Painter, paint: &ClipPaint<'_>) {
     let (body, header) = match paint.kind {
         TrackKind::Text => (theme::text_clip(), theme::text_clip_header()),
         _ if paint.clip.is_text() => (theme::text_clip(), theme::text_clip_header()),
+        _ if paint.clip.is_adjustment() => (theme::adjustment_clip(), theme::adjustment_clip_header()),
         TrackKind::Video | TrackKind::Sticker => (theme::video_clip(), theme::video_clip_header()),
         TrackKind::Audio => (theme::audio_clip(), theme::audio_clip_header()),
     };
@@ -662,7 +670,8 @@ pub fn draw_clip(painter: &egui::Painter, paint: &ClipPaint<'_>) {
         icons::paint(&text, Rect::from_min_size(name_at - Vec2::new(0.0, TEXT_ICON_SIDE / 2.0), Vec2::splat(TEXT_ICON_SIDE)), Icon::Text, theme::on_clip());
         name_at.x += TEXT_ICON_SIDE + 4.0;
     }
-    text.text(name_at, Align2::LEFT_CENTER, clip_name(paint.clip), FontId::proportional(11.0), theme::on_clip());
+    let name = if paint.clip.is_adjustment() { paint.language.t(Message::AdjustmentLayer).into() } else { clip_name(paint.clip) };
+    text.text(name_at, Align2::LEFT_CENTER, name, FontId::proportional(11.0), theme::on_clip());
     if paint.clip.has_speed() {
         let at = strip.right_center() - Vec2::new(6.0, 0.0);
         let font = FontId::proportional(11.0);
@@ -672,7 +681,7 @@ pub fn draw_clip(painter: &egui::Painter, paint: &ClipPaint<'_>) {
         text.galley(badge.min, galley, theme::on_clip_accent());
     }
     // A text or censor clip names no file, so there is no picture or sound to probe.
-    if let Some(visuals) = paint.visuals.filter(|_| !paint.clip.is_text() && !paint.clip.is_censor()) {
+    if let Some(visuals) = paint.visuals.filter(|_| paint.clip.names_file()) {
         draw_clip_media(painter, paint, &mut visuals.borrow_mut(), paint.rect.with_min_y(strip.bottom()));
     }
     if paint.kind.shows_picture() {

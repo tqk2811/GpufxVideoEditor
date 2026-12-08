@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use engine::{add_clip, add_track, move_clip, text_clip, validate, AcceptAll, ClipKey, EditError, Project, TextContent, Time, TrackKind, ValidationError, TEXT_SOURCE};
+use engine::{add_adjustment_clip, add_clip, add_track, move_clip, text_clip, validate, AcceptAll, ClipKey, EditError, Project, TextContent, Time, TrackKind, ValidationError, TEXT_SOURCE};
 
 const STICKER: &str = "asset:sticker/p/images/a.png";
 
@@ -77,4 +77,33 @@ fn new_kinds_round_trip_in_the_project_file() {
     assert!(json.contains("\"sticker\"") && json.contains("\"text\""), "{json}");
     assert_eq!(Project::from_json(&json).unwrap(), p);
     assert!(validate(&p, &AcceptAll).is_empty());
+}
+
+#[test]
+fn an_adjustment_clip_goes_on_a_video_track_and_round_trips() {
+    let p = with_tracks(&[TrackKind::Video, TrackKind::Audio, TrackKind::Sticker, TrackKind::Text]);
+    let got: Vec<bool> = TrackKind::ALL.iter().map(|kind| kind.accepts_source(engine::ADJUSTMENT_SOURCE)).collect();
+    assert_eq!(got, [true, false, false, false]);
+    for track in 1..4 {
+        assert!(add_adjustment_clip(&p, track, Time::ZERO, t(9000)).is_err(), "track {track}");
+    }
+    let mut p = add_adjustment_clip(&p, 0, Time::ZERO, t(9000)).unwrap();
+    p.tracks[0].clips[0].effects.push(serde_json::from_str(r#"{"package":"invert"}"#).unwrap());
+    p.tracks[0].clips[0].motion.opacity = 0.5;
+    assert!(p.tracks[0].clips[0].is_adjustment());
+    let json = serde_json::to_string(&p).unwrap();
+    assert!(json.contains("\"adjustment:\""), "{json}");
+    let back = Project::from_json(&json).unwrap();
+    assert_eq!(back, p);
+    assert!(back.tracks[0].clips[0].is_adjustment());
+    assert!(validate(&p, &AcceptAll).is_empty(), "{:?}", validate(&p, &AcceptAll));
+}
+
+#[test]
+fn an_adjustment_clip_takes_no_transition() {
+    let p = with_tracks(&[TrackKind::Video]);
+    let p = add_adjustment_clip(&p, 0, Time::ZERO, t(9000)).unwrap();
+    let mut p = add_adjustment_clip(&p, 0, t(9000), t(9000)).unwrap();
+    p.tracks[0].transitions.push(serde_json::from_str(r#"{"after_clip":0,"package":"xfade","duration":3000}"#).unwrap());
+    assert!(validate(&p, &AcceptAll).iter().any(|error| matches!(error, ValidationError::InvalidAdjustment { clip: 0, .. })), "{:?}", validate(&p, &AcceptAll));
 }

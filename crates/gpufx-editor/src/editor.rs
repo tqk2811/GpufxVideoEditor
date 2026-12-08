@@ -1633,6 +1633,9 @@ impl EditorState {
             // The box's own shape, in output pixels, stands for the shape of a source.
             return censor.aspect;
         }
+        if clip.is_adjustment() {
+            return self.project().output_aspect();
+        }
         match &clip.text {
             Some(text) => self.text_shapes.borrow_mut().shape(&self.resolved_font(text), self.project().output.height).aspect,
             None => self.source_aspect(&clip.source),
@@ -1670,7 +1673,7 @@ impl EditorState {
     /// Whether the shape of the picture of `clip` is known: always for text, which is measured on
     /// the spot, and for media once the probe has said.
     fn clip_shape_known(&self, clip: &Clip) -> bool {
-        clip.is_text() || clip.is_censor() || self.source_shape_known(&clip.source)
+        !clip.names_file() || self.source_shape_known(&clip.source)
     }
 
     /// The value of a property of clip `key` shown in the panels, at the playhead when it is on the
@@ -1854,7 +1857,7 @@ impl EditorState {
         let track = self.project().tracks.get(key.track)?;
         let clip = track.clips.get(key.clip)?;
         // A text or censor clip names no file, so there is nothing to ask the library about.
-        if clip.is_text() || clip.is_censor() {
+        if !clip.names_file() {
             return None;
         }
         let length = self.library.probed_duration(&clip.source, track.kind)?;
@@ -2362,6 +2365,27 @@ impl EditorState {
         if added {
             self.selection = clip_at(self.project(), track, start);
             self.status = Status::Info(Message::CensorAdded);
+        }
+        added
+    }
+
+    /// Adds an adjustment clip at the playhead, selected, as one undo step: on the top track when
+    /// it is a video track with room there, otherwise on a new video track on top, so the clip is
+    /// above what it changes. Whether it was added.
+    pub fn add_adjustment_at_playhead(&mut self) -> bool {
+        if self.edits_blocked() {
+            return false;
+        }
+        let (start, duration) = (self.playhead, DEFAULT_IMAGE_DURATION);
+        let top = adjustment_track(self.project(), start, duration);
+        let track = top.unwrap_or(self.project().tracks.len());
+        let added = self.run(|project| {
+            let with_track = if top.is_none() { add_track(project, TrackKind::Video)? } else { project.clone() };
+            engine::add_adjustment_clip(&with_track, track, start, duration)
+        });
+        if added {
+            self.selection = clip_at(self.project(), track, start);
+            self.status = Status::Info(Message::AdjustmentLayerAdded);
         }
         added
     }
@@ -3057,9 +3081,22 @@ pub fn censor_placement(output: (u32, u32), censor: &engine::CensorContent) -> e
     engine::ClipPlacement { x: (1.0 - width) / 2.0, y: (1.0 - height) / 2.0, width }
 }
 
+/// The track an adjustment clip from `start` for `duration` goes on when none is named: the top
+/// track when it is a video track with room there, so the clip is above everything it changes.
+/// `None`: a new video track on top.
+pub fn adjustment_track(project: &Project, start: Time, duration: Time) -> Option<usize> {
+    project.tracks.len().checked_sub(1).filter(|&index| {
+        let track = &project.tracks[index];
+        track.kind == TrackKind::Video && !track.locked && !track.hidden && nearest_free_start(track, None, duration, start) == Some(start)
+    })
+}
+
 pub fn clip_name(clip: &Clip) -> std::borrow::Cow<'_, str> {
     if clip.is_censor() {
         return "censor".into();
+    }
+    if clip.is_adjustment() {
+        return "adjustment".into();
     }
     let Some(text) = &clip.text else { return clip_label(&clip.source).into() };
     let line = text.content.lines().next().unwrap_or("").trim();

@@ -160,7 +160,7 @@ impl TrackKind {
         let censor = source == CENSOR_SOURCE;
         match self {
             TrackKind::Video => !text && !censor && !is_sticker_source(source),
-            TrackKind::Audio => !text && !censor && !is_image_source(source) && !is_sticker_source(source),
+            TrackKind::Audio => !text && !censor && source != ADJUSTMENT_SOURCE && !is_image_source(source) && !is_sticker_source(source),
             TrackKind::Sticker => !text && (is_image_source(source) || is_sticker_source(source) || source == CENSOR_SOURCE),
             TrackKind::Text => text,
         }
@@ -290,6 +290,11 @@ pub struct Clip {
 
 /// The `source` of every censor clip. Like [`TEXT_SOURCE`] it names no file.
 pub const CENSOR_SOURCE: &str = "censor:";
+
+/// The `source` of every adjustment clip: a clip of a video track with no picture of its own,
+/// whose effects change the picture of the tracks below it while it lasts (see
+/// [`crate::render::Compositor::adjust`]). Like [`TEXT_SOURCE`] it names no file.
+pub const ADJUSTMENT_SOURCE: &str = "adjustment:";
 
 /// The shape of a censor region or of the region of an effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1651,7 +1656,18 @@ impl Clip {
     /// Whether the clip shows the same picture all the time, an image or text: it has no sound,
     /// no speed and no source length to run out of.
     pub fn is_still(&self) -> bool {
-        self.is_image() || self.is_text() || self.is_censor()
+        self.is_image() || self.is_text() || self.is_censor() || self.is_adjustment()
+    }
+
+    /// Whether the clip is an adjustment clip (see [`ADJUSTMENT_SOURCE`]).
+    pub fn is_adjustment(&self) -> bool {
+        self.source == ADJUSTMENT_SOURCE
+    }
+
+    /// Whether `source` names a file (or an asset) to read: not text, a censor region or an
+    /// adjustment clip.
+    pub fn names_file(&self) -> bool {
+        !self.is_text() && !self.is_censor() && !self.is_adjustment()
     }
 
     /// Whether the clip is a censor region.

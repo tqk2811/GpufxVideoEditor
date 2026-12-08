@@ -14,10 +14,6 @@ Tốc độ đổi dần trong một clip, dùng chung bộ ease có tham số. 
 
 Đồ thị thời gian nguồn theo thời gian timeline, tổng quát hơn speed ramp (tua lại, dừng, chạy tiếp trong một clip). Ghi ngày 2026-12-01.
 
-## adjustment layer
-
-Clip trên track áp effect/LUT cho mọi track bên dưới trong khoảng thời gian của nó; compositor áp effect lên ảnh đã ghép tới lớp đó. Ghi ngày 2026-12-01.
-
 ## gộp nhiều clip thành một clip (compound/nested clip)
 
 Chọn nhiều clip gộp lại, rồi cắt, đổi tốc độ, gắn effect như clip thường. Ghi ngày 2026-12-01.

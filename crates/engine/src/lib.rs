@@ -49,7 +49,7 @@ pub use audio_schedule::{
     MIX_SAMPLE_RATE,
 };
 pub use edit::{
-    add_censor_clip, censor_clip, set_censor, set_follow, set_lock, set_effect_region, set_motion_track, remove_motion_track, set_track_sample, set_track_smooth, bake_follow, bake_lock, MAX_BAKED_KEYFRAMES, apply_track_run, fit_track_run, TrackRun,
+    add_censor_clip, censor_clip, add_adjustment_clip, adjustment_clip, set_censor, set_follow, set_lock, set_effect_region, set_motion_track, remove_motion_track, set_track_sample, set_track_smooth, bake_follow, bake_lock, MAX_BAKED_KEYFRAMES, apply_track_run, fit_track_run, TrackRun,
     add_clip, add_effect, add_subtitle_track, add_text_clip, restyle_track, text_clip, ClipRestyle, set_text, set_animation, add_track, remove_track, add_transition, add_transition_report, set_animation_report, ReleasedHold, clip_at, delete_clip, move_clip,
     nearest_free_start, remove_effect, remove_keyframe, remove_transition, set_effect_params, set_effect_params_at, set_fades, set_gain, set_denoise, set_matte, set_voice, add_marker, add_marker_report, remove_marker, move_marker, move_marker_report, set_marker, set_beats, set_source_beats,
     set_frame_rate, set_keyframe, set_motion_path, set_motion_value, set_muted, set_opacity, set_output_size, set_placement, set_placement_at, set_reverse, set_rotation, set_speed, set_track_hidden, set_track_locked, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, EditError, EditHistory,
@@ -59,7 +59,7 @@ pub use keyframe::{
     effects_at, keyframe_neighbors, keyframe_tolerance, nearest_keyframe, nearest_keyframe_inside, sample_keyframes, ClipMotion, ClipProperty, ClipTransform, Easing, Keyframe, KeyframeTarget, MAX_KEYFRAMES, MAX_KEYFRAME_TIME, MAX_ROTATION,
 };
 pub use project::{
-    ClipPlacement, PlacedRect, CensorContent, CensorMode, EffectRegion, RegionShape, CENSOR_SOURCE, CENSOR_ASPECT_RANGE, MAX_CENSOR_BLOCK, MAX_CENSOR_BLUR, REGION_EFFECTS, MAX_PLACEMENT_OFFSET, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH,
+    ClipPlacement, PlacedRect, CensorContent, CensorMode, EffectRegion, RegionShape, CENSOR_SOURCE, ADJUSTMENT_SOURCE, CENSOR_ASPECT_RANGE, MAX_CENSOR_BLOCK, MAX_CENSOR_BLUR, REGION_EFFECTS, MAX_PLACEMENT_OFFSET, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH,
     Beat, ClipBeats, Marker, MAX_BEATS, MAX_MARKER_LABEL, MAX_TEMPO, ClipDenoise, ClipMatte, MatteModel, MAX_MATTE_PIXELS, MAX_MATTE_TEMPORAL, ClipVoice, DenoiseMode, VoiceEffect, VoicePreset, MAX_PITCH_SEMITONES, ROBOT_HZ,
     AudioOutput, Clip, Effect, LoadError, Output, Project, SubtitleTrack, Track, TrackKind, Transition,
     FontRef, Rgba, TextAlign, ClipAnimation, AnimationRef, TextBackground, TextContent, TextOutline, TextShadow, TextInnerShadow, TextPaint, GradientStop, TextTexture, TextureFit, TextImageRef, TexturePackType, polar_to_offset, offset_to_polar, MAX_TEXT_OUTLINES, MAX_TEXT_SHADOWS, MAX_GRADIENT_STOPS, MAX_TEXT_OUTLINE_WIDTH, MAX_TEXT_SHADOW_DISTANCE, MAX_TEXT_SHADOW_BLUR, TEXT_TEXTURE_SCALE_RANGE, MAX_TEXTURE_CELLS, TextGlow

@@ -76,6 +76,8 @@ pub struct Palette {
     pub text_clip_header: Color32,
     pub audio_clip: Color32,
     pub audio_clip_header: Color32,
+    pub adjustment_clip: Color32,
+    pub adjustment_clip_header: Color32,
     pub selected: Color32,
     pub playhead: Color32,
     pub transition: Color32,
@@ -121,6 +123,8 @@ pub const DARK: Palette = Palette {
     text_clip_header: Color32::from_rgb(74, 32, 60),
     audio_clip: Color32::from_rgb(20, 92, 88),
     audio_clip_header: Color32::from_rgb(13, 62, 60),
+    adjustment_clip: Color32::from_rgb(96, 76, 22),
+    adjustment_clip_header: Color32::from_rgb(66, 50, 12),
     selected: Color32::from_rgb(190, 176, 255),
     playhead: Color32::WHITE,
     transition: Color32::from_rgba_premultiplied(84, 62, 170, 190),
@@ -157,6 +161,8 @@ pub const LIGHT: Palette = Palette {
     text_clip_header: Color32::from_rgb(112, 40, 84),
     audio_clip: Color32::from_rgb(24, 118, 112),
     audio_clip_header: Color32::from_rgb(16, 88, 84),
+    adjustment_clip: Color32::from_rgb(132, 98, 18),
+    adjustment_clip_header: Color32::from_rgb(100, 72, 10),
     selected: Color32::from_rgb(72, 44, 190),
     playhead: Color32::from_rgb(230, 110, 0),
     transition: Color32::from_rgba_premultiplied(112, 90, 200, 190),
@@ -204,7 +210,7 @@ macro_rules! colours {
 
 colours!(
     background, panel, panel_raised, border, text, text_dim, accent, accent_soft, accent_text, refused, row_even, row_odd, ruler, tick, video_clip,
-    video_clip_header, text_clip, text_clip_header, audio_clip, audio_clip_header, selected, playhead, transition, on_accent, on_clip, on_clip_accent, drop_outline, thumb_bg,
+    video_clip_header, text_clip, text_clip_header, audio_clip, audio_clip_header, adjustment_clip, adjustment_clip_header, selected, playhead, transition, on_accent, on_clip, on_clip_accent, drop_outline, thumb_bg,
     field_bg, hover, bars, bars_muted, marker,
 );
 
@@ -490,7 +496,7 @@ mod tests {
                 pairs.push((format!("refused on {surface}"), c.refused, bg, 4.5));
             }
             pairs.push(("text on accent_soft".into(), c.text, c.accent_soft, 4.5));
-            for (clip, bg) in [("video", c.video_clip), ("video header", c.video_clip_header), ("text", c.text_clip), ("text header", c.text_clip_header), ("audio", c.audio_clip), ("audio header", c.audio_clip_header)] {
+            for (clip, bg) in [("video", c.video_clip), ("video header", c.video_clip_header), ("text", c.text_clip), ("text header", c.text_clip_header), ("audio", c.audio_clip), ("audio header", c.audio_clip_header), ("adjustment", c.adjustment_clip), ("adjustment header", c.adjustment_clip_header)] {
                 pairs.push((format!("on_clip on {clip}"), c.on_clip, bg, 4.5));
             }
             pairs.push(("on_clip_accent on video header".into(), c.on_clip_accent, c.video_clip_header, 4.5));

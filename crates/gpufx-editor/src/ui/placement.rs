@@ -149,7 +149,7 @@ fn target(state: &EditorState) -> Option<(ClipKey, ClipTransform, ClipTransform,
         engine::follow_transform(state.project(), follow, &mut transform, state.playhead());
         engine::follow_transform(state.project(), follow, &mut shown, state.playhead());
     }
-    if clip.is_text() || clip.is_censor() {
+    if !clip.names_file() {
         return Some((key, transform, shown, state.clip_aspect(clip)));
     }
     let mut visuals = state.visuals.borrow_mut();

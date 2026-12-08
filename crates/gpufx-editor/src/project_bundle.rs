@@ -53,7 +53,7 @@ fn for_each_path(project: &mut Project, mut visit: impl FnMut(&mut String)) {
         for path in texture_files(clip) {
             visit(path);
         }
-        if !is_asset_source(&clip.source) && !clip.is_text() && !clip.is_censor() {
+        if !is_asset_source(&clip.source) && clip.names_file() {
             visit(&mut clip.source);
         }
     }

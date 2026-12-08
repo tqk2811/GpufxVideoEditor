@@ -471,6 +471,9 @@ pub enum SourceFrame {
     Units(Arc<MovingText>),
     /// A frame of an animated picture not uploaded yet (see [`D3d12Compositor::resolve_frame`]).
     Animated { animation: Arc<AnimatedStill>, index: usize },
+    /// The picture of the tracks below an adjustment clip, read as the clip's frame (see
+    /// [`D3d12Compositor::adjust_impl`]). Opaque, at the project size.
+    Canvas(D3d12Frame),
 }
 
 /// An animated picture, such as an animated WebP sticker. Its decoded frames are on the CPU,
@@ -519,6 +522,7 @@ impl SourceFrame {
             Self::Step { .. } => Err("a karaoke step was read before it was drawn".to_owned()),
             Self::Units(_) => Err("a text frame was read before it was drawn".to_owned()),
             Self::Animated { .. } => Err("an animated frame was read before it was uploaded".to_owned()),
+            Self::Canvas(frame) => Ok(frame.clone()),
         }
     }
 
@@ -528,6 +532,7 @@ impl SourceFrame {
             Self::Still(still) => still.aspect,
             Self::Step { .. } | Self::Units(_) => 1.0,
             Self::Animated { animation, .. } => animation.picture.frames[0].aspect(),
+            Self::Canvas(frame) => f64::from(frame.width) / f64::from(frame.height.max(1)),
         }
     }
 
@@ -553,6 +558,7 @@ impl SourceFrame {
             Self::Still(still) => {
                 still.fence_value.fetch_max(value, Ordering::Relaxed);
             }
+            Self::Canvas(frame) => frame.fence_value = frame.fence_value.max(value),
             Self::Step { .. } | Self::Units(_) | Self::Animated { .. } => {}
         }
     }
@@ -563,7 +569,7 @@ impl SourceFrame {
     }
 
     fn is_still(&self) -> bool {
-        matches!(self, Self::Still(_) | Self::Step { .. } | Self::Units(_) | Self::Animated { .. })
+        matches!(self, Self::Still(_) | Self::Step { .. } | Self::Units(_) | Self::Animated { .. } | Self::Canvas(_))
     }
 }
 
@@ -2229,6 +2235,22 @@ impl Compositor for D3d12Compositor {
         self.checked_output(output)
     }
 
+    fn adjust(&mut self, key: ClipKey, base: ImageId, effects: &[ProjectEffect], transform: ClipTransform, clock: ClipClock, at: FrameContext) -> Result<ImageId, RenderError> {
+        // The blank frame has no texture: a black picture stands for it, so an effect that
+        // brightens or tints shows over nothing too.
+        if base == BLANK_IMAGE {
+            let black = CensorRegion { rect: PlacedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }, rotation: 0.0, shape: RegionShape::Rect, points: Vec::new(), feather: 0.0, mode: CensorMode::Solid { color: [0, 0, 0, 255] }, opacity: 1.0, quad: None };
+            let black = self.hide(BLANK_IMAGE, &black, 1.0, &Self::info(at)).map_err(RenderError)?;
+            if black == BLANK_IMAGE {
+                return Err(RenderError("no black picture for an adjustment clip over nothing".to_owned()));
+            }
+            let result = self.adjust_impl(key, black, effects, transform, clock, at);
+            self.release_image(black);
+            return result;
+        }
+        self.adjust_impl(key, base, effects, transform, clock, at)
+    }
+
     fn blank(&mut self) -> Result<ImageId, RenderError> {
         self.blank_impl()
     }
@@ -2251,6 +2273,21 @@ impl Compositor for D3d12Compositor {
 }
 
 impl D3d12Compositor {
+    /// [`Compositor::adjust`] on a real image: the clip's effects run on `base` as on the frame of
+    /// a still clip, the result is placed with the clip's opacity and drawn over `base`.
+    fn adjust_impl(&mut self, key: ClipKey, base: ImageId, effects: &[ProjectEffect], transform: ClipTransform, clock: ClipClock, at: FrameContext) -> Result<ImageId, RenderError> {
+        let mut frame = SourceFrame::Canvas(self.images[base.0].frame(self.width, self.height));
+        let top = self.prepare_picture(key, &mut frame, effects, None, transform, clock, Self::info(at));
+        if let SourceFrame::Canvas(read) = &frame {
+            let image = &mut self.images[base.0];
+            image.fence_value = image.fence_value.max(read.fence_value);
+        }
+        let top = top?;
+        let result = self.composite_impl(base, top, at);
+        self.release_image(top);
+        result
+    }
+
     /// [`Compositor::prepare_clip`] once the matte, if any, is done: `matted` is the cut-out
     /// picture at the project size that stands for the frame.
     #[allow(clippy::too_many_arguments)]

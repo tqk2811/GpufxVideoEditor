@@ -28,6 +28,24 @@ fn censor_add_makes_a_sticker_track_and_refuses_an_unknown_mode() {
 }
 
 #[test]
+fn adjustment_add_puts_the_clip_on_top_and_takes_effects() {
+    let mut session = FileSession::with_roots(vec![packages_root()]);
+    let added = call_ok(&mut session, "adjustment_add", json!({"expected_revision": 0, "start": 0, "duration": 90_000}));
+    assert_eq!(added["clip"], json!({"track": 0, "clip": 0}));
+    // The top track is a video track with room, so the next one goes beside the first.
+    let next = call_ok(&mut session, "adjustment_add", json!({"expected_revision": revision(&added), "start": 90_000, "duration": 90_000}));
+    assert_eq!(next["clip"], json!({"track": 0, "clip": 1}));
+    let sticker = call_ok(&mut session, "track_add", json!({"expected_revision": revision(&next), "kind": "sticker"}));
+    // A sticker track on top: a new video track goes above it.
+    let above = call_ok(&mut session, "adjustment_add", json!({"expected_revision": revision(&sticker), "start": 0, "duration": 90_000}));
+    assert_eq!(above["clip"], json!({"track": 2, "clip": 0}));
+    let project = project_of(&mut session);
+    assert_eq!(project.tracks[2].kind, engine::TrackKind::Video);
+    assert!(project.tracks[2].clips[0].is_adjustment());
+    assert_eq!(call_err(&mut session, "adjustment_add", json!({"expected_revision": revision(&above), "track": 1, "start": 0, "duration": 90_000})).code, "invalid_project", "not on a sticker track");
+}
+
+#[test]
 fn censor_add_takes_a_polygon_with_its_points() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let points = json!([[0.0, 0.0], [1.0, 0.2], [0.5, 1.0]]);

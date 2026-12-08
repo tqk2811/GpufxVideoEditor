@@ -372,6 +372,8 @@ pub enum ValidationError {
     InvalidMotionPath { track: usize, clip: usize, field: &'static str, problem: String },
     /// A censor clip is not usable; `problem` says why.
     InvalidCensor { track: usize, clip: usize, problem: String },
+    /// An adjustment clip is not usable; `problem` says why.
+    InvalidAdjustment { track: usize, clip: usize, problem: String },
     /// The region of an effect is not usable; `problem` says why.
     InvalidEffectRegion { track: usize, clip: usize, effect: usize, problem: String },
 }
@@ -491,6 +493,7 @@ impl fmt::Display for ValidationError {
             InvalidFollow { track, clip, problem } => write!(f, "track {track}, clip {clip}: follow: {problem}"),
             InvalidLock { track, clip, problem } => write!(f, "track {track}, clip {clip}: lock: {problem}"),
             InvalidCensor { track, clip, problem } => write!(f, "track {track}, clip {clip}: censor: {problem}"),
+            InvalidAdjustment { track, clip, problem } => write!(f, "track {track}, clip {clip}: adjustment: {problem}"),
             InvalidEffectRegion { track, clip, effect, problem } => write!(f, "track {track}, clip {clip}, effect {effect}: region: {problem}"),
             FadesExceedClip { track, clip, fade_in, fade_out, duration } => write!(
                 f,
@@ -766,6 +769,11 @@ pub fn validate(project: &Project, resolver: &dyn Resolver) -> Vec<ValidationErr
                 if let Some(problem) = problem {
                     errors.push(InvalidCensor { track: t, clip: c, problem });
                 }
+            } else if clip.is_adjustment() {
+                // An adjustment clip names no file; it changes the picture of the tracks below.
+                if track.is_audio() {
+                    errors.push(InvalidAdjustment { track: t, clip: c, problem: "an adjustment clip goes on a video track".to_owned() });
+                }
             } else if track.hidden {
                 // Its structure is still checked below.
             } else if let Some(reason) = resolver.source_problem(&clip.source) {
@@ -972,6 +980,12 @@ pub fn validate(project: &Project, resolver: &dyn Resolver) -> Vec<ValidationErr
                 // A censor region changes what is under it; it has no picture to blend into another.
                 let clip = if a.is_censor() { tr.after_clip } else { tr.after_clip + 1 };
                 errors.push(InvalidCensor { track: t, clip, problem: "a censor region takes no transition".to_owned() });
+                continue;
+            }
+            if a.is_adjustment() || b.is_adjustment() {
+                // An adjustment clip has no picture of its own to blend into another.
+                let clip = if a.is_adjustment() { tr.after_clip } else { tr.after_clip + 1 };
+                errors.push(InvalidAdjustment { track: t, clip, problem: "an adjustment clip takes no transition".to_owned() });
                 continue;
             }
             if a.end() != Some(b.start) {

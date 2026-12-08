@@ -159,6 +159,9 @@ fn library(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequ
     if icons::label_button(ui, Icon::Upload, &language.t(Message::ImportFromComputer), theme::accent_soft(), theme::accent_text(), Some(ui.available_width())).clicked() {
         requests.push(UiRequest::ImportMedia { audio_only });
     }
+    if !audio_only && icons::label_button(ui, Icon::Plus, &language.t(Message::AddAdjustmentLayer), theme::accent_soft(), theme::accent_text(), Some(ui.available_width())).on_hover_text(language.t(Message::AddAdjustmentLayerHint)).clicked() {
+        state.add_adjustment_at_playhead();
+    }
     let hint = language.t(if audio_only { Message::SearchAudio } else { Message::SearchMedia });
     search_box(ui, if audio_only { &mut state.ui.audio_search } else { &mut state.ui.media_search }, &hint);
     let search = if audio_only { state.ui.audio_search.clone() } else { state.ui.media_search.clone() };

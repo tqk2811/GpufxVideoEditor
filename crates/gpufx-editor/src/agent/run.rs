@@ -594,6 +594,17 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 .map_err(refused)?;
             result.insert("clip".to_owned(), clip_json(clip_at(state.project(), track, start)));
         }
+        AgentEdit::AdjustmentAdd { track, start, duration } => {
+            let named = track.or_else(|| crate::editor::adjustment_track(state.project(), start, duration));
+            let track = named.unwrap_or(state.project().tracks.len());
+            state
+                .apply_agent_command(|project| {
+                    let with_track = if named.is_none() { engine::add_track(project, TrackKind::Video)? } else { project.clone() };
+                    engine::add_adjustment_clip(&with_track, track, start, duration)
+                })
+                .map_err(refused)?;
+            result.insert("clip".to_owned(), clip_json(clip_at(state.project(), track, start)));
+        }
         AgentEdit::ClipFollowSet { clip, track_id, reference, at, follow_scale, follow_rotation, smooth, perspective } => state
             .apply_agent_command(|project| {
                 let shown = current_clip(project, reference)?;
