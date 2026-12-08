@@ -54,6 +54,7 @@ fn one_clip_project(source: &Path, seconds: i64) -> Arc<Project> {
         markers: Vec::new(),
         beats: Default::default(),
         motion_tracks: Vec::new(),
+        compounds: Vec::new(),
     })
 }
 

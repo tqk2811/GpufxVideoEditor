@@ -2,10 +2,10 @@
 
 use crate::keyframe::{keyframes_problem, ClipProperty, MAX_ROTATION};
 use crate::frame_rate::FrameRate;
-use crate::project::{speed_in_range, Clip, Project, TextContent, TextOutline, TextPaint, MAX_GRADIENT_STOPS, MAX_TEXT_OUTLINES, MAX_TEXT_OUTLINE_WIDTH, MAX_TEXT_SHADOWS, MAX_TEXT_SHADOW_BLUR, MAX_TEXT_SHADOW_DISTANCE, TEXT_TEXTURE_SCALE_RANGE, MAX_TEXTURE_CELLS, GLOW_FALLOFF_RANGE, MAX_BLOOM_DIR, MAX_GLOW_INTENSITY, MAX_GLOW_RADIUS, MAX_LETTER_SPACING, TEXT_SOURCE, TEXT_WEIGHT_RANGE, MAX_SPEED, MIN_SPEED, MAX_PITCH_SEMITONES, MAX_MATTE_PIXELS, MAX_MATTE_TEMPORAL, MAX_BEATS, MAX_MARKER_LABEL, MAX_TEMPO, ClipBeats, is_image_source, CENSOR_SOURCE, EffectRegion};
+use crate::project::{speed_in_range, Clip, Project, MAX_COMPOUND_DEPTH, TextContent, TextOutline, TextPaint, MAX_GRADIENT_STOPS, MAX_TEXT_OUTLINES, MAX_TEXT_OUTLINE_WIDTH, MAX_TEXT_SHADOWS, MAX_TEXT_SHADOW_BLUR, MAX_TEXT_SHADOW_DISTANCE, TEXT_TEXTURE_SCALE_RANGE, MAX_TEXTURE_CELLS, GLOW_FALLOFF_RANGE, MAX_BLOOM_DIR, MAX_GLOW_INTENSITY, MAX_GLOW_RADIUS, MAX_LETTER_SPACING, TEXT_SOURCE, TEXT_WEIGHT_RANGE, MAX_SPEED, MIN_SPEED, MAX_PITCH_SEMITONES, MAX_MATTE_PIXELS, MAX_MATTE_TEMPORAL, MAX_BEATS, MAX_MARKER_LABEL, MAX_TEMPO, ClipBeats, is_image_source, CENSOR_SOURCE, EffectRegion};
 use crate::clip_animation::{find_preset, is_pack_preset, preset_is_per_unit, AnimationGroup, ANIMATION_PRESETS};
 use crate::time::Time;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 /// A style value of a text that is not a number or outside what it may be.
@@ -374,6 +374,9 @@ pub enum ValidationError {
     InvalidCensor { track: usize, clip: usize, problem: String },
     /// An adjustment clip is not usable; `problem` says why.
     InvalidAdjustment { track: usize, clip: usize, problem: String },
+    /// A compound clip, or the sub-timeline `id` (empty for a clip naming none), is not usable;
+    /// `problem` says why.
+    InvalidCompound { id: String, problem: String },
     /// The region of an effect is not usable; `problem` says why.
     InvalidEffectRegion { track: usize, clip: usize, effect: usize, problem: String },
 }
@@ -494,6 +497,7 @@ impl fmt::Display for ValidationError {
             InvalidLock { track, clip, problem } => write!(f, "track {track}, clip {clip}: lock: {problem}"),
             InvalidCensor { track, clip, problem } => write!(f, "track {track}, clip {clip}: censor: {problem}"),
             InvalidAdjustment { track, clip, problem } => write!(f, "track {track}, clip {clip}: adjustment: {problem}"),
+            InvalidCompound { id, problem } => write!(f, "compound {id:?}: {problem}"),
             InvalidEffectRegion { track, clip, effect, problem } => write!(f, "track {track}, clip {clip}, effect {effect}: region: {problem}"),
             FadesExceedClip { track, clip, fade_in, fade_out, duration } => write!(
                 f,
@@ -603,24 +607,89 @@ fn motion_errors(clip: &Clip, track: usize, c: usize, on_audio_track: bool, erro
 /// Transition geometry is defined in [`crate::schedule`]: the window is centred on the cut,
 /// `duration / 2` (rounded down) ticks on the first clip and the rest on the second.
 pub fn validate(project: &Project, resolver: &dyn Resolver) -> Vec<ValidationError> {
+    let mut errors = validate_tracks(project, resolver, false);
+    validate_compounds(project, resolver, &mut errors);
+    errors
+}
+
+/// The checks of the compounds: unique ids, no cycle, nesting at most [`MAX_COMPOUND_DEPTH`],
+/// and the tracks of each, checked as those of a project.
+fn validate_compounds(project: &Project, resolver: &dyn Resolver, errors: &mut Vec<ValidationError>) {
+    use ValidationError::InvalidCompound;
+    for (i, compound) in project.compounds.iter().enumerate() {
+        if compound.id.is_empty() || compound.id.contains(char::is_whitespace) {
+            errors.push(InvalidCompound { id: compound.id.clone(), problem: "the id must be a word".to_owned() });
+        }
+        if project.compounds[..i].iter().any(|other| other.id == compound.id) {
+            errors.push(InvalidCompound { id: compound.id.clone(), problem: "two compounds have this id".to_owned() });
+        }
+    }
+    // The depth of each compound: 1 plus the deepest it shows; `None` while on the path (a cycle).
+    fn depth<'a>(project: &'a Project, id: &'a str, memo: &mut BTreeMap<&'a str, Option<usize>>) -> Result<usize, ()> {
+        match memo.get(id) {
+            Some(Some(depth)) => return Ok(*depth),
+            Some(None) => return Err(()),
+            None => {}
+        }
+        memo.insert(id, None);
+        let mut deepest = 0;
+        if let Some(compound) = project.compound(id) {
+            for inner in compound.tracks.iter().flat_map(|track| &track.clips).filter_map(Clip::compound_id) {
+                deepest = deepest.max(depth(project, inner, memo)?);
+            }
+        }
+        memo.insert(id, Some(deepest + 1));
+        Ok(deepest + 1)
+    }
+    let mut memo = BTreeMap::new();
+    let mut graph_ok = true;
+    for compound in &project.compounds {
+        match depth(project, &compound.id, &mut memo) {
+            Err(()) => {
+                errors.push(InvalidCompound { id: compound.id.clone(), problem: "it shows itself, through the compounds inside it".to_owned() });
+                graph_ok = false;
+                memo.clear();
+            }
+            Ok(d) if d > MAX_COMPOUND_DEPTH => {
+                errors.push(InvalidCompound { id: compound.id.clone(), problem: format!("compounds nest {d} deep, more than {MAX_COMPOUND_DEPTH}") });
+                graph_ok = false;
+            }
+            Ok(_) => {}
+        }
+    }
+    if !graph_ok {
+        return;
+    }
+    for compound in &project.compounds {
+        let inner = project.compound_project(compound);
+        for error in validate_tracks(&inner, resolver, true) {
+            errors.push(InvalidCompound { id: compound.id.clone(), problem: error.to_string() });
+        }
+    }
+}
+
+/// The checks of the output (unless `nested`), the markers and the tracks of `project`.
+fn validate_tracks(project: &Project, resolver: &dyn Resolver, nested: bool) -> Vec<ValidationError> {
     use ValidationError::*;
     let mut errors = Vec::new();
 
-    if project.output.width == 0 || project.output.height == 0 {
+    // The output of a compound is that of the project, checked once.
+    if !nested && (project.output.width == 0 || project.output.height == 0) {
         errors.push(InvalidOutputSize {
             width: project.output.width,
             height: project.output.height,
         });
     }
     let frame_rate = project.output.frame_rate;
-    if !frame_rate.is_valid() {
+    if nested {
+    } else if !frame_rate.is_valid() {
         errors.push(InvalidFrameRate { frame_rate });
     } else if frame_rate.is_faster_than(FrameRate::MAX) {
         errors.push(FrameRateTooHigh { frame_rate });
     } else if FrameRate::MIN.is_faster_than(frame_rate) {
         errors.push(FrameRateTooLow { frame_rate });
     }
-    if let Some(audio) = &project.output.audio {
+    if let Some(audio) = project.output.audio.as_ref().filter(|_| !nested) {
         if audio.sample_rate != 48_000 {
             errors.push(UnsupportedSampleRate {
                 sample_rate: audio.sample_rate,
@@ -768,6 +837,10 @@ pub fn validate(project: &Project, resolver: &dyn Resolver) -> Vec<ValidationErr
                 };
                 if let Some(problem) = problem {
                     errors.push(InvalidCensor { track: t, clip: c, problem });
+                }
+            } else if let Some(id) = clip.compound_id() {
+                if project.compound(id).is_none() {
+                    errors.push(InvalidCompound { id: id.to_owned(), problem: format!("track {t}, clip {c} shows a compound the project does not have") });
                 }
             } else if clip.is_adjustment() {
                 // An adjustment clip names no file; it changes the picture of the tracks below.

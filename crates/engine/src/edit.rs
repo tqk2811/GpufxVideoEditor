@@ -53,7 +53,7 @@ use crate::audio_schedule::sample_position;
 use crate::frame_rate::FrameRate;
 use crate::keyframe::{keyframe_tolerance, nearest_keyframe_inside, sample_keyframes, upsert_keyframe, ClipProperty, Easing, Keyframe, KeyframeTarget};
 use crate::keyframe::ClipMotion;
-use crate::project::{PlacedRect, ClipPlacement, speed_in_range, speed_milli, Clip, ClipAnimation, ClipBeats, ClipDenoise, ClipMatte, ClipVoice, Effect, Marker, Project, SubtitleTrack, TextContent, Track, TrackKind, Transition, SPEED_SCALE, TEXT_SOURCE, CensorContent, EffectRegion, CENSOR_SOURCE, ADJUSTMENT_SOURCE, MAX_PLACEMENT_OFFSET, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH};
+use crate::project::{PlacedRect, ClipPlacement, speed_in_range, speed_milli, Clip, ClipAnimation, ClipBeats, ClipDenoise, ClipMatte, ClipVoice, Effect, Marker, Project, SubtitleTrack, TextContent, Track, TrackKind, Transition, SPEED_SCALE, TEXT_SOURCE, CensorContent, EffectRegion, CENSOR_SOURCE, ADJUSTMENT_SOURCE, Compound, COMPOUND_SOURCE_PREFIX, MAX_PLACEMENT_OFFSET, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH};
 use crate::tracking::{Follow, MotionTrack, TrackLock, TrackSample};
 use crate::render::ClipKey;
 use crate::time::Time;
@@ -125,6 +125,10 @@ pub enum EditError {
     BakePerspective { key: ClipKey },
     /// The clip is not locked to a motion track.
     NotLocked { key: ClipKey },
+    /// The clip is not a compound clip.
+    NotCompound { key: ClipKey },
+    /// Making or breaking apart a compound clip is refused; `reason` says why.
+    CompoundRefused { reason: &'static str },
     /// The result would not pass validation.
     Invalid(Vec<ValidationError>),
 }
@@ -135,6 +139,8 @@ impl fmt::Display for EditError {
         match self {
             TrackNotFound { track } => write!(f, "track {track} does not exist"),
             ClipNotFound { key } => write!(f, "track {}: clip {} does not exist", key.track, key.clip),
+            NotCompound { key } => write!(f, "track {}, clip {}: not a compound clip", key.track, key.clip),
+            CompoundRefused { reason } => write!(f, "{reason}"),
             EffectNotFound { key, effect } => {
                 write!(f, "track {}, clip {}: effect {effect} does not exist", key.track, key.clip)
             }
@@ -1431,6 +1437,161 @@ pub fn set_source_beats(project: &Project, source: &str, beats: ClipBeats) -> Re
 /// A censor clip hiding with `censor` from `start` for `duration`, its box at `placement`.
 pub fn censor_clip(start: Time, duration: Time, censor: CensorContent, placement: Option<ClipPlacement>) -> Clip {
     Clip { source: CENSOR_SOURCE.to_owned(), placement, text: None, censor: Some(censor), ..text_clip(start, duration, TextContent::new("", 1.0)) }
+}
+
+/// A compound clip showing the compound `id` from its start, from `start` for `duration`.
+pub fn compound_clip(start: Time, duration: Time, id: &str) -> Clip {
+    Clip { source: format!("{COMPOUND_SOURCE_PREFIX}{id}"), text: None, ..text_clip(start, duration, TextContent::new("", 1.0)) }
+}
+
+/// Moves the clips `keys` into a new compound (a sub-timeline whose time 0 is the start of the
+/// first of them, each keeping its track) and puts in their place one compound clip covering them,
+/// on the top-most of their video tracks (on a new video track above them when none is a video
+/// track). Returns the project and the key of the compound clip. Refused for clips of audio tracks
+/// (a compound has no sound yet), of locked tracks, and when a transition joins a clip of `keys` to
+/// one left out.
+pub fn make_compound(project: &Project, keys: &[ClipKey]) -> Result<(Project, ClipKey), EditError> {
+    let mut keys = keys.to_vec();
+    keys.sort_by_key(|key| (key.track, key.clip));
+    keys.dedup();
+    if keys.is_empty() {
+        return Err(EditError::CompoundRefused { reason: "no clip to put into a compound" });
+    }
+    let mut start = Time::MAX;
+    let mut end = Time::ZERO;
+    for &key in &keys {
+        unlocked(project, key.track)?;
+        let clip = clip_of(project, key)?;
+        if project.tracks[key.track].is_audio() {
+            return Err(EditError::CompoundRefused { reason: "a compound takes no audio clip" });
+        }
+        start = start.min(clip.start);
+        end = end.max(clip.end().ok_or(EditError::TimeOverflow { key })?);
+    }
+    let mut tracks: Vec<usize> = keys.iter().map(|key| key.track).collect();
+    tracks.dedup();
+    let mut next = project.clone();
+    let mut inner_tracks = Vec::new();
+    for &t in &tracks {
+        let picked: Vec<usize> = keys.iter().filter(|key| key.track == t).map(|key| key.clip).collect();
+        let track = &mut next.tracks[t];
+        if track.transitions.iter().any(|tr| picked.contains(&tr.after_clip) != picked.contains(&(tr.after_clip + 1))) {
+            return Err(EditError::CompoundRefused { reason: "a transition joins a clip of the compound to one left out" });
+        }
+        let transitions = track
+            .transitions
+            .iter()
+            .filter(|tr| picked.contains(&tr.after_clip))
+            .map(|tr| Transition { after_clip: picked.iter().position(|&c| c == tr.after_clip).expect("picked"), ..tr.clone() })
+            .collect();
+        let mut clips = Vec::new();
+        for &c in picked.iter().rev() {
+            let mut clip = remove_clip_at(track, c);
+            clip.start = clip.start.saturating_sub(start);
+            clips.insert(0, clip);
+        }
+        inner_tracks.push(Track { kind: track.kind, clips, transitions, locked: false, hidden: false, subtitle: track.subtitle.clone() });
+    }
+    let id = (1..).map(|n: u32| n.to_string()).find(|id| project.compound(id).is_none()).expect("a free id");
+    let target = match tracks.iter().rev().find(|&&t| next.tracks[t].kind == TrackKind::Video) {
+        Some(&t) => t,
+        None => {
+            let at = tracks.last().expect("not empty") + 1;
+            next.tracks.insert(at, Track { kind: TrackKind::Video, clips: Vec::new(), transitions: Vec::new(), locked: false, hidden: false, subtitle: None });
+            at
+        }
+    };
+    if overlaps_other(&next.tracks[target], None, start, end) {
+        return Err(EditError::Overlap { track: target, start, end });
+    }
+    let duration = end.saturating_sub(start);
+    next.tracks[target].clips.push(compound_clip(start, duration, &id));
+    sort_track(&mut next.tracks[target]);
+    let clip = next.tracks[target].clips.iter().position(|clip| clip.compound_id() == Some(id.as_str())).expect("just added");
+    next.compounds.push(Compound { id, tracks: inner_tracks });
+    Ok((finish(project, next)?, ClipKey { track: target, clip }))
+}
+
+/// Puts back on the timeline the clips the compound clip `key` shows, where it shows them: the
+/// part of each inside the clip's trim, moved by the clip's start. Each track of the compound goes
+/// to a track of its kind with room for all its clips, the top one closest to the track of `key`
+/// and each next one below the previous; a new track is made when none has room. The compound
+/// goes away when no other clip shows it. Refused when the clip has effects, a speed, a motion,
+/// fades or a transition, which its clips could not keep.
+pub fn break_compound(project: &Project, key: ClipKey) -> Result<Project, EditError> {
+    unlocked(project, key.track)?;
+    let clip = clip_of(project, key)?;
+    let id = clip.compound_id().ok_or(EditError::NotCompound { key })?;
+    let compound = project.compound(id).ok_or(EditError::NotCompound { key })?;
+    let plain = Clip { start: clip.start, source_in: clip.source_in, duration: clip.duration, ..compound_clip(clip.start, clip.duration, id) };
+    if *clip != plain {
+        return Err(EditError::CompoundRefused { reason: "remove the effects, speed, motion and fades of the compound clip first" });
+    }
+    let track = &project.tracks[key.track];
+    if track.transitions.iter().any(|tr| tr.after_clip == key.clip || tr.after_clip + 1 == key.clip) {
+        return Err(EditError::CompoundRefused { reason: "remove the transitions of the compound clip first" });
+    }
+    let window_start = clip.source_in;
+    let window_end = clip.source_in.saturating_add(clip.duration);
+    let shift = clip.start.saturating_sub(clip.source_in);
+
+    // Cut the clips across the edges of the trim, then drop what lies outside it.
+    let mut sub = project.compound_project(compound);
+    for track in &mut sub.tracks {
+        track.locked = false;
+    }
+    for edge in [window_start, window_end] {
+        for t in 0..sub.tracks.len() {
+            let across = sub.tracks[t].clips.iter().position(|c| c.start < edge && c.end().is_some_and(|e| e > edge));
+            if let Some(c) = across {
+                sub = split_clip(&sub, ClipKey { track: t, clip: c }, edge)?;
+            }
+        }
+    }
+    for track in &mut sub.tracks {
+        for c in (0..track.clips.len()).rev() {
+            let inner = &track.clips[c];
+            if inner.start >= window_end || inner.end().is_none_or(|e| e <= window_start) {
+                remove_clip_at(track, c);
+            }
+        }
+        for inner in &mut track.clips {
+            inner.start = inner.start.saturating_add(shift);
+        }
+    }
+
+    let mut next = project.clone();
+    remove_clip_at(&mut next.tracks[key.track], key.clip);
+    let mut anchor = key.track;
+    let mut upper = next.tracks.len();
+    for inner in sub.tracks.into_iter().rev() {
+        if inner.clips.is_empty() {
+            continue;
+        }
+        let fits = |track: &Track| track.kind == inner.kind && !track.locked && inner.clips.iter().all(|c| !overlaps_other(track, None, c.start, c.start.saturating_add(c.duration)));
+        let found = (0..upper).filter(|&i| fits(&next.tracks[i])).min_by_key(|&i| (i.abs_diff(anchor), i > anchor));
+        let target = match found {
+            Some(t) => t,
+            None => {
+                next.tracks.insert(upper, Track { kind: inner.kind, clips: Vec::new(), transitions: Vec::new(), locked: false, hidden: false, subtitle: inner.subtitle.clone() });
+                if upper <= anchor {
+                    anchor += 1;
+                }
+                upper
+            }
+        };
+        let base = next.tracks[target].clips.len();
+        let track = &mut next.tracks[target];
+        track.clips.extend(inner.clips);
+        track.transitions.extend(inner.transitions.into_iter().map(|tr| Transition { after_clip: tr.after_clip + base, ..tr }));
+        sort_track(track);
+        upper = target;
+    }
+    let id = id.to_owned();
+    if !next.all_clips().any(|c| c.compound_id() == Some(id.as_str())) {
+        next.compounds.retain(|compound| compound.id != id);
+    }
+    finish(project, next)
 }
 
 /// An adjustment clip from `start` for `duration`, with no effects yet.

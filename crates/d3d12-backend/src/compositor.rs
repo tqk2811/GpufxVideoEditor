@@ -474,6 +474,9 @@ pub enum SourceFrame {
     /// The picture of the tracks below an adjustment clip, read as the clip's frame (see
     /// [`D3d12Compositor::adjust_impl`]). Opaque, at the project size.
     Canvas(D3d12Frame),
+    /// The picture of the tracks inside a compound clip, read as the clip's frame (see
+    /// [`D3d12Compositor::place_canvas`]): at the project size, with transparency.
+    Layers(D3d12Frame),
 }
 
 /// An animated picture, such as an animated WebP sticker. Its decoded frames are on the CPU,
@@ -522,7 +525,7 @@ impl SourceFrame {
             Self::Step { .. } => Err("a karaoke step was read before it was drawn".to_owned()),
             Self::Units(_) => Err("a text frame was read before it was drawn".to_owned()),
             Self::Animated { .. } => Err("an animated frame was read before it was uploaded".to_owned()),
-            Self::Canvas(frame) => Ok(frame.clone()),
+            Self::Canvas(frame) | Self::Layers(frame) => Ok(frame.clone()),
         }
     }
 
@@ -532,7 +535,7 @@ impl SourceFrame {
             Self::Still(still) => still.aspect,
             Self::Step { .. } | Self::Units(_) => 1.0,
             Self::Animated { animation, .. } => animation.picture.frames[0].aspect(),
-            Self::Canvas(frame) => f64::from(frame.width) / f64::from(frame.height.max(1)),
+            Self::Canvas(frame) | Self::Layers(frame) => f64::from(frame.width) / f64::from(frame.height.max(1)),
         }
     }
 
@@ -558,18 +561,18 @@ impl SourceFrame {
             Self::Still(still) => {
                 still.fence_value.fetch_max(value, Ordering::Relaxed);
             }
-            Self::Canvas(frame) => frame.fence_value = frame.fence_value.max(value),
+            Self::Canvas(frame) | Self::Layers(frame) => frame.fence_value = frame.fence_value.max(value),
             Self::Step { .. } | Self::Units(_) | Self::Animated { .. } => {}
         }
     }
 
     /// Whether the picture has see-through parts, so even a whole frame of it needs placing.
     fn has_alpha(&self) -> bool {
-        matches!(self, Self::Still(still) if still.has_alpha)
+        matches!(self, Self::Still(still) if still.has_alpha) || matches!(self, Self::Layers(_))
     }
 
     fn is_still(&self) -> bool {
-        matches!(self, Self::Still(_) | Self::Step { .. } | Self::Units(_) | Self::Animated { .. } | Self::Canvas(_))
+        matches!(self, Self::Still(_) | Self::Step { .. } | Self::Units(_) | Self::Animated { .. } | Self::Canvas(_) | Self::Layers(_))
     }
 }
 
@@ -2249,6 +2252,19 @@ impl Compositor for D3d12Compositor {
             return result;
         }
         self.adjust_impl(key, base, effects, transform, clock, at)
+    }
+
+    fn place_canvas(&mut self, key: ClipKey, image: ImageId, effects: &[ProjectEffect], transform: ClipTransform, clock: ClipClock, at: FrameContext) -> Result<ImageId, RenderError> {
+        if image == BLANK_IMAGE {
+            return Err(RenderError("a compound clip with no picture was placed".to_owned()));
+        }
+        let mut frame = SourceFrame::Layers(self.images[image.0].composited_top(self.width, self.height));
+        let placed = self.prepare_picture(key, &mut frame, effects, None, transform, clock, Self::info(at));
+        if let SourceFrame::Layers(read) = &frame {
+            let image = &mut self.images[image.0];
+            image.fence_value = image.fence_value.max(read.fence_value);
+        }
+        placed
     }
 
     fn blank(&mut self) -> Result<ImageId, RenderError> {

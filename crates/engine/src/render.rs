@@ -15,7 +15,7 @@ use crate::clip_animation::animation_effects;
 use crate::keyframe::effects_at;
 use crate::keyframe::ClipTransform;
 use crate::keyframe::ClipProperty;
-use crate::project::{text_step_up, CensorContent, CensorMode, Clip, ClipMatte, Effect, PlacedRect, Project, RegionShape, TextContent};
+use crate::project::{text_step_up, CensorContent, CensorMode, Clip, ClipMatte, Effect, PlacedRect, Project, RegionShape, TextContent, MAX_COMPOUND_DEPTH};
 use crate::tracking::{follow_region, RegionBox};
 use std::borrow::Cow;
 use crate::schedule::{
@@ -139,6 +139,15 @@ pub trait Compositor {
     #[allow(clippy::too_many_arguments)]
     fn adjust(&mut self, _key: ClipKey, _base: Self::Image, _effects: &[Effect], _transform: ClipTransform, _clock: ClipClock, _at: FrameContext) -> Result<Self::Image, RenderError> {
         Err(RenderError("adjustment clips are not supported by this compositor".to_owned()))
+    }
+
+    /// Runs `effects` on `image`, a picture at the project size (the frame of a compound clip,
+    /// with transparency), as on the frame of a clip, and puts it where `transform` says, as a new
+    /// image; the caller still releases `image`. The default refuses, for a backend without
+    /// compound clips.
+    #[allow(clippy::too_many_arguments)]
+    fn place_canvas(&mut self, _key: ClipKey, _image: Self::Image, _effects: &[Effect], _transform: ClipTransform, _clock: ClipClock, _at: FrameContext) -> Result<Self::Image, RenderError> {
+        Err(RenderError("compound clips are not supported by this compositor".to_owned()))
     }
 
     /// Draws `top` over `base`.
@@ -469,13 +478,37 @@ fn layer_clips(content: &LayerContent<'_>, track: usize) -> Vec<ClipKey> {
 
 /// Renders single frames of one project or of successive edits of it, reusing decoders. A failed
 /// frame keeps no image from the compositor, and the renderer stays usable.
+///
+/// The clips inside a compound clip are keyed apart from those of the project: their track index
+/// is moved up by a base drawn from the key of the compound clip (see [`compound_base`]), so the
+/// decoders and the per-clip state of the compositor of each stay their own.
 pub struct FrameRenderer<C: Compositor> {
     decoders: ClipCache<DecoderSpec, C::Decoder>,
+    /// The project of each compound, kept while the project shows it unchanged.
+    compounds: HashMap<String, Project>,
 }
 
 impl<C: Compositor> Default for FrameRenderer<C> {
     fn default() -> Self {
-        Self { decoders: ClipCache::default() }
+        Self { decoders: ClipCache::default(), compounds: HashMap::new() }
+    }
+}
+
+/// The track base of the clips inside the compound clip `key` (itself keyed with its base): a
+/// hash with the top bit set and the low 16 bits clear, so the track indices added to it never
+/// meet those of the project or of another compound clip.
+fn compound_base(key: ClipKey) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (key.track, key.clip).hash(&mut hasher);
+    ((hasher.finish() as usize) | (1 << (usize::BITS - 1))) & !0xFFFF
+}
+
+/// Whether the layer is a compound clip or a transition with one.
+fn has_compound(content: &LayerContent<'_>) -> bool {
+    match content {
+        LayerContent::Clip(sample) => sample.model.is_compound(),
+        LayerContent::Transition { from, to, .. } => from.model.is_compound() || to.model.is_compound(),
     }
 }
 
@@ -489,15 +522,45 @@ impl<C: Compositor> FrameRenderer<C> {
         index: i64,
         consume: impl FnOnce(&mut C, C::Image) -> Result<R, RenderError>,
     ) -> Result<R, RenderError> {
+        let mut kept = FrameStore(Vec::new());
+        let mut used = Vec::new();
+        let canvas = self.compose(project, compositor, index, 0, 0, &mut kept, &mut used)?;
+        let image = match canvas {
+            Some(image) => image,
+            None => compositor.blank()?,
+        };
+        let result = consume(compositor, image).map_err(|e| RenderError(format!("frame {index}: {e}")));
+        compositor.release(image);
+        drop(kept);
+        // A clip is contiguous on its track, so a clip unused in this frame is finished.
+        self.decoders.retain(|key| used.contains(&key));
+        let shown: Vec<&str> = project.all_clips().filter_map(Clip::compound_id).collect();
+        self.compounds.retain(|id, _| shown.contains(&id.as_str()));
+        compositor.end_frame(&used);
+        result
+    }
+
+    /// The picture of frame `index` of `project` (the project or a compound, whose clips are keyed
+    /// with track base `base`, `depth` compounds deep), or `None` when nothing shows.
+    #[allow(clippy::too_many_arguments)]
+    fn compose(
+        &mut self,
+        project: &Project,
+        compositor: &mut C,
+        index: i64,
+        base: usize,
+        depth: usize,
+        kept: &mut FrameStore<<C::Decoder as Decoder>::Frame>,
+        used: &mut Vec<ClipKey>,
+    ) -> Result<Option<C::Image>, RenderError> {
         let time = frame_time(project, index)
             .ok_or_else(|| RenderError(format!("frame {index}: time overflows")))?;
         let at = FrameContext { index, time };
         let layers = layers_at_frame(project, index);
-        let mut kept = FrameStore(Vec::new());
         let mut canvas: Option<C::Image> = None;
-        let mut used = Vec::new();
         for layer in &layers {
-            used.extend(layer_clips(&layer.content, layer.track));
+            let track = layer.track + base;
+            used.extend(layer_clips(&layer.content, track));
             let failed = |e: RenderError| RenderError(format!("frame {index}, track {}: {e}", layer.track));
             // A censor clip draws no picture of its own: it changes what the tracks below made.
             if let LayerContent::Clip(sample) = &layer.content {
@@ -518,7 +581,7 @@ impl<C: Compositor> FrameRenderer<C> {
                         Some(base) => base,
                         None => compositor.blank().map_err(failed)?,
                     };
-                    let key = ClipKey { track: layer.track, clip: sample.clip };
+                    let key = ClipKey { track, clip: sample.clip };
                     let own = regions_now(project, sample, effects_at(sample.effects, sample.offset), at.time);
                     let added = animation_effects(&sample.model.animation, sample.clock, project.output.frame_rate);
                     let adjusted = with_preset_fallback(&own, added, |effects| compositor.adjust(key, base, effects, sample.transform, sample.clock, at));
@@ -527,8 +590,15 @@ impl<C: Compositor> FrameRenderer<C> {
                     continue;
                 }
             }
-            let image = match render_layer(compositor, &mut self.decoders, &mut kept, layer.track, &layer.content, at, project) {
-                Ok(image) => image,
+            let image = if has_compound(&layer.content) {
+                self.compound_layer(project, compositor, track, &layer.content, at, depth, kept, used)
+            } else {
+                render_layer(compositor, &mut self.decoders, kept, track, &layer.content, at, project).map(Some)
+            };
+            let image = match image {
+                Ok(Some(image)) => image,
+                // A compound clip with nothing inside at this time adds nothing.
+                Ok(None) => continue,
                 Err(e) => {
                     if let Some(base) = canvas {
                         compositor.release(base);
@@ -546,17 +616,86 @@ impl<C: Compositor> FrameRenderer<C> {
                 }
             });
         }
-        let image = match canvas {
-            Some(image) => image,
-            None => compositor.blank()?,
+        Ok(canvas)
+    }
+
+    /// The picture of a layer with a compound clip: one clip, or a transition where one side or
+    /// both are compound clips; `None` when nothing shows. A transition with a compound clip that
+    /// shows nothing at this time gives the picture of the other side alone.
+    #[allow(clippy::too_many_arguments)]
+    fn compound_layer(
+        &mut self,
+        project: &Project,
+        compositor: &mut C,
+        track: usize,
+        content: &LayerContent<'_>,
+        at: FrameContext,
+        depth: usize,
+        kept: &mut FrameStore<<C::Decoder as Decoder>::Frame>,
+        used: &mut Vec<ClipKey>,
+    ) -> Result<Option<C::Image>, RenderError> {
+        match content {
+            LayerContent::Clip(sample) => self.sample_image(project, compositor, track, sample, at, depth, kept, used),
+            LayerContent::Transition { package, params, from, to, progress } => {
+                let from_image = self.sample_image(project, compositor, track, from, at, depth, kept, used)?;
+                let to_image = match self.sample_image(project, compositor, track, to, at, depth, kept, used) {
+                    Ok(image) => image,
+                    Err(e) => {
+                        if let Some(image) = from_image {
+                            compositor.release(image);
+                        }
+                        return Err(e);
+                    }
+                };
+                let (from_image, to_image) = match (from_image, to_image) {
+                    (Some(from), Some(to)) => (from, to),
+                    (one, other) => return Ok(one.or(other)),
+                };
+                let result = compositor.transition(package, params, from_image, to_image, *progress, at);
+                compositor.release(from_image);
+                compositor.release(to_image);
+                result.map(Some)
+            }
+        }
+    }
+
+    /// The prepared picture of one sample: a decoded clip, or a compound clip drawn from its
+    /// compound at its source time, or `None` for a compound clip with nothing inside then.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_image(
+        &mut self,
+        project: &Project,
+        compositor: &mut C,
+        track: usize,
+        sample: &SourceSample<'_>,
+        at: FrameContext,
+        depth: usize,
+        kept: &mut FrameStore<<C::Decoder as Decoder>::Frame>,
+        used: &mut Vec<ClipKey>,
+    ) -> Result<Option<C::Image>, RenderError> {
+        let key = ClipKey { track, clip: sample.clip };
+        let Some(id) = sample.model.compound_id() else {
+            return render_layer(compositor, &mut self.decoders, kept, track, &LayerContent::Clip(*sample), at, project).map(Some);
         };
-        let result = consume(compositor, image).map_err(|e| RenderError(format!("frame {index}: {e}")));
-        compositor.release(image);
-        drop(kept);
-        // A clip is contiguous on its track, so a clip unused in this frame is finished.
-        self.decoders.retain(|key| used.contains(&key));
-        compositor.end_frame(&used);
-        result
+        if depth >= MAX_COMPOUND_DEPTH {
+            return Err(RenderError(format!("compound {id:?}: compounds nest more than {MAX_COMPOUND_DEPTH} deep")));
+        }
+        let compound = project.compound(id).ok_or_else(|| RenderError(format!("compound {id:?} does not exist")))?;
+        let sub = match self.compounds.remove(id) {
+            Some(sub) if sub.tracks == compound.tracks && sub.output == project.output && sub.compounds == project.compounds && sub.beats == project.beats && sub.motion_tracks == project.motion_tracks => sub,
+            _ => project.compound_project(compound),
+        };
+        let index = sub.output.frame_rate.frame_at(sample.source_time);
+        let inner = self.compose(&sub, compositor, index, compound_base(key), depth + 1, kept, used);
+        self.compounds.insert(id.to_owned(), sub);
+        let Some(inner) = inner.map_err(|e| RenderError(format!("compound {id:?}: {e}")))? else {
+            return Ok(None);
+        };
+        let own = regions_now(project, sample, effects_at(sample.effects, sample.offset), at.time);
+        let added = animation_effects(&sample.model.animation, sample.clock, project.output.frame_rate);
+        let placed = with_preset_fallback(&own, added, |effects| compositor.place_canvas(key, inner, effects, sample.transform, sample.clock, at));
+        compositor.release(inner);
+        placed.map(Some)
     }
 }
 
@@ -692,6 +831,14 @@ mod tests {
             journal.acquired += 1;
             let packages: Vec<&str> = effects.iter().map(|effect| effect.package.as_str()).collect();
             journal.events.push(format!("f{} adjust {}:{} {packages:?} x{:.2}", at.index, key.track, key.clip, transform.opacity));
+            Ok(journal.acquired)
+        }
+
+        fn place_canvas(&mut self, key: ClipKey, _image: usize, effects: &[Effect], transform: ClipTransform, _clock: ClipClock, at: FrameContext) -> Result<usize, RenderError> {
+            let mut journal = self.journal.borrow_mut();
+            journal.acquired += 1;
+            let packages: Vec<&str> = effects.iter().map(|effect| effect.package.as_str()).collect();
+            journal.events.push(format!("f{} place {}:{} {packages:?} x{:.2}", at.index, key.track, key.clip, transform.opacity));
             Ok(journal.acquired)
         }
 
@@ -1243,6 +1390,27 @@ mod tests {
         // Drawn after the track below and before the track above.
         let at = |needle: &str| journal.events.iter().position(|event| event.starts_with(needle)).unwrap_or_else(|| panic!("{needle}: {:?}", journal.events));
         assert!(at("f1 clip 0:0") < at("f1 adjust") && at("f1 adjust") < at("f1 clip 2:0"), "{:?}", journal.events);
+        assert_eq!(journal.acquired, journal.released, "every image is given back");
+    }
+
+    const COMPOUND: &str = r#"{"version":1,"output":{"width":16,"height":16,"frame_rate":{"num":900,"den":1}},"tracks":[
+        {"clips":[{"source":"compound:1","start":100,"source_in":100,"duration":200,"motion":{"opacity":0.5},"effects":[{"package":"invert","params":{}}]}]}],
+        "compounds":[{"id":"1","tracks":[
+            {"clips":[{"source":"a","start":0,"source_in":0,"duration":300}]},
+            {"clips":[{"source":"b","start":200,"source_in":0,"duration":100}]}]}]}"#;
+
+    #[test]
+    fn a_compound_clip_draws_its_compound_at_its_source_time_and_places_it() {
+        let (journal, summary) = run(COMPOUND);
+        assert_eq!(summary.frames, 3);
+        let placed: Vec<&String> = journal.events.iter().filter(|event| event.contains(" place ")).collect();
+        assert_eq!(placed, vec![&"f1 place 0:0 [\"invert\"] x0.50".to_owned(), &"f2 place 0:0 [\"invert\"] x0.50".to_owned()], "{:?}", journal.events);
+        // Frame 1 shows compound frame 1 (a alone), frame 2 compound frame 2 (a and b), keyed apart
+        // from the tracks of the project.
+        let inner: Vec<&String> = journal.events.iter().filter(|event| event.contains(" clip ")).collect();
+        assert_eq!(inner.len(), 3, "{:?}", journal.events);
+        assert!(inner.iter().all(|event| !event.contains(" clip 0:") && !event.contains(" clip 1:")), "{:?}", journal.events);
+        assert!(!journal.events.iter().any(|event| event.contains("compound:")), "no decoder for the clip: {:?}", journal.events);
         assert_eq!(journal.acquired, journal.released, "every image is given back");
     }
 

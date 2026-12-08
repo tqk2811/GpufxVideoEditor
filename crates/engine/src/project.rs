@@ -36,7 +36,35 @@ pub struct Project {
     /// (see [`crate::tracking`]). Left out of the file when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub motion_tracks: Vec<crate::tracking::MotionTrack>,
+    /// The sub-timelines that compound clips show (see [`COMPOUND_SOURCE_PREFIX`]). Left out of
+    /// the file when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compounds: Vec<Compound>,
 }
+
+/// A sub-timeline shown by compound clips: tracks of its own, with the canvas and frame rate of
+/// the project. Its length is the end of its last clip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Compound {
+    /// The id compound clips name it by, after [`COMPOUND_SOURCE_PREFIX`].
+    pub id: String,
+    /// Tracks in compositing order, index 0 at the bottom, times from 0.
+    pub tracks: Vec<Track>,
+}
+
+impl Compound {
+    /// The end of its last clip.
+    pub fn duration(&self) -> Time {
+        self.tracks.iter().flat_map(|track| &track.clips).filter_map(Clip::end).max().unwrap_or(Time::ZERO)
+    }
+}
+
+/// How deep compound clips may nest: a compound clip of the project is depth 1.
+pub const MAX_COMPOUND_DEPTH: usize = 4;
+
+/// The start of the `source` of a compound clip: `compound:<id>`, where `<id>` names one of
+/// [`Project::compounds`]. It names no file.
+pub const COMPOUND_SOURCE_PREFIX: &str = "compound:";
 
 /// The longest label of a [`Marker`], in characters.
 pub const MAX_MARKER_LABEL: usize = 200;
@@ -160,8 +188,8 @@ impl TrackKind {
         let censor = source == CENSOR_SOURCE;
         match self {
             TrackKind::Video => !text && !censor && !is_sticker_source(source),
-            TrackKind::Audio => !text && !censor && source != ADJUSTMENT_SOURCE && !is_image_source(source) && !is_sticker_source(source),
-            TrackKind::Sticker => !text && (is_image_source(source) || is_sticker_source(source) || source == CENSOR_SOURCE),
+            TrackKind::Audio => !text && !censor && source != ADJUSTMENT_SOURCE && !source.starts_with(COMPOUND_SOURCE_PREFIX) && !is_image_source(source) && !is_sticker_source(source),
+            TrackKind::Sticker => !text && !source.starts_with(COMPOUND_SOURCE_PREFIX) && (is_image_source(source) || is_sticker_source(source) || source == CENSOR_SOURCE),
             TrackKind::Text => text,
         }
     }
@@ -1611,6 +1639,27 @@ impl Project {
         clip.beat_times(self.clip_beats(clip).map_or(&[][..], |beats| &beats.beats[..]))
     }
 
+    /// The compound named `id`.
+    pub fn compound(&self, id: &str) -> Option<&Compound> {
+        self.compounds.iter().find(|compound| compound.id == id)
+    }
+
+    /// Every clip of the project, those inside compounds too.
+    pub fn all_clips(&self) -> impl Iterator<Item = &Clip> + '_ {
+        self.tracks.iter().chain(self.compounds.iter().flat_map(|compound| &compound.tracks)).flat_map(|track| &track.clips)
+    }
+
+    /// Every clip of the project, those inside compounds too, to change.
+    pub fn all_clips_mut(&mut self) -> impl Iterator<Item = &mut Clip> + '_ {
+        self.tracks.iter_mut().chain(self.compounds.iter_mut().flat_map(|compound| &mut compound.tracks)).flat_map(|track| &mut track.clips)
+    }
+
+    /// The project a compound clip shows: the tracks of `compound` with the output, beats, motion
+    /// tracks and compounds of this project, and no markers.
+    pub fn compound_project(&self, compound: &Compound) -> Project {
+        Project { version: self.version, output: self.output.clone(), tracks: compound.tracks.clone(), markers: Vec::new(), beats: self.beats.clone(), motion_tracks: self.motion_tracks.clone(), compounds: self.compounds.clone() }
+    }
+
     /// Whether some clip of the project shows `source` with its sound (not as a still).
     pub fn plays_source_sound(&self, source: &str) -> bool {
         self.tracks.iter().flat_map(|track| &track.clips).any(|clip| clip.source == source && !clip.is_still())
@@ -1667,7 +1716,17 @@ impl Clip {
     /// Whether `source` names a file (or an asset) to read: not text, a censor region or an
     /// adjustment clip.
     pub fn names_file(&self) -> bool {
-        !self.is_text() && !self.is_censor() && !self.is_adjustment()
+        !self.is_text() && !self.is_censor() && !self.is_adjustment() && !self.is_compound()
+    }
+
+    /// The id of the sub-timeline a compound clip shows, or `None` for another clip.
+    pub fn compound_id(&self) -> Option<&str> {
+        self.source.strip_prefix(COMPOUND_SOURCE_PREFIX)
+    }
+
+    /// Whether the clip is a compound clip (see [`COMPOUND_SOURCE_PREFIX`]).
+    pub fn is_compound(&self) -> bool {
+        self.compound_id().is_some()
     }
 
     /// Whether the clip is a censor region.

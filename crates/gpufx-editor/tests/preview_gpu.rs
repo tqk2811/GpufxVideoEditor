@@ -26,7 +26,7 @@ fn project(clips: Vec<Clip>) -> Arc<Project> {
         version: SUPPORTED_VERSION,
         output: Output { width: 320, height: 180, frame_rate: engine::FrameRate::whole(30), audio: None },
         tracks: vec![Track { kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
-        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(),
+        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(),
     })
 }
 

@@ -273,6 +273,7 @@ pub fn proxy_project(original: &Path, format: &VideoFormat, duration: Time) -> P
         markers: Vec::new(),
         beats: Default::default(),
         motion_tracks: Vec::new(),
+        compounds: Vec::new(),
     }
 }
 

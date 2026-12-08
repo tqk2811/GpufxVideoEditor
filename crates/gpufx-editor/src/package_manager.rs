@@ -641,7 +641,7 @@ mod tests {
         let mut sticker = clip("asset:sticker/mine/images/a.png");
         sticker.effects.push(Effect { package: effect.to_owned(), params: Default::default(), keyframes: Default::default(), region: None });
         let track = Track { kind: TrackKind::Video, clips: vec![clip("video.mp4"), sticker], transitions: Vec::new(), locked: false, hidden: false, subtitle: None };
-        Project { version: engine::SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![track], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new() }
+        Project { version: engine::SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![track], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new() }
     }
 
     #[test]

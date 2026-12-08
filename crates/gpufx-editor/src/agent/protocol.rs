@@ -391,6 +391,8 @@ pub fn edit_error_code(error: &EditError) -> &'static str {
         EditError::NotFollowing { .. } => "not_following",
         EditError::BakePerspective { .. } => "bake_perspective",
         EditError::NotLocked { .. } => "not_locked",
+        EditError::NotCompound { .. } => "not_compound",
+        EditError::CompoundRefused { .. } => "compound_refused",
         EditError::MarkerNotFound { .. } => "marker_not_found",
         EditError::Invalid(_) => "invalid_project",
     }
