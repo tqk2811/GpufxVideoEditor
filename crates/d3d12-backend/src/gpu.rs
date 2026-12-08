@@ -8,7 +8,7 @@ use gpufx_core::GpuContext;
 use wgpu::hal::api::Dx12;
 use windows::core::w;
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_PIN};
 
 /// wgpu unloads d3d12.dll when its last device goes away. COM references held elsewhere (FFmpeg's
@@ -145,6 +145,14 @@ impl Gpu {
     /// The `ID3D12Device` behind the wgpu device.
     pub fn raw_device(&self) -> &ID3D12Device {
         &self.raw
+    }
+
+    /// The D3D12 queue wgpu and gpufx submit to: work queued on it after a `Wait` runs only once
+    /// the fence reaches the value.
+    pub fn raw_queue(&self) -> Result<ID3D12CommandQueue, String> {
+        // SAFETY: the queue is only cloned (AddRef); wgpu's use of it is not disturbed.
+        let hal = unsafe { self.queue.as_hal::<Dx12>() }.ok_or("the wgpu queue is not a D3D12 queue")?;
+        Ok(hal.as_raw().clone())
     }
 
     /// `Err` when the device is lost, or wgpu reported an error on this thread since the device was

@@ -23,7 +23,7 @@ use engine::Time;
 use gpufx_core::{ChromaLocation, ColorInfo, Matrix, PixelFormat, Primaries, Range, Transfer};
 use windows::core::Interface;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence};
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12Fence};
 
 use crate::ffi::{self, check, describe_error};
 
@@ -455,6 +455,9 @@ pub struct SequentialDecoder {
     proxy: Option<crate::ProxyFile>,
     /// Made at the first frame that is not an NV12 or P010 D3D12 surface.
     converter: Option<software::FrameConverter>,
+    /// The queue that reads the frames (the compositor's). When set, [`Decoder::wait_idle`] makes
+    /// that queue wait on the GPU instead of blocking the CPU.
+    wait_queue: Option<ID3D12CommandQueue>,
 }
 
 /// The step between two frames in `time_base` units for the first of the frame rates that is valid; 0 if none.
@@ -488,6 +491,7 @@ impl SequentialDecoder {
             codec_context: ptr::null_mut(),
             packet: ptr::null_mut(),
             latest_started: Box::new(ptr::null_mut()),
+            wait_queue: None,
             stream_index: -1,
             time_base: ffi::AVRational { num: 0, den: 1 },
             start_pts: 0,
@@ -591,6 +595,13 @@ impl SequentialDecoder {
     pub fn set_abort_policy(&mut self, closing: Option<Arc<AtomicBool>>, clock: Option<Arc<PublishClock>>) {
         self.closing = closing;
         self.publish_clock = clock;
+    }
+
+    /// Makes [`Decoder::wait_idle`] queue a GPU wait on `queue` instead of blocking: work submitted
+    /// to `queue` afterwards starts only once every decode submitted so far is done, while the CPU
+    /// goes on decoding. Only for a queue that every later reader of the frames submits to.
+    pub fn set_wait_queue(&mut self, queue: ID3D12CommandQueue) {
+        self.wait_queue = Some(queue);
     }
 
     fn check_abort(&self) -> Result<(), String> {
@@ -910,6 +921,10 @@ impl Decoder for SequentialDecoder {
     /// waiting for it and keeps reference frames in VIDEO_DECODE_READ meanwhile, so with B-frames
     /// a frame may still be referenced after it is output. A queue finishes in order, so the
     /// newest decode's fence covers the earlier ones.
+    ///
+    /// With a queue from [`Self::set_wait_queue`] the wait happens on the GPU: the queue holds the
+    /// work submitted to it afterwards (the mix) until that fence value is reached, so a decode
+    /// still reading the frame as a reference never overlaps the mix, and the CPU does not stall.
     fn wait_idle(&mut self) -> Result<(), RenderError> {
         let latest = *self.latest_started;
         if latest.is_null() {
@@ -920,6 +935,11 @@ impl Decoder for SequentialDecoder {
         let raw = sync.fence.cast::<c_void>();
         // SAFETY: raw is a live ID3D12Fence held by the frame.
         let fence = unsafe { ID3D12Fence::from_raw_borrowed(&raw) }.ok_or("the frame has no fence")?;
+        if let Some(queue) = &self.wait_queue {
+            // SAFETY: fence and queue are live objects of the same device; a queued Wait keeps its
+            // own reference to the fence, and the fence is signalled by FFmpeg's decode queue.
+            return unsafe { queue.Wait(fence, sync.fence_value) }.map_err(|e| RenderError(format!("queueing the decoder idle wait failed: {e}")));
+        }
         // SAFETY: a null event makes SetEventOnCompletion block until the value is reached.
         unsafe { fence.SetEventOnCompletion(sync.fence_value, HANDLE::default()) }.map_err(|e| RenderError(format!("decoder idle wait failed: {e}")))
     }

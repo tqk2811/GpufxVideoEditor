@@ -926,6 +926,7 @@ impl D3d12Compositor {
     /// forward one of `open_decoder`.
     fn open_reverse_decoder(&self, source: &str) -> Result<ReverseDecoder, RenderError> {
         let mut decoder = ReverseDecoder::open(&self.paths.source_path(source), self.gpu.raw_device()).map_err(RenderError)?;
+        decoder.set_wait_queue(self.gpu.raw_queue().map_err(RenderError)?);
         if let Some((flag, grace)) = &self.abort {
             decoder.set_abort(flag.clone(), *grace);
             decoder.set_abort_policy(self.closing.clone(), Some(self.publish_clock.clone()));
@@ -2169,6 +2170,8 @@ impl Compositor for D3d12Compositor {
         if let Some(proxy) = proxy {
             decoder.set_proxy(proxy);
         }
+        // The mix runs on the compositor's queue: it waits there for the decodes, not the CPU.
+        decoder.set_wait_queue(self.gpu.raw_queue().map_err(RenderError)?);
         if let Some((flag, grace)) = &self.abort {
             decoder.set_abort(flag.clone(), *grace);
             decoder.set_abort_policy(self.closing.clone(), Some(self.publish_clock.clone()));

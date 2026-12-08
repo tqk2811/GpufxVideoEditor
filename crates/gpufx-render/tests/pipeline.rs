@@ -141,6 +141,50 @@ fn rendering_twice_gives_identical_frames() {
     assert_ne!(first.hashes[0], first.hashes[80], "frames should differ from each other");
 }
 
+/// Times every output frame of a three-track render with a transition (decode, mix, read back).
+struct Timing(Vec<std::time::Instant>);
+
+impl FrameSink for Timing {
+    fn write_frame(&mut self, _index: i64, _rgba: &[u8]) -> Result<(), RenderError> {
+        self.0.push(std::time::Instant::now());
+        Ok(())
+    }
+
+    fn write_audio(&mut self, _samples: &[f32]) -> Result<(), RenderError> {
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "timing, for reading the printed numbers"]
+fn times_a_multi_clip_decode_and_mix() {
+    let _lock = gpu_lock();
+    let (a, b) = test_clips();
+    let Some(gpu) = gpu() else { return };
+    let transition = r#""transitions":[{"after_clip":0,"package":"xfade","duration":60000}]"#;
+    let tracks = format!(
+        r#"{{"clips":[{},{}],{transition}}},{{"clips":[{}]}},{{"clips":[{}]}}"#,
+        clip_json(&a, 0, 0, 90),
+        clip_json(&b, 90, 0, 80),
+        clip_json(&b, 0, 10, 170),
+        clip_json(&a, 0, 5, 170)
+    );
+    let project = Project::from_json(&project_json(W, H, &tracks)).expect("project parses");
+    let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
+    let mut rounds = Vec::new();
+    for _ in 0..3 {
+        let mut compositor = D3d12Compositor::new(gpu.clone(), paths.clone(), W, H).expect("compositor");
+        let mut timing = Timing(vec![std::time::Instant::now()]);
+        render(&project, &mut compositor, &mut timing).expect("render");
+        let total = timing.0[timing.0.len() - 1] - timing.0[0];
+        let mut steps: Vec<f64> = timing.0.windows(2).skip(5).map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0).collect();
+        steps.sort_by(f64::total_cmp);
+        let at = |q: f64| steps[((steps.len() - 1) as f64 * q).round() as usize];
+        rounds.push(format!("total {:.0} ms, p50 {:.2} ms, p99 {:.2} ms, max {:.2} ms", total.as_secs_f64() * 1000.0, at(0.5), at(0.99), at(1.0)));
+    }
+    println!("{W}x{H}, 170 frames, 3 tracks + transition:\n{}", rounds.join("\n"));
+}
+
 #[test]
 fn trims_clips_exactly_and_cuts_between_them() {
     let _lock = gpu_lock();

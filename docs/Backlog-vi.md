@@ -28,9 +28,9 @@ Preview dùng file proxy (độ phân giải thấp) thì model chạy trên ả
 
 Clip H.264 GOP 250 có B-frame tua p95 502 ms so với ngưỡng đề xuất 200 ms (`docs/plans/result-poc-phase0-vi.md`). Chế độ proxy Tự động nay tạo proxy cho cả video có keyframe cách nhau quá `AUTO_LONG_GOP` (2 giây, lựa chọn tạm; `crates/gpufx-editor/src/proxy.rs`, đọc bằng `probe_keyframe_gap`), nhưng khi tắt proxy, hoặc trong lúc proxy chưa làm xong, clip GOP dài vẫn tua chậm. Nên cân nhắc cache hoặc giải mã trước quanh playhead. Ghi ngày 2026-11-09, cập nhật 2026-11-30.
 
-### [Vừa] Chờ decoder rảnh trước mỗi lần mix làm mất giải mã song song
+### [Thấp] PoC vẫn chờ decoder rảnh trên CPU trước mỗi lần mix
 
-`D3d12Decoder::wait_until_idle` ở `crates/poc/src/decoder.rs` và `SequentialDecoder::wait_idle` ở `crates/d3d12-backend/src/decoder.rs:389-401` chờ CPU trước mỗi `mix` để khung không còn bị decode khác tham chiếu. Phát p99 có lần lên 31,4 ms, sát ngưỡng 33 ms, chưa rõ nguyên nhân. Bản editor cần đồng bộ trên GPU hoặc tách luồng. Ghi ngày 2026-11-09.
+`D3d12Decoder::wait_until_idle` ở `crates/poc/src/decoder.rs` (dùng trong `player.rs`, `mix_bench.rs`) vẫn chặn CPU tới khi decode xong trước mỗi `mix`. Editor đã chuyển sang chờ trên GPU: `SequentialDecoder::set_wait_queue` cho `wait_idle` xếp `ID3D12CommandQueue::Wait` lên queue của compositor (2026-12-09, test `times_a_multi_clip_decode_and_mix` của `gpufx-render`: p50 7,5 → 5,6 ms/khung). PoC chỉ là bản thử, sửa khi còn dùng nó để đo. Ghi ngày 2026-11-09.
 
 ### [Thấp] Proxy của clip đã xoá vẫn được giữ mở
 
