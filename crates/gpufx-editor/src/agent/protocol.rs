@@ -134,7 +134,26 @@ pub struct TextAnimationPatch {
     pub repeat: Option<Option<AnimationRef>>,
 }
 
-/// A change of the timeline; each is one undo step, except locking.
+//// One word of a recognised speech, with its time on the timeline in ticks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpokenWord {
+    pub text: String,
+    pub start: Time,
+    pub end: Time,
+}
+
+/// One segment of a recognised speech: its span in ticks, its words, or its text when it has none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpokenSegment {
+    pub start: Time,
+    pub end: Time,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub words: Vec<SpokenWord>,
+}
+
+// A change of the timeline; each is one undo step, except locking.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "edit", rename_all = "snake_case")]
 pub enum AgentEdit {
@@ -191,6 +210,10 @@ pub enum AgentEdit {
     /// Adds an SRT file, read from `path` or given as `content` (exactly one), as a new subtitle
     /// track with one text clip per cue, in the subtitle style `style_id` when given.
     SubtitleImport { path: Option<PathBuf>, content: Option<String>, style_id: Option<String> },
+    /// Adds subtitles timed by word as text clips, as one undo step: in subtitle track `track`, or
+    /// in a new subtitle track when absent. The clips are in the subtitle style `style_id` when
+    /// given (else the track's own), cut as the limits say.
+    SubtitleAddWords { track: Option<usize>, style_id: Option<String>, segments: Vec<SpokenSegment>, max_chars_per_line: Option<usize>, max_words_per_clip: Option<usize> },
     /// Gives subtitle track `track` the subtitle style `style_id`. A cue with a style of its own
     /// keeps it unless `all`.
     SubtitleSetStyle { track: usize, style_id: String, all: bool },

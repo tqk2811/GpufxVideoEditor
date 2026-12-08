@@ -291,6 +291,11 @@ fn writable<H: AgentHost>(host: &mut H, expected: u64) -> Result<(), AgentError>
     }
 }
 
+/// Where the last clip of `project` ends, 0 for a project with none.
+fn project_length(project: &Project) -> Time {
+    project.tracks.iter().flat_map(|track| track.clips.iter()).map(|clip| clip.start.saturating_add(clip.duration)).max().unwrap_or(Time::ZERO)
+}
+
 fn clip_json(key: Option<ClipKey>) -> Value {
     key.map_or(Value::Null, |key| json!(ClipRef::from(key)))
 }
@@ -558,6 +563,51 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             result.insert("track".to_owned(), json!(track));
             result.insert("cues".to_owned(), json!(cues));
             result.insert("warnings".to_owned(), Value::Array(warnings));
+        }
+        AgentEdit::SubtitleAddWords { track, style_id, segments, max_chars_per_line, max_words_per_clip } => {
+            let style = match (style_id.as_deref(), track) {
+                (Some(style_id), _) => Some(subtitle_style(&state.text_style_library, &available_families(), style_id)?),
+                (None, Some(track)) => state.project().tracks.get(track).and_then(|target| target.subtitle.as_ref()).and_then(|subtitle| subtitle.style.as_deref()).and_then(|reference| state.text_style_library.find(reference)).cloned(),
+                (None, None) => None,
+            };
+            if let Some(track) = track {
+                let target = state.project().tracks.get(track).ok_or(engine::EditError::TrackNotFound { track }).map_err(|error| AgentError::from_edit(&error))?;
+                if !target.is_subtitle() {
+                    return Err(AgentError::new("invalid_params", format!("track {track} is not a subtitle track; leave track out to add a new one")));
+                }
+            }
+            let segments: Vec<crate::subtitle_track::SegmentIn> = segments
+                .into_iter()
+                .map(|segment| crate::subtitle_track::SegmentIn { start: segment.start, end: segment.end, text: segment.text, words: segment.words.into_iter().map(|word| crate::subtitle_track::WordIn { text: word.text, start: word.start, end: word.end }).collect() })
+                .collect();
+            let max_lines = style.as_ref().and_then(|style| style.layout).unwrap_or(crate::subtitle_track::DEFAULT_SUBTITLE_LAYOUT).max_lines as usize;
+            let limits = crate::subtitle_track::WordLimits { max_chars_per_line, max_words_per_clip, max_lines };
+            let made = crate::subtitle_track::word_cues(&segments, limits, project_length(state.project())).map_err(|message| AgentError::new("invalid_params", message))?;
+            if made.cues.is_empty() {
+                return Err(AgentError::new("invalid_params", "segments holds nothing to show"));
+            }
+            let clips = state.word_subtitle_clips(&made.cues, style.as_ref()).map_err(|message| AgentError::new("invalid_params", message))?;
+            let starts: Vec<Time> = clips.iter().map(|clip| clip.start).collect();
+            let target = match track {
+                Some(track) => {
+                    let added = clips.clone();
+                    state
+                        .apply_agent_command(|project| added.into_iter().try_fold(project.clone(), |next, clip| engine::add_clip(&next, track, clip)))
+                        .map_err(refused)?;
+                    track
+                }
+                None => {
+                    let track = state.project().tracks.len();
+                    let subtitle = engine::SubtitleTrack { style: style.map(|style| style.reference) };
+                    state.apply_agent_command(|project| engine::add_subtitle_track(project, subtitle, clips)).map_err(refused)?;
+                    track
+                }
+            };
+            let refs: Vec<Value> = starts.iter().filter_map(|start| state.project().tracks[target].clips.iter().position(|clip| clip.start == *start)).map(|clip| json!({"track": target, "clip": clip})).collect();
+            result.insert("track".to_owned(), json!(target));
+            result.insert("cues".to_owned(), json!(refs.len()));
+            result.insert("clips".to_owned(), Value::Array(refs));
+            result.insert("adjusted".to_owned(), json!(made.adjusted));
         }
         AgentEdit::SubtitleSetStyle { track, style_id, all } => {
             let style = subtitle_style(&state.text_style_library, &available_families(), &style_id)?;

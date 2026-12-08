@@ -18,7 +18,7 @@ use crate::clip_animation_install::InstalledClipAnimationPack;
 use crate::clip_animation_library::ClipAnimationLibrary;
 use crate::subtitle_style_install::SubtitleLayout;
 use crate::text_shapes::available_families;
-use crate::subtitle_track::{cue_spans, track_srt, CueNote, DEFAULT_SUBTITLE_LAYOUT};
+use crate::subtitle_track::{cue_spans, track_srt, CueNote, WordCue, DEFAULT_SUBTITLE_LAYOUT};
 use crate::text_style_library::{subtitle_placement, LibraryTextStyle, TextStyleLibrary};
 use crate::sticker_install::InstalledStickerPack;
 use crate::sticker_library::StickerLibrary;
@@ -2538,6 +2538,37 @@ impl EditorState {
             })
             .collect();
         (clips, notes)
+    }
+
+    /// The clips of word-timed cues (see [`crate::subtitle_track::word_cues`]) for a subtitle
+    /// track, in `style` when given, placed as [`Self::subtitle_clips`] places them. The word times
+    /// go into the text's karaoke, so a style that marks the spoken word follows the real times;
+    /// with no karaoke in the style they are kept with the mode off.
+    pub fn word_subtitle_clips(&self, cues: &[WordCue], style: Option<&LibraryTextStyle>) -> Result<Vec<engine::Clip>, String> {
+        let families = if style.is_some() { available_families() } else { Default::default() };
+        let layout = style.and_then(|style| style.layout).unwrap_or(DEFAULT_SUBTITLE_LAYOUT);
+        let output = self.output_pixels();
+        let mut clips = Vec::with_capacity(cues.len());
+        for cue in cues {
+            let mut text = match style {
+                Some(style) => style.new_text(cue.text.clone(), &families, &self.font_library.fonts),
+                None => default_text(cue.text.clone()),
+            };
+            if !cue.words.is_empty() {
+                text.karaoke.get_or_insert_with(Default::default).words.clone_from(&cue.words);
+            }
+            if let Some(problem) = engine::karaoke_problem(&text) {
+                return Err(problem);
+            }
+            let placement = subtitle_placement(self.text_pixels(&text), output, &layout);
+            let mut clip = engine::text_clip(cue.start, cue.end.saturating_sub(cue.start), text);
+            clip.placement = placement;
+            if let Some(style) = style {
+                clip.animation = style.animation_for(&engine::ClipAnimation::default());
+            }
+            clips.push(clip);
+        }
+        Ok(clips)
     }
 
     /// The new look of the clips of `track` in the subtitle `style`: the style is copied into each
