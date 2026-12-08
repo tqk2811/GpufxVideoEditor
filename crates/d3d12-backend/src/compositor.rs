@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
-use crate::alpha_merge::{larger_alpha_effect, restore_alpha_effect};
+use crate::alpha_merge::{alpha_matte_effect, matte_alpha_effect, restore_alpha_effect};
 use crate::decoder::{DecodedFrame, PublishClock, ReverseDecoder, SequentialDecoder};
 use crate::gpu::Gpu;
 use crate::matte::{find_matting_model, matte_texture, MatteCache, MatteKey, MatteShaper, MATTE_CACHE_BYTES};
@@ -811,6 +811,9 @@ struct ClipGraph {
 
 struct TransitionGraph {
     graph: EffectGraph,
+    /// Whether the transition runs a second time on the mattes of both sides (see
+    /// [`build_transition_graph`]): its parameters are then set on both runs.
+    matted: bool,
     applied: Map<String, Value>,
     /// The frame count of the compositor when it was last run.
     last_used: u64,
@@ -2003,19 +2006,39 @@ fn build_clip_graph(context: &Arc<GpuContext>, paths: &ProjectPaths, width: u32,
     Ok((graph, clocks))
 }
 
-/// With `larger_alpha`, the result takes the larger alpha of the two sides at each pixel.
-fn build_transition_graph(context: &Arc<GpuContext>, paths: &ProjectPaths, package: &str, params: &Map<String, Value>, larger_alpha: bool) -> Result<EffectGraph, String> {
+/// With `matted`, the transition also runs on the mattes of both sides (their alphas as grey, solid)
+/// and the result takes the mixed matte as its alpha. A transition that writes an alpha of one so
+/// mixes the alphas as it mixes the premultiplied colours: a wipe shows each side's alpha where it
+/// shows that side, a dissolve blends them, and opacity or the empty corners of a turned clip stay.
+/// Its parameters are then `transition.<name>` and `mattes.<name>`.
+fn build_transition_graph(context: &Arc<GpuContext>, paths: &ProjectPaths, package: &str, params: &Map<String, Value>, matted: bool) -> Result<EffectGraph, String> {
     let path = package_path(paths, package)?;
-    let mut effect = open_effect(context, &path, package)?;
-    apply_params(&mut effect, package, params, &["progress"])?;
-    let mut holder = Some(effect);
-    let mut merge = if larger_alpha { Some(larger_alpha_effect(context)?) } else { None };
-    let text = if larger_alpha { "[0]split[a][a_alpha]; [1]split[b][b_alpha]; [a][b]transition[mixed]; [mixed][a_alpha][b_alpha]alpha" } else { "transition" };
+    let open = || -> Result<Effect, String> {
+        let mut effect = open_effect(context, &path, package)?;
+        apply_params(&mut effect, package, params, &["progress"])?;
+        Ok(effect)
+    };
+    let mut transition = Some(open()?);
+    if !matted {
+        return EffectGraph::parse("transition", |name| Ok((name.to_owned(), transition.take().expect("one effect")))).map_err(|e| format!("package {package}: {e}"));
+    }
+    let mut items = HashMap::from([
+        ("mattes", open()?),
+        ("matte_a", alpha_matte_effect(context)?),
+        ("matte_b", alpha_matte_effect(context)?),
+        ("alpha", matte_alpha_effect(context)?),
+    ]);
+    let text = "[0]split[a][a_side]; [1]split[b][b_side]; [a_side]matte_a[a_matte]; [b_side]matte_b[b_matte]; [a][b]transition[mixed]; [a_matte][b_matte]mattes[matte]; [mixed][matte]alpha";
     EffectGraph::parse(text, |name| {
-        let effect = if name == "alpha" { merge.take() } else { holder.take() };
+        let effect = if name == "transition" { transition.take() } else { items.remove(name) };
         Ok((name.to_owned(), effect.expect("one effect per item")))
     })
     .map_err(|e| format!("package {package}: {e}"))
+}
+
+/// The names `param` has in a transition graph: one per run of the transition.
+fn transition_param_names(matted: bool, param: &str) -> Vec<String> {
+    if matted { vec![format!("transition.{param}"), format!("mattes.{param}")] } else { vec![param.to_owned()] }
 }
 
 /// Whether `graph` writes an alpha where its inputs have none: tried on transparent images, one per
@@ -2352,7 +2375,8 @@ impl D3d12Compositor {
         // Takes the graph out of the map, so a failed update never leaves a half-updated one.
         let usable = self.transition_graphs.remove(&graph_key).and_then(|mut built| {
             let changed = built.applied != *params;
-            let updated = update_graph_params(&mut built.graph, "", package, &built.applied, params);
+            let prefixes: &[&str] = if built.matted { &["transition.", "mattes."] } else { &[""] };
+            let updated = prefixes.iter().try_for_each(|prefix| update_graph_params(&mut built.graph, prefix, package, &built.applied, params));
             match updated {
                 Ok(()) if changed && needs_rebuild(&self.gpu, &built.graph, &pads) => None,
                 Ok(()) => {
@@ -2365,20 +2389,20 @@ impl D3d12Compositor {
         let mut built = match usable {
             Some(result) => result?,
             None => {
-                let larger_alpha = see_through && {
+                let matted = see_through && {
                     // One trial per graph, halfway through, and none between two opaque pictures.
                     let mut trial = build_transition_graph(&self.gpu.context, &self.paths, package, params, false)?;
                     trial.set_param("progress", &[0.5]).map_err(|e| format!("package {package}: setting progress failed: {e}"))?;
                     writes_alpha(&self.gpu, &mut trial, 2, &info)
                 };
-                TransitionGraph { graph: build_transition_graph(&self.gpu.context, &self.paths, package, params, larger_alpha)?, applied: params.clone(), last_used: 0 }
+                TransitionGraph { graph: build_transition_graph(&self.gpu.context, &self.paths, package, params, matted)?, matted, applied: params.clone(), last_used: 0 }
             }
         };
         let output = self.acquire()?;
         let mut inputs = [self.images[from.0].frame(width, height), self.images[to.0].frame(width, height)];
-        let result = built
-            .graph
-            .set_param("progress", &[value])
+        let result = transition_param_names(built.matted, "progress")
+            .iter()
+            .try_for_each(|name| built.graph.set_param(name, &[value]))
             .map_err(|e| format!("package {package}: setting progress failed: {e}"))
             .and_then(|()| Self::run_graph(&self.gpu, &mut built.graph, &mut inputs, &mut self.images, output, width, height, &info));
         built.last_used = self.frames;
@@ -2955,6 +2979,57 @@ mod tests {
         assert_eq!((compositor.cached_graphs(), compositor.pool_images()), ((0, 0), 0), "a removed clip's graph, an unused transition and idle images go");
         compositor.trim();
         assert_eq!(compositor.gpu.context.pool_stats().idle, 0, "trim empties the shared texture pool");
+    }
+
+    /// A transition that writes an alpha of one over two see-through pictures of different shapes
+    /// must mix their alphas as it mixes their colours: halfway, a pixel solid on one side and empty
+    /// on the other is half covered, not a solid darkened pixel (a black halo).
+    #[test]
+    fn a_transition_writing_solid_alpha_mixes_the_alphas_of_both_sides() {
+        let Some((gpu, _)) = overlay_on_hardware() else { return };
+        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../external/FFmpegGpuFilter");
+        let root = std::env::temp_dir().join(format!("gpufx-transition-alpha-{}", std::process::id()));
+        let package = root.join("packages/test/opaque-mix");
+        std::fs::create_dir_all(package.join("shaders")).unwrap();
+        let manifest = r#"{ "api": 1, "id": "test.opaque-mix", "name": "Opaque mix", "used_for": ["gpufx"], "version": "1.0.0",
+            "inputs": [{ "name": "first" }, { "name": "second", "same_size": true }],
+            "params": [{ "name": "progress", "type": "float", "default": 0, "min": 0, "max": 1 }],
+            "groups": [{ "passes": [{ "shader": "shaders/main.wgsl" }] }] }"#;
+        let shader = "@compute @workgroup_size(8, 8)\nfn main(@builtin(global_invocation_id) id: vec3u) {\n    if (!gpufx_in_bounds(id)) { return; }\n    let p = vec2i(id.xy);\n    gpufx_write(id, vec4f(mix(textureLoad(first, p, 0).rgb, textureLoad(second, p, 0).rgb, params.progress), 1.0));\n}\n";
+        std::fs::write(package.join("manifest.json"), manifest).unwrap();
+        std::fs::write(package.join("shaders/main.wgsl"), shader).unwrap();
+        let (width, height) = (16u32, 8u32);
+        let mut compositor = D3d12Compositor::new(Arc::new(gpu), Arc::new(ProjectPaths::new(Path::new("project.json"), vec![root.clone(), library])), width, height).expect("a compositor");
+        // From: solid red on the left half, empty on the right. To: half-faded (opacity 0.5) white
+        // on the left half, solid white on the right half.
+        let picture = |pixel: &dyn Fn(u32) -> [u8; 4]| {
+            let rgba = (0..height).flat_map(|_| (0..width).flat_map(|x| pixel(x))).collect();
+            StillPicture { width, height, rgba, has_alpha: true }
+        };
+        let from_picture = picture(&|x| if x < width / 2 { [255, 0, 0, 255] } else { [0, 0, 0, 0] });
+        let to_picture = picture(&|x| if x < width / 2 { [128, 128, 128, 128] } else { [255, 255, 255, 255] });
+        let mut ids = Vec::new();
+        for still in [&from_picture, &to_picture] {
+            let id = compositor.acquire().unwrap();
+            let mut image = Image::upload(&compositor.gpu, still).expect("an upload");
+            image.premultiplied = true;
+            compositor.images[id.0] = image;
+            ids.push(id);
+        }
+        let progress = Progress { elapsed: Time::from_ticks(1), total: Time::from_ticks(2) };
+        let at = FrameContext { index: 0, time: Time::from_ticks(0) };
+        let mixed = compositor.transition("packages/test/opaque-mix", &Map::new(), ids[0], ids[1], progress, at).expect("a transition");
+        let mut rgba = Vec::new();
+        compositor.read(mixed, &mut rgba).expect("read");
+        let _ = std::fs::remove_dir_all(&root);
+        let at_x = |x: u32| &rgba[(x * 4) as usize..(x * 4 + 4) as usize];
+        let near = |got: u8, want: u8| got.abs_diff(want) <= 3;
+        // Left: red over half-faded white, halfway: alpha (1 + 0.5) / 2.
+        let left = at_x(2);
+        assert!(near(left[3], 191) && near(left[0], 191) && near(left[1], 64), "the opacity of the side going in is kept: {left:?}");
+        // Right: nothing over solid white, halfway: half covered white, not solid grey.
+        let right = at_x(width - 2);
+        assert!(near(right[3], 128) && near(right[0], 128), "a pixel empty on one side is half covered: {right:?}");
     }
 
     #[test]
