@@ -216,3 +216,35 @@ fn beats_on_a_locked_track_are_refused() {
     project.tracks[0].locked = true;
     assert_eq!(set_beats(&project, key(), ClipBeats::default()), Err(EditError::TrackLocked { track: 0 }));
 }
+
+#[test]
+fn a_clip_splits_at_many_times_in_one_edit_and_skips_the_times_it_cannot_cut() {
+    let project = project(3000, vec![track(vec![clip("a.mp4", 0, 0, 10 * SECOND)], Vec::new())]);
+    let (split, count) = engine::split_clip_at_times(&project, key(), &[s(6), s(3), s(12), s(3)]).unwrap();
+    assert_eq!(count, 2, "12 s is past the clip and 3 s comes twice");
+    let clips = &split.tracks[0].clips;
+    assert_eq!(clips.iter().map(|c| (c.start, c.source_in, c.duration)).collect::<Vec<_>>(), vec![(s(0), s(0), s(3)), (s(3), s(3), s(3)), (s(6), s(6), s(4))]);
+}
+
+#[test]
+fn the_beat_layout_cuts_each_clip_to_its_beat_and_skips_past_short_ones() {
+    let beats: Vec<Time> = (0..8).map(s).collect();
+    // Every 2 beats from beat 1: 5 s is cut to 2 s; 1 s keeps its length (3 s to 4 s) and the next
+    // starts on beat 5; the last has no beat to end on and keeps its length.
+    let layout = engine::beat_layout(&[s(5), s(1), s(3), s(2)], t(SECOND / 2), &beats, 2);
+    assert_eq!(layout, vec![(s(1), s(2)), (s(3), s(1)), (s(5), s(2)), (s(7), s(2))]);
+}
+
+#[test]
+fn arrange_on_beats_lays_the_clips_of_a_track_out_as_one_undo_step() {
+    let clips = vec![clip("a.mp4", 0, 0, 3 * SECOND), clip("b.mp4", 4 * SECOND, 0, 5 * SECOND), clip("c.mp4", 10 * SECOND, 0, SECOND)];
+    let original = project(3000, vec![track(clips, vec![common::transition(0, 3000)])]);
+    let beats: Vec<Time> = [1, 3, 5, 7, 9].into_iter().map(s).collect();
+    let mut history = EditHistory::new(original.clone(), 10);
+    history.apply(|p| engine::arrange_on_beats(p, 0, 1, &beats, 1)).unwrap();
+    let laid: Vec<(Time, Time)> = history.current().tracks[0].clips.iter().map(|c| (c.start, c.duration)).collect();
+    assert_eq!(laid, vec![(s(0), s(3)), (s(5), s(2)), (s(7), s(1))]);
+    assert!(history.current().tracks[0].transitions.is_empty(), "the transition before clip 1 is gone");
+    assert!(history.undo());
+    assert_eq!(history.current(), &original);
+}

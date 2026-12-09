@@ -933,6 +933,15 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             result.insert("marker".to_owned(), json!(index));
         }
         AgentEdit::ClipBeatsClear { clip } => state.apply_agent_command(|project| engine::set_beats(project, clip.into(), engine::ClipBeats::default())).map_err(refused)?,
+        AgentEdit::ClipsArrangeOnBeats { clip, every } => {
+            let beats = crate::beats::timeline_beats(state.project(), clip.track);
+            if beats.is_empty() {
+                return Err(AgentError::new("invalid_params", "no clip of another track has beats: run beats_detect on a music clip first"));
+            }
+            let count = state.project().tracks.get(clip.track).map_or(0, |track| track.clips.len().saturating_sub(clip.clip));
+            state.apply_agent_command(|project| engine::arrange_on_beats(project, clip.track, clip.clip, &beats, every.unwrap_or(1))).map_err(refused)?;
+            result.insert("count".to_owned(), json!(count));
+        }
     }
     Ok(Value::Object(result))
 }
@@ -965,6 +974,61 @@ fn markers_list(project: &Project) -> Value {
         }
     }
     json!({"markers": markers, "beats": beats})
+}
+
+/// Detects the scene cuts of a video clip on the decode paths (the proxy when there is one) and
+/// splits it there or adds markers; waits or answers `running` like [`beats_detect`].
+fn scenes_detect<H: AgentHost>(host: &mut H, expected: u64, clip: ClipRef, markers_only: bool, retry: bool) -> Result<Value, AgentError> {
+    use crate::scenes::{SceneRange, SceneStatus};
+    writable(host, expected)?;
+    let paths = host.decode_paths();
+    let wait = host.mode() == "file";
+    let state = host.state();
+    let found = current_clip(state.project(), clip).map_err(|error| AgentError::from_edit(&error))?.clone();
+    if found.is_still() || !state.project().tracks[clip.track].kind.shows_picture() {
+        return Err(AgentError::new("invalid_params", format!("track {}, clip {} is not a video clip", clip.track, clip.clip)));
+    }
+    if !markers_only && state.is_track_locked(clip.track) {
+        return Err(AgentError::from_edit(&engine::EditError::TrackLocked { track: clip.track }));
+    }
+    let range = SceneRange { path: paths.video_decode_path(&found.source), from: found.source_in, to: found.source_end() };
+    let begin = match state.scenes.status(&range) {
+        SceneStatus::Idle => true,
+        SceneStatus::Failed(_) => retry,
+        SceneStatus::Running(_) => wait,
+        SceneStatus::Ready(_) => false,
+    };
+    let status = match (begin, wait) {
+        (true, true) => state.scenes.wait(&range),
+        (true, false) => state.scenes.start(&range),
+        (false, _) => state.scenes.status(&range),
+    };
+    match status {
+        SceneStatus::Idle => Ok(json!({"state": "running", "progress": 0.0, "clip": clip})),
+        SceneStatus::Running(progress) => Ok(json!({"state": "running", "progress": progress, "clip": clip})),
+        SceneStatus::Failed(message) => Err(AgentError::new("detect_failed", message)),
+        SceneStatus::Ready(cuts) => {
+            let times = crate::scenes::timeline_cuts(&found, &cuts);
+            let mut count = times.len();
+            if !times.is_empty() {
+                if markers_only {
+                    state.apply_agent_command(|project| times.iter().try_fold(project.clone(), |next, &at| engine::add_marker(&next, engine::Marker::at(at)))).map_err(|error| AgentError::from_edit(&error))?;
+                } else {
+                    state
+                        .apply_agent_command(|project| {
+                            engine::split_clip_at_times(project, clip.into(), &times).map(|(next, made)| {
+                                count = made;
+                                next
+                            })
+                        })
+                        .map_err(|error| AgentError::from_edit(&error))?;
+                }
+            }
+            // A finished result is forgotten, so the next call on the same range detects again.
+            state.scenes.cancel(&range);
+            Ok(json!({"state": "done", "clip": clip, "cuts": times, "count": count, "markers_only": markers_only}))
+        }
+    }
 }
 
 /// Polls first and starts a detection only when nothing is known for the file (or a failure is to
@@ -1403,6 +1467,7 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
         AgentRequest::SubtitleExport { track, path, overwrite } => subtitle_export(host, track, path.as_deref(), overwrite),
         AgentRequest::MarkersList => Ok(markers_list(host.state().project())),
         AgentRequest::BeatsDetect { expected_revision, clip, retry } => beats_detect(host, expected_revision, clip, retry),
+        AgentRequest::ScenesDetect { expected_revision, clip, markers_only, retry } => scenes_detect(host, expected_revision, clip, markers_only, retry),
         AgentRequest::TrackRun { expected_revision, track_id, from, direction, rotation, mode } => track_run(host, expected_revision, track_id, from, direction, rotation, mode),
         AgentRequest::TrackStatus { job } => track_status(host.state(), job),
         AgentRequest::TrackCancel { job } => {

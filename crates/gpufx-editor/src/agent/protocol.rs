@@ -233,6 +233,9 @@ pub enum AgentEdit {
     MarkerMove { marker: usize, at: Time },
     /// Takes the beats off a clip.
     ClipBeatsClear { clip: ClipRef },
+    /// Lays the clips of the track of `clip`, from it on, out on the beats the clips of the other
+    /// tracks play, a cut every `every` beats (1 when absent); answers how many clips moved.
+    ClipsArrangeOnBeats { clip: ClipRef, every: Option<usize> },
     /// A censor region from `start` for `duration` on sticker track `track`, or on the first
     /// sticker track with room or a new one. `placement` absent: a third of the frame wide in the
     /// middle.
@@ -319,6 +322,16 @@ pub enum AgentRequest {
     BeatsDetect {
         expected_revision: u64,
         clip: ClipRef,
+        #[serde(default)]
+        retry: bool,
+    },
+    /// Detects the scene cuts of video clip `clip` and splits it there (or, with `markers_only`,
+    /// adds markers there) as one undo step. Waits or answers `running` like [`Self::BeatsDetect`].
+    ScenesDetect {
+        expected_revision: u64,
+        clip: ClipRef,
+        #[serde(default)]
+        markers_only: bool,
         #[serde(default)]
         retry: bool,
     },

@@ -174,6 +174,10 @@ fn begin_frame(ctx: &egui::Context, state: &mut EditorState) {
     if state.poll_beats() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
+    // A finished scene detection splits its clip; a running one needs its progress drawn.
+    if state.poll_scenes() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
     // Finished tracker runs write their samples.
     if state.poll_tracking() {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
