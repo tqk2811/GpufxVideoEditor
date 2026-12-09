@@ -10,14 +10,6 @@ Whisper chạy ngoài, agent chèn phụ đề qua `subtitle_import_srt` (docs/p
 
 Đồ thị thời gian nguồn theo thời gian timeline, tổng quát hơn speed ramp (tua lại, dừng, chạy tiếp trong một clip). Ghi ngày 2026-12-01.
 
-## tự đổi khung sang 9:16 (auto reframe)
-
-Dùng object tracking đã có để giữ chủ thể trong khung dọc khi chuyển video ngang. Ghi ngày 2026-12-01.
-
-- Làm gì: một lệnh đổi project sang 9:16 (hoặc 1:1, 4:5) và cho mỗi clip video ngang tự lia khung theo chủ thể (người, mặt, vật được chọn), có làm mượt để khung không giật.
-- Cách lắp vào engine: chạy tracker có sẵn (`tracking.rs`, model robust) trên nguồn của clip, ra `MotionTrack`; tính tâm khung mong muốn theo thời gian, làm mượt (đã có `smooth` của track), rồi nướng thành keyframe X/Y của `placement` với `width` đủ phủ khung dọc, giống `bake_follow`/`bake_lock`. Không cần đường render mới.
-- Chọn chủ thể: mặc định mặt lớn nhất (đã có dò mặt cho censor), hoặc người dùng vẽ hộp như "Pick object". Cảnh cắt trong một clip cần dò cảnh (mục "cắt theo cảnh") để làm lại tracker từ đầu cảnh.
-
 ## scopes chỉnh màu
 
 Waveform, vectorscope, histogram tính trên GPU. Ghi ngày 2026-12-01.

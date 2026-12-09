@@ -485,6 +485,56 @@ impl EditorState {
     fn status_info(&mut self, message: Message) {
         self.report_info(message);
     }
+
+    /// Reframes video clip `key` to `aspect` following motion track `track_id` (see
+    /// [`engine::auto_reframe`]), and with `set_output` first gives the output that shape. One
+    /// undo step.
+    pub fn auto_reframe(&mut self, key: ClipKey, track_id: u32, aspect: ReframeAspect, set_output: bool) {
+        let options = engine::ReframeOptions::new(aspect.ratio());
+        let output = &self.project().output;
+        let size = set_output.then(|| engine::reframe::output_size_for(output.width, output.height, aspect.ratio()));
+        self.run(|project| engine::auto_reframe(project, key, track_id, &options, size));
+    }
+}
+
+/// The frame shapes auto reframe offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReframeAspect {
+    #[default]
+    Tall,
+    Square,
+    Portrait,
+}
+
+impl ReframeAspect {
+    pub const ALL: [ReframeAspect; 3] = [ReframeAspect::Tall, ReframeAspect::Square, ReframeAspect::Portrait];
+
+    /// Width over height.
+    pub fn ratio(self) -> f64 {
+        match self {
+            ReframeAspect::Tall => 9.0 / 16.0,
+            ReframeAspect::Square => 1.0,
+            ReframeAspect::Portrait => 4.0 / 5.0,
+        }
+    }
+
+    /// The name shown and taken by the MCP tool.
+    pub fn name(self) -> &'static str {
+        match self {
+            ReframeAspect::Tall => "9:16",
+            ReframeAspect::Square => "1:1",
+            ReframeAspect::Portrait => "4:5",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|aspect| aspect.name() == name)
+    }
+}
+
+/// Whether auto reframe sets the output shape unless told otherwise: when the output is landscape.
+pub fn reframe_sets_output_by_default(project: &Project) -> bool {
+    project.output.width > project.output.height
 }
 
 #[cfg(test)]
@@ -810,5 +860,31 @@ mod tests {
         assert_eq!(region.link.map(|link| link.track_id), Some(1));
         state.link_effect_region(0, None);
         assert!(state.project().tracks[0].clips[0].effects[0].region.unwrap().link.is_none());
+    }
+
+    #[test]
+    fn auto_reframe_writes_keyframes_that_follow_the_object_in_one_undo_step() {
+        let mut state = rigged();
+        let key = ClipKey { track: 0, clip: 0 };
+        let before = state.project().clone();
+        assert!(reframe_sets_output_by_default(&before));
+        state.auto_reframe(key, 1, ReframeAspect::Tall, true);
+        let project = state.project();
+        assert!(project.output.height > project.output.width, "the output turned portrait: {}x{}", project.output.width, project.output.height);
+        let clip = &project.tracks[0].clips[0];
+        let keys = clip.keyframes_of(&engine::KeyframeTarget::Property(engine::ClipProperty::X)).expect("X keyframes");
+        let frames = (4 * SECOND / project.output.frame_rate.frame_duration().ticks()) as usize;
+        assert!(keys.len() >= 2 && keys.len() < frames / 2, "simplified: {} keyframes for {frames} frames", keys.len());
+        assert!(clip.motion.has_keyframes(engine::ClipProperty::Y) && clip.motion.has_keyframes(engine::ClipProperty::Width));
+        // The object goes right, so the picture goes left; it stops once the object stops (2 s).
+        let x_at = |seconds: f64| engine::sample_keyframes(keys, Time::from_ticks((seconds * SECOND as f64) as i64)).unwrap();
+        assert!(x_at(0.0) > x_at(1.0) && x_at(1.0) > x_at(2.5));
+        assert!(x_at(3.0) >= x_at(3.9) - 1e-9 && x_at(3.5) - x_at(3.9) < 1e-2, "settles: {} {} {}", x_at(3.0), x_at(3.5), x_at(3.9));
+        let width = clip.keyframes_of(&engine::KeyframeTarget::Property(engine::ClipProperty::Width)).unwrap()[0].value;
+        assert!((width - (16.0 / 9.0) / (9.0 / 16.0)).abs() < 1e-6, "the 9:16 window fills the frame: {width}");
+        // The picture always covers the frame.
+        assert!(keys.iter().all(|key| key.value <= 1e-9 && key.value + width >= 1.0 - 1e-9));
+        state.undo();
+        assert_eq!(*state.project(), before, "one undo step");
     }
 }

@@ -6,6 +6,7 @@ use super::numeric::{add_slider, drag_field};
 use super::theme;
 use crate::editor::EditorState;
 use crate::i18n::{Language, Message};
+use crate::track_edit::ReframeAspect;
 use crate::tracking::{Direction, TrackMode};
 use engine::{ClipKey, EffectRegion, MotionTrack, RegionShape, MAX_FOLLOW_SMOOTH, MAX_LOCK_ZOOM, MIN_LOCK_ZOOM};
 
@@ -95,6 +96,7 @@ pub(super) fn tracking_rows(ui: &mut egui::Ui, state: &mut EditorState, key: Cli
         state.add_censor_following(current.id);
     }
     lock_rows(ui, state, key, current.id);
+    reframe_rows(ui, state, key, current.id);
 
     ui.add(egui::Label::new(egui::RichText::new(language.t(Message::TrackHintFix)).color(theme::text_dim()).small()).wrap());
 }
@@ -190,6 +192,27 @@ fn model_rows(ui: &mut egui::Ui, state: &mut EditorState, model: crate::tracking
 
 /// Locking the frame of video clip `key` to the object: a button that locks it to motion track
 /// `track_id` at the playhead, or the options of the lock it has.
+/// Auto reframe of video clip `key` along motion track `track_id`: the target shape, whether the
+/// output takes it (on by default for a landscape output), and the button.
+fn reframe_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, track_id: u32) {
+    let language = state.language();
+    let id = egui::Id::unique(("auto-reframe", key));
+    let default_output = crate::track_edit::reframe_sets_output_by_default(state.project());
+    let (mut aspect, mut set_output) = ui.data(|data| data.get_temp::<(ReframeAspect, bool)>(id)).unwrap_or((ReframeAspect::default(), default_output));
+    ui.horizontal(|ui| {
+        if ui.button(language.t(Message::AutoReframe)).on_hover_text(language.t(Message::AutoReframeHint)).clicked() {
+            state.auto_reframe(key, track_id, aspect, set_output);
+        }
+        egui::ComboBox::from_id_salt(("auto-reframe-aspect", key)).selected_text(aspect.name()).show_ui(ui, |ui| {
+            for choice in ReframeAspect::ALL {
+                ui.selectable_value(&mut aspect, choice, choice.name());
+            }
+        });
+    });
+    ui.checkbox(&mut set_output, language.t(Message::AutoReframeSetOutput));
+    ui.data_mut(|data| data.insert_temp(id, (aspect, set_output)));
+}
+
 fn lock_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, track_id: u32) {
     let language = state.language();
     let Some(clip) = state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)) else { return };
