@@ -53,6 +53,7 @@ use crate::audio_schedule::sample_position;
 use crate::frame_rate::FrameRate;
 use crate::keyframe::{keyframe_tolerance, nearest_keyframe_inside, sample_keyframes, upsert_keyframe, ClipProperty, Easing, Keyframe, KeyframeTarget};
 use crate::keyframe::ClipMotion;
+use crate::ken_burns::{plan as ken_burns_plan, KenBurnsPreset, MAX_KEN_BURNS_STRENGTH};
 use crate::project::{PlacedRect, ClipPlacement, speed_in_range, speed_milli, Clip, ClipAnimation, ClipBeats, ClipDenoise, ClipMatte, ClipVoice, Effect, Marker, Project, SubtitleTrack, TextContent, Track, TrackKind, Transition, SPEED_SCALE, TEXT_SOURCE, CensorContent, EffectRegion, CENSOR_SOURCE, ADJUSTMENT_SOURCE, Compound, COMPOUND_SOURCE_PREFIX, MAX_PLACEMENT_OFFSET, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH};
 use crate::tracking::{Follow, MotionTrack, TrackLock, TrackSample};
 use crate::render::ClipKey;
@@ -136,6 +137,10 @@ pub enum EditError {
     NotCompound { key: ClipKey },
     /// Making or breaking apart a compound clip is refused; `reason` says why.
     CompoundRefused { reason: &'static str },
+    /// The clip is no still image (Ken Burns moves an image file, not text, a censor box or a video).
+    NotImage { key: ClipKey },
+    /// The Ken Burns strength is not from 0 to [`MAX_KEN_BURNS_STRENGTH`].
+    KenBurnsStrength { strength: f64 },
     /// The result would not pass validation.
     Invalid(Vec<ValidationError>),
 }
@@ -208,6 +213,8 @@ impl fmt::Display for EditError {
             NotFollowing { key } => write!(f, "track {}, clip {}: the clip follows no motion track", key.track, key.clip),
             BakePerspective { key } => write!(f, "track {}, clip {}: a follow or lock in perspective (corner pin) cannot be baked into keyframes", key.track, key.clip),
             NotLocked { key } => write!(f, "track {}, clip {}: the clip is not locked to a motion track", key.track, key.clip),
+            NotImage { key } => write!(f, "track {}, clip {}: the clip is no still image", key.track, key.clip),
+            KenBurnsStrength { strength } => write!(f, "the Ken Burns strength {strength} is outside 0 to {MAX_KEN_BURNS_STRENGTH}"),
             Invalid(errors) => {
                 write!(f, "the result is not valid:")?;
                 for error in errors {
@@ -1251,6 +1258,38 @@ pub fn set_motion_path(project: &Project, key: ClipKey, path: Option<crate::moti
     let mut next = project.clone();
     // A fresh path, so its cache of parsed expressions is of its texts; its time base stays.
     clip_mut(&mut next, key)?.motion.path = path.map(|path| path.fresh());
+    finish(project, next)
+}
+
+/// Gives a still image a slow zoom or pan (see [`crate::ken_burns`]): the keyframes of its place
+/// at the first frame and at the last one, eased, replace the ones it had; its opacity, rotation
+/// and other keyframes stay. `output_aspect` and `source_aspect` are width over height. The clip
+/// must last more than a frame.
+pub fn set_ken_burns(project: &Project, key: ClipKey, preset: KenBurnsPreset, strength: f64, seed: u64, output_aspect: f64, source_aspect: f64) -> Result<Project, EditError> {
+    unlocked(project, key.track)?;
+    if !(0.0..=MAX_KEN_BURNS_STRENGTH).contains(&strength) {
+        return Err(EditError::KenBurnsStrength { strength });
+    }
+    let frame = project.output.frame_rate.frame_duration();
+    let mut next = project.clone();
+    let clip = clip_mut(&mut next, key)?;
+    if !clip.is_image() || clip.is_text() || clip.is_censor() {
+        return Err(EditError::NotImage { key });
+    }
+    let last = clip.duration.saturating_sub(frame);
+    if last <= Time::ZERO {
+        return Err(EditError::KeyframeOutsideClip { key, at: last });
+    }
+    let plan = ken_burns_plan(preset, strength, seed, output_aspect, source_aspect);
+    clip.placement = Some(plan.start);
+    for property in [ClipProperty::X, ClipProperty::Y, ClipProperty::Width] {
+        let value = |place: ClipPlacement| match property {
+            ClipProperty::X => place.x,
+            ClipProperty::Y => place.y,
+            _ => place.width,
+        };
+        clip.motion.keyframes.insert(property, vec![Keyframe { at: Time::ZERO, value: value(plan.start), easing: Easing::EaseInOut }, Keyframe { at: last, value: value(plan.end), easing: Easing::Linear }]);
+    }
     finish(project, next)
 }
 

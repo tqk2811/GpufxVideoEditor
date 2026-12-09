@@ -807,6 +807,18 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             }
             state.apply_agent_command(|project| engine::set_motion_path(project, clip.into(), path)).map_err(refused)?;
         }
+        AgentEdit::ClipKenBurns { clip, preset, strength, seed } => {
+            let key: ClipKey = clip.into();
+            let (output_aspect, source_aspect, own_seed) = {
+                let project = state.project();
+                let found = project.tracks.get(key.track).and_then(|track| track.clips.get(key.clip));
+                match found {
+                    Some(found) => (f64::from(project.output.width) / f64::from(project.output.height), state.clip_aspect(found), engine::ken_burns_clip_seed(&found.source, found.start.ticks())),
+                    None => return Err(refused(engine::EditError::ClipNotFound { key })),
+                }
+            };
+            state.apply_agent_command(|project| engine::set_ken_burns(project, key, preset, strength, seed.unwrap_or(own_seed), output_aspect, source_aspect)).map_err(refused)?;
+        }
         AgentEdit::ClipSetVoice { clip, semitones, effect } => {
             if let Some(semitones) = semitones.filter(|semitones| !(-engine::MAX_PITCH_SEMITONES..=engine::MAX_PITCH_SEMITONES).contains(semitones)) {
                 return Err(AgentError::new("out_of_range", format!("semitones {semitones} is outside -{max} to {max}", max = engine::MAX_PITCH_SEMITONES)));
@@ -1966,6 +1978,30 @@ mod tests {
         // The wire form names the values as the project file does.
         let wire = serde_json::to_value(AgentEdit::ClipSetVoice { clip, semitones: None, effect: Some(engine::VoiceEffect::Robot) }).unwrap();
         assert_eq!(wire, json!({"edit": "clip_set_voice", "clip": {"track": 0, "clip": 0}, "semitones": null, "effect": "robot"}));
+    }
+
+    #[test]
+    fn an_agent_gives_an_image_a_ken_burns_move_in_one_undo_step() {
+        let mut host = FakeHost::new("live");
+        host.state.add_track(TrackKind::Video);
+        host.state.add_clip_from_file(0, Path::new("a.png"));
+        host.state.add_clip_from_file(0, Path::new("b.mp4"));
+        let set = |host: &mut FakeHost, edit: AgentEdit| {
+            let revision = host.state.revision();
+            host.run(AgentRequest::Edit { expected_revision: revision, edit })
+        };
+        let image = ClipRef { track: 0, clip: 0 };
+        let before = host.state.project().clone();
+        set(&mut host, AgentEdit::ClipKenBurns { clip: image, preset: engine::KenBurnsPreset::ZoomIn, strength: 0.2, seed: None }).expect("image");
+        let keys = &host.state.project().tracks[0].clips[0].motion.keyframes[&engine::ClipProperty::Width];
+        assert_eq!(keys.len(), 2);
+        assert!((keys[1].value / keys[0].value - 1.2).abs() < 1e-9);
+        host.state.undo();
+        assert_eq!(host.state.project(), &before);
+        let video = AgentEdit::ClipKenBurns { clip: ClipRef { track: 0, clip: 1 }, preset: engine::KenBurnsPreset::Random, strength: 0.2, seed: Some(3) };
+        assert_eq!(code(set(&mut host, video)), "not_image");
+        let strong = AgentEdit::ClipKenBurns { clip: image, preset: engine::KenBurnsPreset::PanLeft, strength: 2.0, seed: None };
+        assert_eq!(code(set(&mut host, strong)), "out_of_range");
     }
 
     #[test]

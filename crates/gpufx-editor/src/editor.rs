@@ -318,7 +318,7 @@ fn refusal_message(project: &Project, error: &EditError) -> Message {
         EditError::KeyframeNotFound { key, .. } => Message::EditKeyframeNotFound(label(key.track)),
         EditError::NoPlacement { key } => Message::EditNoPlacement(label(key.track)),
         EditError::MarkerNotFound { marker } => Message::EditMarkerNotFound(marker + 1),
-        EditError::NotText { .. } | EditError::NotCensor { .. } | EditError::MotionTrackNotFound { .. } | EditError::TrackRunStale { .. } | EditError::NotFollowing { .. } | EditError::BakePerspective { .. } | EditError::NotLocked { .. } | EditError::NotCompound { .. } | EditError::CompoundRefused { .. } => Message::EditInvalid(error.to_string()),
+        EditError::NotText { .. } | EditError::NotCensor { .. } | EditError::MotionTrackNotFound { .. } | EditError::TrackRunStale { .. } | EditError::NotFollowing { .. } | EditError::BakePerspective { .. } | EditError::NotLocked { .. } | EditError::NotCompound { .. } | EditError::CompoundRefused { .. } | EditError::NotImage { .. } | EditError::KenBurnsStrength { .. } => Message::EditInvalid(error.to_string()),
         EditError::Invalid(errors) => Message::EditInvalid(errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")),
     }
 }
@@ -2061,6 +2061,15 @@ impl EditorState {
     pub fn set_motion_path(&mut self, path: Option<engine::MotionPath>) {
         let Some(key) = self.selection else { return };
         self.run(|project| engine::set_motion_path(project, key, path));
+    }
+
+    /// Gives the selected still image a slow zoom or pan, see [`engine::set_ken_burns`]: one undo step.
+    /// A random move is the clip's own, so it stays the same until the clip changes.
+    pub fn ken_burns(&mut self, preset: engine::KenBurnsPreset, strength: f64) {
+        let Some(key) = self.selected_for(ClipAction::Change) else { return };
+        let (output_aspect, source_aspect) = self.aspects_of(key);
+        let seed = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).map_or(0, |clip| engine::ken_burns_clip_seed(&clip.source, clip.start.ticks()));
+        self.run(|project| engine::set_ken_burns(project, key, preset, strength, seed, output_aspect, source_aspect));
     }
 
     /// Moves a slider of the background removal of the selected clip, merged like the other sliders.

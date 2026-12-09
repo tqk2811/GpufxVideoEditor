@@ -408,6 +408,10 @@ fn picture_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: 
         motion_rows(ui, state, key, clip);
         ui.separator();
         path_rows(ui, state, clip.motion.path.as_ref());
+        if clip.is_image() && !clip.is_text() && !clip.is_censor() {
+            ui.separator();
+            ken_burns_rows(ui, state);
+        }
     });
     let kind = state.project().tracks[key.track].kind;
     let tracked_video = kind == engine::TrackKind::Video && !clip.is_still() && clip.text.is_none() && clip.censor.is_none() && clip.follow.is_none();
@@ -825,6 +829,40 @@ fn motion_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: &
         if let Some(keyframe) = on_keyframe {
             easing_row(ui, state, language, key, target, keyframe);
         }
+    }
+}
+
+/// The Ken Burns buttons of an image clip: a strength, then one button per move.
+fn ken_burns_rows(ui: &mut egui::Ui, state: &mut EditorState) {
+    let language = state.language();
+    ui.label(language.t(Message::KenBurns));
+    let id = ui.scope_id().with("ken-burns-strength");
+    let mut percent = ui.data_mut(|data| *data.get_temp_mut_or(id, engine::DEFAULT_KEN_BURNS_STRENGTH * 100.0));
+    ui.horizontal(|ui| {
+        ui.colored_label(theme::text_dim(), language.t(Message::KenBurnsStrength));
+        let max = engine::MAX_KEN_BURNS_STRENGTH * 100.0;
+        if drag_field(ui, &mut percent, 0.0..=max, 0.5, 0, "%", None).1 {
+            ui.data_mut(|data| data.insert_temp(id, percent));
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for preset in engine::KenBurnsPreset::ALL {
+            if ui.button(language.t(ken_burns_label(preset))).clicked() {
+                state.ken_burns(preset, percent / 100.0);
+            }
+        }
+    });
+}
+
+fn ken_burns_label(preset: engine::KenBurnsPreset) -> Message {
+    match preset {
+        engine::KenBurnsPreset::ZoomIn => Message::KenBurnsZoomIn,
+        engine::KenBurnsPreset::ZoomOut => Message::KenBurnsZoomOut,
+        engine::KenBurnsPreset::PanLeft => Message::KenBurnsPanLeft,
+        engine::KenBurnsPreset::PanRight => Message::KenBurnsPanRight,
+        engine::KenBurnsPreset::PanUp => Message::KenBurnsPanUp,
+        engine::KenBurnsPreset::PanDown => Message::KenBurnsPanDown,
+        engine::KenBurnsPreset::Random => Message::KenBurnsRandom,
     }
 }
 
