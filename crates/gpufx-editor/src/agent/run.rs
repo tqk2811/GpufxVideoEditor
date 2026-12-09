@@ -714,6 +714,15 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             check_speed(speed)?;
             state.apply_agent_command(|project| engine::set_speed(project, clip.into(), speed)).map_err(refused)?;
         }
+        AgentEdit::ClipSetSpeedRamp { clip, ramp } => {
+            if let Some(problem) = ramp.as_ref().and_then(engine::SpeedRamp::problem) {
+                return Err(AgentError::new("out_of_range", problem));
+            }
+            state.apply_agent_command(|project| engine::set_speed_ramp(project, clip.into(), ramp.clone())).map_err(refused)?;
+        }
+        AgentEdit::ClipFreezeFrame { clip, at, length } => {
+            state.apply_agent_command(|project| engine::freeze_frame(project, clip.into(), at, length.unwrap_or(engine::FREEZE_FRAME_LENGTH))).map_err(refused)?;
+        }
         AgentEdit::ClipSetGain { clip, gain_db } => state.apply_agent_command(|project| engine::set_gain(project, clip.into(), gain_db)).map_err(refused)?,
         AgentEdit::ClipSetMuted { clip, muted } => state.apply_agent_command(|project| engine::set_muted(project, clip.into(), muted)).map_err(refused)?,
         AgentEdit::ClipSetReverse { clip, reverse } => state.apply_agent_command(|project| engine::set_reverse(project, clip.into(), reverse)).map_err(refused)?,

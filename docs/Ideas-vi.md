@@ -6,10 +6,6 @@ Kế hoạch gợi ý, user CHƯA quyết hay duyệt mục nào. Không tự l�
 
 Whisper chạy ngoài, agent chèn phụ đề qua `subtitle_import_srt` (docs/plans/spec-mcp-server-vi.md). SRT chỉ có thời gian theo câu nên không làm được chữ sáng theo từng từ (karaoke). Cần tool nhận mốc từng từ (Whisper xuất được, vd JSON word timestamps) và kiểu phụ đề hỗ trợ tô từ đang đọc. Ghi ngày 2026-12-01.
 
-## speed ramp theo đường cong và freeze frame
-
-Tốc độ đổi dần trong một clip, dùng chung bộ ease có tham số. Kèm đóng băng một khung trong N giây. Ghi ngày 2026-12-01.
-
 ## time remap bằng đồ thị
 
 Đồ thị thời gian nguồn theo thời gian timeline, tổng quát hơn speed ramp (tua lại, dừng, chạy tiếp trong một clip). Ghi ngày 2026-12-01.

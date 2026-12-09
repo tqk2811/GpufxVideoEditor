@@ -23,7 +23,7 @@ use engine::Time;
 use gpufx_core::{ChromaLocation, ColorInfo, Matrix, PixelFormat, Primaries, Range, Transfer};
 use windows::core::Interface;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence};
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12Fence};
 
 use crate::ffi::{self, check, describe_error};
 
@@ -91,6 +91,27 @@ impl PublishClock {
 /// every request of a slow drag would be cancelled in turn and nothing would ever be shown.
 pub(crate) fn should_abort(newer_waits: bool, closing: bool, elapsed: Duration, grace: Duration, recently_published: bool) -> bool {
     closing || (newer_waits && elapsed >= grace && recently_published)
+}
+
+/// Source frames a request must move past the previous one, while the preview plays, to switch to
+/// decoding keyframes only (see [`SequentialDecoder::set_fast_preview`]).
+const INTRA_ENTER_FRAMES: u64 = 4;
+/// Source frames below which a playing preview goes back to decoding every frame. Between the two
+/// the mode stays as it is, so a step near the limit does not flip it on every request.
+const INTRA_LEAVE_FRAMES: u64 = 3;
+
+/// Whether the next request decodes keyframes only, given the current mode, whether the preview
+/// plays, how far the request moved from the previous one and the stream's frame step.
+fn intra_wanted(current: bool, playing: bool, step: Option<u64>, frame_step: i64) -> bool {
+    let Ok(frame_step) = u64::try_from(frame_step) else { return false };
+    if !playing || frame_step == 0 {
+        return false;
+    }
+    match step {
+        Some(step) if step > INTRA_ENTER_FRAMES * frame_step => true,
+        Some(step) if step < INTRA_LEAVE_FRAMES * frame_step => false,
+        _ => current,
+    }
 }
 
 /// What `seek_target` should be after a request ended with `held` empty or not. A seek that
@@ -455,6 +476,15 @@ pub struct SequentialDecoder {
     proxy: Option<crate::ProxyFile>,
     /// Made at the first frame that is not an NV12 or P010 D3D12 surface.
     converter: Option<software::FrameConverter>,
+    /// The queue that reads the frames (the compositor's). When set, [`Decoder::wait_idle`] makes
+    /// that queue wait on the GPU instead of blocking the CPU.
+    wait_queue: Option<ID3D12CommandQueue>,
+    /// Set by the preview while it plays; see [`Self::set_fast_preview`]. Absent for the export path.
+    fast_preview: Option<Arc<AtomicBool>>,
+    /// Decoding keyframes only: the codec discards every other frame.
+    intra: bool,
+    /// The target of the previous request, to measure how far requests move.
+    last_request: Option<i64>,
 }
 
 /// The step between two frames in `time_base` units for the first of the frame rates that is valid; 0 if none.
@@ -488,6 +518,7 @@ impl SequentialDecoder {
             codec_context: ptr::null_mut(),
             packet: ptr::null_mut(),
             latest_started: Box::new(ptr::null_mut()),
+            wait_queue: None,
             stream_index: -1,
             time_base: ffi::AVRational { num: 0, den: 1 },
             start_pts: 0,
@@ -509,6 +540,9 @@ impl SequentialDecoder {
             native_av1: false,
             proxy: None,
             converter: None,
+            fast_preview: None,
+            intra: false,
+            last_request: None,
         };
         // SAFETY: on error, Drop releases whatever has been created so far.
         unsafe { decoder.initialize(&c_path, device, &mut |size| EXTRA_HW_FRAMES + held(size)) }.map_err(|e| format!("{path_text}: {e}"))?;
@@ -591,6 +625,43 @@ impl SequentialDecoder {
     pub fn set_abort_policy(&mut self, closing: Option<Arc<AtomicBool>>, clock: Option<Arc<PublishClock>>) {
         self.closing = closing;
         self.publish_clock = clock;
+    }
+
+    /// Makes [`Decoder::wait_idle`] queue a GPU wait on `queue` instead of blocking: work submitted
+    /// to `queue` afterwards starts only once every decode submitted so far is done, while the CPU
+    /// goes on decoding. Only for a queue that every later reader of the frames submits to.
+    pub fn set_wait_queue(&mut self, queue: ID3D12CommandQueue) {
+        self.wait_queue = Some(queue);
+    }
+
+    /// Lets the preview trade exact frames for speed while `playing` is set: when requests move more
+    /// than a few source frames each (a fast clip), only keyframes are decoded and the frame shown
+    /// is the last keyframe not after the time asked for. Once requests slow down or `playing` is
+    /// cleared, the next request seeks and decodes the exact frame again. Never set for export.
+    pub fn set_fast_preview(&mut self, playing: Arc<AtomicBool>) {
+        self.fast_preview = Some(playing);
+    }
+
+    /// Switches between decoding keyframes only and every frame for a request of `target`.
+    fn choose_mode(&mut self, target: i64) {
+        let playing = self.fast_preview.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
+        let step = self.last_request.map(|last| target.abs_diff(last));
+        self.last_request = Some(target);
+        let wanted = intra_wanted(self.intra, playing, step, self.frame_step);
+        if wanted != self.intra {
+            self.set_intra(wanted);
+        }
+    }
+
+    fn set_intra(&mut self, intra: bool) {
+        self.intra = intra;
+        // SAFETY: the codec context is valid after open; skip_frame is read at each packet.
+        unsafe { (*self.codec_context).skip_frame = if intra { ffi::AVDISCARD_NONKEY } else { ffi::AVDISCARD_DEFAULT } };
+        if !intra {
+            // The frames skipped meanwhile are references of what follows: only a seek to a
+            // keyframe gives a correct picture again.
+            self.seek_target = None;
+        }
     }
 
     fn check_abort(&self) -> Result<(), String> {
@@ -876,7 +947,16 @@ impl SequentialDecoder {
         self.request_started = Instant::now();
         let time = self.proxy.as_ref().and_then(|proxy| proxy.timing).map_or(time, |timing| timing.proxy_time(time));
         let target = self.target_pts(time);
-        self.frame_at_target(target)
+        self.choose_mode(target);
+        match self.frame_at_target(target) {
+            // A stream whose keyframes the codec does not recognise gives nothing in that mode:
+            // decode every frame instead.
+            Err(message) if self.intra && self.held.is_none() && !is_cancelled(&message) => {
+                self.set_intra(false);
+                self.frame_at_target(target)
+            }
+            other => other,
+        }
     }
 
     fn frame_at_target(&mut self, target: i64) -> Result<DecodedFrame, String> {
@@ -910,6 +990,10 @@ impl Decoder for SequentialDecoder {
     /// waiting for it and keeps reference frames in VIDEO_DECODE_READ meanwhile, so with B-frames
     /// a frame may still be referenced after it is output. A queue finishes in order, so the
     /// newest decode's fence covers the earlier ones.
+    ///
+    /// With a queue from [`Self::set_wait_queue`] the wait happens on the GPU: the queue holds the
+    /// work submitted to it afterwards (the mix) until that fence value is reached, so a decode
+    /// still reading the frame as a reference never overlaps the mix, and the CPU does not stall.
     fn wait_idle(&mut self) -> Result<(), RenderError> {
         let latest = *self.latest_started;
         if latest.is_null() {
@@ -920,6 +1004,11 @@ impl Decoder for SequentialDecoder {
         let raw = sync.fence.cast::<c_void>();
         // SAFETY: raw is a live ID3D12Fence held by the frame.
         let fence = unsafe { ID3D12Fence::from_raw_borrowed(&raw) }.ok_or("the frame has no fence")?;
+        if let Some(queue) = &self.wait_queue {
+            // SAFETY: fence and queue are live objects of the same device; a queued Wait keeps its
+            // own reference to the fence, and the fence is signalled by FFmpeg's decode queue.
+            return unsafe { queue.Wait(fence, sync.fence_value) }.map_err(|e| RenderError(format!("queueing the decoder idle wait failed: {e}")));
+        }
         // SAFETY: a null event makes SetEventOnCompletion block until the value is reached.
         unsafe { fence.SetEventOnCompletion(sync.fence_value, HANDLE::default()) }.map_err(|e| RenderError(format!("decoder idle wait failed: {e}")))
     }
@@ -1014,6 +1103,27 @@ mod tests {
         assert!(pays(5000, 8000, Some(5001), Some(3000)));
         assert!(!pays(5000, 8000, Some(5000), Some(1)), "the index says behind: no seek");
         assert!(!pays(5000, 8000, None, Some(3000)), "no index, so the learned distance decides");
+    }
+
+    #[test]
+    fn keyframes_only_while_playing_requests_that_skip_many_frames() {
+        assert!(intra_wanted(false, true, Some(10 * 3000), 3000), "10x");
+        assert!(!intra_wanted(false, true, Some(2 * 3000), 3000), "2x decodes every frame");
+        assert!(!intra_wanted(true, false, Some(10 * 3000), 3000), "paused or exporting: exact frames");
+        assert!(!intra_wanted(true, true, Some(3000), 3000), "slowing down leaves the mode");
+        assert!(intra_wanted(true, true, Some(4 * 3000), 3000), "between the limits the mode stays");
+        assert!(!intra_wanted(false, true, Some(4 * 3000), 3000), "between the limits the mode stays");
+        assert!(intra_wanted(true, true, None, 3000), "a first request keeps the mode");
+        assert!(!intra_wanted(false, true, Some(i64::MAX as u64), 0), "no frame rate, no guess");
+    }
+
+    #[test]
+    fn a_speed_ramp_switches_the_mode_by_each_step() {
+        // A ramp from 0.5x up to 8x and down again, frame by frame; a freeze frame steps 0.
+        let steps = [0.5, 1.0, 2.0, 3.5, 5.0, 8.0, 8.0, 4.5, 3.5, 2.0, 1.0, 0.0, 0.0];
+        let mut intra = false;
+        let modes: Vec<bool> = steps.iter().map(|speed| { intra = intra_wanted(intra, true, Some((speed * 3000.0) as u64), 3000); intra }).collect();
+        assert_eq!(modes, [false, false, false, false, true, true, true, true, true, false, false, false, false]);
     }
 
     #[test]

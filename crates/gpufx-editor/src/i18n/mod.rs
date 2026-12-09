@@ -417,6 +417,12 @@ pub enum Message {
     /// How many sticker packs or stickers could not be read.
     StickerPackProblems(usize),
     EditSpeedOfImage(TrackLabel),
+    /// A clip with a speed ramp cannot be split or frozen.
+    EditRampedClip(TrackLabel),
+    /// Only a moving video clip can be frozen.
+    EditFreezeOfStill(TrackLabel),
+    /// A freeze frame must last longer than zero.
+    EditFreezeLength(TrackLabel),
     EditKeyframeOutsideClip(TrackLabel),
     EditKeyframeNotFound(TrackLabel),
     EditNoPlacement(TrackLabel),
@@ -662,6 +668,18 @@ pub enum Message {
     Mute,
     /// The check box and menu item that play a clip backwards.
     Reverse,
+    /// The button that freezes the frame at the playhead, with its length in seconds.
+    FreezeFrame(u32),
+    /// What the inspector says about a freeze-frame clip.
+    FreezeFrameNote,
+    /// The label of the speed ramp choice.
+    SpeedRamp,
+    /// No speed ramp: the fixed speed.
+    SpeedRampNone,
+    /// A ready-made speed ramp.
+    SpeedRampPreset(engine::RampPreset),
+    /// Why a ramped clip is silent.
+    SpeedRampSilent,
     FadeIn,
     FadeOut,
     FieldDenoise,
@@ -1260,6 +1278,17 @@ impl Message {
         Message::SelectClipHint => Text::key("selectClipHint"),
         Message::Mute => Text::key("mute"),
         Message::Reverse => Text::key("reverse"),
+        Message::FreezeFrame(seconds) => Text::key("freezeFrame").arg("seconds", seconds),
+        Message::FreezeFrameNote => Text::key("freezeFrameNote"),
+        Message::SpeedRamp => Text::key("speedRamp"),
+        Message::SpeedRampNone => Text::key("speedRampNone"),
+        Message::SpeedRampPreset(preset) => Text::key(match preset {
+            engine::RampPreset::RampUp => "speedRampUp",
+            engine::RampPreset::RampDown => "speedRampDown",
+            engine::RampPreset::SlowMiddle => "speedRampSlowMiddle",
+            engine::RampPreset::FastMiddle => "speedRampFastMiddle",
+        }),
+        Message::SpeedRampSilent => Text::key("speedRampSilent"),
         Message::FadeIn => Text::key("fadeIn"),
         Message::FadeOut => Text::key("fadeOut"),
         Message::FieldDenoise => Text::key("fieldDenoise"),
@@ -1475,6 +1504,9 @@ impl Message {
         Message::EditSplitInsideTransition { track, at } => on_track("editSplitInsideTransition", *track).arg("at", at),
         Message::EditSplitInsideHold { track, at } => on_track("editSplitInsideHold", *track).arg("at", at),
         Message::EditSpeedOfImage(track) => on_track("editSpeedOfImage", *track),
+        Message::EditRampedClip(track) => on_track("editRampedClip", *track),
+        Message::EditFreezeOfStill(track) => on_track("editFreezeOfStill", *track),
+        Message::EditFreezeLength(track) => on_track("editFreezeLength", *track),
         Message::EditKeyframeOutsideClip(track) => on_track("editKeyframeOutsideClip", *track),
         Message::EditKeyframeNotFound(track) => on_track("editKeyframeNotFound", *track),
         Message::EditNoPlacement(track) => on_track("editNoPlacement", *track),
@@ -1910,6 +1942,9 @@ mod tests {
         Message::ReadingStickerPacks,
         Message::StickerPackProblems(2),
         Message::EditSpeedOfImage(TrackLabel::Video(2)),
+        Message::EditRampedClip(TrackLabel::Video(2)),
+        Message::EditFreezeOfStill(TrackLabel::Video(2)),
+        Message::EditFreezeLength(TrackLabel::Video(2)),
         Message::EditKeyframeOutsideClip(TrackLabel::Video(2)),
         Message::EditKeyframeNotFound(TrackLabel::Video(2)),
         Message::EditNoPlacement(TrackLabel::Video(2)),
@@ -2115,6 +2150,15 @@ mod tests {
         Message::SelectClipHint,
         Message::Mute,
         Message::Reverse,
+        Message::FreezeFrame(2),
+        Message::FreezeFrameNote,
+        Message::SpeedRamp,
+        Message::SpeedRampNone,
+        Message::SpeedRampPreset(engine::RampPreset::RampUp),
+        Message::SpeedRampPreset(engine::RampPreset::RampDown),
+        Message::SpeedRampPreset(engine::RampPreset::SlowMiddle),
+        Message::SpeedRampPreset(engine::RampPreset::FastMiddle),
+        Message::SpeedRampSilent,
         Message::FadeIn,
         Message::FadeOut,
         Message::FieldDenoise,

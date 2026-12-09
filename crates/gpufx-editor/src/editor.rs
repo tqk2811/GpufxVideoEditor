@@ -305,6 +305,9 @@ fn refusal_message(project: &Project, error: &EditError) -> Message {
         EditError::SpeedOverlap { key, end, next_start } => Message::EditSpeedOverlap { track: label(key.track), end: seconds_text(*end), next: seconds_text(*next_start) },
         EditError::SpeedOfImage { key } if is_text_clip(project, *key) => Message::EditSpeedOfText(label(key.track)),
         EditError::SpeedOfImage { key } => Message::EditSpeedOfImage(label(key.track)),
+        EditError::RampedClip { key } => Message::EditRampedClip(label(key.track)),
+        EditError::FreezeOfStill { key } => Message::EditFreezeOfStill(label(key.track)),
+        EditError::FreezeLength { key, .. } => Message::EditFreezeLength(label(key.track)),
         EditError::ReverseOfStill { key } => Message::EditReverseOfStill(label(key.track)),
         EditError::KeyframeOutsideClip { key, .. } => Message::EditKeyframeOutsideClip(label(key.track)),
         EditError::KeyframeNotFound { key, .. } => Message::EditKeyframeNotFound(label(key.track)),
@@ -646,6 +649,8 @@ pub fn new_clip(source: &str, start: Time, duration: Time) -> Clip {
         follow: None,
         lock: None,
         censor: None,
+        ramp: None,
+        freeze: false,
     }
 }
 
@@ -1599,7 +1604,9 @@ impl EditorState {
             // The field gives the source the moving part plays; the holds keep their length.
             ClipField::Duration(seconds) => {
                 let holds = clip.duration.saturating_sub(clip.media_duration());
-                EditCommand::TrimEnd { key, new_end: clip.start.saturating_add(holds).saturating_add(clip.timeline_ticks(crate::timecode::from_seconds(seconds))) }
+                // A freeze frame plays no source: the field is its timeline length.
+                let length = if clip.freeze { crate::timecode::from_seconds(seconds) } else { clip.timeline_ticks(crate::timecode::from_seconds(seconds)) };
+                EditCommand::TrimEnd { key, new_end: clip.start.saturating_add(holds).saturating_add(length) }
             }
         };
         let command = clamp_trim(self.project(), command);
@@ -2969,6 +2976,23 @@ impl EditorState {
         }
     }
 
+    /// Freezes the frame of the selected clip at the playhead for [`engine::FREEZE_FRAME_LENGTH`]
+    /// (see [`engine::freeze_frame`]) and selects the freeze frame. One undo step.
+    pub fn freeze_selected(&mut self) {
+        let Some(key) = self.selected_for(ClipAction::Change) else { return };
+        let at = self.playhead;
+        let starts_there = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).is_some_and(|clip| at <= clip.start);
+        if self.run(|project| engine::freeze_frame(project, key, at, engine::FREEZE_FRAME_LENGTH)) {
+            self.selection = Some(ClipKey { track: key.track, clip: if starts_there { key.clip } else { key.clip + 1 } });
+        }
+    }
+
+    /// Gives the selected clip a ready-made speed ramp, or takes its ramp away with `None`.
+    pub fn set_ramp_preset(&mut self, preset: Option<engine::RampPreset>) {
+        let Some(key) = self.selected_for(ClipAction::Change) else { return };
+        self.run(|project| engine::set_speed_ramp(project, key, preset.map(engine::RampPreset::ramp)));
+    }
+
     /// The selected clip, or a status asking for one.
     fn selected_for(&mut self, action: ClipAction) -> Option<ClipKey> {
         if self.selection.is_none() {
@@ -3852,6 +3876,49 @@ mod tests {
             }
         }
         assert!(moved > 0, "no cut moved, so the test would not catch a lookup by time");
+    }
+
+    fn one_clip_state() -> EditorState {
+        let mut base = default_project();
+        base.tracks.push(engine::Track { kind: TrackKind::Video, clips: Vec::new(), transitions: Vec::new(), locked: false, hidden: false, subtitle: None });
+        base.tracks[0].clips.push(new_clip("a.mp4", Time::ZERO, DEFAULT_CLIP_DURATION));
+        let mut state = EditorState::new(base);
+        state.select(Some(key(0)));
+        state
+    }
+
+    #[test]
+    fn freeze_selected_inserts_the_freeze_frame_selects_it_and_undoes_in_one_step() {
+        let mut state = one_clip_state();
+        let before = state.project().clone();
+        state.set_playhead(Time::from_ticks(DEFAULT_CLIP_DURATION.ticks() / 2));
+        state.freeze_selected();
+        assert_eq!(state.selection(), Some(key(1)));
+        let parts = &state.project().tracks[0].clips;
+        assert_eq!(parts.len(), 3);
+        assert!(parts[1].freeze && parts[1].duration == engine::FREEZE_FRAME_LENGTH);
+        assert_eq!(parts[2].end(), DEFAULT_CLIP_DURATION.checked_add(engine::FREEZE_FRAME_LENGTH), "the rest moves later");
+        // The duration field of a freeze frame sets its timeline length (the next clip blocks growing).
+        state.apply_clip_field(ClipField::Duration(1.0));
+        assert_eq!(state.project().tracks[0].clips[1].duration, Time::from_ticks(engine::TICKS_PER_SECOND));
+        state.undo();
+        state.undo();
+        assert_eq!(state.project(), &before);
+    }
+
+    #[test]
+    fn a_ramp_preset_retimes_the_clip_and_refuses_a_split() {
+        let mut state = one_clip_state();
+        state.set_ramp_preset(Some(engine::RampPreset::SlowMiddle));
+        let clip = state.project().tracks[0].clips[0].clone();
+        assert_eq!(clip.ramp, Some(engine::RampPreset::SlowMiddle.ramp()));
+        assert!(clip.duration > DEFAULT_CLIP_DURATION, "slow in the middle: longer");
+        state.set_playhead(Time::from_ticks(clip.duration.ticks() / 2));
+        state.split_selected();
+        assert_eq!(state.project().tracks[0].clips.len(), 1);
+        assert_eq!(refusal_message(state.project(), &EditError::RampedClip { key: key(0) }), Message::EditRampedClip(TrackLabel::Video(1)));
+        state.set_ramp_preset(None);
+        assert_eq!(state.project().tracks[0].clips[0].ramp, None);
     }
 
     #[test]

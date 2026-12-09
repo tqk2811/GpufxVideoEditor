@@ -68,6 +68,8 @@ Thời gian luôn là số nguyên tick 1/90000 giây, giống project JSON.
 | `clip_set_speed` | Tốc độ phát một clip, xem mục dưới |
 | `clip_set_reverse` | Phát ngược một clip, xem mục dưới |
 | `compound_make`, `compound_break` | Gộp nhiều clip thành một clip gộp và tách ra lại, xem mục dưới |
+| `clip_set_speed_ramp` | Đường cong tốc độ (speed ramp) của một clip, xem mục dưới |
+| `clip_freeze_frame` | Đóng băng khung hình tại một thời điểm, xem mục dưới |
 | `clip_set_denoise`, `clip_set_voice` | Khử nhiễu và đổi giọng của clip, xem mục dưới |
 | `beats_detect`, `clip_beats_clear` | Dò nhịp của âm thanh nguồn của một clip và lưu theo nguồn, hoặc gỡ nhịp, xem mục dưới |
 | `marker_add`, `marker_remove`, `marker_move`, `markers_list` | Điểm đánh dấu trên thước thời gian, và liệt kê chúng cùng nhịp của mọi clip, xem mục dưới |
@@ -137,6 +139,14 @@ Mã lỗi của hai tool: `invalid_params`, `package_unreadable`, `preview_unava
 `compound_make` nhận `clips` (danh sách `{track, clip}`, trên track video, sticker hoặc chữ, không nhận track âm thanh) và `expected_revision`. Các clip chuyển vào một compound mới trong `compounds` của project (một timeline con có `id`, `tracks`, cùng khung và fps với project, thời điểm 0 là đầu clip sớm nhất, mỗi clip giữ track của nó), và một clip gộp `source: "compound:<id>"` phủ khoảng của chúng nằm trên track video cao nhất trong số các track có clip được chọn (track video mới phía trên nếu không có). Transition giữa hai clip cùng được chọn đi vào trong; transition nối một clip được chọn với một clip không chọn bị từ chối (`compound_refused`). Trả `clip` là clip gộp mới. Clip gộp được vẽ từ compound tại thời điểm nguồn của nó rồi xử lý như clip thường (effect, transform, speed, trim, transition). Compound lồng tối đa 4 cấp, không được tự chứa mình (lỗi `invalid_project`). Clip gộp chưa có tiếng.
 
 `compound_break` nhận `clip` và `expected_revision`, đặt lại phần của từng clip trong compound mà clip gộp đang hiện (trong vùng trim), dời theo `start` của clip gộp; mỗi track của compound về track cùng loại còn chỗ gần track của clip gộp nhất (track trên cùng trước, các track sau nằm dưới track trước), không có thì tạo track mới. Từ chối (`compound_refused`) khi clip gộp có effect, speed, transform, fade hoặc transition; `not_compound` khi clip không phải clip gộp. Compound bị xoá khi không còn clip nào hiện nó. Mỗi lần gọi là một bước hoàn tác.
+
+### `clip_set_speed_ramp`
+
+`clip_set_speed_ramp` nhận `clip`, `expected_revision` và MỘT trong hai: `preset` (`rampUp`, `rampDown`, `slowMiddle`, `fastMiddle`; `none` bỏ ramp, clip quay về `speed` cố định) hoặc `points` (ít nhất 2 điểm `{at, speed, ease}`, `at` từ 0 ở khung đầu phần chạy tới 1 ở cuối, tăng dần; `speed` 0,1 đến 10; `ease` là tên ease như `linear`, `inOutSine`, `outCubic`, mặc định `linear`). Đường cong thay `speed` cố định; vị trí nguồn là tích phân tốc độ theo thời gian clip. Giữ nguyên đoạn nguồn nên thời lượng thành `đoạn nguồn / tốc độ trung bình`. Clip có ramp phát không tiếng, không tách hay đóng băng được (`ramped_clip`). Lỗi khác như `clip_set_speed` (`speed_overlap`, `transition_on_edge`); đường cong sai thì `out_of_range` hoặc `invalid_params`.
+
+### `clip_freeze_frame`
+
+`clip_freeze_frame` nhận `clip`, `time` (tick trên timeline của khung cần giữ), `duration` (tick, mặc định 2 giây) và `expected_revision`. Tách clip tại `time` (như `clip_split`; tại điểm đầu clip thì không tách) và chèn giữa hai nửa một clip đóng băng (`freeze: true`) cùng nguồn, giữ khung đó, không tiếng; nửa sau và các clip sau trên cùng track lùi `duration`. Một bước undo. Lỗi: `freeze_of_still` (ảnh, chữ, clip đã đóng băng, track audio), `ramped_clip`, `freeze_length`, và các lỗi của `clip_split`.
 
 ### `clip_set_denoise` và `clip_set_voice`
 

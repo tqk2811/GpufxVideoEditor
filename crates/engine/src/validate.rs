@@ -250,6 +250,10 @@ pub enum ValidationError {
     AudioTrackMotion { track: usize, clip: usize },
     /// A clip `speed` is not a number between [`MIN_SPEED`] and [`MAX_SPEED`].
     InvalidSpeed { track: usize, clip: usize, speed: f64 },
+    /// The speed ramp of the clip cannot be used, or the clip is a still, a freeze frame or a text.
+    InvalidRamp { track: usize, clip: usize, problem: String },
+    /// A freeze frame on a still, a text or a censor clip, or one that also has a ramp or plays backwards.
+    InvalidFreeze { track: usize, clip: usize },
     /// A clip `gain_db` is infinite or not a number.
     NonFiniteGain { track: usize, clip: usize },
     /// A clip `fade_in` or `fade_out` is negative.
@@ -464,6 +468,8 @@ impl fmt::Display for ValidationError {
             InvalidSpeed { track, clip, speed } => {
                 write!(f, "track {track}, clip {clip}: speed {speed} must be between {MIN_SPEED} and {MAX_SPEED}")
             }
+            InvalidRamp { track, clip, problem } => write!(f, "track {track}, clip {clip}: {problem}"),
+            InvalidFreeze { track, clip } => write!(f, "track {track}, clip {clip}: only a video clip without a ramp or reverse can be a freeze frame"),
             NonFiniteGain { track, clip } => {
                 write!(f, "track {track}, clip {clip}: gain_db must be finite")
             }
@@ -885,6 +891,15 @@ fn validate_tracks(project: &Project, resolver: &dyn Resolver, nested: bool) -> 
                     clip: c,
                     speed: clip.speed,
                 });
+            }
+            if let Some(ramp) = &clip.ramp {
+                let problem = if clip.is_still() || clip.freeze { Some("a still or a freeze frame has no speed ramp".to_owned()) } else { ramp.problem() };
+                if let Some(problem) = problem {
+                    errors.push(InvalidRamp { track: t, clip: c, problem });
+                }
+            }
+            if clip.freeze && (clip.is_still() || clip.reverse || clip.ramp.is_some()) {
+                errors.push(InvalidFreeze { track: t, clip: c });
             }
             if !clip.gain_db.is_finite() {
                 errors.push(NonFiniteGain { track: t, clip: c });

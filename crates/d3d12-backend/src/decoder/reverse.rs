@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use engine::render::{Decoder, RenderError};
 use engine::Time;
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 
 use super::{forward_seek_pays, stream_pts, DecodedFrame, PixelFormat, PublishClock, SequentialDecoder, FORWARD_SEEK_SECONDS};
 use crate::ffi::{self, check};
@@ -118,6 +118,11 @@ impl Drop for CpuFrame {
 }
 
 impl ReverseDecoder {
+    /// See [`SequentialDecoder::set_wait_queue`].
+    pub fn set_wait_queue(&mut self, queue: ID3D12CommandQueue) {
+        self.inner.set_wait_queue(queue);
+    }
+
     /// The file this decoder reads.
     pub fn path(&self) -> &str {
         self.inner.path()

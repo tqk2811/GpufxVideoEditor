@@ -30,6 +30,8 @@ pub fn clip(source: &str, start: i64, source_in: i64, duration: i64) -> Clip {
         follow: None,
         lock: None,
         censor: None,
+        ramp: None,
+        freeze: false,
     }
 }
 

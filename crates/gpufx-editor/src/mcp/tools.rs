@@ -1007,6 +1007,31 @@ fn clip_set_voice(p: VoiceParams) -> Result<AgentRequest, AgentError> {
 
 params!(MutedParams { expected_revision: u64, clip: ClipParam, muted: bool });
 params!(ReverseParams { expected_revision: u64, clip: ClipParam, reverse: bool });
+params!(FreezeParams { expected_revision: u64, clip: ClipParam, #[doc = "Timeline time, in ticks, of the frame to freeze."] time: i64, #[doc = "Length of the freeze frame in ticks; 2 seconds when absent."] duration: Option<i64> });
+params!(RampPointParam { #[doc = "Where on the moving part of the clip, 0 to 1."] at: f64, #[doc = "Speed there, 0.1 to 10."] speed: f64, #[doc = "Ease to the next point, an ease name such as linear, inOutSine, outCubic; linear when absent."] ease: Option<String> });
+params!(SpeedRampParams { expected_revision: u64, clip: ClipParam, #[doc = "rampUp, rampDown, slowMiddle, fastMiddle, or none to remove the ramp. Leave out to give points."] preset: Option<String>, #[doc = "The curve: at least 2 points, the first at 0 and the last at 1."] points: Option<Vec<RampPointParam>> });
+
+fn speed_ramp_edit(p: SpeedRampParams) -> Result<AgentRequest, AgentError> {
+    let ramp = match (p.preset.as_deref(), p.points) {
+        (Some("none"), None) => None,
+        (Some(name), None) => Some(engine::RampPreset::from_name(name).ok_or_else(|| AgentError::new("invalid_params", format!("unknown speed ramp preset {name}")))?.ramp()),
+        (None, Some(points)) => {
+            let points = points
+                .into_iter()
+                .map(|point| {
+                    let ease = match point.ease {
+                        Some(name) => serde_json::from_value(serde_json::Value::String(name.clone())).map_err(|_| AgentError::new("invalid_params", format!("unknown ease {name}")))?,
+                        None => engine::Ease::Linear,
+                    };
+                    Ok(engine::RampPoint { at: point.at, speed: point.speed, ease })
+                })
+                .collect::<Result<Vec<_>, AgentError>>()?;
+            Some(engine::SpeedRamp::new(points))
+        }
+        _ => return Err(AgentError::new("invalid_params", "give either preset or points".to_owned())),
+    };
+    edit(p.expected_revision, AgentEdit::ClipSetSpeedRamp { clip: p.clip.into(), ramp })
+}
 params!(MarkerAddParams { expected_revision: u64, time: i64, label: Option<String>, color: Option<[u8; 4]> });
 params!(MarkerParams { expected_revision: u64, marker: usize });
 params!(MarkerMoveParams { expected_revision: u64, marker: usize, time: i64 });
@@ -1243,6 +1268,8 @@ pub fn all_tools() -> Vec<ToolDef> {
         tool!("transition_add", "Adds a transition between clip after_clip and the next, which must touch. A hold (negative in or out animation) on that cut becomes a plain animation of the same length, and later clips move back by it; released_holds in the result lists them as {clip, group: in or out}.", TransitionAddParams, |p| edit(p.expected_revision, AgentEdit::TransitionAdd { track: p.track, after_clip: p.after_clip, package: p.package, duration: p.duration.map(ticks), params: p.params })),
         tool!("transition_remove", "Removes the transition after a clip.", TransitionRemoveParams, |p| edit(p.expected_revision, AgentEdit::TransitionRemove { track: p.track, after_clip: p.after_clip })),
         tool!("clip_set_speed", "Sets the playback speed of a clip, 0.1 to 10; 2 plays twice as fast. Keeps the source range, so the timeline length becomes source length / speed. Audio keeps its pitch. Refused with speed_overlap when the clip would run into the next one, and with transition_on_edge when its end holds a transition.", SpeedParams, |p| edit(p.expected_revision, AgentEdit::ClipSetSpeed { clip: p.clip.into(), speed: p.speed })),
+        tool!("clip_set_speed_ramp", "Gives a clip a speed curve that replaces its fixed speed: a preset (rampUp, rampDown, slowMiddle, fastMiddle; none removes the ramp) or points {at 0..1 of the clip, speed 0.1..10, ease to the next}. Keeps the source range: the timeline length becomes source length / mean speed. A ramped clip plays without sound and cannot be split or frozen (ramped_clip). Refused like clip_set_speed when the new length does not fit.", SpeedRampParams, speed_ramp_edit),
+        tool!("clip_freeze_frame", "Freezes the frame of a video clip shown at time: splits the clip there and inserts a silent freeze-frame clip of that source frame, 2 seconds unless duration is given; the rest of the clip and later clips of the track move later. One undo step. Refused on a still or freeze frame (freeze_of_still), a ramped clip (ramped_clip), or where a split is refused.", FreezeParams, |p| edit(p.expected_revision, AgentEdit::ClipFreezeFrame { clip: p.clip.into(), at: ticks(p.time), length: p.duration.map(ticks) })),
         tool!("clip_set_gain", "Sets the gain of a clip in decibels.", GainParams, |p| edit(p.expected_revision, AgentEdit::ClipSetGain { clip: p.clip.into(), gain_db: p.gain_db })),
         tool!("clip_set_muted", "Mutes or unmutes a clip.", MutedParams, |p| edit(p.expected_revision, AgentEdit::ClipSetMuted { clip: p.clip.into(), muted: p.muted })),
         tool!("clip_set_reverse", "Plays a clip backwards (reverse true) or forwards again. The clip keeps its place, length, source range and keyframes; its frames and its sound play from the end of that range to its start. Refused on an image or text clip (reverse_of_still).", ReverseParams, |p| edit(p.expected_revision, AgentEdit::ClipSetReverse { clip: p.clip.into(), reverse: p.reverse })),

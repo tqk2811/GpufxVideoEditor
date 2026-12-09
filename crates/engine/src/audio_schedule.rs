@@ -212,7 +212,7 @@ pub fn audio_segments_with<'a>(
         for (c, clip) in track.clips.iter().enumerate() {
             // A still image or text has nothing to play, and its source is no audio file to open.
             // A compound clip has no sound yet (see docs/Backlog-vi.md).
-            if clip.muted || clip.is_still() || clip.is_compound() {
+            if clip.muted || clip.is_still() || clip.is_compound() || clip.freeze || clip.ramp.is_some() {
                 continue;
             }
             let crossfade_in = c

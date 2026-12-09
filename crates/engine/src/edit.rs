@@ -56,6 +56,7 @@ use crate::keyframe::ClipMotion;
 use crate::project::{PlacedRect, ClipPlacement, speed_in_range, speed_milli, Clip, ClipAnimation, ClipBeats, ClipDenoise, ClipMatte, ClipVoice, Effect, Marker, Project, SubtitleTrack, TextContent, Track, TrackKind, Transition, SPEED_SCALE, TEXT_SOURCE, CensorContent, EffectRegion, CENSOR_SOURCE, ADJUSTMENT_SOURCE, Compound, COMPOUND_SOURCE_PREFIX, MAX_PLACEMENT_OFFSET, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH};
 use crate::tracking::{Follow, MotionTrack, TrackLock, TrackSample};
 use crate::render::ClipKey;
+use crate::speed_ramp::SpeedRamp;
 use crate::time::Time;
 use crate::validate::{validate, AcceptAll, ValidationError};
 use serde_json::{Map, Value};
@@ -100,6 +101,12 @@ pub enum EditError {
     SpeedOverlap { key: ClipKey, end: Time, next_start: Time },
     /// A still image or a text clip has no playback speed to change.
     SpeedOfImage { key: ClipKey },
+    /// A clip with a speed ramp cannot be split or frozen: the curve covers the whole clip.
+    RampedClip { key: ClipKey },
+    /// A freeze frame needs a video clip that is not a still or a freeze frame already.
+    FreezeOfStill { key: ClipKey },
+    /// A freeze frame must last longer than zero.
+    FreezeLength { key: ClipKey, length: Time },
     /// A still image or a text clip has no source to play backwards.
     ReverseOfStill { key: ClipKey },
     /// A keyframe time is not inside the clip.
@@ -186,6 +193,9 @@ impl fmt::Display for EditError {
                 key.track, key.clip
             ),
             SpeedOfImage { key } => write!(f, "track {}, clip {}: an image has no speed", key.track, key.clip),
+            RampedClip { key } => write!(f, "track {}, clip {}: a clip with a speed ramp cannot be split or frozen; remove the ramp first", key.track, key.clip),
+            FreezeOfStill { key } => write!(f, "track {}, clip {}: only a moving video clip can be frozen", key.track, key.clip),
+            FreezeLength { key, length } => write!(f, "track {}, clip {}: a freeze frame of {length} must last longer than zero", key.track, key.clip),
             ReverseOfStill { key } => write!(f, "track {}, clip {}: a still cannot play backwards", key.track, key.clip),
             KeyframeOutsideClip { key, at } => write!(f, "track {}, clip {}: {at} is outside the clip", key.track, key.clip),
             KeyframeNotFound { key, at } => write!(f, "track {}, clip {}: no keyframe at {at}", key.track, key.clip),
@@ -491,6 +501,8 @@ pub fn text_clip(start: Time, duration: Time, text: TextContent) -> Clip {
         follow: None,
         lock: None,
         censor: None,
+        ramp: None,
+        freeze: false,
     }
 }
 
@@ -800,6 +812,9 @@ pub fn split_clip(project: &Project, key: ClipKey, at: Time) -> Result<Project, 
     unlocked(project, key.track)?;
     let clip = clip_of(project, key)?;
     let outside = EditError::SplitOutsideClip { key, at };
+    if clip.ramp.is_some() {
+        return Err(EditError::RampedClip { key });
+    }
     let wanted = at.checked_sub(clip.start).ok_or(outside.clone())?;
     if wanted <= Time::ZERO || wanted >= clip.duration {
         return Err(outside);
@@ -1050,7 +1065,7 @@ pub fn set_fades(
 pub fn set_speed(project: &Project, key: ClipKey, speed: f64) -> Result<Project, EditError> {
     unlocked(project, key.track)?;
     let clip = clip_of(project, key)?;
-    if clip.is_still() {
+    if clip.is_still() || clip.freeze {
         return Err(EditError::SpeedOfImage { key });
     }
     let mut next = project.clone();
@@ -1062,7 +1077,7 @@ pub fn set_speed(project: &Project, key: ClipKey, speed: f64) -> Result<Project,
     let track = &project.tracks[key.track];
     // The moving part is rescaled; the holds keep their length.
     let holds = clip.duration.saturating_sub(clip.media_duration());
-    let scaled = i128::from(clip.media_duration().ticks()) * i128::from(clip.speed_milli());
+    let scaled = if clip.ramp.is_some() { i128::from(clip.source_span().ticks()) * i128::from(SPEED_SCALE) } else { i128::from(clip.media_duration().ticks()) * i128::from(clip.speed_milli()) };
     let rounded = (scaled + i128::from(milli) / 2) / i128::from(milli);
     let duration = Time::from_ticks(i64::try_from(rounded.max(1)).map_err(|_| EditError::TimeOverflow { key })?).checked_add(holds).ok_or(EditError::TimeOverflow { key })?;
     if duration != clip.duration && has_transition_after(track, key.clip) {
@@ -1077,6 +1092,7 @@ pub fn set_speed(project: &Project, key: ClipKey, speed: f64) -> Result<Project,
     let changed = clip_mut(&mut next, key)?;
     changed.speed = milli as f64 / SPEED_SCALE as f64;
     changed.duration = duration;
+    let old_milli = if changed.ramp.take().is_some() { speed_milli(clip.source_span().ticks() as f64 / clip.media_duration().ticks().max(1) as f64) } else { old_milli };
     // A keyframe of the video stays on its source frame, which now plays at another time of the
     // clip; the start hold does not move, and a keyframe in the end hold moves with the video end.
     let hold_start = changed.hold_start();
@@ -1091,6 +1107,103 @@ pub fn set_speed(project: &Project, key: ClipKey, speed: f64) -> Result<Project,
         }
     });
     sort_track(&mut next.tracks[key.track]);
+    finish(project, next)
+}
+
+/// Gives a clip a speed ramp, or takes it away with `None` (the clip then plays at its fixed
+/// `speed`). Keeps the part of the source the clip plays: the moving part becomes `source range /
+/// mean speed` long, from the same start, and the holds keep their length. Refused as
+/// [`set_speed`] is when the new length does not fit. The keyframes of the moving part stretch
+/// with it.
+pub fn set_speed_ramp(project: &Project, key: ClipKey, ramp: Option<SpeedRamp>) -> Result<Project, EditError> {
+    unlocked(project, key.track)?;
+    let clip = clip_of(project, key)?;
+    if clip.is_still() || clip.freeze {
+        return Err(EditError::SpeedOfImage { key });
+    }
+    let mut next = project.clone();
+    if ramp.as_ref().is_some_and(|ramp| ramp.problem().is_some()) {
+        clip_mut(&mut next, key)?.ramp = ramp;
+        return finish(project, next);
+    }
+    let span = clip.source_span().ticks().max(1);
+    let media = match &ramp {
+        Some(ramp) => ramp.duration_for(span),
+        None => ((i128::from(span) * i128::from(SPEED_SCALE) + i128::from(clip.speed_milli()) / 2) / i128::from(clip.speed_milli())).max(1) as i64,
+    };
+    let holds = clip.duration.saturating_sub(clip.media_duration());
+    let duration = Time::from_ticks(media).checked_add(holds).ok_or(EditError::TimeOverflow { key })?;
+    let track = &project.tracks[key.track];
+    if duration != clip.duration && has_transition_after(track, key.clip) {
+        return Err(EditError::TransitionOnEdge { key, edge: "end" });
+    }
+    let end = clip.start.checked_add(duration).ok_or(EditError::TimeOverflow { key })?;
+    if overlaps_other(track, Some(key.clip), clip.start, end) {
+        let next_start = track.clips.iter().enumerate().filter(|(i, other)| *i != key.clip && other.start >= clip.start).map(|(_, other)| other.start).min().unwrap_or(end);
+        return Err(EditError::SpeedOverlap { key, end, next_start });
+    }
+    let old_media = clip.media_duration().ticks().max(1);
+    let changed = clip_mut(&mut next, key)?;
+    changed.ramp = ramp;
+    changed.duration = duration;
+    let hold_start = changed.hold_start();
+    let old_end = hold_start.saturating_add(clip.media_duration());
+    let new_end = hold_start.saturating_add(Time::from_ticks(media));
+    changed.map_keyframe_times(|at| {
+        if at <= hold_start {
+            at
+        } else if at >= old_end {
+            new_end.saturating_add(at.saturating_sub(old_end))
+        } else {
+            hold_start.saturating_add(crate::keyframe::scale_time(at.saturating_sub(hold_start), media, old_media))
+        }
+    });
+    sort_track(&mut next.tracks[key.track]);
+    finish(project, next)
+}
+
+/// The usual length of a freeze frame.
+pub const FREEZE_FRAME_LENGTH: Time = Time::from_ticks(2 * crate::time::TICKS_PER_SECOND);
+
+/// Freezes the frame of a video clip shown at timeline time `at` for `length`: splits the clip
+/// there (see [`split_clip`]; at the clip's start nothing is split) and puts a freeze-frame clip
+/// of the same source between the halves, showing that source frame, silent. The second half and
+/// every later clip of the track move `length` later. Refused on a still, a freeze frame, a clip
+/// with a speed ramp, or where a split is refused.
+pub fn freeze_frame(project: &Project, key: ClipKey, at: Time, length: Time) -> Result<Project, EditError> {
+    unlocked(project, key.track)?;
+    let clip = clip_of(project, key)?;
+    if clip.is_still() || clip.freeze || project.tracks[key.track].is_audio() {
+        return Err(EditError::FreezeOfStill { key });
+    }
+    if clip.ramp.is_some() {
+        return Err(EditError::RampedClip { key });
+    }
+    if length <= Time::ZERO {
+        return Err(EditError::FreezeLength { key, length });
+    }
+    let (mut next, index) = if at <= clip.start { (project.clone(), key.clip) } else { (split_clip(project, key, at)?, key.clip + 1) };
+    let target = &mut next.tracks[key.track];
+    let base = &target.clips[index];
+    let mut still = base.clone();
+    still.source_in = base.source_time_at(Time::ZERO);
+    still.duration = length;
+    still.freeze = true;
+    still.reverse = false;
+    still.ramp = None;
+    still.speed = 1.0;
+    still.fade_in = Time::ZERO;
+    still.fade_out = Time::ZERO;
+    still.animation = ClipAnimation::default();
+    for later in &mut target.clips[index..] {
+        later.start = later.start.checked_add(length).ok_or(EditError::TimeOverflow { key })?;
+    }
+    for transition in &mut target.transitions {
+        if transition.after_clip >= index {
+            transition.after_clip += 1;
+        }
+    }
+    target.clips.insert(index, still);
     finish(project, next)
 }
 

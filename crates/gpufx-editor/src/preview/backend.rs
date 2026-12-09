@@ -23,6 +23,8 @@ pub struct PreviewRequest {
     pub project: Arc<Project>,
     pub paths: Arc<ProjectPaths>,
     pub frame: i64,
+    /// Whether the editor is playing: lets the decoders of fast clips show keyframes only.
+    pub playing: bool,
 }
 
 /// A published frame and the last UI submission that drew it.
@@ -78,6 +80,8 @@ impl D3d12Producer {
         self.use_paths(paths);
         let (width, height) = (project.output.width, project.output.height);
         let compositor = self.compositor_for(width, height)?;
+        // An agent's capture is exact, even while the preview plays.
+        compositor.set_fast_preview(false);
         let mut rgba = Vec::new();
         let mut renderer = FrameRenderer::default();
         let rendered = compositor.without_abort(|compositor| renderer.render_frame(project, compositor, frame, |compositor, image| compositor.read(image, &mut rgba)));
@@ -136,6 +140,9 @@ impl FrameProducer for D3d12Producer {
         let (width, height) = (output.width, output.height);
         let mut renderer = std::mem::take(&mut self.renderer);
         let compositor = self.compositor_for(width, height);
+        if let Ok(compositor) = &compositor {
+            compositor.set_fast_preview(request.playing);
+        }
         let result = compositor.and_then(|compositor| {
             renderer
                 .render_frame(&request.project, compositor, request.frame, |compositor, image| compositor.publish(image).map_err(RenderError))

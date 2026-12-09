@@ -172,6 +172,10 @@ pub enum AgentEdit {
     TransitionRemove { track: usize, after_clip: usize },
     ClipSetGain { clip: ClipRef, gain_db: f64 },
     ClipSetSpeed { clip: ClipRef, speed: f64 },
+    /// Gives a clip a speed curve, or takes it away with `None`.
+    ClipSetSpeedRamp { clip: ClipRef, ramp: Option<engine::SpeedRamp> },
+    /// Freezes the frame shown at timeline time `at` for `length` (2 seconds when absent).
+    ClipFreezeFrame { clip: ClipRef, at: Time, length: Option<Time> },
     ClipSetMuted { clip: ClipRef, muted: bool },
     ClipSetReverse { clip: ClipRef, reverse: bool },
     ClipSetFades { clip: ClipRef, fade_in: Time, fade_out: Time },
@@ -385,6 +389,9 @@ pub fn edit_error_code(error: &EditError) -> &'static str {
         EditError::TrackLocked { .. } => "track_locked",
         EditError::SpeedOverlap { .. } => "speed_overlap",
         EditError::SpeedOfImage { .. } => "speed_of_image",
+        EditError::RampedClip { .. } => "ramped_clip",
+        EditError::FreezeOfStill { .. } => "freeze_of_still",
+        EditError::FreezeLength { .. } => "freeze_length",
         EditError::ReverseOfStill { .. } => "reverse_of_still",
         EditError::KeyframeOutsideClip { .. } => "keyframe_outside_clip",
         EditError::KeyframeNotFound { .. } => "keyframe_not_found",

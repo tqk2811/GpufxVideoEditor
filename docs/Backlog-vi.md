@@ -10,6 +10,10 @@ Clip gộp (`compound:<id>`, `Project::compounds`, `engine::make_compound`/`brea
 - Matte (xoá nền) trên clip gộp bị bỏ qua. Project bên trong được dựng lại (clone) mỗi khi project đổi, so sánh tracks mỗi khung.
 Ghi ngày 2026-12-09.
 
+### [Thấp] Speed ramp: clip có ramp phát không tiếng, chưa tách được
+
+Clip có `ramp` (`crates/engine/src/speed_ramp.rs`) bị bỏ khỏi bộ trộn tiếng (`audio_schedule.rs`), vì bộ kéo giãn WSOLA (`stretch.rs`) chỉ nhận một tốc độ cố định mỗi clip. Muốn có tiếng cần kéo giãn tốc độ thay đổi theo từng khối. Tách (`split_clip`) và đóng băng (`freeze_frame`) clip có ramp đang bị từ chối (`RampedClip`); cần cắt đường cong thành hai phần (ease bị cắt giữa chừng không biểu diễn đúng bằng ease cùng loại). Ghi ngày 2026-12-09.
+
 ### [Thấp] Lưu kèm gói: tệp đóng gói vẫn ghi trên luồng UI, tiến độ chỉ theo số tệp
 
 Chép media và gói của "Lưu kèm gói" đã chạy nền (`BundleJob` trong `crates/gpufx-editor/src/project_bundle.rs`), huỷ được giữa hai khối 4 MiB. Còn lại: `project_zip::write_packed` (tuỳ chọn tệp `.zip.gpufxproj`) vẫn chạy đồng bộ trên luồng UI sau khi ghi JSON; thanh tiến độ chỉ tính theo số tệp nên đứng yên khi chép một tệp lớn sang ổ khác. Ghi ngày 2026-11-20, cập nhật 2026-11-30.
@@ -38,9 +42,9 @@ Preview dùng file proxy (độ phân giải thấp) thì model chạy trên ả
 
 Clip H.264 GOP 250 có B-frame tua p95 502 ms so với ngưỡng đề xuất 200 ms (`docs/plans/result-poc-phase0-vi.md`). Chế độ proxy Tự động nay tạo proxy cho cả video có keyframe cách nhau quá `AUTO_LONG_GOP` (2 giây, lựa chọn tạm; `crates/gpufx-editor/src/proxy.rs`, đọc bằng `probe_keyframe_gap`), nhưng khi tắt proxy, hoặc trong lúc proxy chưa làm xong, clip GOP dài vẫn tua chậm. Nên cân nhắc cache hoặc giải mã trước quanh playhead. Ghi ngày 2026-11-09, cập nhật 2026-11-30.
 
-### [Vừa] Chờ decoder rảnh trước mỗi lần mix làm mất giải mã song song
+### [Thấp] PoC vẫn chờ decoder rảnh trên CPU trước mỗi lần mix
 
-`D3d12Decoder::wait_until_idle` ở `crates/poc/src/decoder.rs` và `SequentialDecoder::wait_idle` ở `crates/d3d12-backend/src/decoder.rs:389-401` chờ CPU trước mỗi `mix` để khung không còn bị decode khác tham chiếu. Phát p99 có lần lên 31,4 ms, sát ngưỡng 33 ms, chưa rõ nguyên nhân. Bản editor cần đồng bộ trên GPU hoặc tách luồng. Ghi ngày 2026-11-09.
+`D3d12Decoder::wait_until_idle` ở `crates/poc/src/decoder.rs` (dùng trong `player.rs`, `mix_bench.rs`) vẫn chặn CPU tới khi decode xong trước mỗi `mix`. Editor đã chuyển sang chờ trên GPU: `SequentialDecoder::set_wait_queue` cho `wait_idle` xếp `ID3D12CommandQueue::Wait` lên queue của compositor (2026-12-09, test `times_a_multi_clip_decode_and_mix` của `gpufx-render`: p50 7,5 → 5,6 ms/khung). PoC chỉ là bản thử, sửa khi còn dùng nó để đo. Ghi ngày 2026-11-09.
 
 ### [Thấp] Proxy của clip đã xoá vẫn được giữ mở
 
@@ -379,10 +383,6 @@ Nguồn PQ/HLG được đưa về SDR BT.709 bằng BT.2390 tới 203 cd/m2, đ
 ### [Thấp] Capture xếp hàng trước khi luồng preview chết vẫn treo
 
 `crates/gpufx-editor/src/preview/worker.rs:167`: task vào queue trong lúc `make()` đang chạy rồi `make()` panic thì không được trả lời, `PendingFrame::finish` (`crates/gpufx-editor/src/agent/run.rs:57`) chặn luồng session của server MCP tới khi worker bị drop. Nên xả queue khi luồng thoát, ví dụ bằng guard trong closure spawn. Ghi ngày 2026-11-09.
-
-### [Vừa] Preview ở tốc độ cao có thể không kịp giải mã
-
-Ở 10x mỗi khung xuất cần `crates/d3d12-backend/src/decoder.rs:525` giải mã xuyên qua khoảng 10 khung nguồn, trừ khi nhảy quá 2 giây tới keyframe. Nguồn 4K dễ không kịp thời gian thực và preview sẽ rớt khung (xuất file vẫn đúng). Cần đo trên máy thật và cân nhắc giải mã chỉ khung intra khi tua nhanh. Khung không kịp đã được bỏ qua không tốn GPU (`LatestSlot`, `crates/gpufx-editor/src/preview/worker.rs:118`), nhưng giải mã chậm hơn thời gian thực trên clip GOP dài thì độ trễ của hình tăng dần tới khi `forward_seek_pays` cho tua; trong lúc phát, `ABORT_GRACE` 150 ms (`crates/gpufx-editor/src/preview/backend.rs:19`) còn huỷ lượt giải mã nếu vừa có khung trong 500 ms (`PUBLISH_FRESH_WITHIN`, `crates/d3d12-backend/src/decoder.rs:42`), nên ca này chỉ cập nhật hình khoảng mỗi nửa giây (suy từ đọc code, chưa đo). Ghi ngày 2026-11-10.
 
 ### [Thấp] Đoạn ghép không căn pha mỗi 1,4 giây trong bộ giãn tiếng
 

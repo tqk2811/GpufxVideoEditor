@@ -304,7 +304,10 @@ fn clip_inspector(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey) {
 fn general_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: &engine::Clip) {
     let language = state.language();
     // A still has no source to walk through.
-    if clip.is_still() {
+    if clip.is_still() || clip.freeze {
+        if clip.freeze {
+            ui.add(egui::Label::new(egui::RichText::new(language.t(Message::FreezeFrameNote)).color(theme::text_dim())).wrap());
+        }
         time_field(ui, state, &language.t(Message::FieldVideoDuration), to_seconds(clip.duration), ClipField::Duration, None);
         time_field(ui, state, &language.t(Message::FieldStart), to_seconds(clip.start), ClipField::Start, None);
         return;
@@ -319,6 +322,40 @@ fn general_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: 
     let mut reverse = clip.reverse;
     if ui.checkbox(&mut reverse, language.t(Message::Reverse)).changed() {
         state.set_reverse(reverse);
+    }
+    ramp_row(ui, state, clip);
+    let freeze_seconds = (engine::FREEZE_FRAME_LENGTH.ticks() / engine::TICKS_PER_SECOND) as u32;
+    if ui.button(language.t(Message::FreezeFrame(freeze_seconds))).clicked() {
+        state.freeze_selected();
+    }
+}
+
+/// The speed ramp choice: none, or one of the ready-made curves.
+fn ramp_row(ui: &mut egui::Ui, state: &mut EditorState, clip: &engine::Clip) {
+    let language = state.language();
+    let current = engine::RampPreset::ALL.into_iter().find(|preset| clip.ramp.as_ref() == Some(&preset.ramp()));
+    let shown = match (&clip.ramp, current) {
+        (None, _) => language.t(Message::SpeedRampNone),
+        (Some(_), Some(preset)) => language.t(Message::SpeedRampPreset(preset)),
+        (Some(_), None) => language.t(Message::SpeedRamp),
+    };
+    ui.colored_label(theme::text_dim(), language.t(Message::SpeedRamp));
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt("speed-ramp").selected_text(shown).show_ui(ui, |ui| {
+        if ui.selectable_label(clip.ramp.is_none(), language.t(Message::SpeedRampNone)).clicked() {
+            chosen = Some(None);
+        }
+        for preset in engine::RampPreset::ALL {
+            if ui.selectable_label(current == Some(preset), language.t(Message::SpeedRampPreset(preset))).clicked() {
+                chosen = Some(Some(preset));
+            }
+        }
+    });
+    if let Some(preset) = chosen {
+        state.set_ramp_preset(preset);
+    }
+    if clip.ramp.is_some() {
+        ui.add(egui::Label::new(egui::RichText::new(language.t(Message::SpeedRampSilent)).color(theme::text_dim())).wrap());
     }
 }
 

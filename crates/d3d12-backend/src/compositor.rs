@@ -889,6 +889,8 @@ pub struct D3d12Compositor {
     closing: Option<Arc<AtomicBool>>,
     /// Marked by [`D3d12Compositor::publish`]; a decode is cancelled by a newer request only while it is fresh.
     publish_clock: Arc<PublishClock>,
+    /// Set while the preview plays; passed to every forward video decoder (see [`SequentialDecoder::set_fast_preview`]).
+    fast_preview: Arc<AtomicBool>,
     /// The matting models, loaded the first time a clip asks; `None` when missing or broken.
     matte_models: HashMap<MatteModel, Option<gpufx_core::nn::FrameMatte>>,
     /// Why a matting model could not be used, once per model.
@@ -938,6 +940,7 @@ impl D3d12Compositor {
     /// forward one of `open_decoder`.
     fn open_reverse_decoder(&self, source: &str) -> Result<ReverseDecoder, RenderError> {
         let mut decoder = ReverseDecoder::open(&self.paths.source_path(source), self.gpu.raw_device()).map_err(RenderError)?;
+        decoder.set_wait_queue(self.gpu.raw_queue().map_err(RenderError)?);
         if let Some((flag, grace)) = &self.abort {
             decoder.set_abort(flag.clone(), *grace);
             decoder.set_abort_policy(self.closing.clone(), Some(self.publish_clock.clone()));
@@ -951,7 +954,7 @@ impl D3d12Compositor {
     pub fn new(gpu: Arc<Gpu>, paths: Arc<ProjectPaths>, width: u32, height: u32) -> Result<Self, String> {
         let overlay = load_overlay(&gpu.context, &paths)?;
         let placer = load_overlay(&gpu.context, &paths)?;
-        Ok(Self { gpu, paths, width, height, images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: None, stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
+        Ok(Self { gpu, paths, width, height, images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: None, stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), fast_preview: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
     }
 
     /// Why matting models could not be used, once per model: missing or failing to load. A clip
@@ -1154,6 +1157,12 @@ impl D3d12Compositor {
     /// them only while a frame was published lately. Call after [`Self::set_abort`].
     pub fn set_closing(&mut self, closing: Arc<AtomicBool>) {
         self.closing = Some(closing);
+    }
+
+    /// Tells the video decoders whether the preview plays, which lets those of fast clips decode
+    /// keyframes only; see [`SequentialDecoder::set_fast_preview`]. Never set for export.
+    pub fn set_fast_preview(&self, playing: bool) {
+        self.fast_preview.store(playing, Ordering::Relaxed);
     }
 
     /// Lets `flag` stop the decoders opened from now on; see [`SequentialDecoder::set_abort`].
@@ -2201,6 +2210,9 @@ impl Compositor for D3d12Compositor {
         if let Some(proxy) = proxy {
             decoder.set_proxy(proxy);
         }
+        decoder.set_fast_preview(self.fast_preview.clone());
+        // The mix runs on the compositor's queue: it waits there for the decodes, not the CPU.
+        decoder.set_wait_queue(self.gpu.raw_queue().map_err(RenderError)?);
         if let Some((flag, grace)) = &self.abort {
             decoder.set_abort(flag.clone(), *grace);
             decoder.set_abort_policy(self.closing.clone(), Some(self.publish_clock.clone()));
