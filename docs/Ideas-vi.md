@@ -2,10 +2,6 @@
 
 Kế hoạch gợi ý, user CHƯA quyết hay duyệt mục nào. Không tự làm các mục ở đây. Mục nào được duyệt thì lên kế hoạch riêng trong `docs/plans/` và xoá khỏi tệp này.
 
-## tool MCP nhận phụ đề có mốc thời gian từng từ
-
-Whisper chạy ngoài, agent chèn phụ đề qua `subtitle_import_srt` (docs/plans/spec-mcp-server-vi.md). SRT chỉ có thời gian theo câu nên không làm được chữ sáng theo từng từ (karaoke). Cần tool nhận mốc từng từ (Whisper xuất được, vd JSON word timestamps) và kiểu phụ đề hỗ trợ tô từ đang đọc. Ghi ngày 2026-12-01.
-
 ## time remap bằng đồ thị
 
 Đồ thị thời gian nguồn theo thời gian timeline, tổng quát hơn speed ramp (tua lại, dừng, chạy tiếp trong một clip). Ghi ngày 2026-12-01.

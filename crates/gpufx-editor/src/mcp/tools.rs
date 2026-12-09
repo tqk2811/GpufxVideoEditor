@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use engine::Time;
-use crate::agent::protocol::{double_option, ClipRef, KaraokePatch, TextAnimationPatch, TextPatch};
+use crate::agent::protocol::{double_option, ClipRef, KaraokePatch, SpokenSegment, SpokenWord, TextAnimationPatch, TextPatch};
 use crate::agent::previews::{self, PreviewFormat};
 use crate::agent::{AgentEdit, AgentError, AgentRequest, CaptureTarget};
 use rmcp::model::{JsonObject, Tool};
@@ -837,6 +837,44 @@ params!(SubtitleImportParams {
     /// A subtitle style text_style_list names.
     style_id: Option<String>,
 });
+/// One word of a recognised speech: its text (no spaces) and when it is said, in ticks of the
+/// timeline.
+#[derive(Deserialize, JsonSchema, Clone)]
+#[schemars(inline)]
+#[serde(deny_unknown_fields)]
+pub struct SpokenWordParam {
+    pub text: String,
+    pub start: i64,
+    pub end: i64,
+}
+
+/// One segment (a sentence) of a recognised speech, in ticks of the timeline.
+#[derive(Deserialize, JsonSchema, Clone)]
+#[schemars(inline)]
+#[serde(deny_unknown_fields)]
+pub struct SpokenSegmentParam {
+    pub start: i64,
+    pub end: i64,
+    /// Shown for the whole segment when it has no words; otherwise only informative.
+    pub text: Option<String>,
+    /// The words in order, each inside the segment.
+    #[serde(default)]
+    pub words: Vec<SpokenWordParam>,
+}
+
+params!(SubtitleAddWordsParams {
+    expected_revision: u64,
+    /// A subtitle track to add the clips to; a new subtitle track on top when absent.
+    track: Option<usize>,
+    /// A subtitle style text_style_list names; absent: the track's style, or the default text.
+    style_id: Option<String>,
+    /// The segments in time order, as a speech recogniser gives them.
+    segments: Vec<SpokenSegmentParam>,
+    /// A line is broken before the word that would make it longer than this many characters.
+    max_chars_per_line: Option<NonZeroUsize>,
+    /// A clip holds at most this many words.
+    max_words_per_clip: Option<NonZeroUsize>,
+});
 params!(SubtitleSetStyleParams {
     expected_revision: u64,
     track: usize,
@@ -1297,6 +1335,7 @@ pub fn all_tools() -> Vec<ToolDef> {
         tool!("text_style_list", "The styles of the installed text style and subtitle style packs, filtered by type (text or subtitle; both when absent) and by filter (name, category, id or pack; best first): each with its id to give as style_id to text_add (in style) or text_set, its name, type, category, preview_text, pack, the style values it copies into a text (absent ones are as on a new text; an absent size keeps the text's), its animations (durations in ticks) and, for a subtitle style, its layout (anchor_y and max_width in parts of the frame). font_hint names fonts used when installed. state is loading while the packs are still being read. When the editor shows a language other than English and the pack translates an item into it, the item also has translation: {language, name, description, category, tags}, with only the translated fields; the English fields and the ids stay as they are. Its pack has its own translation. filter also matches the translated names, categories and tags.", TextStyleListParams, |p| Ok(AgentRequest::TextStyleList { kind: p.kind.map(|kind| match kind { StyleTypeParam::Text => "text".to_owned(), StyleTypeParam::Subtitle => "subtitle".to_owned() }), filter: p.filter, limit: p.limit.map(NonZeroUsize::get) })),
         tool!("clip_animation_set", "Sets the preset animations of a clip with a picture (video, image, sticker or text): in plays as it appears, out as it goes away, loop the whole time it shows. Each is {preset, duration in ticks}, with a preset clip_animation_list names for that group; a group that is absent stays, and null takes its animation off. A negative duration on in or out is a hold: a still of the first (in) or last (out) source frame shown that long before or after the moving part, silent, with the animation playing over it; the clip gets that much longer and every later clip of its track moves by as much (changing or removing it moves them back). A hold removes a transition on the same cut; removed_transitions in the result lists them as {track, after_clip, package}. Refused with invalid_params for a clip on an audio track.", ClipAnimationSetParams, clip_animation_set),
         tool!("subtitle_import_srt", "Adds an SRT file as a new subtitle track on top: one text clip per cue, from its start to its end, with the cue's text (tags such as <i> and {\\an8} dropped). Give exactly one of path and content. style_id, a subtitle style text_style_list names, is copied into every cue and remembered on the track; without one the cues are the default text near the bottom of the frame. A cue that cannot be read is left out, a cue running into the next is cut where the next starts, and one starting together with an earlier one is left out; warnings says which, by line. Returns track, cues and warnings. One undo step.", SubtitleImportParams, |p| edit(p.expected_revision, AgentEdit::SubtitleImport { path: p.path, content: p.content, style_id: p.style_id })),
+        tool!("subtitle_add_words", "Adds subtitles timed by word, as a speech recogniser such as Whisper gives them, as text clips: segments is [{start, end, words: [{text, start, end}], text?}] in ticks of the timeline, in time order, each word inside its segment and after the one before it (a word starting inside the one before it is moved to its end; a word with a space, or out of order, is refused with invalid_params naming it). A segment is cut into clips of at most max_words_per_clip words, with lines broken before the word that would pass max_chars_per_line characters and at most as many lines as the style's layout allows (2 without one); a clip never crosses a segment and shows from its first word to its last. The word times go into each clip's karaoke.words, so a subtitle style that marks the spoken word (style_id, a subtitle style text_style_list names) follows the real times instead of sharing the clip by characters; a style without karaoke keeps them with the mode off. A segment without words shows its text for its whole span. The clips go in subtitle track track, or in a new subtitle track on top when it is absent; refused with overlap when a clip runs into one already there, and with invalid_params for a track that is not a subtitle track or times after the end of the project. Returns track, clips (their ids as {track, clip}, in time order), cues and adjusted (words moved). One undo step.", SubtitleAddWordsParams, |p| edit(p.expected_revision, AgentEdit::SubtitleAddWords { track: p.track, style_id: p.style_id, segments: p.segments.into_iter().map(|segment| SpokenSegment { start: ticks(segment.start), end: ticks(segment.end), text: segment.text, words: segment.words.into_iter().map(|word| SpokenWord { text: word.text, start: ticks(word.start), end: ticks(word.end) }).collect() }).collect(), max_chars_per_line: p.max_chars_per_line.map(NonZeroUsize::get), max_words_per_clip: p.max_words_per_clip.map(NonZeroUsize::get) })),
         tool!("subtitle_set_style", "Gives a subtitle track the subtitle style style_id: its values are copied into every cue, which keeps its text and time, and each cue goes where the style's layout says unless its place has keyframes. A cue given a style of its own (text_set with style_id, or Apply style in the editor) keeps it unless all is true. Refused with invalid_params for a track that is not a subtitle track. Returns how many cues were restyled. One undo step.", SubtitleSetStyleParams, |p| edit(p.expected_revision, AgentEdit::SubtitleSetStyle { track: p.track, style_id: p.style_id, all: p.all })),
         tool!("subtitle_export_srt", "The text clips of a subtitle track as an SRT file (CRLF line ends), returned as srt, and also written to path when given. An existing file is refused with file_exists unless overwrite is true.", SubtitleExportParams, |p| Ok(AgentRequest::SubtitleExport { track: p.track, path: p.path, overwrite: p.overwrite })),
         tool!("clip_move", "Moves a clip to a track, as near start as the other clips allow. Returns where it landed.", ClipMoveParams, |p| edit(p.expected_revision, AgentEdit::ClipMove { clip: p.clip.into(), track: p.track, start: ticks(p.start) })),
