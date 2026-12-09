@@ -8,6 +8,7 @@ pub mod mcp_settings;
 mod numeric;
 pub mod package_manager;
 mod param_widgets;
+mod paste_attributes;
 mod placement;
 mod animation_inspector;
 mod animation_panel;
@@ -138,6 +139,9 @@ pub fn show_pass(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
         }
         if !state.ui.recovery_offers.is_empty() {
             recovery_dialog::show(root.ctx(), state, requests);
+        }
+        if state.ui.paste_attributes.is_some() {
+            paste_attributes::show(root.ctx(), state);
         }
         // The track height is saved once Alt + wheel has rested, not on every notch.
         if let Some(changed_at) = state.ui.track_height_changed_at {
@@ -344,6 +348,12 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState, requests: &mut
         if consume_exact(input, Modifiers::NONE, Key::M) {
             state.add_marker_at_playhead();
         }
+        if consume_exact(input, Modifiers::COMMAND | Modifiers::ALT, Key::C) {
+            state.copy_attributes();
+        }
+        if consume_exact(input, Modifiers::COMMAND | Modifiers::ALT, Key::V) {
+            state.open_paste_attributes();
+        }
     });
 }
 
@@ -483,6 +493,39 @@ mod tests {
 
     fn press(state: &mut EditorState, key: Key, modifiers: Modifiers) -> Vec<UiRequest> {
         press_in(&egui::Context::default(), state, key, modifiers, |_| {})
+    }
+
+    #[test]
+    fn copy_and_paste_attributes_reach_every_selected_clip_as_one_undo_step() {
+        let mut state = state();
+        state.add_clip_from_file(0, Path::new("b.mp4"));
+        state.add_clip_from_file(0, Path::new("c.mp4"));
+        assert_eq!(state.project().tracks[0].clips.len(), 3);
+        let effect = engine::Effect { package: "io.github.tqk2811.gaussian-blur".to_owned(), params: Default::default(), keyframes: Default::default(), region: None };
+        assert!(state.run(|project| engine::add_effect(project, ClipKey { track: 0, clip: 0 }, effect)));
+        assert!(state.run(|project| engine::set_rotation(project, ClipKey { track: 0, clip: 0 }, 45.0)));
+        let before = state.project().clone();
+
+        press(&mut state, Key::V, Modifiers::COMMAND | Modifiers::ALT);
+        assert_eq!(state.ui.paste_attributes, None, "nothing copied yet");
+        state.select(Some(ClipKey { track: 0, clip: 0 }));
+        press(&mut state, Key::C, Modifiers::COMMAND | Modifiers::ALT);
+        assert!(state.has_copied_attributes());
+
+        state.select(Some(ClipKey { track: 0, clip: 1 }));
+        state.toggle_in_selection(ClipKey { track: 0, clip: 2 });
+        assert_eq!(state.selected_clips().len(), 2);
+        press(&mut state, Key::V, Modifiers::COMMAND | Modifiers::ALT);
+        let mut groups = state.ui.paste_attributes.expect("the dialog opened");
+        groups.transform = false;
+        state.paste_attributes(groups);
+        for clip in &state.project().tracks[0].clips[1..] {
+            assert_eq!(clip.effects.len(), 1, "{:?}", state.status());
+            assert_eq!(clip.motion.rotation, 0.0, "transform was not ticked");
+        }
+        assert_eq!(state.selected_clips().len(), 2, "the selection stays after the paste");
+        state.undo();
+        assert_eq!(state.project(), &before, "one undo takes back the whole paste");
     }
 
     fn window_input(width: f32, height: f32) -> egui::RawInput {
@@ -905,7 +948,9 @@ mod tests {
         right_click(&ctx, &mut state, at);
         assert_eq!(state.selection(), Some(ClipKey { track: 0, clip: 0 }));
         assert!(egui::Popup::is_any_open(&ctx), "the menu opened");
-        click(&ctx, &mut state, at + egui::vec2(30.0, 12.0));
+        // The menu is moved up to fit above the bottom of the window; Delete is its first item.
+        let menu = ctx.memory(|memory| memory.areas().visible_layer_ids().into_iter().filter(|layer| layer.order == egui::Order::Foreground).find_map(|layer| memory.area_rect(layer.id))).expect("the menu area");
+        click(&ctx, &mut state, egui::pos2(menu.left() + 30.0, menu.top() + 12.0));
         assert!(state.project().tracks[0].clips.is_empty(), "{:?}", state.status());
     }
 

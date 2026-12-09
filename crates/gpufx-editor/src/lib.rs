@@ -8,6 +8,7 @@ pub mod asset_install;
 pub mod audio_library;
 pub mod beats;
 pub mod censor_draw;
+pub mod clip_attrs;
 pub(crate) mod child_process;
 pub mod dock;
 pub mod dpi_window;

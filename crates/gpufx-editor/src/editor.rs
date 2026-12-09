@@ -168,6 +168,11 @@ pub struct EditorState {
     pub chained_track_stale: std::collections::BTreeSet<u64>,
     /// The snap points of the drag or press going on, built once rather than every frame.
     snap_cache: RefCell<Option<SnapCache>>,
+    /// Clips added to the selection with Ctrl + click, besides [`Self::selection`]. Only "Paste
+    /// attributes" acts on them; any edit or a plain click drops them, since clip keys move.
+    extra_selection: Vec<ClipKey>,
+    /// What "Copy attributes" took last.
+    copied_attributes: Option<crate::clip_attrs::CopiedAttributes>,
 }
 
 /// A backward tracker run that starts once forward job `after` has ended.
@@ -402,6 +407,15 @@ pub struct UiState {
     pub clip_field: Option<ClipField>,
     /// The clip the last right click on the timeline landed on, whose menu shows.
     pub clip_menu: Option<ClipKey>,
+    /// The groups ticked in the open "Paste attributes" dialog; `None` while it is closed.
+    pub paste_attributes: Option<crate::clip_attrs::AttrGroups>,
+    /// The groups ticked the last time attributes were pasted, which the dialog opens with.
+    pub paste_groups: crate::clip_attrs::AttrGroups,
+    /// The before/after comparison of the preview.
+    pub compare: crate::preview::CompareMode,
+    /// Where the divider of [`crate::preview::CompareMode::Split`] is, in parts of the picture
+    /// width from its left edge; `None` is the middle.
+    pub compare_split: Option<f32>,
     /// The clip the inspector showed last, to notice when that changes.
     pub inspector_clip: Option<(ClipKey, String, i64)>,
     /// The tab of the clip card; it stays when another clip is selected.
@@ -659,7 +673,7 @@ fn clip_in(project: &Project, key: ClipKey) -> Result<&Clip, EditError> {
     project.tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).ok_or(EditError::ClipNotFound { key })
 }
 
-fn default_project() -> Project {
+pub(crate) fn default_project() -> Project {
     Project {
         version: SUPPORTED_VERSION,
         output: Output {
@@ -736,6 +750,8 @@ impl EditorState {
             chained_track_jobs: std::collections::BTreeMap::new(),
             chained_track_stale: std::collections::BTreeSet::new(),
             snap_cache: RefCell::new(None),
+            extra_selection: Vec::new(),
+            copied_attributes: None,
         }
     }
 
@@ -1065,6 +1081,85 @@ impl EditorState {
         }
         self.selection = selection;
         self.transition_selection = None;
+        self.extra_selection.clear();
+    }
+
+    /// Adds `key` to the selection or takes it out, as Ctrl + click does. With nothing selected it
+    /// becomes the selection.
+    pub fn toggle_in_selection(&mut self, key: ClipKey) {
+        if self.selection == Some(key) {
+            // The first extra one takes its place, so the inspector keeps showing a clip.
+            let next = (!self.extra_selection.is_empty()).then(|| self.extra_selection.remove(0));
+            let extra = std::mem::take(&mut self.extra_selection);
+            self.select(next);
+            self.extra_selection = extra;
+        } else if let Some(index) = self.extra_selection.iter().position(|k| *k == key) {
+            self.extra_selection.remove(index);
+        } else if self.selection.is_none() {
+            self.select(Some(key));
+        } else {
+            self.extra_selection.push(key);
+        }
+    }
+
+    /// Every selected clip: the selection first, then those added with Ctrl + click.
+    pub fn selected_clips(&self) -> Vec<ClipKey> {
+        self.selection.into_iter().chain(self.extra_selection.iter().copied()).collect()
+    }
+
+    /// Whether `key` is selected, as the selection or with Ctrl + click.
+    pub fn is_selected(&self, key: ClipKey) -> bool {
+        self.selection == Some(key) || self.extra_selection.contains(&key)
+    }
+
+    /// Whether "Copy attributes" has taken something to paste.
+    pub fn has_copied_attributes(&self) -> bool {
+        self.copied_attributes.is_some()
+    }
+
+    /// Takes the attributes of the selected clip for "Paste attributes".
+    pub fn copy_attributes(&mut self) {
+        let Some(clip) = self.selection.and_then(|key| self.project().tracks.get(key.track)?.clips.get(key.clip)) else {
+            self.status = Status::Info(Message::SelectClip(ClipAction::CopyAttributes));
+            return;
+        };
+        self.copied_attributes = Some(crate::clip_attrs::CopiedAttributes::of(clip));
+        self.status = Status::Info(Message::AttributesCopied);
+    }
+
+    /// Opens the dialog of "Paste attributes" when there is something to paste and a clip to take it.
+    pub fn open_paste_attributes(&mut self) {
+        if self.copied_attributes.is_none() {
+            self.status = Status::Info(Message::NoAttributesCopied);
+        } else if self.selection.is_none() {
+            self.status = Status::Info(Message::SelectClip(ClipAction::PasteAttributes));
+        } else {
+            self.ui.paste_attributes = Some(self.ui.paste_groups);
+        }
+    }
+
+    /// Pastes the copied `groups` onto every selected clip, as one undo step.
+    pub fn paste_attributes(&mut self, groups: crate::clip_attrs::AttrGroups) {
+        self.ui.paste_groups = groups;
+        let Some(copied) = self.copied_attributes.clone() else {
+            self.status = Status::Info(Message::NoAttributesCopied);
+            return;
+        };
+        let targets = self.selected_clips();
+        if targets.is_empty() {
+            self.status = Status::Info(Message::SelectClip(ClipAction::PasteAttributes));
+            return;
+        }
+        let mut changed = 0;
+        let extra = self.extra_selection.clone();
+        if self.run(|project| crate::clip_attrs::paste_attributes(project, &copied, &targets, groups).map(|pasted| {
+            changed = pasted.changed;
+            pasted.project
+        })) {
+            // A paste moves no clip but a hold; the keys still name the same clips.
+            self.extra_selection = extra;
+            self.status = Status::Info(Message::AttributesPasted(changed));
+        }
     }
 
     /// Selects clip `key` and brings the playhead to its start, as a double click on it does.
@@ -1121,6 +1216,7 @@ impl EditorState {
         if *after != before {
             self.revision += 1;
             self.audio_revision = self.revision;
+            self.extra_selection.clear();
         }
         self.status = Status::Idle;
         Ok(())
@@ -3096,6 +3192,7 @@ impl EditorState {
         self.audio_revision = self.revision;
         self.selection = None;
         self.transition_selection = None;
+        self.extra_selection.clear();
         self.ui.clip_menu = None;
         self.ui.tracking_pick = None;
         self.status = Status::Idle;

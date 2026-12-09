@@ -456,7 +456,12 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
                 state.select_transition(Some(transition));
             } else {
                 let hit = track.and_then(|track| hit_test(state.project(), &state.view, track, x));
-                state.select(hit.map(|hit| hit.key));
+                // Ctrl + click adds a clip to the selection, for "Paste attributes".
+                let add = ui.input(|input| input.modifiers.command);
+                match hit {
+                    Some(hit) if add => state.toggle_in_selection(hit.key),
+                    _ => state.select(hit.map(|hit| hit.key)),
+                }
             }
         }
     }
@@ -479,7 +484,8 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             let (x, y) = local(pointer);
             state.view.track_at_y(y, &kinds, height).and_then(|track| hit_test(state.project(), &state.view, track, x)).map(|hit| hit.key)
         });
-        if let Some(key) = state.ui.clip_menu {
+        // A right click on a clip already selected keeps the others selected with it.
+        if let Some(key) = state.ui.clip_menu.filter(|key| !state.is_selected(*key)) {
             state.select(Some(key));
         }
     }
@@ -495,6 +501,9 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
         let (is_compound, on_audio) = (state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).is_some_and(|clip| clip.is_compound()), state.project().tracks.get(key.track).is_some_and(|track| track.is_audio()));
         let mut make_compound = false;
         let mut break_compound = false;
+        let mut copy_attributes = false;
+        let mut paste_attributes = false;
+        let can_paste = state.has_copied_attributes();
         response.context_menu(|ui| {
             let enabled = |ui: &mut egui::Ui, message: Message, flag: &mut bool| {
                 let button = ui.add_enabled(!locked, egui::Button::new(language.t(message)));
@@ -515,6 +524,14 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             if is_compound {
                 enabled(ui, Message::BreakCompound, &mut break_compound);
             }
+            if ui.button(language.t(Message::CopyAttributesShortcut)).clicked() {
+                copy_attributes = true;
+                ui.close();
+            }
+            if ui.add_enabled(can_paste, egui::Button::new(language.t(Message::PasteAttributesShortcut))).clicked() {
+                paste_attributes = true;
+                ui.close();
+            }
             // A still has no frames to play backwards.
             if let Some(mut on) = reversed.filter(|_| has_sound) {
                 if ui.add_enabled(!locked, egui::Checkbox::new(&mut on, language.t(Message::Reverse))).clicked() {
@@ -534,10 +551,23 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             state.ui.clip_menu = None;
             state.select(Some(key));
         }
+        if copy_attributes || paste_attributes {
+            state.ui.clip_menu = None;
+        }
         if make_compound {
             state.make_compound_from(key);
         } else if break_compound {
             state.break_compound_at(key);
+        } else if copy_attributes {
+            // From the clip right-clicked, which may be one of several selected.
+            let others = state.selected_clips();
+            state.select(Some(key));
+            state.copy_attributes();
+            for other in others.into_iter().filter(|other| *other != key) {
+                state.toggle_in_selection(other);
+            }
+        } else if paste_attributes {
+            state.open_paste_attributes();
         } else if let Some(on) = reverse {
             state.set_reverse(on);
         } else if delete {
@@ -624,7 +654,7 @@ fn draw_rows(ui: &egui::Ui, state: &EditorState, tracks_rect: Rect) {
             let rect = span_rect(state, tracks_rect, row, clip.start, clip.start.saturating_add(clip.duration));
             if rect.intersects(tracks_rect) {
                 let dragged = state.drag.is_some_and(|drag| drag.key == key);
-                draw_clip(&painter, &ClipPaint { clip, kind: track.kind, language: state.language(), rect, clip_area: tracks_rect, selected: state.selection() == Some(key), dragged, hidden: track.hidden, visuals: Some(&state.visuals), pixels_per_second: state.view.pixels_per_second(), beats: state.project().clip_beats(clip), motion: state.motion_track_for(key) });
+                draw_clip(&painter, &ClipPaint { clip, kind: track.kind, language: state.language(), rect, clip_area: tracks_rect, selected: state.is_selected(key), dragged, hidden: track.hidden, visuals: Some(&state.visuals), pixels_per_second: state.view.pixels_per_second(), beats: state.project().clip_beats(clip), motion: state.motion_track_for(key) });
             }
         }
         draw_transitions(&painter, state, tracks_rect, row, t, track);

@@ -726,6 +726,28 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         AgentEdit::ClipSetGain { clip, gain_db } => state.apply_agent_command(|project| engine::set_gain(project, clip.into(), gain_db)).map_err(refused)?,
         AgentEdit::ClipSetMuted { clip, muted } => state.apply_agent_command(|project| engine::set_muted(project, clip.into(), muted)).map_err(refused)?,
         AgentEdit::ClipSetReverse { clip, reverse } => state.apply_agent_command(|project| engine::set_reverse(project, clip.into(), reverse)).map_err(refused)?,
+        AgentEdit::ClipPasteAttributes { source, targets, groups } => {
+            use crate::clip_attrs::{paste_attributes, AttrGroup, AttrGroups, CopiedAttributes};
+            let groups = groups
+                .iter()
+                .map(|name| AttrGroup::from_name(name).ok_or_else(|| AgentError::new("invalid_params", format!("group {name:?}: effects, color, transform or animation"))))
+                .collect::<Result<Vec<_>, AgentError>>()?;
+            let groups = if groups.is_empty() { AttrGroups::all() } else { AttrGroups::of(groups) };
+            let key: engine::ClipKey = source.into();
+            let clip = state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).ok_or_else(|| refused(engine::EditError::ClipNotFound { key }))?;
+            let copied = CopiedAttributes::of(clip);
+            let targets: Vec<engine::ClipKey> = targets.into_iter().map(Into::into).collect();
+            let mut changed = 0;
+            state
+                .apply_agent_command(|project| {
+                    paste_attributes(project, &copied, &targets, groups).map(|pasted| {
+                        changed = pasted.changed;
+                        pasted.project
+                    })
+                })
+                .map_err(refused)?;
+            result.insert("changed".to_owned(), Value::from(changed));
+        }
         AgentEdit::ClipSetFades { clip, fade_in, fade_out } => state.apply_agent_command(|project| engine::set_fades(project, clip.into(), fade_in, fade_out)).map_err(refused)?,
         AgentEdit::ClipSetDenoise { clip, mode, strength } => {
             if let Some(strength) = strength.filter(|strength| !(0.0..=1.0).contains(strength)) {

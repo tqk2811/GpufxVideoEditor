@@ -52,7 +52,7 @@ fn hardware_gpu() -> Option<Arc<Gpu>> {
 fn request(project: &Arc<Project>, frame: i64) -> PreviewRequest {
     static PATHS: std::sync::OnceLock<Arc<ProjectPaths>> = std::sync::OnceLock::new();
     let paths = PATHS.get_or_init(|| Arc::new(project_paths(None, &package_roots()))).clone();
-    PreviewRequest { revision: 0, project: project.clone(), paths, frame, playing: false }
+    PreviewRequest { revision: 0, project: project.clone(), paths, frame, playing: false, original: None }
 }
 
 /// One test at a time on the GPU.
@@ -299,11 +299,11 @@ fn a_relative_source_follows_the_paths_of_the_request() {
     let mut producer = D3d12Producer::new(gpu);
 
     let beside = Arc::new(project_paths(Some(&clips.join("project.json")), &roots));
-    let found = PreviewRequest { revision: 0, project: project.clone(), paths: beside, frame: 3, playing: false };
+    let found = PreviewRequest { revision: 0, project: project.clone(), paths: beside, frame: 3, playing: false, original: None };
     producer.produce(&found).expect("found next to the project").expect("a picture");
 
     let elsewhere = Arc::new(project_paths(Some(Path::new(r"C:\no-such-folder\project.json")), &roots));
-    let missing = PreviewRequest { revision: 1, project, paths: elsewhere, frame: 3, playing: false };
+    let missing = PreviewRequest { revision: 1, project, paths: elsewhere, frame: 3, playing: false, original: None };
     assert!(matches!(producer.produce(&missing), Err(ProduceError::Failed(_))), "the old decoder must not serve the moved project");
 }
 

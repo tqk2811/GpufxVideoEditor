@@ -178,6 +178,9 @@ pub enum AgentEdit {
     ClipFreezeFrame { clip: ClipRef, at: Time, length: Option<Time> },
     ClipSetMuted { clip: ClipRef, muted: bool },
     ClipSetReverse { clip: ClipRef, reverse: bool },
+    /// Pastes the attribute `groups` (effects, color, transform, animation) of clip `source` onto
+    /// every clip of `targets`, replacing theirs, as one undo step.
+    ClipPasteAttributes { source: ClipRef, targets: Vec<ClipRef>, groups: Vec<String> },
     ClipSetFades { clip: ClipRef, fade_in: Time, fade_out: Time },
     /// Sets the noise reduction of a clip; `None` keeps the clip's current value.
     ClipSetDenoise { clip: ClipRef, mode: Option<engine::DenoiseMode>, strength: Option<f64> },

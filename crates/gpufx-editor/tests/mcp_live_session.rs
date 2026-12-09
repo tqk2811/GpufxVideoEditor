@@ -310,7 +310,7 @@ fn capture_matches_the_file_mode_and_leaves_playhead_and_preview_alone() {
     // And the preview still renders after it, with its own request.
     app.poke(|host| {
         let project = Arc::new(host.state.project().clone());
-        let request = PreviewRequest { revision: host.state.revision(), project, paths: host.paths.clone(), frame: 10, playing: false };
+        let request = PreviewRequest { revision: host.state.revision(), project, paths: host.paths.clone(), frame: 10, playing: false, original: None };
         host.preview.as_ref().unwrap().request(request);
     });
     let started = Instant::now();
