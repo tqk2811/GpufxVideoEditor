@@ -29,6 +29,16 @@ Tài liệu viết trên nhánh `feat/layer-model`, tách từ `feat/templates` 
 - Render: vòng ghép theo track, censor và adjustment sửa `canvas` của mọi track bên dưới ([render.rs:565-591](../../crates/engine/src/render.rs#L565-L591)); compound vẽ qua `compound_layer` ([render.rs:593](../../crates/engine/src/render.rs#L593), [render.rs:626](../../crates/engine/src/render.rs#L626)); clip thường qua `render_layer` ([render.rs:402](../../crates/engine/src/render.rs#L402)).
 - Compositor D3D12: `place` ([compositor.rs:1609](../../crates/d3d12-backend/src/compositor.rs#L1609)), `crop` ([compositor.rs:1628](../../crates/d3d12-backend/src/compositor.rs#L1628)), `place_rotated` ([compositor.rs:1968](../../crates/d3d12-backend/src/compositor.rs#L1968)), `place_canvas` cho khung compound ([compositor.rs:2320](../../crates/d3d12-backend/src/compositor.rs#L2320)).
 
+## Hệ toạ độ
+
+Mọi toạ độ trong project dùng **hệ chuẩn hoá -1..1, gốc ở tâm** (user chốt 2026-12-12):
+
+- `(0, 0)` là tâm của hình chiếu tới (khung cha với vị trí layer, khung layer với tâm xoay và pan, nguồn với crop/censor/tracking). `x = -1` là cạnh trái, `x = 1` cạnh phải; `y = -1` cạnh trên, `y = 1` cạnh dưới (y hướng xuống, cùng chiều màn hình và chiều xoay kim đồng hồ).
+- Mỗi trục chuẩn hoá theo cạnh của chính nó, nên trên khung không vuông một đơn vị x và một đơn vị y dài khác nhau tính bằng pixel (như UV); phép xoay đổi sang pixel trước khi quay để hình không méo.
+- Áp cho: vị trí và độ dời layer (`x`, `y`, path `x`/`y`), tâm xoay (`anchor`, `anchor_x`/`anchor_y`), `pan` nội dung, `crop` nguồn, điểm censor, hộp/điểm tracking, toạ độ trong tham số effect (tâm, điểm), toạ độ của MCP và template. Code cũ dùng 0..1 từ góc trên trái thì đổi hết (không tương thích ngược, quyết định 8).
+- **Không áp** (giữ đơn vị riêng): những gì tính theo pixel (cỡ canvas, cỡ xuất, cỡ chữ, độ dày nét, bán kính blur tính bằng pixel), góc (độ), thời gian (giây/tick, `p` 0..1), hệ số (`scale`, `zoom`, `opacity`).
+- **Độ dài** (kích thước, không phải toạ độ) như `frame.width`, `padding` vẫn là tỉ lệ so với khung cha: `width: 1` = bằng khung cha (tức trải từ -1 tới 1).
+
 ## Mô hình dữ liệu
 
 ### Project
@@ -67,12 +77,12 @@ Khung chính là layer: hình chữ nhật cắt mọi thứ bên trong. Chỉ c
 
 ### LayerMotion
 
-- Tĩnh: `x`, `y` (tâm khung, phần khung xuất), `scale`, `rotation` (độ, chiều kim đồng hồ), `skew_x`, `skew_y` (độ kéo xiên khung thành hình bình hành, mặc định 0; user chốt 2026-12-12), `anchor` (điểm xoay trong khung, mặc định tâm).
+- Tĩnh: `x`, `y` (tâm khung trong hệ -1..1 của khung cha; `0, 0` = giữa), `scale`, `rotation` (độ, chiều kim đồng hồ), `skew_x`, `skew_y` (độ kéo xiên khung thành hình bình hành, mặc định 0; user chốt 2026-12-12), `anchor` (điểm xoay trong hệ -1..1 của khung layer, mặc định `0, 0` = tâm).
 - `keyframes: BTreeMap<LayerProperty, Vec<Keyframe>>` với `LayerProperty = X | Y | Scale | Rotation | SkewX | SkewY | Opacity`; dùng lại `Keyframe`, `sample_keyframes`, `upsert_keyframe` ([keyframe.rs:66](../../crates/engine/src/keyframe.rs#L66), [keyframe.rs:76](../../crates/engine/src/keyframe.rs#L76), [keyframe.rs:126](../../crates/engine/src/keyframe.rs#L126)). Thời gian keyframe tính từ đầu layer (user chốt 2026-12-12).
 - `path: Option<MotionPath>` ([motion_path.rs:35](../../crates/engine/src/motion_path.rs#L35)): biến `t` là giây từ đầu layer, `d` là `duration` của layer. Path là bộ **phương trình** theo `t`/`d`/`p` (biểu thức `gpufx-expr` như hiện nay) cho cả khung:
-  - `x`, `y`: độ dời của khung (phần khung xuất), cộng lên vị trí tĩnh/keyframe.
+  - `x`, `y`: độ dời của khung (đơn vị hệ -1..1 của khung cha, 1 = nửa khung cha), cộng lên vị trí tĩnh/keyframe.
   - `rotation`: góc xoay theo phương trình, cộng lên `rotation` tĩnh/keyframe; có biến `dir` (hướng đi của path) như hiện nay.
-  - `anchor_x`, `anchor_y` (mới): **tâm xoay theo phương trình riêng**, độ dời của `anchor` tính bằng phần khung (0 là giữ nguyên tâm tĩnh), cộng lên `anchor` tĩnh; tâm xoay đổi theo thời gian mà khung không bị kéo dời (chỉ điểm quay đổi). Tâm xoay cũng áp cho scale và skew. (user chốt 2026-12-12)
+  - `anchor_x`, `anchor_y` (mới): **tâm xoay theo phương trình riêng**, toạ độ tâm xoay trong hệ -1..1 của khung layer, **thay** `anchor` tĩnh khi có (rỗng = dùng `anchor` tĩnh); tâm xoay đổi theo thời gian mà khung không bị kéo dời (chỉ điểm quay đổi). Tâm xoay cũng áp cho scale và skew. (user chốt 2026-12-12)
   - `scale_x`, `scale_y` (mới): **kéo giãn theo phương trình**, hệ số nhân riêng cho chiều ngang/dọc của cả khung (rỗng = 1), nhân lên `scale` tĩnh/keyframe; hai hệ số khác nhau thì khung và nội dung méo theo (stretch ở cấp layer, khác `fit: stretch` của nội dung vốn chỉ ép nguồn vào khung). (user chốt 2026-12-12)
   - `skew_x`, `skew_y` (mới): **kéo xiên theo phương trình**, độ, cộng lên `skew_x`/`skew_y` tĩnh/keyframe. (user chốt 2026-12-12)
   - Biểu thức sai thì `validate` báo lỗi có layer id và tên trường (`PathField` thêm `AnchorX`/`AnchorY`/`ScaleX`/`ScaleY`/`SkewX`/`SkewY`); giá trị không hữu hạn tại một thời điểm thì render báo lỗi, không coi như 0 (quyết định 9).
@@ -85,10 +95,10 @@ Thay `placement` + `crop` + phần chuyển động trong `ClipMotion`:
 | Trường | Ý nghĩa |
 |---|---|
 | `fit` | `cover` (lấp khung, cắt phần thừa — mặc định), `contain` (vừa khung, viền trong suốt), `stretch` (ép nguồn vào đúng khung, méo theo ngang/dọc; user chốt 2026-12-12). |
-| `pan` | `[x, y]` dời nội dung trong khung, phần chiều khung. |
+| `pan` | `[x, y]` vị trí tâm nội dung trong hệ -1..1 của khung (mặc định `0, 0`). |
 | `zoom` | Nhân thêm trên kích thước `fit`. |
 | `rotation` | Xoay nội dung trong khung. |
-| `crop` | Hình chữ nhật trong nguồn (phần nguồn) trước khi fit; thay `ClipCrop` đo trên hộp của `ce6dc24`. |
+| `crop` | Hình chữ nhật trong nguồn (hệ -1..1 của nguồn, `left/top/right/bottom`, mặc định -1,-1,1,1) trước khi fit; thay `ClipCrop` đo trên hộp của `ce6dc24`. |
 | `keyframes` | `ContentProperty = PanX | PanY | Zoom | Rotation | Opacity`. Opacity ở lại clip (quyết định 2). Tính từ đầu clip như hiện nay. |
 
 Các trường còn lại của `Clip` giữ nguyên: `effects`, `speed`, `ramp`, `freeze`, `reverse`, `matte`, `animation`, `text`, `censor`, âm thanh (`gain_db`, `muted`, `fade_in/out`, `denoise`, `voice`, `audio_filter`). Bỏ khỏi clip: `placement`, `crop`, `follow`, `lock`, `motion.path`, keyframe X/Y/Width, `slot` (lên layer).
@@ -106,7 +116,7 @@ Các trường còn lại của `Clip` giữ nguyên: `effects`, `speed`, `ramp`
         "frame": { "width": 1 },
         "motion": {},
         "clips": [ { "source": "a.mp4", "start": 0, "source_in": 0, "duration": 90000,
-                     "content": { "fit": "cover", "zoom": 1.2, "pan": [0.05, 0] } } ],
+                     "content": { "fit": "cover", "zoom": 1.2, "pan": [0.1, 0] } } ],
         "transitions": []
       }
     ] },
@@ -114,7 +124,7 @@ Các trường còn lại của `Clip` giữ nguyên: `effects`, `speed`, `ramp`
       {
         "id": 2, "kind": "group", "name": "Che mặt", "collapsed": true, "start": 30000, "duration": 60000,
         "frame": { "width": 0.6, "aspect": 1.0 },
-        "motion": { "x": 0.5, "y": 0.4, "keyframes": { "rotation": [ { "at": 0, "value": 0 }, { "at": 30000, "value": 15 } ] } },
+        "motion": { "x": 0, "y": -0.2, "keyframes": { "rotation": [ { "at": 0, "value": 0 }, { "at": 30000, "value": 15 } ] } },
         "tracks": [
           { "layers": [ { "id": 3, "kind": "video", "start": 0, "duration": 60000, "frame": { "width": 1 }, "clips": [ { "source": "b.mp4", "start": 0, "source_in": 0, "duration": 60000 } ] } ] },
           { "layers": [ { "id": 4, "kind": "sticker", "start": 0, "duration": 60000, "frame": { "width": 1 }, "clips": [ { "source": "censor", "start": 0, "duration": 60000, "censor": { "shape": "rect", "points": [] } } ] } ] }
@@ -125,13 +135,13 @@ Các trường còn lại của `Clip` giữ nguyên: `effects`, `speed`, `ramp`
       {
         "id": 5, "kind": "text", "start": 0, "duration": 30000,
         "frame": { "auto_size": true, "padding": 0.02 },
-        "motion": { "x": 0.5, "y": 0.85, "follow": null },
+        "motion": { "x": 0, "y": 0.7, "follow": null },
         "clips": [ { "source": "text", "start": 0, "duration": 30000, "text": { "content": "Xin chào" }, "animation": { "in": "fade" } } ]
       },
       {
         "id": 6, "kind": "text", "start": 30000, "duration": 30000,
         "frame": { "auto_size": true, "padding": 0.02 },
-        "motion": { "x": 0.5, "y": 0.15 },
+        "motion": { "x": 0, "y": -0.7 },
         "clips": [ { "source": "text", "start": 0, "duration": 30000, "text": { "content": "Câu thứ hai" } } ]
       }
     ] }
@@ -151,7 +161,7 @@ Với mỗi khung hình, duyệt track từ dưới lên; trên mỗi track lấ
 5. **Đặt canvas lên khung xuất** theo `LayerMotion` tại thời điểm: tâm `(x, y)`, `scale`, `rotation` quanh `anchor`, cộng path và follow/lock. Dùng lại đường xoay/đặt của `place_rotated` ([compositor.rs:1968](../../crates/d3d12-backend/src/compositor.rs#L1968)) và `place_canvas` ([compositor.rs:2320](../../crates/d3d12-backend/src/compositor.rs#L2320)).
 6. **Nhóm**: canvas nhóm cỡ khung nhóm; duyệt track con như ở cấp project với thời gian tính từ đầu nhóm; mỗi con vẽ như bước 1–5 nhưng "khung xuất" của con là khung nhóm; xong đặt canvas nhóm theo `LayerMotion` của nhóm. Đệ quy; giới hạn độ sâu (vd 8), vượt thì `validate` báo lỗi có đường dẫn layer.
 
-Toán (một chiều, không xoay): khung có cỡ `Fw × Fh` pixel; nguồn `Sw × Sh` sau crop; `cover` cho hệ số `k = max(Fw/Sw, Fh/Sh) × zoom`; tâm nội dung ở `(Fw/2 + pan.x·Fw, Fh/2 + pan.y·Fh)`. Đặt layer: pixel `p` của canvas sang khung xuất bằng `T(x,y) · T(anchor) · R(rotation) · K(skew_x, skew_y) · S(scale·scale_x, scale·scale_y) · T(-anchor)` với `rotation`, `anchor`, `skew`, `scale_x/y` đã tính phần phương trình tại thời điểm đó (`K` là ma trận kéo xiên); `stretch` dùng hệ số riêng `Fw/Sw`, `Fh/Sh` cho hai chiều. Có xoay thì ma trận đầy đủ như `place_rotated`.
+Toán (một chiều, không xoay): khung có cỡ `Fw × Fh` pixel; nguồn `Sw × Sh` sau crop; `cover` cho hệ số `k = max(Fw/Sw, Fh/Sh) × zoom`; tâm nội dung ở pixel `((1 + pan.x)·Fw/2, (1 + pan.y)·Fh/2)`; toạ độ chuẩn `u` sang pixel `(1 + u)·F/2`. Đặt layer: pixel `p` của canvas sang khung xuất bằng `T(x,y) · T(anchor) · R(rotation) · K(skew_x, skew_y) · S(scale·scale_x, scale·scale_y) · T(-anchor)` với `rotation`, `anchor`, `skew`, `scale_x/y` đã tính phần phương trình tại thời điểm đó (`K` là ma trận kéo xiên); `stretch` dùng hệ số riêng `Fw/Sw`, `Fh/Sh` cho hai chiều. Có xoay thì ma trận đầy đủ như `place_rotated`.
 
 **Đường nhanh** (tối ưu bên trong, không phải một kiểu khung): layer bằng đúng khung xuất, không chuyển động (scale 1, không xoay, không xiên, không keyframe/path/follow), không nằm trong nhóm có chuyển động → canvas khung chính là khung xuất, vẽ thẳng nội dung lên khung xuất như hiện nay, không cần ảnh trung gian. Đây là trường hợp phổ biến (video nền), phải giữ chi phí như `place` hiện tại ([compositor.rs:1609](../../crates/d3d12-backend/src/compositor.rs#L1609)).
 
