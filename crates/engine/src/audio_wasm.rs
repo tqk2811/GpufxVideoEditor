@@ -294,8 +294,15 @@ pub fn load_wasm_module(bytes: &[u8]) -> Result<Arc<WasmModule>, String> {
     check_exports(&module)?;
     let mut loaded = WasmModule { serial: SERIAL.fetch_add(1, Ordering::Relaxed), hash, module, params: Vec::new(), tail_seconds: DEFAULT_TAIL_SECONDS };
     describe(&mut loaded)?;
+    // Another thread may have compiled the same bytes meanwhile: the first one kept wins, so every
+    // caller gets the same module.
+    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let list = cache.entry(hash).or_default();
+    if let Some((_, found)) = list.iter().find(|(kept, _)| **kept == *bytes) {
+        return Ok(found.clone());
+    }
     let loaded = Arc::new(loaded);
-    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(hash).or_default().push((Arc::from(bytes), loaded.clone()));
+    list.push((Arc::from(bytes), loaded.clone()));
     Ok(loaded)
 }
 

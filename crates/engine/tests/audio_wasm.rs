@@ -366,6 +366,29 @@ fn the_controls_must_match_the_module_and_a_clip_sets_its_own_values() {
 }
 
 #[test]
+fn threads_loading_the_same_new_bytes_at_once_share_one_module() {
+    // Bytes no other test loads, so every thread misses the cache and compiles them.
+    let bytes = module_bytes(&Parts { params: &[("gain", 0.0, 4.0, 3.25)], ..GAIN });
+    let threads = 8;
+    let barrier = std::sync::Barrier::new(threads);
+    let loaded: Vec<Arc<engine::WasmModule>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    load_wasm_module(&bytes).expect("the module loads")
+                })
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().expect("no panic")).collect()
+    });
+    for module in &loaded {
+        assert!(Arc::ptr_eq(module, &loaded[0]), "two compilations of the same bytes");
+    }
+    assert!(Arc::ptr_eq(&loaded[0], &load_wasm_module(&bytes).unwrap()), "the cache keeps the shared one");
+}
+
+#[test]
 fn wasm_stages_are_read_strictly() {
     let chain: FilterChain = serde_json::from_str(r#"{"stages":[{"kind":"wasm","module":"shell-shock.wasm","params":{"ring_hz":4500}},{"kind":"gain","db":-3}]}"#).unwrap();
     assert!(engine::check_filter_chain(&chain).is_ok());
