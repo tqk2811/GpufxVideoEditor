@@ -304,3 +304,39 @@ fn a_clip_longer_than_five_seconds_keeps_showing_the_picture_and_the_file_is_rea
     renderer.render_frame(&parsed, &mut compositor, 239, |compositor, image| engine::render::Compositor::read(compositor, image, &mut late)).expect("frame 239");
     assert_eq!(first, late, "the same picture past five seconds, the file not read again");
 }
+
+/// A crop (`Clip::crop`) keeps the picture inside its rectangle of the frame: past it is what lies
+/// below (black here), whether the clip is placed plainly, turned or fills the frame.
+#[test]
+fn a_cropped_clip_draws_nothing_outside_its_rectangle() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let scratch = Scratch::new("crop");
+    let red = scratch.png("red.png", (WIDTH, HEIGHT), |_, _| [255, 0, 0, 255]);
+    // The box: x from 16 to 48 pixels, y from 9 to 27.
+    let crop = r#","crop":{"x":0.25,"y":0.25,"width":0.5,"height":0.5}"#;
+    for (what, extra) in [
+        ("filling the frame", crop.to_owned()),
+        ("placed wider than the frame", format!(r#","placement":{{"x":-0.5,"y":-0.5,"width":2.0}}{crop}"#)),
+        ("turned", format!(r#","motion":{{"rotation":10}}{crop}"#)),
+    ] {
+        let mut capture = Capture::new(&[1]);
+        run(&gpu, &project_json(&image_track(&red, 3, &extra)), &mut capture).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let frame = capture.frame(1);
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let inside = (16..48).contains(&x) && (9..27).contains(&y);
+                let edge = (15..=48).contains(&x) && (8..=27).contains(&y) && !((17..47).contains(&x) && (10..26).contains(&y));
+                if edge {
+                    continue;
+                }
+                let colour = pixel(frame, x, y);
+                if inside {
+                    assert!(colour[0] > 200, "{what}: ({x}, {y}) inside the crop is red: {colour:?}");
+                } else {
+                    assert_near(colour, [0, 0, 0], 2, &format!("{what}: ({x}, {y}) outside the crop"));
+                }
+            }
+        }
+    }
+}

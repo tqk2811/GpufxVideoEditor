@@ -58,6 +58,9 @@ pub enum FileDialog {
     ImportMatteModel { model: engine::MatteModel },
     /// A zip of the robust tracker's model to install.
     ImportTrackingModel,
+    /// Where to write the template the Save as template dialog describes, while the project is
+    /// still at `revision`.
+    SaveTemplate { revision: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +122,8 @@ pub enum Request {
     ImportMatteModel { model: engine::MatteModel },
     /// The zip of the robust tracker's model, through the file dialog.
     ImportTrackingModel,
+    /// Where the template of the Save as template dialog goes, through the file dialog.
+    SaveTemplate,
 }
 
 /// Which task a failure belongs to. A load carries the id it was started with, so the result of
@@ -197,6 +202,8 @@ pub enum Action {
     /// Save to the file, with what the Save dialog chose (or nothing extra for a plain save).
     SaveTo(PathBuf, SaveChoice),
     StartExport(PathBuf),
+    /// Saves the template the Save as template dialog describes to this file.
+    SaveTemplate(PathBuf),
     /// The project was replaced, so playback of the old one must go.
     ProjectReplaced,
     Exit,
@@ -341,6 +348,7 @@ impl Tasks {
             Request::ExportSubtitles { track } => self.start_dialog(FileDialog::ExportSubtitles { track, revision: state.revision() }),
             Request::ImportMatteModel { model } => self.start_dialog(FileDialog::ImportMatteModel { model }),
             Request::ImportTrackingModel => self.start_dialog(FileDialog::ImportTrackingModel),
+            Request::SaveTemplate => self.start_dialog(FileDialog::SaveTemplate { revision: state.revision() }),
         }
     }
 
@@ -477,6 +485,11 @@ impl Tasks {
                         state.import_subtitles_file(&path);
                         Action::Nothing
                     }
+                    FileDialog::SaveTemplate { revision } if revision != state.revision() => {
+                        state.ui.template_save.open = false;
+                        Action::Nothing
+                    }
+                    FileDialog::SaveTemplate { .. } => Action::SaveTemplate(path),
                     FileDialog::ExportSubtitles { track, revision } => {
                         state.export_subtitles_for(track, revision, &path);
                         Action::Nothing

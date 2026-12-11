@@ -410,6 +410,10 @@ fn picture_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: 
         motion_rows(ui, state, key, clip);
         ui.separator();
         path_rows(ui, state, clip.motion.path.as_ref());
+        if !clip.is_censor() {
+            ui.separator();
+            crop_rows(ui, state, clip.crop);
+        }
         if clip.is_image() && !clip.is_text() && !clip.is_censor() {
             ui.separator();
             ken_burns_rows(ui, state);
@@ -427,6 +431,41 @@ fn picture_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: 
     if clip.text.is_none() && clip.censor.is_none() {
         ui.separator();
         ui.add_enabled_ui(editable, |ui| matte_rows(ui, state, &clip.matte));
+    }
+}
+
+/// The crop rectangle of a clip ("Crop frame"): a check box turns it on (the whole frame to start
+/// with) or off, and four numbers in parts of the frame set it.
+fn crop_rows(ui: &mut egui::Ui, state: &mut EditorState, crop: Option<engine::ClipCrop>) {
+    let language = state.language();
+    let mut on = crop.is_some();
+    if ui.checkbox(&mut on, language.t(Message::CropFrame)).changed() {
+        state.live_crop(on.then_some(engine::ClipCrop { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }));
+    }
+    let Some(crop) = crop else { return };
+    let limit = MAX_PLACEMENT_OFFSET;
+    let rows = [
+        (Message::FieldPositionX, crop.x, -limit..=limit),
+        (Message::FieldPositionY, crop.y, -limit..=limit),
+        (Message::FieldWidth, crop.width, engine::ClipCrop::MIN_SIZE..=2.0 * limit),
+        (Message::FieldHeight, crop.height, engine::ClipCrop::MIN_SIZE..=2.0 * limit),
+    ];
+    for (index, (label, value, range)) in rows.into_iter().enumerate() {
+        let mut value = value;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::text_dim(), language.t(label));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                changed = drag_field(ui, &mut value, range, 0.005, 3, "", None).1;
+            });
+        });
+        if changed {
+            let mut next = crop;
+            *[&mut next.x, &mut next.y, &mut next.width, &mut next.height][index] = value;
+            if next.is_valid() {
+                state.live_crop(Some(next));
+            }
+        }
     }
 }
 

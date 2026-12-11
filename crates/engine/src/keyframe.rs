@@ -266,6 +266,9 @@ pub struct ClipTransform {
     /// frame (see [`crate::Project::follow_pin`]): when set, the picture is drawn warped by it
     /// rather than placed by `follow` (see [`ClipTransform::pinned_corners`]).
     pub pin: Option<crate::tracker::homography::Homography>,
+    /// The rectangle of the frame the placed picture is cut to, after everything above (see
+    /// [`Clip::crop`]).
+    pub crop: Option<crate::ClipCrop>,
 }
 
 impl Default for ClipTransform {
@@ -277,7 +280,7 @@ impl Default for ClipTransform {
 impl ClipTransform {
     /// A clip with no motion at all at `placement`.
     pub fn still(placement: Option<ClipPlacement>) -> Self {
-        Self { placement, x: None, y: None, width: None, opacity: 1.0, rotation: 0.0, rotates: false, shift: [0.0, 0.0], zoom: 1.0, stretch: [1.0, 1.0], blur: 0.0, follow: None, pin: None }
+        Self { placement, x: None, y: None, width: None, opacity: 1.0, rotation: 0.0, rotates: false, shift: [0.0, 0.0], zoom: 1.0, stretch: [1.0, 1.0], blur: 0.0, follow: None, pin: None, crop: None }
     }
 
     /// This transform with `pose` of a preset animation on top.
@@ -390,6 +393,7 @@ impl Clip {
             blur: 0.0,
             follow: None,
             pin: None,
+            crop: self.crop,
         }
     }
 

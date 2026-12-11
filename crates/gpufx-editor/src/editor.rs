@@ -501,6 +501,8 @@ pub struct UiState {
     pub packages: crate::ui::package_manager::PackageManagerUi,
     /// The template picker and the dialog that fills a template.
     pub template_apply: crate::ui::template_apply::TemplateApplyUi,
+    /// The Save as template dialog.
+    pub template_save: crate::ui::template_save::TemplateSaveUi,
     /// The MCP server window, and how the server stands.
     pub mcp: crate::ui::mcp_settings::McpPanel,
     /// The video clip whose preview takes a box drawn for a new motion track, with its source
@@ -686,7 +688,7 @@ pub fn new_clip(source: &str, start: Time, duration: Time) -> Clip {
         matte: Default::default(),
         follow: None,
         lock: None,
-        censor: None, slot: None,
+        censor: None, slot: None, crop: None,
         ramp: None,
         freeze: false,
     }
@@ -969,6 +971,17 @@ impl EditorState {
             }
             Err(message) => self.status = Status::Error(Message::TemplateOpenFailed(message)),
         }
+    }
+
+    /// Opens the Save as template dialog on the open project: its clips that can become slots,
+    /// marked as [`crate::template_save::slot_choices`] says, and a name from the project file.
+    pub fn open_template_save(&mut self) {
+        let name = self.project_file().and_then(|file| file.file_stem()).map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+        let choices = crate::template_save::slot_choices(self.project(), |slot| slot.label_key.clone());
+        if self.playing {
+            self.toggle_playback();
+        }
+        self.ui.template_save = crate::ui::template_save::TemplateSaveUi { open: true, name, choices, revision: self.revision(), ..Default::default() };
     }
 
     /// Puts the project the template dialog made in place of the open one and closes the dialog.
@@ -2063,6 +2076,12 @@ impl EditorState {
     pub fn set_reverse(&mut self, reverse: bool) {
         let Some(key) = self.selected_for(ClipAction::Change) else { return };
         self.run(|project| engine::set_reverse(project, key, reverse));
+    }
+
+    /// Sets the crop rectangle of the selected clip while a field is dragged; `None` removes it.
+    pub fn live_crop(&mut self, crop: Option<engine::ClipCrop>) {
+        let Some(key) = self.selection else { return };
+        self.live_edit(|project| engine::set_crop(project, key, crop));
     }
 
     pub fn live_gain(&mut self, gain_db: f64) {

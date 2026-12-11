@@ -92,6 +92,10 @@ fn file_menu(ui: &mut egui::Ui, language: Language, theme_choice: theme::ThemeCh
                 requests.push(UiRequest::OpenTemplatePicker);
                 ui.close();
             }
+            if ui.button(language.t(Message::MenuSaveAsTemplate)).clicked() {
+                requests.push(UiRequest::OpenTemplateSave);
+                ui.close();
+            }
             ui.separator();
             if ui.button(language.t(Message::MenuPackageManager)).clicked() {
                 requests.push(UiRequest::OpenPackageManager);

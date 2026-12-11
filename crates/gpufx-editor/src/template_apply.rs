@@ -5,7 +5,8 @@
 //!
 //! A slot's media is cut hard to the length of the slot from the start of the file. A video shorter
 //! than the slot holds its last frame there, as the decoder holds the last frame past the end of a
-//! file. A picture is placed to cover the slot's box (fill, cropped by the frame), centred on it.
+//! file. A picture is placed to cover the slot's box (fill), centred on it, and cut to the box
+//! ([`engine::Clip::crop`]) when the box does not cover the frame and the clip does not move.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use d3d12_backend::{parse_template_manifest, TemplateManifest};
-use engine::{ClipPlacement, ClipSlot, PlacedRect, Project, SlotKind, Time, MAX_PLACEMENT_WIDTH};
+use engine::{ClipCrop, ClipPlacement, ClipProperty, ClipSlot, PlacedRect, Project, SlotKind, Time, MAX_PLACEMENT_WIDTH};
 
 use crate::asset_install::MANIFEST;
 use crate::i18n::pack::PackTranslations;
@@ -157,6 +158,25 @@ pub fn fill_placement(placement: Option<ClipPlacement>, slot_aspect: Option<f64>
     ClipPlacement { x: area.x + (area.width - width) / 2.0, y: area.y + (area.height - height) / 2.0, width }
 }
 
+/// The box of a slot: where the clip rests (`placement`) in the shape the slot was made with
+/// (`slot_aspect`, else the frame's), in parts of the frame.
+pub fn slot_box(placement: Option<ClipPlacement>, slot_aspect: Option<f64>, output_aspect: f64) -> PlacedRect {
+    PlacedRect::of(placement, output_aspect, slot_aspect.unwrap_or(output_aspect))
+}
+
+/// The crop that keeps a filled slot inside its box: `None` when the box covers the frame (the
+/// frame cuts it already) or when the clip moves (keyframes of its place or a motion path), since a
+/// crop does not move with the clip. Decided by the user 2026-12-11.
+pub fn slot_crop(clip: &engine::Clip, slot_aspect: Option<f64>, output_aspect: f64) -> Option<ClipCrop> {
+    let motion = &clip.motion;
+    if motion.path.is_some() || [ClipProperty::X, ClipProperty::Y, ClipProperty::Width].into_iter().any(|property| motion.has_keyframes(property)) {
+        return None;
+    }
+    let area = slot_box(clip.placement, slot_aspect, output_aspect);
+    let crop = ClipCrop { x: area.x, y: area.y, width: area.width, height: area.height };
+    (crop.is_valid() && !crop.covers_frame()).then_some(crop)
+}
+
 /// The project made from `template` with `fills` by slot index: a slot given media plays it from
 /// the start of the file for the slot's length, placed to fill its box; a text slot given a text
 /// shows it; a media slot with no fill is left empty (its packed media dropped). Everything else of
@@ -178,6 +198,10 @@ pub fn apply(template: &Project, fills: &BTreeMap<u32, SlotFill>) -> Project {
                 clip.source_in = Time::ZERO;
                 if slot.kind != SlotKind::Audio {
                     let aspect = choice.facts.aspect.filter(|aspect| aspect.is_finite() && *aspect > 0.0).or(slot.aspect).unwrap_or(output_aspect);
+                    // A crop the template sets itself wins over the box.
+                    if clip.crop.is_none() {
+                        clip.crop = slot_crop(clip, slot.aspect, output_aspect);
+                    }
                     clip.placement = Some(fill_placement(clip.placement, slot.aspect, output_aspect, aspect));
                 }
             }
@@ -475,6 +499,23 @@ mod tests {
         fills.insert(1, SlotFill::Media(picture("D:/me/p.png", 16.0 / 9.0)));
         let project = apply(&template(), &fills);
         assert_eq!(project.tracks[0].clips[1].placement, Some(wide));
+    }
+
+    #[test]
+    fn a_slot_smaller_than_the_frame_is_cut_to_its_box() {
+        let tall = 1080.0 / 1920.0;
+        let mut template = template();
+        let square = ClipPlacement { x: 0.1, y: 0.1, width: 0.5 };
+        template.tracks[0].clips[1].placement = Some(square);
+        template.tracks[0].clips[1].slot.as_mut().unwrap().aspect = Some(1.0);
+        let mut fills = BTreeMap::new();
+        fills.insert(1, SlotFill::Media(picture("D:/me/p.png", 16.0 / 9.0)));
+        let project = apply(&template, &fills);
+        let area = PlacedRect::of(Some(square), tall, 1.0);
+        let crop = project.tracks[0].clips[1].crop.expect("cut to the box");
+        assert!((crop.x - area.x).abs() < 1e-9 && (crop.y - area.y).abs() < 1e-9 && (crop.width - area.width).abs() < 1e-9 && (crop.height - area.height).abs() < 1e-9, "{crop:?} vs {area:?}");
+        // A slot covering the frame needs no crop.
+        assert!(apply(&self::template(), &fills).tracks[0].clips[1].crop.is_none());
     }
 
     #[test]

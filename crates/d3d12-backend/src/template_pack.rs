@@ -105,9 +105,33 @@ pub fn parse_template_manifest(bytes: &[u8]) -> Result<TemplateManifest, String>
     Ok(manifest)
 }
 
+/// `rgba` (`width` x `height`, tightly packed RGBA8) as a lossless WebP no larger than `max_side`
+/// on its longer side, for the `preview.webp` of a template.
+pub fn encode_preview_webp(rgba: &[u8], width: u32, height: u32, max_side: u32) -> Result<Vec<u8>, String> {
+    let picture = image::RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or_else(|| "the preview has the wrong size".to_owned())?;
+    let longer = width.max(height).max(1);
+    let picture = if longer > max_side {
+        let scale = f64::from(max_side) / f64::from(longer);
+        let size = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+        image::imageops::resize(&picture, size(width), size(height), image::imageops::FilterType::Triangle)
+    } else {
+        picture
+    };
+    let mut bytes = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut bytes).encode(picture.as_raw(), picture.width(), picture.height(), image::ExtendedColorType::Rgba8).map_err(|e| format!("encoding the preview failed: {e}"))?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_is_a_smaller_webp() {
+        let bytes = encode_preview_webp(&vec![200; 64 * 36 * 4], 64, 36, 32).unwrap();
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (32, 18));
+    }
 
     const GOOD: &str = r#"{"format":1,"type":"template","id":"vlog-camera","name":"Vlog camera","version":"1.0.0","aspect":"9:16","duration_ms":15000,"tags":["vlog"],"requires":["gpufx/capcut/tilt-slide","sticker/tqk2811-stickers"],"labels":{"clip1":"Opening shot"}}"#;
 

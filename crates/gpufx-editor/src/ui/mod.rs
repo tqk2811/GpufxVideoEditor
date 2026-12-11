@@ -20,6 +20,7 @@ mod player;
 mod recovery_dialog;
 mod slot_overlay;
 pub mod template_apply;
+pub mod template_save;
 pub mod theme;
 mod timeline_panel;
 mod top_bar;
@@ -95,6 +96,10 @@ pub enum UiRequest {
     /// Puts the project the template dialog made in place of the open one, asking first when that
     /// one has unsaved changes.
     NewFromTemplate,
+    /// Opens the Save as template dialog on the open project.
+    OpenTemplateSave,
+    /// Asks where the template the Save as template dialog describes goes, then saves it.
+    SaveTemplate,
     /// Moves, resizes, minimises, maximises or closes the main window (`None`) or floating window
     /// `window`, as the title bar it does not have would.
     Window { window: Option<u64>, command: WindowCommand },
@@ -149,6 +154,7 @@ pub fn show_pass(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
             mcp_settings::show(root.ctx(), state, requests);
         }
         template_apply::show(root.ctx(), state, requests, preview);
+        template_save::show(root.ctx(), state, requests);
         if !state.ui.recovery_offers.is_empty() {
             recovery_dialog::show(root.ctx(), state, requests);
         }
