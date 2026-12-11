@@ -890,6 +890,13 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 })
                 .map_err(refused)?;
         }
+        AgentEdit::ClipSetAudioFilterParams { clip, params } => {
+            if !state.audio_filter_library.loaded {
+                return Err(AgentError::new("loading", "the audio filter packs are still being read; try again"));
+            }
+            let table = state.audio_filter_library.table();
+            state.apply_agent_command(|project| engine::set_audio_filter_params(project, clip.into(), params.clone(), &table)).map_err(refused)?;
+        }
         AgentEdit::ClipSetTransform { clip, placement, opacity, rotation } => state
             .apply_agent_command(|project| {
                 let mut next = project.clone();
@@ -1360,7 +1367,12 @@ fn subtitle_export_file(project_file: Option<&Path>, path: &Path) -> Result<Path
 fn project_summary(project: &Project) -> Value {
     let frames = frame_count(project);
     let duration = project.tracks.iter().flat_map(|track| &track.clips).filter_map(Clip::end).max().unwrap_or(Time::ZERO);
-    json!({"project": project, "duration": duration, "frames": frames})
+    // Clips whose audio filter cannot play: silent, and an export refuses them.
+    let audio_filter_problems: Vec<Value> = engine::audio_filter_problems(project, &engine::audio_filters(), false)
+        .into_iter()
+        .map(|problem| json!({"compound": problem.compound, "track": problem.track, "clip": problem.clip, "filter": problem.filter, "reason": problem.reason}))
+        .collect();
+    json!({"project": project, "duration": duration, "frames": frames, "audio_filter_problems": audio_filter_problems})
 }
 
 fn session_status<H: AgentHost>(host: &mut H) -> Value {
@@ -2070,6 +2082,58 @@ mod tests {
         host.state.add_track(TrackKind::Audio);
         let audio = host.state.project().tracks.iter().rposition(|track| track.is_audio()).expect("an audio track");
         assert_eq!(code(set(&mut host, matte(audio))), "no_picture");
+    }
+
+    #[test]
+    fn an_agent_reads_and_sets_the_plugin_params_of_an_audio_filter_and_bad_values_are_refused() {
+        let dir = std::env::temp_dir().join(format!("gpufx-agent-filter-params-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("packages/audio-filter/shock");
+        std::fs::create_dir_all(folder.join("wasm")).unwrap();
+        std::fs::create_dir_all(folder.join("i18n")).unwrap();
+        std::fs::write(folder.join("manifest.json"), crate::audio_filter_install::tests::wasm_manifest("shock")).unwrap();
+        std::fs::write(folder.join("LICENSE.txt"), "MIT").unwrap();
+        std::fs::write(folder.join("wasm/gain.wasm"), crate::audio_filter_install::tests::gain_module()).unwrap();
+        std::fs::write(folder.join("i18n/en.json"), r#"{"params":{"gain":{"label":"Gain"}}}"#).unwrap();
+        std::fs::write(folder.join("i18n/vi.json"), r#"{"params":{"gain":{"label":"Độ lợi"}}}"#).unwrap();
+        let mut host = FakeHost::new("live");
+        host.state.audio_filter_library = crate::audio_filter_library::scan_audio_filter_packs(std::slice::from_ref(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(host.state.audio_filter_library.problems.is_empty(), "{:?}", host.state.audio_filter_library.problems);
+        // The list gives the controls, labelled from the pack's language files.
+        let list = super::super::audio_filter::audio_filter_list(&host.state.audio_filter_library, "", None, "vi");
+        let controls = &list["effects"][1]["controls"];
+        assert_eq!(controls, &json!([{"id": "gain", "label": "Độ lợi", "min": 0.0, "max": 4.0, "default": 1.0, "preset": 2.0, "step": 0.1, "unit": null}]));
+        let english = super::super::audio_filter::audio_filter_list(&host.state.audio_filter_library, "", None, "fr");
+        assert_eq!(english["effects"][1]["controls"][0]["label"], json!("Gain"), "English when the language has none");
+
+        host.state.add_track(TrackKind::Video);
+        host.state.add_clip_from_file(0, Path::new("a.mp4"));
+        let clip = ClipRef { track: 0, clip: 0 };
+        let now = |host: &FakeHost| host.state.project().tracks[0].clips[0].clone();
+        let set = |host: &mut FakeHost, edit: AgentEdit| {
+            let revision = host.state.revision();
+            host.run(AgentRequest::Edit { expected_revision: revision, edit })
+        };
+        let params = |pairs: &[(&str, f64)]| pairs.iter().map(|(id, value)| (id.to_string(), *value)).collect::<std::collections::BTreeMap<String, f64>>();
+        assert_eq!(code(set(&mut host, AgentEdit::ClipSetAudioFilterParams { clip, params: params(&[("gain", 3.0)]) })), "invalid_params", "no audio filter yet");
+        set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: None, audio_filter: Some("shock/inner-voice".to_owned()) }).expect("pack filter");
+        set(&mut host, AgentEdit::ClipSetAudioFilterParams { clip, params: params(&[("gain", 3.0)]) }).expect("in range");
+        assert_eq!(now(&host).audio_filter_params, params(&[("gain", 3.0)]));
+        let summary = host.run(AgentRequest::ProjectGet).expect("project_get");
+        assert_eq!(summary["project"]["tracks"][0]["clips"][0]["audio_filter_params"], json!({"gain": 3.0}));
+        // Out of range or unknown: refused with why, nothing clamped or dropped.
+        for bad in [params(&[("gain", 9.0)]), params(&[("volume", 1.0)])] {
+            let error = set(&mut host, AgentEdit::ClipSetAudioFilterParams { clip, params: bad }).unwrap_err();
+            assert_eq!(error.code, "invalid_params", "{error:?}");
+            assert_eq!(now(&host).audio_filter_params, params(&[("gain", 3.0)]), "kept");
+        }
+        // {} goes back to the preset, and another filter clears the values.
+        set(&mut host, AgentEdit::ClipSetAudioFilterParams { clip, params: params(&[]) }).expect("reset");
+        assert!(now(&host).audio_filter_params.is_empty());
+        set(&mut host, AgentEdit::ClipSetAudioFilterParams { clip, params: params(&[("gain", 0.5)]) }).expect("in range");
+        set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: None, audio_filter: Some("robot".to_owned()) }).expect("another filter");
+        assert!(now(&host).audio_filter_params.is_empty(), "values belong to the filter they were set for");
     }
 
     #[test]
