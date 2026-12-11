@@ -200,6 +200,8 @@ struct Session {
     proxy_statuses: Option<u64>,
     /// A save with its bundle whose files are being copied; the project is written once done.
     bundle_copy: Option<PendingBundle>,
+    /// A save as template running on its thread.
+    template_save: Option<crate::template_save::SaveJob>,
     /// When a floating window last moved or was resized; its place is saved once it rests.
     dock_geometry_changed_at: Option<Instant>,
     /// The titles now on the floating windows, by id.
@@ -359,6 +361,7 @@ impl Session {
             proxy_sources: (None, Vec::new()),
             proxy_statuses: None,
             bundle_copy: None,
+            template_save: None,
             dock_geometry_changed_at: None,
             floating_titles: HashMap::new(),
             drew_this_turn: false,
@@ -851,6 +854,7 @@ impl Session {
         self.collect_pack_list();
         self.collect_arrivals();
         self.poll_bundle_copy();
+        self.poll_template_save();
         self.poll_export();
         self.collect_preview();
         self.poll_playback();
@@ -1424,6 +1428,66 @@ impl Session {
     /// Shows how far the copying of a save with its bundle got, and once it is done points the
     /// project at the copies and writes it. Edits made meanwhile are written too. Nothing is
     /// written when the copy was cancelled or another project was opened meanwhile.
+    fn poll_template_save(&mut self) {
+        let Some(job) = &self.template_save else { return };
+        let Some(outcome) = job.poll() else { return };
+        self.template_save = None;
+        self.state.ui.template_save.saving = false;
+        match outcome {
+            Ok(outcome) => {
+                self.state.ui.template_save.open = false;
+                let path = outcome.out.display().to_string();
+                match outcome.preview_problem {
+                    Some(reason) => self.state.report_info(Message::TemplateSaveNoPreview(format!("{path}: {reason}"))),
+                    None => self.state.report_info(Message::TemplateSaved(path)),
+                }
+                self.packs_changed();
+            }
+            Err(reason) => {
+                self.state.ui.template_save.problem = Some(Message::TemplateSaveFailed(reason.clone()));
+                self.state.report_error(Message::TemplateSaveFailed(reason));
+            }
+        }
+    }
+
+    /// Saves the open project as the template the Save as template dialog describes, to `out`
+    /// (made to end with `.zip.gpufxpack`), on a thread; see [`Self::poll_template_save`].
+    fn start_template_save(&mut self, out: PathBuf) {
+        if self.template_save.is_some() {
+            return;
+        }
+        let Some(user_root) = user_package_root() else { return self.state.report_error(Message::NoUserPackageFolder) };
+        let out = crate::template_save::with_template_extension(out);
+        let project = self.state.project().clone();
+        let dialog = &self.state.ui.template_save;
+        let mut aspects = std::collections::BTreeMap::new();
+        for choice in dialog.choices.iter().filter(|choice| choice.marked) {
+            if let Some(clip) = project.tracks.get(choice.key.track).and_then(|track| track.clips.get(choice.key.clip)) {
+                aspects.insert((choice.key.track, choice.key.clip), self.state.clip_aspect(clip));
+            }
+        }
+        let request = crate::template_save::SaveRequest {
+            paths: Arc::new(project_paths(self.state.project_file(), project.template.as_deref(), &self.package_roots)),
+            project: project.clone(),
+            info: crate::template_save::TemplateInfo { name: dialog.name.trim().to_owned(), description: dialog.description.clone(), tags: crate::template_save::parse_tags(&dialog.tags) },
+            choices: dialog.choices.clone(),
+            aspects,
+            out,
+            work: std::env::temp_dir().join("gpufx-template-save"),
+            user_root,
+            preview: true,
+        };
+        let window = self.window.clone();
+        match crate::template_save::SaveJob::start(request, move || window.request_redraw()) {
+            Ok(job) => {
+                self.template_save = Some(job);
+                self.state.ui.template_save.saving = true;
+                self.state.ui.template_save.problem = None;
+            }
+            Err(reason) => self.state.report_error(Message::TemplateSaveFailed(reason)),
+        }
+    }
+
     fn poll_bundle_copy(&mut self) {
         let Some(pending) = &self.bundle_copy else { return };
         let Some(outcome) = pending.job.poll() else {
@@ -1512,6 +1576,7 @@ impl Session {
             FileDialog::ImportPackageFolder => base(),
             FileDialog::ImportMatteModel { .. } => base().add_filter(language.t(Message::FilterMatteModel), &["zip"]),
             FileDialog::ImportTrackingModel => base().add_filter(language.t(Message::FilterTrackingModel), &["zip"]),
+            FileDialog::SaveTemplate { .. } => base().add_filter(language.t(Message::FilterPackage), &["gpufxpack"]).set_file_name(format!("{}{}", crate::template_save::template_id(&self.state.ui.template_save.name), crate::template_save::TEMPLATE_EXTENSION)),
             FileDialog::PickFont { .. } => base().add_filter(language.t(Message::FilterFont), &["ttf", "otf", "ttc"]),
             FileDialog::PickTexture { .. } => base().add_filter(language.t(Message::FilterPicture), &["png", "jpg", "jpeg"]),
             FileDialog::OpenProject => base().add_filter(language.t(Message::FilterProject), &[crate::project_zip::FILTER_EXTENSION, "json", "zip"]),
@@ -1524,7 +1589,7 @@ impl Session {
             let path = match dialog {
                 FileDialog::PickClip { .. } | FileDialog::PickFont { .. } | FileDialog::PickTexture { .. } | FileDialog::ImportMedia { .. } | FileDialog::ImportPackage | FileDialog::ImportMatteModel { .. } | FileDialog::ImportTrackingModel | FileDialog::OpenProject | FileDialog::ImportSubtitles => picker.pick_file(),
                 FileDialog::ImportPackageFolder => picker.pick_folder(),
-                FileDialog::SaveProject(_) | FileDialog::Export | FileDialog::ExportSubtitles { .. } => picker.save_file(),
+                FileDialog::SaveProject(_) | FileDialog::Export | FileDialog::ExportSubtitles { .. } | FileDialog::SaveTemplate { .. } => picker.save_file(),
             };
             Arrival::FilePicked { dialog, path }
         });
@@ -1665,6 +1730,7 @@ impl Session {
             }
             Action::SaveTo(path, choice) => self.save_project(path, choice),
             Action::StartExport(path) => self.start_export(path, None, true),
+            Action::SaveTemplate(path) => self.start_template_save(path),
             Action::ProjectReplaced => {
                 self.playback = None;
                 self.audio_preview.stop();
@@ -2119,6 +2185,8 @@ impl Session {
                 self.refresh_pack_list();
             }
             UiRequest::RefreshPacks => self.refresh_pack_list(),
+            UiRequest::OpenTemplateSave => self.state.open_template_save(),
+            UiRequest::SaveTemplate => self.begin_task(Request::SaveTemplate),
             UiRequest::OpenTemplatePicker => {
                 self.state.ui.template_apply.picker_open = true;
                 self.refresh_pack_list();

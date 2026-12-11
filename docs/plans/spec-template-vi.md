@@ -39,9 +39,9 @@ Video mẫu dùng để kiểm thiết kế: "Em tập làm bác sĩ" (dọc 108
 
 ## Tạo template
 
-1. File > Lưu làm template… mở hộp thoại: tên, mô tả, tag, danh sách clip có ô đánh dấu "làm ô chờ" (mặc định đánh dấu clip video/ảnh do người dùng nhập, không đánh dấu sticker/nhạc/media của gói).
-2. Media trong ô chờ không được chép vào gói; chỉ giữ thời lượng, tỉ lệ khung, màu nền đen làm chỗ trống.
-3. Editor render preview (ô chờ hiện nhãn số thứ tự), gom gói và media cố định, ghi `.zip.gpufxpack` rồi cài luôn vào gốc user.
+1. File > Lưu làm template… mở hộp thoại: tên, mô tả, tag (cách nhau dấu phẩy), danh sách clip có ô đánh dấu "làm ô chờ" kèm số ô và nhãn (tiếng Anh). Mặc định đánh dấu clip video/ảnh do người dùng nhập (file, không phải `asset:`); không đánh dấu sticker/nhạc/media của gói. Clip nhạc (track âm thanh) đánh dấu được thành ô `audio` và GIỮ media làm mặc định; clip chữ đánh dấu được thành ô `text`. Clip đã là ô (project làm từ template) giữ số, loại, nhãn cũ.
+2. Media trong ô chờ (trừ `audio`) không được chép vào gói; clip giữ mọi thứ khác (vị trí, effect, keyframe, animation, transition, crop) và `slot.aspect` = tỉ lệ media lúc tạo.
+3. Bấm Lưu… thì hỏi nơi ghi file `<id>.zip.gpufxpack`; rồi trên một thread: render preview (ô chờ hiện khung tối có số), gom gói và media cố định, ghi `.zip.gpufxpack` qua file tạm rồi cài luôn vào gốc user (thay template cùng id đã cài).
 
 ## Dùng template
 
@@ -85,6 +85,21 @@ Cắt hình fill đúng hộp của ô (user chốt 2026-12-11).
 ## Câu hỏi còn mở
 
 Chưa có.
+
+## Đã làm (bước 4)
+
+Lưu làm template, nhánh `feat/templates` (2026-12-11). Phần lõi không có cửa sổ ở [template_save.rs](../../crates/gpufx-editor/src/template_save.rs), hộp thoại ở [ui/template_save.rs](../../crates/gpufx-editor/src/ui/template_save.rs), nối vào cửa sổ ở `start_template_save`/`poll_template_save` (`crates/gpufx-editor/src/window.rs`).
+
+- Ô mặc định (`slot_choices`): clip trên track video/sticker có file → `media`, đánh dấu; `asset:` → `media`, không đánh dấu; track âm thanh → `audio`, không đánh dấu; clip chữ → `text`, không đánh dấu. Clip censor, adjustment, compound không vào danh sách. Clip cùng một file dùng chung số; số chạy từ 1 theo thứ tự xuất hiện. Clip trong compound không làm ô được.
+- Dựng gói (`build_folder`): media cố định chép (hard link khi được) bằng `project_bundle::bundle_media`, gói đã dùng bằng `package_manager::backup_used_packs` (gói kèm template/bundle được ưu tiên như khi lưu kèm gói), rồi dời lên `media/`, `packages/` của gói; `project.json` có đường dẫn tương đối; `requires` = các khoá gói trong `packages/`; `labels` khoá `slot<số>`; `aspect` = khung xuất rút gọn; `duration_ms` = cuối clip cuối; `version` `1.0.0`; `project.template` bỏ trống.
+- Preview: một khung `preview.webp` (WebP lossless, cạnh dài 540) ở thời điểm (trong 12 điểm chia đều) có nhiều ô rỗng hiện nhất, render bằng compositor rồi vẽ khung tối có viền và số ô. Không render được (không có GPU…) thì vẫn lưu, không có preview, dòng trạng thái báo lý do.
+- Test vòng: `a_saved_template_installs_and_fills_back_into_a_project` (project → lưu template → cài → `load_template` → `apply` → ô đúng số/loại, media ô không chép, nhạc giữ, ảnh gán vào ô góc bị cắt đúng hộp).
+- TẠM (2026-12-11, agent tự chọn, chờ user chốt):
+  - id template lấy từ tên (chữ thường, số, `-`; không có thì `template`); lưu lại cùng tên thì thay template đã cài cùng id.
+  - Loại ô hình mặc định là `media` (nhận cả video và ảnh), hộp thoại chưa cho đổi sang `video`/`image`.
+  - Nhãn ô nhập một ngôn ngữ, ghi làm nhãn tiếng Anh; chưa ghi `i18n/`.
+  - Preview chỉ là ảnh tĩnh, chưa làm clip ngắn `preview.mp4`.
+  - Thư mục làm việc ở `%TEMP%\gpufx-template-save`, xoá sau mỗi lần lưu.
 
 ## Đã làm (bước 3)
 

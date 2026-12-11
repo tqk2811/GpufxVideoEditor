@@ -48,6 +48,7 @@ pub mod clip_animation_library;
 pub mod sticker_install;
 pub mod template_apply;
 pub mod template_install;
+pub mod template_save;
 pub mod sticker_library;
 pub mod sticker_motion;
 pub mod subtitle_style_install;
