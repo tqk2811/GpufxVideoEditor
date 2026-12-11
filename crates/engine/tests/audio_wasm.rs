@@ -148,6 +148,13 @@ fn chain_of(parts: &Parts, name: &str, params: &[(&str, f64)]) -> FilterChain {
     FilterChain { pitch: 0.0, stages: vec![FilterStage::Wasm { module: name.to_owned(), params, controls: Vec::new(), plugin }] }
 }
 
+/// Held by the tests that make plugins fail: the reports (`take_audio_plugin_errors`) are one list
+/// for the whole process, so two such tests at once would take each other's.
+fn reports_lock() -> std::sync::MutexGuard<'static, ()> {
+    static REPORTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    REPORTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn source(span: (i64, i64)) -> impl Fn(i64, &mut [f32]) -> Result<(), RenderError> + Copy {
     move |at: i64, frames: &mut [f32]| {
         for (i, frame) in frames.chunks_exact_mut(2).enumerate() {
@@ -238,6 +245,7 @@ fn a_plugin_with_memory_gives_the_same_samples_wherever_reading_starts() {
 
 #[test]
 fn a_plugin_that_fails_gives_silence_and_is_reported_once() {
+    let _reports = reports_lock();
     let input: Vec<f32> = (0..2 * 2000).map(|i| (i % 7) as f32 * 0.1).collect();
     for (name, parts) in [
         ("trap", Parts { frame: "unreachable", ..GAIN }),
@@ -264,6 +272,7 @@ fn a_plugin_that_fails_gives_silence_and_is_reported_once() {
 
 #[test]
 fn a_clip_with_a_failing_plugin_or_bad_values_is_a_problem_naming_it() {
+    let _reports = reports_lock();
     // gpufx_init fails only for a gain above 3, so the preset (2) starts and a clip's 3.5 does not.
     let picky = Parts { params: &[("gain", 0.0, 4.0, 1.0)], init: "(global.set $g0 (f32.load (local.get $params))) (if (f32.gt (global.get $g0) (f32.const 3)) (then (unreachable)))", ..GAIN };
     let chain = chain_of(&picky, "picky.wasm", &[("gain", 2.0)]);
