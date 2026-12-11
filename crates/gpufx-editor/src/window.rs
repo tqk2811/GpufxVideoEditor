@@ -202,6 +202,9 @@ struct Session {
     bundle_copy: Option<PendingBundle>,
     /// A save as template running on its thread.
     template_save: Option<crate::template_save::SaveJob>,
+    /// An agent's `template_save`: waiting for the user to pick where in the Save dialog, then
+    /// saving on its thread.
+    agent_template: Option<AgentTemplate>,
     /// When a floating window last moved or was resized; its place is saved once it rests.
     dock_geometry_changed_at: Option<Instant>,
     /// The titles now on the floating windows, by id.
@@ -362,6 +365,7 @@ impl Session {
             proxy_statuses: None,
             bundle_copy: None,
             template_save: None,
+            agent_template: None,
             dock_geometry_changed_at: None,
             floating_titles: HashMap::new(),
             drew_this_turn: false,
@@ -855,6 +859,7 @@ impl Session {
         self.collect_arrivals();
         self.poll_bundle_copy();
         self.poll_template_save();
+        self.poll_agent_template();
         self.poll_export();
         self.collect_preview();
         self.poll_playback();
@@ -1437,8 +1442,8 @@ impl Session {
             Ok(outcome) => {
                 self.state.ui.template_save.open = false;
                 let path = outcome.out.display().to_string();
-                match outcome.preview_problem {
-                    Some(reason) => self.state.report_info(Message::TemplateSaveNoPreview(format!("{path}: {reason}"))),
+                match outcome.cpu_preview {
+                    Some(reason) => self.state.report_warning(Message::TemplateSavedCpuPreview(format!("{path}: {reason}"))),
                     None => self.state.report_info(Message::TemplateSaved(path)),
                 }
                 self.packs_changed();
@@ -1446,6 +1451,57 @@ impl Session {
             Err(reason) => {
                 self.state.ui.template_save.problem = Some(Message::TemplateSaveFailed(reason.clone()));
                 self.state.report_error(Message::TemplateSaveFailed(reason));
+            }
+        }
+    }
+
+    /// Follows an agent's `template_save`: the Save dialog that ended without a pick (it failed)
+    /// and the save that finished both answer the agent.
+    fn poll_agent_template(&mut self) {
+        let Some(pending) = &self.agent_template else { return };
+        let outcome = match &pending.stage {
+            AgentTemplateStage::Asking(_) if !self.tasks.has_modal() => Err(AgentError::new("dialog_failed", "the Save dialog closed without an answer")),
+            AgentTemplateStage::Asking(_) => return,
+            AgentTemplateStage::Saving(job) => match job.poll() {
+                None => return,
+                Some(outcome) => outcome.map_err(|message| AgentError::new("save_failed", message)),
+            },
+        };
+        let pending = self.agent_template.take().expect("checked above");
+        match &outcome {
+            Ok(outcome) => {
+                let path = outcome.out.display().to_string();
+                match &outcome.cpu_preview {
+                    Some(reason) => self.state.report_warning(Message::TemplateSavedCpuPreview(format!("{path}: {reason}"))),
+                    None => self.state.report_info(Message::TemplateSaved(path)),
+                }
+                if outcome.installed.is_some() {
+                    self.packs_changed();
+                }
+            }
+            Err(error) => self.state.report_error(Message::TemplateSaveFailed(error.message.clone())),
+        }
+        let _ = pending.reply.send(outcome);
+    }
+
+    /// The user answered the Save dialog of an agent's `template_save`.
+    fn agent_template_picked(&mut self, path: Option<PathBuf>) {
+        let Some(pending) = self.agent_template.take() else { return };
+        let AgentTemplateStage::Asking(mut request) = pending.stage else {
+            self.agent_template = Some(pending);
+            return;
+        };
+        let Some(path) = path else {
+            let _ = pending.reply.send(Err(AgentError::new("cancelled", "the user closed the Save dialog without picking a file")));
+            return;
+        };
+        // The Save dialog itself asks before it replaces a file.
+        request.out = crate::template_save::with_template_extension(path);
+        let window = self.window.clone();
+        match crate::template_save::SaveJob::start(*request, move || window.request_redraw()) {
+            Ok(job) => self.agent_template = Some(AgentTemplate { stage: AgentTemplateStage::Saving(job), reply: pending.reply }),
+            Err(message) => {
+                let _ = pending.reply.send(Err(AgentError::new("save_failed", message)));
             }
         }
     }
@@ -1576,7 +1632,14 @@ impl Session {
             FileDialog::ImportPackageFolder => base(),
             FileDialog::ImportMatteModel { .. } => base().add_filter(language.t(Message::FilterMatteModel), &["zip"]),
             FileDialog::ImportTrackingModel => base().add_filter(language.t(Message::FilterTrackingModel), &["zip"]),
-            FileDialog::SaveTemplate { .. } => base().add_filter(language.t(Message::FilterPackage), &["gpufxpack"]).set_file_name(format!("{}{}", crate::template_save::template_id(&self.state.ui.template_save.name), crate::template_save::TEMPLATE_EXTENSION)),
+            FileDialog::SaveTemplate { agent: true, .. } => {
+                let name = match self.agent_template.as_ref().map(|pending| &pending.stage) {
+                    Some(AgentTemplateStage::Asking(request)) => request.info.name.clone(),
+                    _ => String::new(),
+                };
+                base().set_title(language.t(Message::TemplateSaveAgentTitle)).add_filter(language.t(Message::FilterPackage), &["gpufxpack"]).set_file_name(format!("{}{}", crate::template_save::template_id(&name), crate::template_save::TEMPLATE_EXTENSION))
+            }
+            FileDialog::SaveTemplate { agent: false, .. } => base().add_filter(language.t(Message::FilterPackage), &["gpufxpack"]).set_file_name(format!("{}{}", crate::template_save::template_id(&self.state.ui.template_save.name), crate::template_save::TEMPLATE_EXTENSION)),
             FileDialog::PickFont { .. } => base().add_filter(language.t(Message::FilterFont), &["ttf", "otf", "ttc"]),
             FileDialog::PickTexture { .. } => base().add_filter(language.t(Message::FilterPicture), &["png", "jpg", "jpeg"]),
             FileDialog::OpenProject => base().add_filter(language.t(Message::FilterProject), &[crate::project_zip::FILTER_EXTENSION, "json", "zip"]),
@@ -1731,6 +1794,7 @@ impl Session {
             Action::SaveTo(path, choice) => self.save_project(path, choice),
             Action::StartExport(path) => self.start_export(path, None, true),
             Action::SaveTemplate(path) => self.start_template_save(path),
+            Action::AgentTemplatePicked(path) => self.agent_template_picked(path),
             Action::ProjectReplaced => {
                 self.playback = None;
                 self.audio_preview.stop();
@@ -2224,6 +2288,18 @@ impl Session {
     }
 }
 
+/// An agent's `template_save` the window works on; `reply` takes the outcome.
+struct AgentTemplate {
+    stage: AgentTemplateStage,
+    reply: Sender<Result<crate::template_save::SaveOutcome, AgentError>>,
+}
+
+enum AgentTemplateStage {
+    /// The Save dialog is up; the request waits for the file.
+    Asking(Box<crate::template_save::SaveRequest>),
+    Saving(crate::template_save::SaveJob),
+}
+
 impl AgentHost for Session {
     fn mode(&self) -> &'static str {
         "live"
@@ -2279,8 +2355,27 @@ impl AgentHost for Session {
         self.playback = None;
     }
 
-    fn template_installed(&mut self) {
-        Session::packs_changed(self);
+    /// Saves on a thread, like the Save as template dialog; with no `out`, after the user picked
+    /// where in the Save dialog (see [`Self::poll_agent_template`]).
+    fn save_template(&mut self, mut request: crate::template_save::SaveRequest, out: Option<PathBuf>) -> Result<Receiver<Result<crate::template_save::SaveOutcome, AgentError>>, AgentError> {
+        if self.agent_template.is_some() || self.template_save.is_some() {
+            return Err(AgentError::new("busy", "a template is being saved; try again once it is done"));
+        }
+        let (reply, receiver) = channel();
+        match out {
+            Some(out) => {
+                request.out = out;
+                let window = self.window.clone();
+                let job = crate::template_save::SaveJob::start(request, move || window.request_redraw()).map_err(|message| AgentError::new("save_failed", message))?;
+                self.agent_template = Some(AgentTemplate { stage: AgentTemplateStage::Saving(job), reply });
+            }
+            None => {
+                let dialog = self.tasks.begin_agent_template(&self.state).ok_or_else(|| AgentError::new("busy", "a dialog or prompt of the window is up; the Save dialog cannot open now"))?;
+                self.agent_template = Some(AgentTemplate { stage: AgentTemplateStage::Asking(Box::new(request)), reply });
+                self.show_file_dialog(dialog);
+            }
+        }
+        Ok(receiver)
     }
 }
 

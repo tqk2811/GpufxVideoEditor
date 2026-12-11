@@ -84,7 +84,9 @@ fn template_save_installs_a_template_that_lists_and_applies() {
     let user = scratch("template-save-user");
     let (video, _) = clip_paths();
     let picture = write_png(&root.join("still.png"));
-    let mut session = FileSession::with_roots_and_user(vec![root.clone(), user.clone()], Some(user.clone()));
+    // The preview is rendered (on the CPU at worst), and it needs the effect packages.
+    let _gpu = gpu_lock();
+    let mut session = FileSession::with_roots_and_user(vec![root.clone(), packages_root(), user.clone()], Some(user.clone()));
     call_ok(&mut session, "template_apply", json!({"id": "t-mcp", "slots": [{"index": 1, "path": video}, {"index": 2, "path": picture}]}));
     let revision = call_ok(&mut session, "session_status", json!({}))["revision"].as_u64().unwrap();
     let out = root.join("saved/made");
@@ -94,7 +96,8 @@ fn template_save_installs_a_template_that_lists_and_applies() {
     assert_eq!((saved["id"].as_str(), saved["slots"].as_u64(), saved["installed"].as_bool()), (Some("made-here"), Some(2), Some(true)), "{saved}");
     assert!(saved["path"].as_str().unwrap().ends_with("made.zip.gpufxpack") && Path::new(saved["path"].as_str().unwrap()).is_file(), "{saved}");
     let codes: Vec<&str> = saved["errors"].as_array().unwrap().iter().map(|error| error["code"].as_str().unwrap()).collect();
-    assert!(codes.contains(&"not_slottable") && codes.iter().all(|code| ["not_slottable", "no_preview"].contains(code)), "{saved}");
+    assert_eq!(codes, ["not_slottable"], "{saved}");
+    assert!(saved["warnings"].as_array().unwrap().iter().all(|warning| warning["code"] == "cpu_preview"), "{saved}");
     assert!(user.join("packages/template/made-here/manifest.json").is_file(), "installed in the user's root");
 
     let list = call_ok(&mut session, "template_list", json!({}));
@@ -119,12 +122,24 @@ fn template_save_without_install_only_writes_the_pack() {
     let root = root_with_template("template-save-no-install");
     with_song(&root);
     let (video, _) = clip_paths();
-    let mut session = FileSession::with_roots_and_user(vec![root.clone()], None);
+    let _gpu = gpu_lock();
+    let mut session = FileSession::with_roots_and_user(vec![root.clone(), packages_root()], None);
     call_ok(&mut session, "template_apply", json!({"id": "t-mcp", "slots": [{"index": 1, "path": video}]}));
     assert_eq!(call_err(&mut session, "template_save", json!({"name": "Kept"})).code, "no_user_folder");
-    let saved = call_ok(&mut session, "template_save", json!({"name": "Kept", "install": false, "out": root.join("kept.zip.gpufxpack")}));
+    // No window, so no Save dialog to ask where: never a silent temporary file.
+    assert_eq!(call_err(&mut session, "template_save", json!({"name": "Kept", "install": false})).code, "out_required");
+    let kept = root.join("kept.zip.gpufxpack");
+    let _ = std::fs::remove_file(&kept);
+    let saved = call_ok(&mut session, "template_save", json!({"name": "Kept", "install": false, "out": root.join("kept")}));
     assert_eq!((saved["id"].as_str(), saved["installed"].as_bool()), (Some("kept"), Some(false)), "{saved}");
-    assert!(root.join("kept.zip.gpufxpack").is_file());
+    assert!(kept.is_file());
+    // An existing file is kept unless overwrite is given, with or without the extension.
+    std::fs::write(&kept, b"old").unwrap();
+    assert_eq!(call_err(&mut session, "template_save", json!({"name": "Kept", "install": false, "out": kept})).code, "exists");
+    assert_eq!(call_err(&mut session, "template_save", json!({"name": "Kept", "install": false, "out": root.join("kept"), "overwrite": false})).code, "exists");
+    assert_eq!(std::fs::read(&kept).unwrap(), b"old", "a refused save leaves the file");
+    call_ok(&mut session, "template_save", json!({"name": "Kept", "install": false, "out": kept, "overwrite": true}));
+    assert_ne!(std::fs::read(&kept).unwrap(), b"old", "overwrite replaces it");
     let list = call_ok(&mut session, "template_list", json!({}));
     assert!(list["templates"].as_array().unwrap().iter().all(|template| template["id"] != "kept"), "{list}");
 }

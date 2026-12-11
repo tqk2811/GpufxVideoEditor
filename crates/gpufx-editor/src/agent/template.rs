@@ -169,11 +169,49 @@ pub fn execute<H: AgentHost>(host: &mut H, request: &AgentRequest, read: Option<
     }
 }
 
+/// A `template_save` on its way: the pack is written off the UI thread (after the user picked
+/// where, when the agent gave no `out`), and [`PendingTemplate::finish`] waits for it.
+#[derive(Debug)]
+pub struct PendingTemplate {
+    outcome: std::sync::mpsc::Receiver<Result<crate::template_save::SaveOutcome, AgentError>>,
+    /// How many slots the template has.
+    slots: usize,
+    errors: Vec<Value>,
+    revision: u64,
+}
+
+impl PendingTemplate {
+    /// Waits until the pack is written, or the save failed or was cancelled.
+    pub fn finish(self) -> Result<Value, AgentError> {
+        let outcome = self.outcome.recv().map_err(|_| AgentError::new("no_app", "the editor window closed before the template was saved"))??;
+        let errors = self.errors;
+        let mut warnings = Vec::new();
+        if let Some(reason) = &outcome.cpu_preview {
+            warnings.push(json!({"code": "cpu_preview", "message": format!("no graphics card could render the preview, so the CPU (WARP) did: {reason}")}));
+        }
+        Ok(json!({"id": outcome.manifest.id, "path": path_text(&outcome.out), "slots": self.slots, "installed": outcome.installed.is_some(), "errors": errors, "warnings": warnings, "revision": self.revision}))
+    }
+}
+
+/// Where an agent's `out` goes: absolute, with the template extension, and refused with `exists`
+/// when a file is there and `overwrite` is false.
+pub fn template_out(out: &Path, overwrite: bool) -> Result<PathBuf, AgentError> {
+    let out = crate::template_save::with_template_extension(std::path::absolute(out).map_err(|e| AgentError::new("invalid_path", e.to_string()))?);
+    if out.is_dir() {
+        return Err(AgentError::new("invalid_path", format!("{} is a folder", out.display())));
+    }
+    if out.exists() && !overwrite {
+        return Err(AgentError::new("exists", format!("{} already exists; pass overwrite: true to replace it", out.display())));
+    }
+    Ok(out)
+}
+
 /// `template_save`: the open project made a template pack as File > Save as template does
-/// ([`crate::template_save`]), written to `out` and installed in the user's root unless `install`
-/// is false. Runs to the end before it answers.
-pub fn save<H: AgentHost>(host: &mut H, request: &AgentRequest) -> Result<Value, AgentError> {
-    let AgentRequest::TemplateSave { name, description, tags, slots, out, install, expected_revision } = request else {
+/// ([`crate::template_save`]), written to `out` (or where the user picks in the window's Save
+/// dialog, see [`AgentHost::save_template`]) and installed in the user's root unless `install` is
+/// false. The answer comes once the pack is written.
+pub fn save<H: AgentHost>(host: &mut H, request: &AgentRequest) -> Result<PendingTemplate, AgentError> {
+    let AgentRequest::TemplateSave { name, description, tags, slots, out, overwrite, install, expected_revision } = request else {
         return Err(AgentError::new("internal", "not a template_save"));
     };
     let name = name.trim();
@@ -221,22 +259,13 @@ pub fn save<H: AgentHost>(host: &mut H, request: &AgentRequest) -> Result<Value,
             aspects.insert((choice.key.track, choice.key.clip), state.clip_aspect(clip));
         }
     }
+    let revision = state.revision();
     let info = crate::template_save::TemplateInfo { name: name.to_owned(), description: description.clone().unwrap_or_default(), tags: crate::template_save::parse_tags(&tags.join(",")) };
-    let id = crate::template_save::template_id(name);
-    let out = match out {
-        Some(out) => crate::template_save::with_template_extension(std::path::absolute(out).map_err(|e| AgentError::new("invalid_path", e.to_string()))?),
-        None => std::env::temp_dir().join("gpufx-template-mcp").join(format!("{id}{}", crate::template_save::TEMPLATE_EXTENSION)),
-    };
-    let request = crate::template_save::SaveRequest { project, paths, info, choices, aspects, out, user_root, work: std::env::temp_dir().join("gpufx-template-save"), preview: true };
-    let outcome = crate::template_save::save_template(&request).map_err(|message| AgentError::new("save_failed", message))?;
-    if let Some(problem) = &outcome.preview_problem {
-        errors.push(json!({"code": "no_preview", "message": format!("the template has no preview: {problem}")}));
-    }
-    let installed = outcome.installed.is_some();
-    if installed {
-        host.template_installed();
-    }
-    Ok(json!({"id": outcome.manifest.id, "path": path_text(&outcome.out), "slots": marked, "installed": installed, "errors": errors}))
+    let out = out.as_deref().map(|out| template_out(out, *overwrite)).transpose()?;
+    // `out` is filled in by the host once it is known.
+    let request = crate::template_save::SaveRequest { project, paths, info, choices, aspects, out: PathBuf::new(), user_root, work: std::env::temp_dir().join("gpufx-template-save"), preview: true };
+    let outcome = host.save_template(request, out)?;
+    Ok(PendingTemplate { outcome, slots: marked, errors, revision })
 }
 
 fn path_text(path: &Path) -> String {

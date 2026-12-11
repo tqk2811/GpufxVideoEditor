@@ -237,10 +237,7 @@ impl EditorSession for FileSession {
             Ok(result) => return result,
             Err(request) => request,
         };
-        match execute(&mut self.host, prepare(request, &self.roots)) {
-            Step::Done(result) => result,
-            Step::Frame(frame) => frame.finish(),
-        }
+        execute(&mut self.host, prepare(request, &self.roots)).finish()
     }
 
     fn package(&mut self, op: PackageOp) -> AgentResult {
@@ -320,11 +317,8 @@ impl EditorSession for WindowSession {
         };
         let prepared = prepare(request, &self.roots);
         let (reply, step) = channel();
-        // A capture is finished here, off the UI thread.
-        match self.ask(Inbound::Agent { prepared, reply }, step)? {
-            Step::Done(result) => result,
-            Step::Frame(frame) => frame.finish(),
-        }
+        // A capture or a template save is finished here, off the UI thread.
+        self.ask(Inbound::Agent { prepared, reply }, step)?.finish()
     }
 
     fn package(&mut self, op: PackageOp) -> AgentResult {

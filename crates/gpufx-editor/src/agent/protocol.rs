@@ -396,7 +396,9 @@ pub enum AgentRequest {
     /// A new project made from the installed template `id`, in place of the open one.
     TemplateApply { id: String, slots: Vec<super::template::SlotGiven>, expected_revision: Option<u64>, discard_changes: bool },
     /// The open project saved as a template pack, installed in the user's root unless `install` is false.
-    TemplateSave { name: String, description: Option<String>, tags: Vec<String>, slots: Option<Vec<super::template::SlotMark>>, out: Option<PathBuf>, install: bool, expected_revision: Option<u64> },
+    /// With no `out` a window asks the user where to save it; no window refuses it. An existing
+    /// `out` is replaced only when `overwrite` is true.
+    TemplateSave { name: String, description: Option<String>, tags: Vec<String>, slots: Option<Vec<super::template::SlotMark>>, out: Option<PathBuf>, overwrite: bool, install: bool, expected_revision: Option<u64> },
 }
 
 /// A refused or failed request. `code` is stable, `message` is for reading.

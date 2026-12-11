@@ -54,6 +54,20 @@ pub enum Step {
     Done(AgentResult),
     /// A frame being rendered; [`PendingFrame::finish`] may block, so it runs off the UI thread.
     Frame(PendingFrame),
+    /// A template being saved; [`super::template::PendingTemplate::finish`] blocks until it is
+    /// written (and in a window until the user picked where), so it runs off the UI thread.
+    Template(super::template::PendingTemplate),
+}
+
+impl Step {
+    /// The answer, waiting for a capture or a template save when there is one.
+    pub fn finish(self) -> AgentResult {
+        match self {
+            Step::Done(result) => result,
+            Step::Frame(frame) => frame.finish(),
+            Step::Template(template) => template.finish(),
+        }
+    }
 }
 
 /// A capture on its way: the picture arrives on `rgba`.
@@ -109,8 +123,17 @@ pub trait AgentHost {
     fn user_root(&self) -> Option<PathBuf> {
         crate::project_file::user_package_root()
     }
-    /// A template was installed by `template_save`: the window reads its packs again.
-    fn template_installed(&mut self) {}
+    /// Writes the template pack `template_save` described to `out` and installs it as
+    /// `request.user_root` says; the outcome arrives on the receiver. With no `out` a window asks
+    /// the user where in its Save dialog (`cancelled` when the user closes it); this default, used
+    /// with no window, refuses it with `out_required` and saves on the calling thread.
+    fn save_template(&mut self, mut request: crate::template_save::SaveRequest, out: Option<PathBuf>) -> Result<Receiver<Result<crate::template_save::SaveOutcome, AgentError>>, AgentError> {
+        let out = out.ok_or_else(|| AgentError::new("out_required", "give out: with no editor window there is no Save dialog to ask the user where the template goes"))?;
+        request.out = out;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _ = sender.send(crate::template_save::save_template(&request).map_err(|message| AgentError::new("save_failed", message)));
+        Ok(receiver)
+    }
 }
 
 /// Reads what `request` needs from disk.
@@ -1541,7 +1564,10 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
             export_record(state, job).map(|record| export_json(state, &record))
         }
         AgentRequest::TemplateList | AgentRequest::TemplateApply { .. } => super::template::execute(host, &request, template),
-        AgentRequest::TemplateSave { .. } => super::template::save(host, &request),
+        AgentRequest::TemplateSave { .. } => match super::template::save(host, &request) {
+            Ok(pending) => return Step::Template(pending),
+            Err(error) => Err(error),
+        },
         AgentRequest::ExportCancel { job } => match export_record(host.state(), job) {
             Ok(record) => {
                 if record.outcome.is_none() {
@@ -1598,6 +1624,7 @@ mod tests {
             match execute(self, prepare(request, &[])) {
                 Step::Done(result) => result,
                 Step::Frame(_) => panic!("no capture in these tests"),
+                Step::Template(template) => template.finish(),
             }
         }
     }
