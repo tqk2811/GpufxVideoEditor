@@ -61,6 +61,8 @@ pub enum FileDialog {
     /// Where to write the template the Save as template dialog describes, while the project is
     /// still at `revision`.
     SaveTemplate { revision: u64 },
+    /// Where project `index` of the history went, for the launcher's Find again.
+    LocateRecent { index: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +71,10 @@ pub enum Discard {
     /// The project made from a template, which [`crate::editor::UiState::template_apply`] holds.
     Template,
     OpenProject,
+    /// Open the file in [`Tasks::open_file`] (from the launcher or File > Open recent).
+    OpenFile,
+    /// File > Close project, back to the launcher.
+    CloseProject,
     Close,
 }
 
@@ -89,7 +95,8 @@ impl Prompt {
         match self {
             Self::OverwritePackage => Message::PromptOverwritePackage(overwriting.unwrap_or_default().to_owned()),
             Self::DiscardFor(Discard::NewProject | Discard::Template) => Message::PromptDiscardForNew,
-            Self::DiscardFor(Discard::OpenProject) => Message::PromptDiscardForOpen,
+            Self::DiscardFor(Discard::OpenProject | Discard::OpenFile) => Message::PromptDiscardForOpen,
+            Self::DiscardFor(Discard::CloseProject) => Message::PromptDiscardForCloseProject,
             Self::DiscardFor(Discard::Close) => Message::PromptDiscardForClose,
             Self::CancelExportForClose => Message::PromptCancelExport,
             Self::CancelBundleForClose => Message::PromptCancelBundleCopy,
@@ -124,6 +131,8 @@ pub enum Request {
     ImportTrackingModel,
     /// Where the template of the Save as template dialog goes, through the file dialog.
     SaveTemplate,
+    /// Where project `index` of the history went, through the file dialog.
+    LocateRecent { index: usize },
 }
 
 /// Which task a failure belongs to. A load carries the id it was started with, so the result of
@@ -206,6 +215,10 @@ pub enum Action {
     SaveTemplate(PathBuf),
     /// The project was replaced, so playback of the old one must go.
     ProjectReplaced,
+    /// The project was closed for an empty one: playback goes and the launcher shows.
+    ProjectClosed,
+    /// Project `index` of the history is now at `path` (Find again).
+    RelocateRecent { index: usize, path: PathBuf },
     Exit,
 }
 
@@ -252,6 +265,8 @@ pub struct Tasks {
     /// The revision when Open was allowed to replace the project; it goes to the load once a file is picked.
     open_base: Option<u64>,
     overwrite: Option<PendingOverwrite>,
+    /// The file an open of a known path waits to read once the user agreed to lose the changes.
+    open_file: Option<PathBuf>,
 }
 
 /// Puts the project the template dialog made in place of the open one, if it made one.
@@ -347,6 +362,7 @@ impl Tasks {
             Request::ImportSubtitles => self.start_dialog(FileDialog::ImportSubtitles),
             Request::ExportSubtitles { track } => self.start_dialog(FileDialog::ExportSubtitles { track, revision: state.revision() }),
             Request::ImportMatteModel { model } => self.start_dialog(FileDialog::ImportMatteModel { model }),
+            Request::LocateRecent { index } => self.start_dialog(FileDialog::LocateRecent { index }),
             Request::ImportTrackingModel => self.start_dialog(FileDialog::ImportTrackingModel),
             Request::SaveTemplate => self.start_dialog(FileDialog::SaveTemplate { revision: state.revision() }),
         }
@@ -381,6 +397,57 @@ impl Tasks {
         let Some(path) = state.ui.drop_batches.front_mut().and_then(|batch| batch.files.pop_front()) else { return Action::Nothing };
         let load = self.start_load(state, &path, None);
         Action::ProbeDrop { load, path }
+    }
+
+    /// Opens the project in `file`, a path already known (the launcher, File > Open recent, the
+    /// command line), asking first when the project has unsaved changes.
+    pub fn open_file(&mut self, state: &mut EditorState, file: PathBuf) -> Action {
+        if let Some(refused) = self.refuse_now(state) {
+            return refused;
+        }
+        if state.is_dirty() {
+            self.open_file = Some(file);
+            return self.start_prompt(Prompt::DiscardFor(Discard::OpenFile));
+        }
+        self.read_file(state, file)
+    }
+
+    fn read_file(&mut self, state: &mut EditorState, file: PathBuf) -> Action {
+        let load = self.start_load(state, &file, Some(state.revision()));
+        Action::ReadProject { load, file }
+    }
+
+    /// File > Close project: an empty project and the launcher, asking first when the project has
+    /// unsaved changes.
+    pub fn close_project(&mut self, state: &mut EditorState) -> Action {
+        if let Some(refused) = self.refuse_now(state) {
+            return refused;
+        }
+        if state.is_dirty() {
+            return self.start_prompt(Prompt::DiscardFor(Discard::CloseProject));
+        }
+        state.new_project();
+        Action::ProjectClosed
+    }
+
+    /// Why a request that replaces the project cannot start now, said on the status line.
+    fn refuse_now(&mut self, state: &mut EditorState) -> Option<Action> {
+        if state.refuse_while_live() {
+            return Some(Action::Nothing);
+        }
+        if state.is_exporting() {
+            state.report_refused(Message::ExportRunning);
+            return Some(Action::Nothing);
+        }
+        if self.modal.is_some() {
+            state.report_info(Message::DialogOpen);
+            return Some(Action::Nothing);
+        }
+        if self.load.is_some() {
+            state.report_info(Message::LoadRunning);
+            return Some(Action::Nothing);
+        }
+        None
     }
 
     /// The app is leaving: a load in the background is dropped, since it may hang on a slow file
@@ -469,6 +536,7 @@ impl Tasks {
                         let load = self.start_load(state, &path, None);
                         Action::InstallTrackingModel { load, path }
                     }
+                    FileDialog::LocateRecent { index } => Action::RelocateRecent { index, path },
                     FileDialog::OpenProject => {
                         let base = self.open_base.take();
                         let load = self.start_load(state, &path, base);
@@ -499,6 +567,7 @@ impl Tasks {
             Arrival::PromptAnswered { prompt, accepted } => {
                 self.modal = None;
                 let overwrite = self.overwrite.take();
+                let open_file = self.open_file.take();
                 if !accepted {
                     return Action::Nothing;
                 }
@@ -522,6 +591,14 @@ impl Tasks {
                     Prompt::DiscardFor(Discard::OpenProject) => {
                         self.open_base = Some(state.revision());
                         self.start_dialog(FileDialog::OpenProject)
+                    }
+                    Prompt::DiscardFor(Discard::OpenFile) => match open_file {
+                        Some(file) => self.read_file(state, file),
+                        None => Action::Nothing,
+                    },
+                    Prompt::DiscardFor(Discard::CloseProject) => {
+                        state.new_project();
+                        Action::ProjectClosed
                     }
                     Prompt::DiscardFor(Discard::Close) => self.exit(state),
                     Prompt::CancelExportForClose if state.is_dirty() => self.start_prompt(Prompt::DiscardFor(Discard::Close)),
@@ -1144,6 +1221,44 @@ mod tests {
         assert_eq!(tasks.on_arrival(&mut state, read(load, "b.json", Ok(opened.clone()))), Action::ProjectReplaced);
         assert_eq!(state.project(), &opened);
         assert!(!state.is_dirty());
+    }
+
+    #[test]
+    fn a_known_file_opens_after_the_prompt_and_close_project_goes_to_an_empty_one() {
+        let (mut tasks, mut state) = (Tasks::default(), with_tracks());
+        let opened = Project { tracks: Vec::new(), ..state.project().clone() };
+        let load = match tasks.open_file(&mut state, PathBuf::from("c.json")) {
+            Action::ReadProject { load, file } if file == PathBuf::from("c.json") => load,
+            other => panic!("a clean project reads at once, got {other:?}"),
+        };
+        assert_eq!(tasks.on_arrival(&mut state, read(load, "c.json", Ok(opened.clone()))), Action::ProjectReplaced);
+        assert_eq!(state.project_file(), Some(Path::new("c.json")));
+
+        state.add_track(TrackKind::Video);
+        let prompt = Prompt::DiscardFor(Discard::OpenFile);
+        assert_eq!(tasks.open_file(&mut state, PathBuf::from("d.json")), Action::ShowPrompt(prompt));
+        assert!(matches!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt, accepted: true }), Action::ReadProject { file, .. } if file == PathBuf::from("d.json")));
+        tasks.on_arrival(&mut state, read(tasks.load.unwrap().id, "d.json", Err("gone".to_owned())));
+
+        let prompt = Prompt::DiscardFor(Discard::CloseProject);
+        assert_eq!(tasks.close_project(&mut state), Action::ShowPrompt(prompt));
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt, accepted: false }), Action::Nothing);
+        assert_eq!(tasks.close_project(&mut state), Action::ShowPrompt(prompt));
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt, accepted: true }), Action::ProjectClosed);
+        assert!(state.project().tracks.is_empty() && state.project_file().is_none() && !state.is_dirty());
+        assert_eq!(tasks.close_project(&mut state), Action::ProjectClosed, "a clean project closes at once");
+    }
+
+    #[test]
+    fn find_again_asks_for_the_file_and_hands_it_back_for_the_history() {
+        let (mut tasks, mut state) = (Tasks::default(), with_tracks());
+        state.add_track(TrackKind::Video);
+        let dialog = FileDialog::LocateRecent { index: 2 };
+        assert_eq!(tasks.begin(&mut state, Request::LocateRecent { index: 2 }), Action::ShowFileDialog(dialog), "unsaved changes do not matter: nothing is opened");
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::FilePicked { dialog, path: Some(PathBuf::from("moved.json.gpufxproj")) }), Action::RelocateRecent { index: 2, path: PathBuf::from("moved.json.gpufxproj") });
+        assert!(tasks.is_idle());
+        tasks.begin(&mut state, Request::LocateRecent { index: 0 });
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::FilePicked { dialog: FileDialog::LocateRecent { index: 0 }, path: None }), Action::Nothing);
     }
 
     #[test]

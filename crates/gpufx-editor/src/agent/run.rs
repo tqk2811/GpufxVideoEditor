@@ -103,6 +103,10 @@ pub trait AgentHost {
     fn export_out(&self) -> Option<PathBuf>;
     /// The project was replaced: what was built from the old one goes.
     fn project_replaced(&mut self) {}
+    /// `recent.json`, the history `project_recent` reads.
+    fn recent_file(&self) -> Option<PathBuf> {
+        crate::recent::default_file()
+    }
 }
 
 /// Reads what `request` needs from disk.
@@ -1357,6 +1361,27 @@ fn subtitle_export_file(project_file: Option<&Path>, path: &Path) -> Result<Path
     }
 }
 
+/// The history in `file` (see [`crate::recent`]) for `project_recent`.
+pub fn recent_projects(file: Option<&Path>, limit: Option<usize>) -> Value {
+    let list = file.map(crate::recent::RecentList::load).unwrap_or_default();
+    let projects: Vec<Value> = list
+        .entries()
+        .iter()
+        .take(limit.unwrap_or(usize::MAX))
+        .map(|entry| {
+            let mut item = json!({"path": entry.path, "name": entry.name(), "last_opened": entry.last_opened, "exists": entry.exists()});
+            if let Some(info) = &entry.info {
+                item["width"] = json!(info.width);
+                item["height"] = json!(info.height);
+                item["duration_seconds"] = json!(info.duration_ms as f64 / 1000.0);
+                item["size_bytes"] = json!(info.size_bytes);
+            }
+            item
+        })
+        .collect();
+    json!({"projects": projects, "total": list.entries().len()})
+}
+
 fn project_summary(project: &Project) -> Value {
     let frames = frame_count(project);
     let duration = project.tracks.iter().flat_map(|track| &track.clips).filter_map(Clip::end).max().unwrap_or(Time::ZERO);
@@ -1473,6 +1498,7 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
         AgentRequest::ProjectOpen { path, discard_changes } => project_open(host, &path, discard_changes, loaded),
         AgentRequest::ProjectSave { path, overwrite } => project_save(host, path.as_deref(), overwrite),
         AgentRequest::ProjectGet => Ok(project_summary(host.state().project())),
+        AgentRequest::ProjectRecent { limit } => Ok(recent_projects(host.recent_file().as_deref(), limit)),
         AgentRequest::PackagesList { .. } => Ok(localized_list(package_list, host.state().language().code())),
         AgentRequest::InstalledPacks { kind } => match kind.as_deref().filter(|kind| PackTab::from_code(kind).is_none()) {
             Some(kind) => Err(AgentError::new("invalid_kind", format!("no pack kind {kind}; use one of {}", PackTab::ALL.map(PackTab::code).join(", ")))),
@@ -1630,6 +1656,33 @@ mod tests {
 
     fn code(result: AgentResult) -> String {
         result.expect_err("must be refused").code
+    }
+
+    #[test]
+    fn project_recent_lists_the_history_newest_first_with_what_is_known() {
+        let folder = std::env::temp_dir().join(format!("gpufx-agent-recent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("recent.json");
+        let here = folder.join("here.json.gpufxproj");
+        std::fs::write(&here, "{}").unwrap();
+        let info = crate::recent::ProjectInfo { width: 1080, height: 1920, duration_ms: 2500, size_bytes: 77 };
+        crate::recent::record(&file, &folder.join("gone.json.gpufxproj"), 1, None).unwrap();
+        crate::recent::record(&file, &here, 2, Some(info)).unwrap();
+        let all = recent_projects(Some(&file), None);
+        assert_eq!(all["total"], 2);
+        let first = &all["projects"][0];
+        assert_eq!((first["name"].as_str(), first["exists"].as_bool(), first["last_opened"].as_u64()), (Some("here"), Some(true), Some(2)));
+        assert_eq!((first["width"].as_u64(), first["duration_seconds"].as_f64(), first["size_bytes"].as_u64()), (Some(1080), Some(2.5), Some(77)));
+        let second = &all["projects"][1];
+        assert_eq!(second["exists"], false);
+        assert!(second.get("width").is_none(), "nothing known, nothing said: {second}");
+        let one = recent_projects(Some(&file), Some(1));
+        assert_eq!((one["projects"].as_array().unwrap().len(), one["total"].as_u64()), (1, Some(2)));
+        assert_eq!(recent_projects(None, None), json!({"projects": [], "total": 0}));
+        let tool = crate::mcp::tools::all_tools().into_iter().find(|tool| tool.name == "project_recent").unwrap();
+        assert!(matches!(tool.request(json!({"limit": 3})), Ok(AgentRequest::ProjectRecent { limit: Some(3) })));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

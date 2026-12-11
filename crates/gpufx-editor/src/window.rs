@@ -36,6 +36,8 @@ use crate::preview::backend::{D3d12Producer, PreviewImage, PreviewRequest};
 use crate::preview::plan::{frame_index, is_current, PlaybackFrames, PlaybackRun, RequestId, RequestTracker};
 use crate::preview::worker::{Outcome, PreviewWorker};
 use crate::package_import::{install_package, ImportProblem};
+use crate::launcher::Startup;
+use crate::ui::launcher::LauncherUi;
 use crate::project_file::{load_project_file, package_roots, parse_project, project_paths, save_project_file, user_package_root};
 use crate::proxy::{proxy_folder, ChildProxyMaker, ProxyManager, ProxyMode};
 use crate::recovery::{current_process, ClaimError, unix_now, Autosave, RecoveryStore, SystemProbe};
@@ -162,6 +164,14 @@ struct Session {
     preview_paths: Arc<ProjectPaths>,
     /// The project file the paths were built for.
     paths_file: Option<PathBuf>,
+    /// `recent.json`, the history of projects opened (see [`crate::recent`]).
+    recent_file: Option<PathBuf>,
+    /// Where the thumbnails of the history go (see [`crate::thumbnails`]).
+    thumbnail_folder: Option<PathBuf>,
+    /// The frame being rendered for a thumbnail: the project file, the frame size and the frame.
+    thumbnail_capture: Option<(PathBuf, u32, u32, Receiver<Result<Vec<u8>, String>>)>,
+    /// The thumbnail being written, for the project file it names.
+    thumbnail_write: Option<Receiver<(PathBuf, Result<PathBuf, String>)>>,
     /// The template the project the paths were built for was made from.
     paths_template: Option<String>,
     /// The paths of the template dialog's preview, by the template they were made for.
@@ -226,7 +236,7 @@ struct Session {
 }
 
 impl Session {
-    fn open(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<AgentWake>) -> Result<Self, String> {
+    fn open(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<AgentWake>, startup: Startup) -> Result<Self, String> {
         let gpu = Arc::new(Gpu::create()?);
         let attributes = undecorated(Window::default_attributes()).with_title("gpufx editor").with_inner_size(winit::dpi::LogicalSize::new(1280, 720)).with_min_inner_size(winit::dpi::LogicalSize::new(800, 500));
         let window = Arc::new(event_loop.create_window(attributes).map_err(|e| format!("creating the window failed: {e}"))?);
@@ -257,6 +267,7 @@ impl Session {
             state.view.set_track_height(height);
         }
         state.ui.theme = crate::settings::startup_theme();
+        state.ui.launcher_list = crate::settings::startup_launcher_list();
         state.ui.autosave_seconds = crate::settings::startup_autosave_seconds();
         #[cfg(debug_assertions)]
         let smoke = {
@@ -338,6 +349,10 @@ impl Session {
             preview_paths: paths.clone(),
             paths,
             paths_file: None,
+            recent_file: crate::recent::default_file(),
+            thumbnail_folder: crate::thumbnails::default_folder(),
+            thumbnail_capture: None,
+            thumbnail_write: None,
             paths_template: None,
             template_paths: None,
             title: String::new(),
@@ -376,7 +391,220 @@ impl Session {
         let mcp = crate::settings::startup_mcp();
         session.state.ui.mcp.load(&mcp);
         session.apply_mcp(&mcp);
+        session.reload_recent();
+        // A smoke check goes straight to its project.
+        #[cfg(debug_assertions)]
+        let startup = if session.smoke.enabled { Startup::Launcher } else { startup };
+        #[cfg(debug_assertions)]
+        let launcher = !session.smoke.enabled;
+        #[cfg(not(debug_assertions))]
+        let launcher = true;
+        if launcher {
+            // A project given to open still loads behind the launcher, which stays if it fails.
+            session.state.ui.launcher = Some(LauncherUi::default());
+        }
+        match startup {
+            Startup::Open(file) => {
+                let action = session.tasks.open_file(&mut session.state, file);
+                session.perform(action);
+            }
+            Startup::Launcher => {}
+        }
         Ok(session)
+    }
+
+    /// Reads the history of projects again for the launcher and File > Open recent.
+    fn reload_recent(&mut self) {
+        self.state.ui.recent = self.recent_file.as_deref().map(crate::recent::RecentList::load).map(|list| list.entries().to_vec()).unwrap_or_default();
+    }
+
+    /// Puts the project file open now first in the history, when it has one, with what its card
+    /// shows, and makes its thumbnail when it has none.
+    fn record_recent(&mut self) {
+        let (Some(history), Some(project)) = (self.recent_file.clone(), self.state.project_file().map(Path::to_path_buf)) else { return };
+        let info = crate::recent::ProjectInfo::of(self.state.project(), &project);
+        match crate::recent::record(&history, &project, crate::recovery::unix_now(), Some(info)) {
+            Ok(list) => self.state.ui.recent = list.entries().to_vec(),
+            Err(message) => self.state.report_error(Message::RecentSaveFailed(message)),
+        }
+        self.refresh_thumbnail(false);
+    }
+
+    /// Lets `change` edit the history on disk and shows the result.
+    fn change_recent(&mut self, change: impl FnOnce(&mut crate::recent::RecentList) -> bool) {
+        let Some(history) = self.recent_file.clone() else { return };
+        match crate::recent::update(&history, change) {
+            Ok(list) => self.state.ui.recent = list.entries().to_vec(),
+            Err(message) => self.state.report_error(Message::RecentSaveFailed(message)),
+        }
+    }
+
+    /// Renders the frame under the playhead for the thumbnail of the open project; `force` makes
+    /// one even when there is one (a save). The picture is written on its own thread.
+    fn refresh_thumbnail(&mut self, force: bool) {
+        let (Some(_), Some(file)) = (self.thumbnail_folder.as_ref(), self.state.project_file().map(Path::to_path_buf)) else { return };
+        if self.thumbnail_capture.is_some() || self.thumbnail_write.is_some() {
+            return;
+        }
+        let key = crate::recent::key(&file);
+        if !force && self.state.ui.recent.iter().any(|entry| crate::recent::key(&entry.path) == key && entry.thumbnail.as_ref().is_some_and(|thumbnail| thumbnail.is_file())) {
+            return;
+        }
+        let project = Arc::new(self.state.project().clone());
+        let frames = engine::frame_count(&project);
+        if frames <= 0 {
+            return;
+        }
+        let frame = frame_index(&project, self.state.playhead()).clamp(0, frames - 1);
+        let (width, height) = (project.output.width, project.output.height);
+        let (sender, receiver) = channel();
+        let (paths, window) = (self.paths.clone(), self.window.clone());
+        self.preview.run_on_thread(Box::new(move |producer: &mut D3d12Producer| {
+            let _ = sender.send(producer.capture(&project, &paths, frame));
+            window.request_redraw();
+        }));
+        self.thumbnail_capture = Some((file, width, height, receiver));
+    }
+
+    /// Takes the frame rendered for a thumbnail to a thread that writes it, and once written
+    /// records it in the history.
+    fn poll_thumbnail(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some((_, _, _, receiver)) = &self.thumbnail_capture {
+            let rendered = match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+                Ok(rendered) => Some(rendered),
+            };
+            let Some((file, width, height, _)) = self.thumbnail_capture.take() else { return };
+            match (rendered, self.thumbnail_folder.clone()) {
+                (Some(Ok(rgba)), Some(folder)) => {
+                    let (sender, receiver) = channel();
+                    let window = self.window.clone();
+                    std::thread::spawn(move || {
+                        let written = crate::thumbnails::write(&folder, &file, &rgba, width, height);
+                        let _ = sender.send((file, written));
+                        window.request_redraw();
+                    });
+                    self.thumbnail_write = Some(receiver);
+                }
+                (Some(Err(message)), _) => eprintln!("gpufx-editor: rendering the thumbnail of {} failed: {message}", file.display()),
+                _ => {}
+            }
+        }
+        if let Some(receiver) = &self.thumbnail_write {
+            let written = match receiver.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+                Ok(written) => Some(written),
+            };
+            self.thumbnail_write = None;
+            match written {
+                Some((file, Ok(thumbnail))) => self.change_recent(|list| list.set_thumbnail(&file, Some(thumbnail))),
+                Some((file, Err(message))) => eprintln!("gpufx-editor: writing the thumbnail of {} failed: {message}", file.display()),
+                None => {}
+            }
+        }
+    }
+
+    /// Takes `paths` off the history and deletes their thumbnails; the project files stay.
+    fn forget_paths(&mut self, paths: &[PathBuf]) {
+        let keys: Vec<String> = paths.iter().map(|path| crate::recent::key(path)).collect();
+        let thumbnails: Vec<PathBuf> = self.state.ui.recent.iter().filter(|entry| keys.contains(&crate::recent::key(&entry.path))).filter_map(|entry| entry.thumbnail.clone()).collect();
+        self.change_recent(|list| paths.iter().fold(false, |changed, path| list.remove(path) | changed));
+        if let Some(folder) = &self.thumbnail_folder {
+            for thumbnail in &thumbnails {
+                crate::thumbnails::remove(folder, thumbnail);
+            }
+        }
+        if let Some(launcher) = self.state.ui.launcher.as_mut() {
+            launcher.forget(&keys);
+        }
+    }
+
+    /// Takes project `index` of the history shown off it; the file stays.
+    fn forget_recent(&mut self, index: usize) {
+        if let Some(path) = self.state.ui.recent.get(index).map(|entry| entry.path.clone()) {
+            self.forget_paths(&[path]);
+        }
+    }
+
+    /// The projects picked in the launcher, taken off the history.
+    fn forget_selected(&mut self) {
+        let selected = self.state.ui.launcher.as_ref().map(|launcher| launcher.selected.clone()).unwrap_or_default();
+        self.forget_paths(&selected);
+    }
+
+    /// Sends the projects the launcher's Delete confirmed to the Recycle Bin with their bundle and
+    /// packed copy, and takes them off the history. One another editor has open is left alone.
+    fn trash_confirmed(&mut self) {
+        let paths = self.state.ui.launcher.as_mut().map(|launcher| std::mem::take(&mut launcher.trash)).unwrap_or_default();
+        let mut gone = Vec::new();
+        for path in paths {
+            if held_elsewhere(&path) {
+                self.state.report_refused(Message::ProjectInUse(path.display().to_string()));
+                continue;
+            }
+            match crate::project_files::delete_project(&path, crate::project_files::to_recycle_bin) {
+                Ok(_) => gone.push(path),
+                Err(message) => self.state.report_error(Message::LauncherDeleteFailed(message)),
+            }
+        }
+        if !gone.is_empty() {
+            self.forget_paths(&gone);
+            self.state.report_info(Message::LauncherDeleted(gone.len()));
+        }
+    }
+
+    /// Renames project `index` of the history to the name typed in the launcher's Rename.
+    fn rename_recent(&mut self, index: usize) {
+        let Some(name) = self.state.ui.launcher.as_mut().and_then(|launcher| launcher.rename.take()).map(|rename| rename.name) else { return };
+        let Some(entry) = self.state.ui.recent.get(index).cloned() else { return };
+        if held_elsewhere(&entry.path) {
+            self.state.report_refused(Message::ProjectInUse(entry.path.display().to_string()));
+            return;
+        }
+        match crate::project_files::rename(&entry.path, &name) {
+            Ok(renamed) => {
+                let thumbnail = self.thumbnail_folder.as_deref().and_then(|folder| crate::thumbnails::follow(folder, entry.thumbnail.as_deref(), &renamed));
+                self.change_recent(|list| list.relocate(&entry.path, &renamed, thumbnail));
+            }
+            Err(message) => self.state.report_error(Message::LauncherRenameFailed(message)),
+        }
+    }
+
+    /// Copies project `index` of the history with its bundle, and lists the copy first.
+    fn duplicate_recent(&mut self, index: usize) {
+        let Some(entry) = self.state.ui.recent.get(index).cloned() else { return };
+        match crate::project_files::duplicate(&entry.path) {
+            Ok(copy) => {
+                let thumbnail = self.thumbnail_folder.as_deref().and_then(|folder| crate::thumbnails::copy_for(folder, entry.thumbnail.as_deref(), &copy));
+                self.change_recent(|list| {
+                    list.touch_with(&copy, crate::recovery::unix_now(), entry.info);
+                    list.set_thumbnail(&copy, thumbnail);
+                    true
+                });
+            }
+            Err(message) => self.state.report_error(Message::LauncherDuplicateFailed(message)),
+        }
+    }
+
+    /// Opens Explorer on the folder of project `index` of the history.
+    fn reveal_recent(&mut self, index: usize) {
+        let Some(path) = self.state.ui.recent.get(index).map(|entry| entry.path.clone()) else { return };
+        if let Err(message) = crate::project_files::reveal(&path) {
+            self.state.report_error(Message::LauncherRevealFailed(message));
+        }
+    }
+
+    /// Points project `index` of the history at `path`, picked by Find again; its thumbnail follows.
+    fn relocate_recent(&mut self, index: usize, path: PathBuf) {
+        let Some(entry) = self.state.ui.recent.get(index).cloned() else { return };
+        let thumbnail = self.thumbnail_folder.as_deref().and_then(|folder| crate::thumbnails::follow(folder, entry.thumbnail.as_deref(), &path));
+        self.change_recent(|list| list.relocate(&entry.path, &path, thumbnail));
+        if let Some(launcher) = self.state.ui.launcher.as_mut() {
+            launcher.forget(&[crate::recent::key(&entry.path)]);
+        }
     }
 
     /// Stops the MCP server, then starts it again with `settings` when they turn it on. A server
@@ -855,6 +1083,7 @@ impl Session {
         self.collect_arrivals();
         self.poll_bundle_copy();
         self.poll_template_save();
+        self.poll_thumbnail();
         self.poll_export();
         self.collect_preview();
         self.poll_playback();
@@ -1541,6 +1770,8 @@ impl Session {
                     }
                 }
                 self.state.mark_saved(file);
+                self.record_recent();
+                self.refresh_thumbnail(true);
                 true
             }
             Err(message) => {
@@ -1579,7 +1810,7 @@ impl Session {
             FileDialog::SaveTemplate { .. } => base().add_filter(language.t(Message::FilterPackage), &["gpufxpack"]).set_file_name(format!("{}{}", crate::template_save::template_id(&self.state.ui.template_save.name), crate::template_save::TEMPLATE_EXTENSION)),
             FileDialog::PickFont { .. } => base().add_filter(language.t(Message::FilterFont), &["ttf", "otf", "ttc"]),
             FileDialog::PickTexture { .. } => base().add_filter(language.t(Message::FilterPicture), &["png", "jpg", "jpeg"]),
-            FileDialog::OpenProject => base().add_filter(language.t(Message::FilterProject), &[crate::project_zip::FILTER_EXTENSION, "json", "zip"]),
+            FileDialog::OpenProject | FileDialog::LocateRecent { .. } => base().add_filter(language.t(Message::FilterProject), &[crate::project_zip::FILTER_EXTENSION, "json", "zip"]),
             FileDialog::SaveProject(_) => return self.show_save_dialog(),
             FileDialog::Export => base().add_filter("MP4", &["mp4"]).set_file_name("export.mp4"),
             FileDialog::ImportSubtitles => base().add_filter(language.t(Message::FilterSubtitles), &["srt"]).add_filter(language.t(Message::FilterAllFiles), &["*"]),
@@ -1587,7 +1818,7 @@ impl Session {
         };
         self.spawn_task("file-dialog", TaskId::Modal, move || {
             let path = match dialog {
-                FileDialog::PickClip { .. } | FileDialog::PickFont { .. } | FileDialog::PickTexture { .. } | FileDialog::ImportMedia { .. } | FileDialog::ImportPackage | FileDialog::ImportMatteModel { .. } | FileDialog::ImportTrackingModel | FileDialog::OpenProject | FileDialog::ImportSubtitles => picker.pick_file(),
+                FileDialog::PickClip { .. } | FileDialog::PickFont { .. } | FileDialog::PickTexture { .. } | FileDialog::ImportMedia { .. } | FileDialog::ImportPackage | FileDialog::ImportMatteModel { .. } | FileDialog::ImportTrackingModel | FileDialog::OpenProject | FileDialog::LocateRecent { .. } | FileDialog::ImportSubtitles => picker.pick_file(),
                 FileDialog::ImportPackageFolder => picker.pick_folder(),
                 FileDialog::SaveProject(_) | FileDialog::Export | FileDialog::ExportSubtitles { .. } | FileDialog::SaveTemplate { .. } => picker.save_file(),
             };
@@ -1734,6 +1965,15 @@ impl Session {
             Action::ProjectReplaced => {
                 self.playback = None;
                 self.audio_preview.stop();
+                self.state.ui.launcher = None;
+                self.record_recent();
+            }
+            Action::RelocateRecent { index, path } => self.relocate_recent(index, path),
+            Action::ProjectClosed => {
+                self.playback = None;
+                self.audio_preview.stop();
+                self.reload_recent();
+                self.state.ui.launcher = Some(LauncherUi::default());
             }
             Action::Exit => {
                 // A save with its bundle still copying was agreed to stop (see `Tasks::close_requested`).
@@ -2125,8 +2365,46 @@ impl Session {
                     export.cancel();
                 }
             }
+            // On the launcher a new project asks for its frame first.
+            UiRequest::NewProject if self.state.ui.launcher.is_some() => {
+                if let Some(launcher) = self.state.ui.launcher.as_mut() {
+                    launcher.new_project = Some(crate::ui::launcher::NewProjectDialog::default());
+                }
+            }
             UiRequest::NewProject => self.begin_task(Request::NewProject),
+            UiRequest::NewProjectFramed { width, height } => {
+                if self.state.is_dirty() || !self.tasks.is_idle() || self.state.is_exporting() {
+                    self.state.report_info(Message::DialogOpen);
+                } else {
+                    self.state.new_project_framed(width, height);
+                    self.state.ui.launcher = None;
+                    self.perform(Action::ProjectReplaced);
+                }
+            }
             UiRequest::OpenProject => self.begin_task(Request::OpenProject),
+            UiRequest::OpenRecent(index) => {
+                if let Some(file) = self.state.ui.recent.get(index).map(|entry| entry.path.clone()) {
+                    let action = self.tasks.open_file(&mut self.state, file);
+                    self.perform(action);
+                }
+            }
+            UiRequest::ForgetRecent(index) => self.forget_recent(index),
+            UiRequest::ForgetSelected => self.forget_selected(),
+            UiRequest::TrashConfirmed => self.trash_confirmed(),
+            UiRequest::RenameRecent(index) => self.rename_recent(index),
+            UiRequest::DuplicateRecent(index) => self.duplicate_recent(index),
+            UiRequest::RevealRecent(index) => self.reveal_recent(index),
+            UiRequest::LocateRecent(index) => self.begin_task(Request::LocateRecent { index }),
+            UiRequest::SetLauncherList(list) => {
+                self.state.ui.launcher_list = list;
+                if let Err(message) = crate::settings::save_launcher_list(list) {
+                    eprintln!("gpufx-editor: saving the launcher view failed: {message}");
+                }
+            }
+            UiRequest::CloseProject => {
+                let action = self.tasks.close_project(&mut self.state);
+                self.perform(action);
+            }
             UiRequest::SaveProject => self.begin_task(Request::SaveProject),
             UiRequest::SaveProjectAs => self.begin_task(Request::SaveProjectAs),
             UiRequest::PickClipFile { track } => self.begin_task(Request::PickClip { track }),
@@ -2277,6 +2555,8 @@ impl AgentHost for Session {
 
     fn project_replaced(&mut self) {
         self.playback = None;
+        self.state.ui.launcher = None;
+        self.record_recent();
     }
 }
 
@@ -2412,6 +2692,8 @@ struct EditorApp {
     proxy: EventLoopProxy<AgentWake>,
     session: Option<Session>,
     error: Option<String>,
+    /// How the window starts, taken by the first [`Session::open`].
+    startup: Option<Startup>,
 }
 
 impl EditorApp {
@@ -2432,7 +2714,8 @@ impl ApplicationHandler<AgentWake> for EditorApp {
         if self.session.is_some() {
             return;
         }
-        match Session::open(event_loop, self.proxy.clone()) {
+        let startup = self.startup.take().unwrap_or(Startup::Launcher);
+        match Session::open(event_loop, self.proxy.clone(), startup) {
             Ok(session) => {
                 session.presenter.request_redraw_all();
                 self.session = Some(session);
@@ -2714,10 +2997,13 @@ fn should_request_redraw(event: &WindowEvent, repaint: bool) -> bool {
     repaint && !matches!(event, WindowEvent::RedrawRequested)
 }
 
-pub fn run() -> Result<(), String> {
+/// Runs the editor window; `arguments` (those after the program) may name a project to open,
+/// otherwise it starts on the launcher (see [`crate::launcher::startup`]).
+pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<(), String> {
+    let startup = crate::launcher::startup(&arguments);
     let event_loop = EventLoop::<AgentWake>::with_user_event().build().map_err(|e| format!("creating the event loop failed: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = EditorApp { proxy: event_loop.create_proxy(), session: None, error: None };
+    let mut app = EditorApp { proxy: event_loop.create_proxy(), session: None, error: None, startup: Some(startup) };
     event_loop.run_app(&mut app).map_err(|e| format!("the event loop failed: {e}"))?;
     app.error.map_or(Ok(()), Err)
 }

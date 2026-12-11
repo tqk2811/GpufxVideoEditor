@@ -15,7 +15,7 @@ fn main() {
         }
         return;
     }
-    if let Err(message) = gpufx_editor::window::run() {
+    if let Err(message) = gpufx_editor::window::run(arguments.collect()) {
         eprintln!("gpufx-editor: {message}");
         show_error(&message);
         std::process::exit(1);

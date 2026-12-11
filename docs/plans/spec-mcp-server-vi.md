@@ -52,6 +52,7 @@ Thời gian luôn là số nguyên tick 1/90000 giây, giống project JSON.
 | `session_status` | Chế độ, đường dẫn project, revision, có đang xuất hoặc đang kéo không |
 | `project_new`, `project_open`, `project_save` | Tạo, mở, lưu project |
 | `project_get` | Trả project JSON, thời lượng và số khung |
+| `project_recent` | Lịch sử project đã mở/lưu gần đây (danh sách của launcher, đọc `%LOCALAPPDATA%\gpufx-editor\recent.json`, tối đa 100), mới nhất trước. Nhận `limit` tuỳ chọn. Trả `{"projects": [...], "total"}`; mỗi mục có `path`, `name`, `last_opened` (giây Unix), `exists` (false khi file không còn), và khi đã biết thì `width`, `height`, `duration_seconds`, `size_bytes` (gồm bundle và bản đóng gói). Chỉ đọc, không có tool xoá; mở bằng `project_open` |
 | `project_set_output` | Đổi kích thước khung xuất (2 đến 7680 mỗi cạnh, cạnh lẻ làm tròn xuống số chẵn) và `frame_rate` (phân số `{num, den}` khung mỗi giây, 1 đến 60 fps, vd `{num: 30000, den: 1001}` là 29,97); trường vắng giữ nguyên, phải có ít nhất một trường. Một bước undo, trả `output` đang dùng |
 | `packages_list` | Danh sách effect và transition, lọc theo `filter` (tên, nhóm, gói, mô tả) |
 | `track_add` | Thêm track |

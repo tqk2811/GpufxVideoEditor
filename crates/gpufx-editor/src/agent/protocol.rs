@@ -297,6 +297,9 @@ pub enum AgentRequest {
     ProjectOpen { path: PathBuf, discard_changes: bool },
     ProjectSave { path: Option<PathBuf>, overwrite: bool },
     ProjectGet,
+    /// The history of projects opened lately (the launcher's list), newest first; the first
+    /// `limit` when given.
+    ProjectRecent { limit: Option<usize> },
     /// The effects and transitions matching `filter`; a list tool keeps the first `limit` items of
     /// each list it returns, every one when `None`.
     PackagesList { filter: Option<String>, limit: Option<usize> },

@@ -1584,6 +1584,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "memmap2",
  "png",
  "rfd",

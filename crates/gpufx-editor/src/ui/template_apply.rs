@@ -54,34 +54,10 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState, requests: &mut Vec<UiR
 /// The installed templates, each with a button that opens the dialog on it.
 fn picker(ctx: &egui::Context, state: &mut EditorState, requests: &mut Vec<UiRequest>) {
     let language = state.language();
-    let code = language.code();
     let mut chosen = None;
     let mut open = true;
     egui::Window::new(language.t(Message::TemplatePickerTitle)).id(egui::Id::unique("template-picker")).open(&mut open).collapsible(false).default_width(PICKER_WIDTH).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
-        let packages = &state.ui.packages;
-        let templates: Vec<_> = packages.packs.iter().filter(|pack| pack.tab == PackTab::Template && pack.enabled && pack.problem.is_none() && !pack.shadowed).collect();
-        if packages.reading {
-            ui.spinner();
-        } else if templates.is_empty() {
-            ui.colored_label(theme::text_dim(), language.t(Message::TemplatePickerEmpty));
-        }
-        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-            for pack in templates {
-                ui.horizontal(|ui| {
-                    if ui.button(language.t(Message::PackUseTemplate)).clicked() {
-                        chosen = Some(pack.path.clone());
-                    }
-                    let description = pack.i18n.get(code).and_then(|texts| texts.description.clone()).unwrap_or_default();
-                    ui.label(pack.display_name(code)).on_hover_text(description);
-                    if !pack.tags.is_empty() {
-                        ui.label(egui::RichText::new(pack.tags.join(", ")).small().color(theme::text_dim()));
-                    }
-                });
-            }
-        });
-        if ui.button(language.t(Message::PackRefresh)).clicked() {
-            requests.push(UiRequest::RefreshPacks);
-        }
+        chosen = template_list(ui, state, language, 420.0, requests);
     });
     if !open {
         state.ui.template_apply.picker_open = false;
@@ -89,6 +65,38 @@ fn picker(ctx: &egui::Context, state: &mut EditorState, requests: &mut Vec<UiReq
     if let Some(folder) = chosen {
         state.open_template(&folder);
     }
+}
+
+/// The list of installed templates the picker and the launcher's Templates tab share: each with
+/// Use, its name, description and tags, then Refresh. Returns the folder of the template chosen.
+pub fn template_list(ui: &mut egui::Ui, state: &EditorState, language: Language, max_height: f32, requests: &mut Vec<UiRequest>) -> Option<PathBuf> {
+    let code = language.code();
+    let mut chosen = None;
+    let packages = &state.ui.packages;
+    let templates: Vec<_> = packages.packs.iter().filter(|pack| pack.tab == PackTab::Template && pack.enabled && pack.problem.is_none() && !pack.shadowed).collect();
+    if packages.reading {
+        ui.spinner();
+    } else if templates.is_empty() {
+        ui.colored_label(theme::text_dim(), language.t(Message::TemplatePickerEmpty));
+    }
+    egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+        for pack in templates {
+            ui.horizontal(|ui| {
+                if ui.button(language.t(Message::PackUseTemplate)).clicked() {
+                    chosen = Some(pack.path.clone());
+                }
+                let description = pack.i18n.get(code).and_then(|texts| texts.description.clone()).unwrap_or_default();
+                ui.label(pack.display_name(code)).on_hover_text(description);
+                if !pack.tags.is_empty() {
+                    ui.label(egui::RichText::new(pack.tags.join(", ")).small().color(theme::text_dim()));
+                }
+            });
+        }
+    });
+    if ui.button(language.t(Message::PackRefresh)).clicked() {
+        requests.push(UiRequest::RefreshPacks);
+    }
+    chosen
 }
 
 /// What the dialog was asked for in a frame.
