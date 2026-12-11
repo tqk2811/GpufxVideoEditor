@@ -32,12 +32,16 @@ pub(super) fn show(ui: &egui::Ui, state: &EditorState, picture: Rect) {
     if picture.width() < 1.0 || picture.height() < 1.0 {
         return;
     }
-    let shown = placeholders(state.project(), state.playhead());
+    paint(ui, state.project(), state.playhead(), picture, state.language());
+}
+
+/// Draws the placeholders of `project` at `t` over `picture`, the frame on the screen.
+pub(super) fn paint(ui: &egui::Ui, project: &Project, t: Time, picture: Rect, language: crate::i18n::Language) {
+    let shown = placeholders(project, t);
     if shown.is_empty() {
         return;
     }
     let painter = ui.painter_at(picture);
-    let language = state.language();
     for (index, rect) in shown {
         let min = picture.min + Vec2::new(rect.x as f32 * picture.width(), rect.y as f32 * picture.height());
         let area = Rect::from_min_size(min, Vec2::new(rect.width as f32 * picture.width(), rect.height as f32 * picture.height()));

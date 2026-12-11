@@ -63,6 +63,8 @@ pub enum FileDialog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Discard {
     NewProject,
+    /// The project made from a template, which [`crate::editor::UiState::template_apply`] holds.
+    Template,
     OpenProject,
     Close,
 }
@@ -83,7 +85,7 @@ impl Prompt {
     pub fn question(self, overwriting: Option<&str>) -> Message {
         match self {
             Self::OverwritePackage => Message::PromptOverwritePackage(overwriting.unwrap_or_default().to_owned()),
-            Self::DiscardFor(Discard::NewProject) => Message::PromptDiscardForNew,
+            Self::DiscardFor(Discard::NewProject | Discard::Template) => Message::PromptDiscardForNew,
             Self::DiscardFor(Discard::OpenProject) => Message::PromptDiscardForOpen,
             Self::DiscardFor(Discard::Close) => Message::PromptDiscardForClose,
             Self::CancelExportForClose => Message::PromptCancelExport,
@@ -98,6 +100,8 @@ pub enum Request {
     /// To the file it came from, or through the Save dialog when it has none.
     SaveProject,
     NewProject,
+    /// The project the template dialog made, in place of the open one.
+    NewFromTemplate,
     OpenProject,
     SaveProjectAs,
     PickClip { track: usize },
@@ -243,6 +247,15 @@ pub struct Tasks {
     overwrite: Option<PendingOverwrite>,
 }
 
+/// Puts the project the template dialog made in place of the open one, if it made one.
+fn open_template(state: &mut EditorState) -> Action {
+    if state.open_template_project() {
+        Action::ProjectReplaced
+    } else {
+        Action::Nothing
+    }
+}
+
 fn name_of(path: &Path) -> String {
     clip_label(&path.to_string_lossy()).to_owned()
 }
@@ -309,6 +322,8 @@ impl Tasks {
                 state.new_project();
                 Action::ProjectReplaced
             }
+            Request::NewFromTemplate if state.is_dirty() => self.start_prompt(Prompt::DiscardFor(Discard::Template)),
+            Request::NewFromTemplate => open_template(state),
             Request::OpenProject if state.is_dirty() => self.start_prompt(Prompt::DiscardFor(Discard::OpenProject)),
             Request::OpenProject => {
                 self.open_base = Some(state.revision());
@@ -490,6 +505,7 @@ impl Tasks {
                         state.new_project();
                         Action::ProjectReplaced
                     }
+                    Prompt::DiscardFor(Discard::Template) => open_template(state),
                     Prompt::DiscardFor(Discard::OpenProject) => {
                         self.open_base = Some(state.revision());
                         self.start_dialog(FileDialog::OpenProject)
@@ -1115,6 +1131,25 @@ mod tests {
         assert_eq!(tasks.on_arrival(&mut state, read(load, "b.json", Ok(opened.clone()))), Action::ProjectReplaced);
         assert_eq!(state.project(), &opened);
         assert!(!state.is_dirty());
+    }
+
+    #[test]
+    fn a_project_from_a_template_replaces_the_open_one_unsaved_once_agreed() {
+        let (mut tasks, mut state) = (Tasks::default(), with_tracks());
+        state.add_track(TrackKind::Video);
+        let made = Project { tracks: Vec::new(), ..state.project().clone() };
+        state.ui.template_apply.made = Some((made.clone(), "Vlog".to_owned()));
+        assert_eq!(tasks.begin(&mut state, Request::NewFromTemplate), Action::ShowPrompt(Prompt::DiscardFor(Discard::Template)), "the open project has changes");
+        let prompt = Prompt::DiscardFor(Discard::Template);
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt, accepted: false }), Action::Nothing);
+        assert_ne!(state.project(), &made);
+        assert_eq!(tasks.begin(&mut state, Request::NewFromTemplate), Action::ShowPrompt(prompt));
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt, accepted: true }), Action::ProjectReplaced);
+        assert_eq!(state.project(), &made);
+        assert!(state.is_dirty() && state.project_file().is_none(), "a new project, not saved yet");
+        assert!(state.ui.template_apply.made.is_none() && state.ui.template_apply.session.is_none());
+        assert_eq!(tasks.begin(&mut state, Request::NewFromTemplate), Action::ShowPrompt(prompt), "still unsaved");
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt, accepted: true }), Action::Nothing, "nothing was made");
     }
 
     #[test]

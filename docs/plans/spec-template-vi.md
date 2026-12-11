@@ -73,3 +73,18 @@ Video mẫu dùng để kiểm thiết kế: "Em tập làm bác sĩ" (dọc 108
 ## Câu hỏi còn mở
 
 Chưa có.
+
+## Đã làm (bước 3)
+
+Dùng template, nhánh `feat/template-apply` (2026-12-11). Phần lõi không có cửa sổ ở [template_apply.rs](../../crates/gpufx-editor/src/template_apply.rs), hộp thoại ở [ui/template_apply.rs](../../crates/gpufx-editor/src/ui/template_apply.rs).
+
+- Lối vào: nút "Dùng" trên dòng template ở tab Template của cửa sổ quản lý gói, và File > Mới từ template… (một cửa sổ nhỏ liệt kê template đã cài, đang bật, không lỗi). Cả hai gọi `EditorState::open_template(folder)`; launcher sau này gọi lại hàm này. Phần lõi (`TemplateSession`) tách khỏi cửa sổ nên launcher dùng lại được.
+- Hộp thoại (cửa sổ modal): bên trái danh sách ô theo số (ảnh thu nhỏ của media đã gán hoặc số ô, nhãn đã dịch, loại, thời lượng ô = clip dài nhất của ô, tên file đã gán hoặc "Trống", nút "Chọn..." và "Xoá"; ô chữ là ô sửa nội dung). Nút "Điền các ô trống..." chọn nhiều file, điền lần lượt các ô trống hợp loại theo số ô. Thả một file lên một ô thì gán ô đó; thả nhiều file, hoặc thả ra chỗ khác trong hộp thoại, thì điền lần lượt. File không hợp ô nào hoặc không đọc được thì báo dưới đáy. Bên phải là preview của template đang điền (ô trống hiện khung chờ có số), dưới là thanh thời gian kéo/bấm để tua; bấm một ô thì preview tua tới lần đầu ô xuất hiện và thanh tô mọi khoảng ô đó xuất hiện. Nút Tạo, Huỷ (hoặc Esc).
+- Preview: lúc hộp thoại mở, preview chính vẽ project của hộp thoại tại thời điểm của hộp thoại (revision riêng, bit cao nhất bật, không trùng revision project đang mở), tắt so sánh trước/sau và không phát; đóng hộp thoại thì quay lại project đang mở. Mở hộp thoại thì dừng phát.
+- Kiểm loại: `video` nhận file có hình động không phải ảnh, `image` nhận ảnh, `media` cả hai, `audio` nhận file có tiếng (kể cả video có tiếng). File được dò trên một thread (ảnh theo đuôi file, còn lại dò luồng như thumbnail).
+- Tạo: dựng project từ `project.json`, đường dẫn tương đối thành tuyệt đối trong thư mục template đã cài. Ô có media: `source` là file, `source_in` = 0, giữ `start`, `duration` và mọi thứ khác của clip (effect, keyframe, animation, transition, tốc độ). Video ngắn hơn ô không đổi gì thêm: bộ giải mã giữ khung cuối khi quá cuối file. Ô hình được đặt `placement` phủ kín hộp của ô (fill), căn giữa hộp; hộp là vị trí nghỉ của clip theo tỉ lệ `slot.aspect` (không có thì tỉ lệ khung xuất). Ô bỏ trống giữ ô trống; ô `audio` mà người dùng xoá nhạc đóng gói thì thành ô trống. Ô chữ thay `text.content`, để trống thì giữ chữ của template. Project đang mở có thay đổi chưa lưu thì hỏi như "Dự án mới". Project mới chưa có file, tính là chưa lưu; dấu `slot` của clip vẫn giữ.
+- TẠM (2026-12-11, chờ user chốt):
+  - Engine chưa có cắt theo khung (mask), nên ô không phủ cả khung (vd collage) thì hình fill tràn ra ngoài hộp của ô, chỉ khung xuất cắt; ô phủ cả khung thì đúng là fill cắt.
+  - Thanh thời gian chỉ tua, chưa có nút phát.
+  - Dò file chạy đồng bộ trên thread riêng mỗi lần chọn; nút Tạo tắt khi còn file đang dò.
+  - Thời lượng ô hiện là clip dài nhất cùng số.

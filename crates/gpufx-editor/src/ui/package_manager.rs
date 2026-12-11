@@ -155,7 +155,7 @@ fn confirm_removal(ui: &mut egui::Ui, language: Language, ui_state: &mut Package
 /// The height of a row of the pack table: every row is one line, so only the rows in view are drawn.
 const ROW_HEIGHT: f32 = 24.0;
 /// The widths of the columns after the name: enabled, version, source, items, size, actions.
-const COLUMN_WIDTHS: [f32; 6] = [24.0, 80.0, 90.0, 50.0, 70.0, 170.0];
+const COLUMN_WIDTHS: [f32; 6] = [24.0, 80.0, 90.0, 50.0, 70.0, 220.0];
 /// The narrowest the name column gets; the table scrolls sideways below that.
 const MIN_NAME_WIDTH: f32 = 180.0;
 
@@ -349,6 +349,9 @@ fn pack_row(ui: &mut egui::Ui, language: Language, packs: &[InstalledPack], pack
     cell(ui, w_items, |ui| ui.label(pack.items.to_string()));
     cell(ui, w_size, |ui| ui.label(sizes_label([pack])));
     cell(ui, w_actions, |ui| {
+        if pack.tab == PackTab::Template && ui.add_enabled(pack.enabled && pack.problem.is_none() && !busy, egui::Button::new(language.t(Message::PackUseTemplate))).clicked() {
+            requests.push(UiRequest::UseTemplate { index });
+        }
         if ui.button(language.t(Message::PackOpenFolder)).clicked() {
             requests.push(UiRequest::OpenPackFolder { index });
         }
