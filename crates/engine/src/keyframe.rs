@@ -266,8 +266,8 @@ pub struct ClipTransform {
     /// frame (see [`crate::Project::follow_pin`]): when set, the picture is drawn warped by it
     /// rather than placed by `follow` (see [`ClipTransform::pinned_corners`]).
     pub pin: Option<crate::tracker::homography::Homography>,
-    /// The rectangle of the frame the placed picture is cut to, after everything above (see
-    /// [`Clip::crop`]).
+    /// The rectangle the placed picture is cut to, in parts of its box as placed by everything
+    /// above (see [`Clip::crop`]).
     pub crop: Option<crate::ClipCrop>,
 }
 

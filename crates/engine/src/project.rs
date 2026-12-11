@@ -340,10 +340,15 @@ pub struct Clip {
     /// Absent on every other clip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<ClipSlot>,
-    /// Cuts the placed picture to a rectangle of the frame, after every move, turn and animation:
-    /// what falls outside is transparent. Used by a template slot to keep its media in the box of
-    /// the slot (see `docs/plans/spec-template-vi.md`), and by the user as "Crop frame". Static,
-    /// not keyframed. Absent: no cut. Ignored on audio tracks and censor clips.
+    /// Cuts the placed picture to a rectangle measured on the clip's own box (see [`ClipCrop`]),
+    /// so the cut moves and scales with the clip: its place, keyframes, motion path, animation and
+    /// tracking. What falls outside is transparent. On a compound clip it is the frame of a layer:
+    /// the compound moves the frame with everything inside, while the clips inside move, zoom and
+    /// pan on their own, cut to the frame. The rectangle stays upright: it does not turn with a
+    /// rotation, nor bend with a corner pin. Used by a template slot to keep its media in the box
+    /// of the slot while the box moves (see `docs/plans/spec-template-vi.md`), and by the user as
+    /// "Crop frame". Not keyframed itself. Absent: no cut. Ignored on audio tracks and censor
+    /// clips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<ClipCrop>,
 }
@@ -1325,26 +1330,34 @@ pub struct ClipPlacement {
     pub width: f64,
 }
 
-/// A rectangle of the output frame a clip is cut to (see [`Clip::crop`]), in parts of the frame.
+/// The rectangle a clip is cut to (see [`Clip::crop`]), in parts of the clip's own placed box (its
+/// rectangle before rotation, see [`crate::ClipTransform::rect`]) at each moment: `0, 0, 1, 1` is
+/// the whole box. Since it is measured on the box, it moves and scales with the clip.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClipCrop {
-    /// Left edge, in parts of the frame width.
+    /// Left edge, in parts of the box width.
     pub x: f64,
-    /// Top edge, in parts of the frame height.
+    /// Top edge, in parts of the box height.
     pub y: f64,
-    /// Width, in parts of the frame width.
+    /// Width, in parts of the box width.
     pub width: f64,
-    /// Height, in parts of the frame height.
+    /// Height, in parts of the box height.
     pub height: f64,
 }
 
 impl ClipCrop {
-    /// The smallest side of a crop, in parts of the frame.
+    /// The smallest side of a crop, in parts of the box.
     pub const MIN_SIZE: f64 = 0.001;
 
+    /// The crop that leaves `area` (in parts of the frame) of a clip whose box is `placed`, or
+    /// `None` when `placed` has no size.
+    pub fn of_area(area: PlacedRect, placed: PlacedRect) -> Option<Self> {
+        (placed.width > 0.0 && placed.height > 0.0).then(|| Self { x: (area.x - placed.x) / placed.width, y: (area.y - placed.y) / placed.height, width: area.width / placed.width, height: area.height / placed.height })
+    }
+
     /// Whether every number is finite, the sides are at least [`Self::MIN_SIZE`] and the edges lie
-    /// within [`MAX_PLACEMENT_OFFSET`] of the frame.
+    /// within [`MAX_PLACEMENT_OFFSET`] of the box.
     pub fn is_valid(self) -> bool {
         [self.x, self.y, self.width, self.height].iter().all(|v| v.is_finite())
             && self.width >= Self::MIN_SIZE
@@ -1355,14 +1368,14 @@ impl ClipCrop {
             && (self.y + self.height).abs() <= MAX_PLACEMENT_OFFSET
     }
 
-    /// Whether the crop leaves the whole frame, so cutting to it changes nothing.
-    pub fn covers_frame(self) -> bool {
+    /// Whether the crop leaves the whole box, so cutting to it changes nothing.
+    pub fn covers_box(self) -> bool {
         self.x <= 0.0 && self.y <= 0.0 && self.x + self.width >= 1.0 && self.y + self.height >= 1.0
     }
 
-    /// The crop as a placed rectangle.
-    pub fn rect(self) -> PlacedRect {
-        PlacedRect { x: self.x, y: self.y, width: self.width, height: self.height }
+    /// The crop in parts of the frame, on a clip whose box is `placed` now.
+    pub fn in_frame(self, placed: PlacedRect) -> PlacedRect {
+        PlacedRect { x: placed.x + self.x * placed.width, y: placed.y + self.y * placed.height, width: self.width * placed.width, height: self.height * placed.height }
     }
 }
 

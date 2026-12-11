@@ -434,8 +434,9 @@ fn picture_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: 
     }
 }
 
-/// The crop rectangle of a clip ("Crop frame"): a check box turns it on (the whole frame to start
-/// with) or off, and four numbers in parts of the frame set it.
+/// The crop rectangle of a clip ("Crop frame"): a check box turns it on (the whole box of the clip
+/// to start with) or off, and four numbers in parts of the clip's own box set it, so the cut moves
+/// with the clip.
 fn crop_rows(ui: &mut egui::Ui, state: &mut EditorState, crop: Option<engine::ClipCrop>) {
     let language = state.language();
     let mut on = crop.is_some();

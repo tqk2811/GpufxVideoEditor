@@ -1608,11 +1608,13 @@ impl D3d12Compositor {
     /// [`StillImage::margin`]).
     fn place(&mut self, picture: ImageId, transform: ClipTransform, source_aspect: f64, margin: (f64, f64), through_alpha: bool, info: &FrameInfo) -> Result<ImageId, String> {
         let placed = self.place_blurred(picture, transform, source_aspect, margin, through_alpha, info)?;
-        // The crop cuts what the clip finally draws, blur included, so nothing spills past it.
-        let Some(crop) = transform.crop.filter(|crop| !crop.covers_frame()) else {
+        // The crop cuts what the clip finally draws, blur included, so nothing spills past it. It is
+        // measured on the clip's box as placed now, so it moves with the clip.
+        let Some(crop) = transform.crop.filter(|crop| !crop.covers_box()) else {
             return Ok(placed);
         };
-        match self.crop(placed, crop.rect(), info) {
+        let rect = crop.in_frame(transform.rect(f64::from(self.width) / f64::from(self.height), source_aspect));
+        match self.crop(placed, rect, info) {
             Ok(cropped) => Ok(cropped),
             Err(message) => {
                 self.release_image(placed);

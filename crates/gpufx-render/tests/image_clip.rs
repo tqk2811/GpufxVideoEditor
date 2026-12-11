@@ -305,8 +305,9 @@ fn a_clip_longer_than_five_seconds_keeps_showing_the_picture_and_the_file_is_rea
     assert_eq!(first, late, "the same picture past five seconds, the file not read again");
 }
 
-/// A crop (`Clip::crop`) keeps the picture inside its rectangle of the frame: past it is what lies
-/// below (black here), whether the clip is placed plainly, turned or fills the frame.
+/// A crop (`Clip::crop`) keeps the picture inside its rectangle, measured on the clip's own box:
+/// past it is what lies below (black here), whether the clip fills the frame, is placed wider than
+/// it or is turned (the cut stays upright).
 #[test]
 fn a_cropped_clip_draws_nothing_outside_its_rectangle() {
     let _lock = gpu_lock();
@@ -317,7 +318,7 @@ fn a_cropped_clip_draws_nothing_outside_its_rectangle() {
     let crop = r#","crop":{"x":0.25,"y":0.25,"width":0.5,"height":0.5}"#;
     for (what, extra) in [
         ("filling the frame", crop.to_owned()),
-        ("placed wider than the frame", format!(r#","placement":{{"x":-0.5,"y":-0.5,"width":2.0}}{crop}"#)),
+        ("placed wider than the frame", r#","placement":{"x":-0.5,"y":-0.5,"width":2.0},"crop":{"x":0.375,"y":0.375,"width":0.25,"height":0.25}"#.to_owned()),
         ("turned", format!(r#","motion":{{"rotation":10}}{crop}"#)),
     ] {
         let mut capture = Capture::new(&[1]);
@@ -338,5 +339,111 @@ fn a_cropped_clip_draws_nothing_outside_its_rectangle() {
                 }
             }
         }
+    }
+}
+
+fn project_with_compounds(tracks: &str, compounds: &str) -> String {
+    format!(r#"{{"version":1,"output":{{"width":{WIDTH},"height":{HEIGHT},"frame_rate":{{"num":90000,"den":{FRAME}}}}},"tracks":[{tracks}],"compounds":[{compounds}]}}"#)
+}
+
+/// X keyframes from `from` at the start of a clip to `to` two frames later.
+fn slide_x(from: f64, to: f64) -> String {
+    format!(r#""motion":{{"keyframes":{{"x":[{{"at":0,"value":{from}}},{{"at":{},"value":{to}}}]}}}}"#, 2 * FRAME)
+}
+
+/// Checks every pixel of `frame` against `expected` (`None`: an edge, not checked).
+#[track_caller]
+fn assert_frame(frame: &[u8], what: &str, expected: impl Fn(u32, u32) -> Option<[i32; 3]>) {
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            if let Some(colour) = expected(x, y) {
+                assert_near(pixel(frame, x, y), colour, 8, &format!("{what}: ({x}, {y})"));
+            }
+        }
+    }
+}
+
+/// Whether `v` is within a pixel of one of `edges`.
+fn near(v: u32, edges: &[u32]) -> bool {
+    edges.iter().any(|edge| v.abs_diff(*edge) <= 1)
+}
+
+const RED: [i32; 3] = [255, 0, 0];
+const GREEN: [i32; 3] = [0, 255, 0];
+const BLACK: [i32; 3] = [0, 0, 0];
+
+/// A clip whose X slides keeps its crop on its moving box: the cut moves with it, and nothing of
+/// the picture shows outside the box where it is at each moment.
+#[test]
+fn a_moving_cropped_clip_shows_nothing_outside_its_moved_box() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let scratch = Scratch::new("crop-moving");
+    let red = scratch.png("red.png", (WIDTH, HEIGHT), |_, _| [255, 0, 0, 255]);
+    // Half the frame, at y 9..27; the crop keeps the middle half of its width.
+    let extra = format!(r#","placement":{{"x":0.0,"y":0.25,"width":0.5}},{},"crop":{{"x":0.25,"y":0.0,"width":0.5,"height":1.0}}"#, slide_x(0.0, 0.5));
+    let mut capture = Capture::new(&[0, 2]);
+    run(&gpu, &project_json(&image_track(&red, 3, &extra)), &mut capture).expect("rendered");
+    // Frame 0: the box is x 0..32, cut to 8..24. Frame 2: the box is x 32..64, cut to 40..56.
+    for (frame, (left, right)) in [(0, (8, 24)), (2, (40, 56))] {
+        assert_frame(capture.frame(frame), &format!("frame {frame}"), |x, y| {
+            if near(x, &[left, right]) || near(y, &[9, 27]) {
+                return None;
+            }
+            Some(if (left..right).contains(&x) && (9..27).contains(&y) { RED } else { BLACK })
+        });
+    }
+}
+
+/// Red where the picture's x is below 16, green past it.
+fn red_then_green(scratch: &Scratch) -> PathBuf {
+    scratch.png("split.png", (WIDTH, HEIGHT), |x, _| if x < 16 { [255, 0, 0, 255] } else { [0, 255, 0, 255] })
+}
+
+/// A compound clip as a layer: its crop is the frame (x 16..48, y 9..27). The frame stays while
+/// the clip inside it pans right: the content moves inside the frame and stays cut to it.
+#[test]
+fn the_content_of_a_framed_layer_moves_while_the_frame_stays() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let scratch = Scratch::new("frame-content");
+    let inner = image_track(&red_then_green(&scratch), 3, &format!(",{}", slide_x(0.0, 0.25)));
+    let layer = format!(r#"{{"clips":[{{"source":"compound:1","start":0,"source_in":0,"duration":{},"crop":{{"x":0.25,"y":0.25,"width":0.5,"height":0.5}}}}]}}"#, 3 * FRAME);
+    let mut capture = Capture::new(&[0, 2]);
+    run(&gpu, &project_with_compounds(&layer, &format!(r#"{{"id":"1","tracks":[{inner}]}}"#)), &mut capture).expect("rendered");
+    // Frame 0: the frame shows the picture's x 16..48, green. Frame 2: the picture moved 16
+    // pixels right, so the frame shows its x 0..32: red up to 32, then green.
+    for (frame, split) in [(0, 16), (2, 32)] {
+        assert_frame(capture.frame(frame), &format!("frame {frame}"), |x, y| {
+            if near(x, &[16, 48, split]) || near(y, &[9, 27]) {
+                return None;
+            }
+            let inside = (16..48).contains(&x) && (9..27).contains(&y);
+            Some(if !inside { BLACK } else if x < split { RED } else { GREEN })
+        });
+    }
+}
+
+/// The layer's frame slides left 16 pixels while the content inside pans right 16 pixels: the
+/// frame carries the content along, the content's own move shows inside the moved frame.
+#[test]
+fn a_framed_layer_and_its_content_move_together() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let scratch = Scratch::new("frame-both");
+    let inner = image_track(&red_then_green(&scratch), 3, &format!(",{}", slide_x(0.0, 0.25)));
+    let layer = format!(r#"{{"clips":[{{"source":"compound:1","start":0,"source_in":0,"duration":{},{},"crop":{{"x":0.25,"y":0.25,"width":0.5,"height":0.5}}}}]}}"#, 3 * FRAME, slide_x(0.0, -0.25));
+    let mut capture = Capture::new(&[0, 2]);
+    run(&gpu, &project_with_compounds(&layer, &format!(r#"{{"id":"1","tracks":[{inner}]}}"#)), &mut capture).expect("rendered");
+    // Frame 0: the frame is x 16..48, green. Frame 2: the frame is x 0..32 and the content sits
+    // where it began on screen (moved right inside a frame moved left): red to 16, then green.
+    for (frame, (left, right, split)) in [(0, (16, 48, 16)), (2, (0, 32, 16))] {
+        assert_frame(capture.frame(frame), &format!("frame {frame}"), |x, y| {
+            if near(x, &[left, right, split]) || near(y, &[9, 27]) {
+                return None;
+            }
+            let inside = (left..right).contains(&x) && (9..27).contains(&y);
+            Some(if !inside { BLACK } else if x < split { RED } else { GREEN })
+        });
     }
 }
