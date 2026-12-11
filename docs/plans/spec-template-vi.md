@@ -24,8 +24,8 @@ Video mẫu dùng để kiểm thiết kế: "Em tập làm bác sĩ" (dọc 108
   - `packages/<khoá>`: bản sao các gói hiệu ứng, sticker, animation, font mà template dùng, lấy lại cách chép của lưu kèm gói (`project_bundle.rs`).
 - Gói đi kèm luôn được ưu tiên (user chốt 2026-12-11): project làm từ template ghi `template: "<id>"` (`engine::Project::template`), và khi phân giải mọi khoá gói (shader gpufx, sticker, animation, font, audio filter, kiểu chữ…) thì `packages/` của template đã cài là gốc gói đứng đầu thứ tự tìm, trước gói kèm app và gói user cùng khoá (`ProjectPaths::with_template` trong `crates/d3d12-backend/src/paths.rs`). Project có cả bundle thì bundle đứng trước template.
 - Cài template không chép gói nào ra gốc user: các gói nằm lại trong thư mục template và chỉ project của template dùng (`template_install::finish`). Lý do: đơn giản, chỉ có một bản được dùng, template không phụ thuộc bản đã cài, gỡ template không để lại gì. Gói đi kèm không hiện trong danh sách gói đã cài và thư viện của project khác.
-- Gói người dùng đã tắt (`disabled.json`) vẫn tắt cả bản trong template hay bundle: công tắc là của người dùng, và preview báo "gói đang tắt" nên biết lý do. TẠM (2026-12-11, agent tự chọn, chờ user chốt).
-- MCP (`roots_only`) vẫn dùng gói của template (đã cài trong gốc user) nhưng không dùng bundle cạnh project, theo luật cũ không nạp shader từ cạnh project cho agent. TẠM (2026-12-11, agent tự chọn, chờ user chốt). Xuất từ MCP thì tiến trình con nhận đúng các gốc của MCP.
+- Gói người dùng đã tắt (`disabled.json`) vẫn tắt cả bản trong template hay bundle: công tắc là của người dùng, và preview báo "gói đang tắt" nên biết lý do. (user chốt 2026-12-12).
+- MCP (`roots_only`) vẫn dùng gói của template (đã cài trong gốc user) nhưng không dùng bundle cạnh project, theo luật cũ không nạp shader từ cạnh project cho agent. (user chốt 2026-12-12). Xuất từ MCP thì tiến trình con nhận đúng các gốc của MCP.
 - Chưa làm: preview animation/audio filter của gói template trong phiên MCP (thư viện của phiên đọc từ gốc đã cài).
 
 ## Ô chờ (placeholder)
@@ -67,7 +67,7 @@ Chi tiết tool ở mục "Tool template" của [spec-mcp-server-vi.md](spec-mcp
 
 - `template_list`: template đã cài (bản đang dùng của mỗi khoá): id, tên và mô tả đã dịch, tag, tỉ lệ, thời lượng, bật/tắt, các ô (index, kind, nhãn đã dịch, thời lượng = clip dài nhất, các khoảng xuất hiện, `default_media` của ô audio có nhạc đóng gói). Template đọc lỗi thì có `problem` thay cho các ô.
 - `template_apply {id, slots: [{index, path} | {index, text}], expected_revision?, discard_changes?}`: tạo project mới như hộp thoại (cùng hàm `template_apply::apply`), thay project của phiên. Project mới không có file, tính là chưa lưu; `project_save` mới ghi. Cửa sổ có thay đổi chưa lưu thì luôn từ chối như `project_new`.
-  - TẠM (2026-12-11, agent tự chọn, chờ user chốt): ô nhận sai thứ (`wrong_kind`, `no_slot`, `source_not_found`, `invalid_source`) được báo trong `errors` và giữ thứ template có sẵn, project vẫn được tạo (không huỷ cả lệnh). Ô không gửi giữ nhạc/chữ của template. Template đang tắt trả `template_disabled`.
+  - (user chốt 2026-12-12): ô nhận sai thứ (`wrong_kind`, `no_slot`, `source_not_found`, `invalid_source`) được báo trong `errors` và giữ thứ template có sẵn, project vẫn được tạo (không huỷ cả lệnh). Ô không gửi giữ nhạc/chữ của template. Template đang tắt trả `template_disabled`.
 - `template_save {name, description?, tags?, slots?: [{track, clip, index?, label?}], out?, overwrite?, install?, expected_revision?}`: lưu project đang mở thành template bằng cùng hàm lõi của "Lưu làm template" (`template_save::save_template`), mặc định cài luôn vào thư mục người dùng; `install: false` chỉ ghi file `.zip.gpufxpack`. Trả `{id, path, slots, installed, errors, warnings}`. `out` vắng thì cửa sổ mở hộp thoại Save hỏi user và lệnh chờ (đóng hộp thoại thì `cancelled`), headless thì `out_required`; `out` đã có file thì `exists` trừ khi `overwrite: true` (user chốt 2026-12-11). Chi tiết ở [spec-mcp-server-vi.md](spec-mcp-server-vi.md).
 - Template cài/gỡ qua `package_install`/`package_remove` sẵn có.
 
@@ -98,7 +98,7 @@ Lưu làm template, nhánh `feat/templates` (2026-12-11). Phần lõi không có
 - Dựng gói (`build_folder`): media cố định chép (hard link khi được) bằng `project_bundle::bundle_media`, gói đã dùng bằng `package_manager::backup_used_packs` (gói kèm template/bundle được ưu tiên như khi lưu kèm gói), rồi dời lên `media/`, `packages/` của gói; `project.json` có đường dẫn tương đối; `requires` = các khoá gói trong `packages/`; `labels` khoá `slot<số>`; `aspect` = khung xuất rút gọn; `duration_ms` = cuối clip cuối; `version` `1.0.0`; `project.template` bỏ trống.
 - Preview: một khung `preview.webp` (WebP lossless, cạnh dài 540) ở thời điểm (trong 12 điểm chia đều) có nhiều ô rỗng hiện nhất, render bằng compositor rồi vẽ khung tối có viền và số ô. Không có GPU hoặc GPU dựng lỗi thì dựng trên CPU bằng adapter phần mềm WARP của D3D12 (`Gpu::create_software`), rồi cảnh báo rõ: dòng trạng thái màu cảnh báo ở cửa sổ, mục `cpu_preview` trong `warnings` của `template_save`. CPU cũng lỗi thì lưu thất bại kèm lý do, không lưu thiếu preview (user chốt 2026-12-11).
 - Test vòng: `a_saved_template_installs_and_fills_back_into_a_project` (project → lưu template → cài → `load_template` → `apply` → ô đúng số/loại, media ô không chép, nhạc giữ, ảnh gán vào ô góc bị cắt đúng hộp).
-- TẠM (2026-12-11, agent tự chọn, chờ user chốt):
+- (user chốt 2026-12-12):
   - id template lấy từ tên (chữ thường, số, `-`; không có thì `template`); lưu lại cùng tên thì thay template đã cài cùng id.
   - Loại ô hình mặc định là `media` (nhận cả video và ảnh), hộp thoại chưa cho đổi sang `video`/`image`.
   - Nhãn ô nhập một ngôn ngữ, ghi làm nhãn tiếng Anh; chưa ghi `i18n/`.
@@ -114,7 +114,7 @@ Dùng template, nhánh `feat/template-apply` (2026-12-11). Phần lõi không c�
 - Preview: lúc hộp thoại mở, preview chính vẽ project của hộp thoại tại thời điểm của hộp thoại (revision riêng, bit cao nhất bật, không trùng revision project đang mở), tắt so sánh trước/sau và không phát; đóng hộp thoại thì quay lại project đang mở. Mở hộp thoại thì dừng phát.
 - Kiểm loại: `video` nhận file có hình động không phải ảnh, `image` nhận ảnh, `media` cả hai, `audio` nhận file có tiếng (kể cả video có tiếng). File được dò trên một thread (ảnh theo đuôi file, còn lại dò luồng như thumbnail).
 - Tạo: dựng project từ `project.json`, đường dẫn tương đối thành tuyệt đối trong thư mục template đã cài. Ô có media: `source` là file, `source_in` = 0, giữ `start`, `duration` và mọi thứ khác của clip (effect, keyframe, animation, transition, tốc độ). Video ngắn hơn ô không đổi gì thêm: bộ giải mã giữ khung cuối khi quá cuối file. Ô hình được đặt `placement` phủ kín hộp của ô (fill), căn giữa hộp; hộp là vị trí nghỉ của clip theo tỉ lệ `slot.aspect` (không có thì tỉ lệ khung xuất). Ô bỏ trống giữ ô trống; ô `audio` mà người dùng xoá nhạc đóng gói thì thành ô trống. Ô chữ thay `text.content`, để trống thì giữ chữ của template. Project đang mở có thay đổi chưa lưu thì hỏi như "Dự án mới". Project mới chưa có file, tính là chưa lưu; dấu `slot` của clip vẫn giữ.
-- TẠM (2026-12-11, chờ user chốt):
+- (user chốt 2026-12-12):
   - Thanh thời gian chỉ tua, chưa có nút phát.
   - Dò file chạy đồng bộ trên thread riêng mỗi lần chọn; nút Tạo tắt khi còn file đang dò.
   - Thời lượng ô hiện là clip dài nhất cùng số.

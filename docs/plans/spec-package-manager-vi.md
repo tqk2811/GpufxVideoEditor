@@ -27,7 +27,7 @@ Gói hiệu ứng gpufx (manifest có `used_for` chứa `gpufx`, xem `external/F
 ## Bật/tắt
 
 - Danh sách gói tắt nằm ở `packages/disabled.json` của gốc user (mảng khoá). Đọc từ mọi gốc, chỉ ghi vào gốc user.
-- Gói tắt không được nạp ở đâu cả: mọi hàm quét thư viện bỏ qua nó, `ProjectPaths` không phân giải gói shader tắt (`package_path` trả `None`) và trả `AssetProblem::PackDisabled` cho asset của gói tắt. Editor, MCP và export đều đi qua các đường đó. Khoá tắt áp cả cho bản đi kèm project (bundle, template), TẠM (2026-12-11, chờ user chốt).
+- Gói tắt không được nạp ở đâu cả: mọi hàm quét thư viện bỏ qua nó, `ProjectPaths` không phân giải gói shader tắt (`package_path` trả `None`) và trả `AssetProblem::PackDisabled` cho asset của gói tắt. Editor, MCP và export đều đi qua các đường đó. Khoá tắt áp cả cho bản đi kèm project (bundle, template), (user chốt 2026-12-12).
 
 ## Thứ tự gốc gói của một project
 
