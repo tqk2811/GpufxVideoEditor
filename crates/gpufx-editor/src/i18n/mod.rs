@@ -214,6 +214,10 @@ pub enum Message {
     NothingToExport,
     ExportProgress { done: i64, total: i64 },
     ExportFinished { frames: i64, path: String, encoder: String },
+    /// An export finished, leaving out `count` template slots with no media.
+    ExportLeftEmptySlots { count: usize, path: String },
+    /// The placeholder of template slot `index` with no media, on the preview.
+    SlotPlaceholder(u32),
     ExportFinishedSilent { frames: i64, path: String, encoder: String },
     ExportCancelled,
     ExportFailed(String),
@@ -415,6 +419,8 @@ pub enum Message {
     ClipAnimationPackInstalled { name: String, replaced: bool },
     AudioFilterPackInstalled { name: String, replaced: bool },
     TextStylePackInstalled { name: String, replaced: bool },
+    /// A template was installed, with `packs` packs it brings.
+    TemplateInstalled { name: String, replaced: bool, packs: usize },
     /// The Sticker tab has not finished reading the installed packs.
     ReadingStickerPacks,
     /// How many sticker packs or stickers could not be read.
@@ -1622,6 +1628,8 @@ impl Message {
         Message::EditSpeedOfText(track) => on_track("editSpeedOfText", *track),
         Message::EditReverseOfStill(track) => on_track("editReverseOfStill", *track),
         Message::ExportFinished { frames, path, encoder } => Text::key("exportFinished").count("frames", *frames).arg("path", path).arg("encoder", encoder),
+        Message::ExportLeftEmptySlots { count, path } => Text::key("exportLeftEmptySlots").count("count", *count as i64).arg("path", path),
+        Message::SlotPlaceholder(index) => Text::key("slotPlaceholder").arg("index", index),
         Message::ExportFinishedSilent { frames, path, encoder } => Text::key("exportFinishedSilent").count("frames", *frames).arg("path", path).arg("encoder", encoder),
         Message::ExportChildCrashed { code, stderr } if stderr.is_empty() => Text::key("exportChildCrashed").arg("code", code),
         Message::ExportChildCrashed { code, stderr } => Text::key("exportChildCrashedWithDetail").arg("code", code).arg("stderr", stderr),
@@ -1643,6 +1651,7 @@ impl Message {
         Message::StickerPackInstalled { name, replaced } => Text::key("stickerPackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
         Message::FontPackInstalled { name, replaced } => Text::key("fontPackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
         Message::TextStylePackInstalled { name, replaced } => Text::key("textStylePackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
+        Message::TemplateInstalled { name, replaced, packs } => Text::key("templateInstalled").count("count", *packs as i64).arg("verb", install_verb(*replaced)).arg("name", name),
         Message::ClipAnimationPackInstalled { name, replaced } => Text::key("clipAnimationPackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
         Message::AudioFilterPackInstalled { name, replaced } => Text::key("audioFilterPackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
         Message::AudioPackInstalled { name, replaced } => Text::key("audioPackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
@@ -1749,6 +1758,7 @@ fn pack_tab(tab: PackTab) -> Text {
         PackTab::Sfx => "packTab.sfx",
         PackTab::Music => "packTab.music",
         PackTab::Font => "packTab.font",
+        PackTab::Template => "packTab.template",
     })
 }
 
@@ -1808,6 +1818,9 @@ fn import_problem(problem: &ImportProblem) -> Text {
         ImportProblem::WrapperStrayFile(entry) => Text::key("importProblem.wrapperStrayFile").arg("entry", entry),
         ImportProblem::WrapperMissingPackage(entry) => Text::key("importProblem.wrapperMissingPackage").arg("entry", entry),
         ImportProblem::WrapperIdMismatch { wrapper, inner } => Text::key("importProblem.wrapperIdMismatch").arg("wrapper", wrapper).arg("inner", inner),
+        ImportProblem::TemplateStrayFile(entry) => Text::key("importProblem.templateStrayFile").arg("entry", entry),
+        ImportProblem::TemplateMissingProject => Text::key("importProblem.templateMissingProject"),
+        ImportProblem::TemplateBadProject(detail) => Text::key("importProblem.templateBadProject").arg("detail", detail),
     }
 }
 
@@ -1900,6 +1913,7 @@ mod tests {
         Message::NothingToExport,
         Message::ExportProgress { done: 2, total: 2 },
         Message::ExportFinished { frames: 2, path: s(), encoder: s() },
+        Message::SlotPlaceholder(3),
         Message::ExportFinishedSilent { frames: 2, path: s(), encoder: s() },
         Message::ExportCancelled,
         Message::ExportFailed(s()),
@@ -2540,7 +2554,7 @@ mod tests {
             }
         }
         use crate::package_manager::PackTab as Tab;
-        for tab in [Tab::Effect, Tab::Transition, Tab::TextStyle, Tab::SubtitleStyle, Tab::ClipAnimation, Tab::AudioFilter, Tab::Sticker, Tab::Sfx, Tab::Music, Tab::Font] {
+        for tab in [Tab::Effect, Tab::Transition, Tab::TextStyle, Tab::SubtitleStyle, Tab::ClipAnimation, Tab::AudioFilter, Tab::Sticker, Tab::Sfx, Tab::Music, Tab::Font, Tab::Template] {
             all.push(Message::PackTabName(tab));
         }
         let entry_problems = [
@@ -2578,6 +2592,9 @@ mod tests {
             ImportProblem::WrapperStrayFile(s()),
             ImportProblem::WrapperMissingPackage(s()),
             ImportProblem::WrapperIdMismatch { wrapper: s(), inner: s() },
+            ImportProblem::TemplateStrayFile(s()),
+            ImportProblem::TemplateMissingProject,
+            ImportProblem::TemplateBadProject(s()),
         ];
         problems.extend(entry_problems.into_iter().map(|problem| ImportProblem::Entry { entry: s(), problem }));
         all.extend(problems.into_iter().map(Message::PackageImportRefused));
@@ -2589,6 +2606,8 @@ mod tests {
                 Message::PackUsedBy(count),
                 Message::PackRestoreOffer(count),
                 Message::PackRestored(count),
+                Message::ExportLeftEmptySlots { count, path: s() },
+                Message::TemplateInstalled { name: s(), replaced: count == 1, packs: count },
                 Message::StickerPackProblems(count),
                 Message::TextStylePackProblems(count),
                 Message::AudioPackProblems(count),

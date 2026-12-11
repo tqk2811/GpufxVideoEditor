@@ -18,6 +18,7 @@ mod text_inspector;
 mod text_layers;
 mod player;
 mod recovery_dialog;
+mod slot_overlay;
 pub mod theme;
 mod timeline_panel;
 mod top_bar;

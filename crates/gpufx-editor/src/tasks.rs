@@ -182,6 +182,8 @@ pub enum Action {
     StickerPackInstalled,
     /// A font pack was installed: the library must be read again.
     FontPackInstalled,
+    /// A template was installed, maybe with packs of every kind it brings: every library is read again.
+    TemplateInstalled,
     /// A clip animation pack was installed: the library must be read again.
     ClipAnimationPackInstalled,
     /// A text or subtitle style pack was installed: the library must be read again.
@@ -631,6 +633,10 @@ impl Tasks {
                 Ok(ImportOutcome::FontInstalled(installed)) => {
                     state.show_installed_font_pack(&installed);
                     Action::FontPackInstalled
+                }
+                Ok(ImportOutcome::TemplateInstalled(installed)) => {
+                    state.report_info(Message::TemplateInstalled { name: installed.name, replaced: installed.replaced, packs: installed.packs.len() });
+                    Action::TemplateInstalled
                 }
                 Err(problem) => {
                     state.report_refused(Message::PackageImportRefused(problem));

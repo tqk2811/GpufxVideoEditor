@@ -457,6 +457,13 @@ pub(crate) enum Unpacked {
 /// only when `overwrite` allows. A failure leaves the old pack and no half-installed one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn unpack_into_place<R: Read + Seek>(zip: &mut ZipArchive<R>, entries: &[ZipEntry], packages: &Path, type_folder: &str, id: &str, name: &str, overwrite: bool, limits: ExtractLimits, rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>, check_unpacked: impl FnOnce(&Path) -> Result<(), ImportProblem>) -> Result<Unpacked, ImportProblem> {
+    place_pack(packages, type_folder, id, name, overwrite, rename, |temporary| extract_all(zip, entries, temporary, limits), check_unpacked)
+}
+
+/// Like [`unpack_into_place`], with `fill` writing the pack into the temporary folder it is given,
+/// from a zip or from a folder.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn place_pack(packages: &Path, type_folder: &str, id: &str, name: &str, overwrite: bool, rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>, fill: impl FnOnce(&Path) -> Result<(), ImportProblem>, check_unpacked: impl FnOnce(&Path) -> Result<(), ImportProblem>) -> Result<Unpacked, ImportProblem> {
     let target = packages.join(type_folder).join(id);
     let replaced = target.exists();
     if replaced && !overwrite {
@@ -464,7 +471,7 @@ pub(crate) fn unpack_into_place<R: Read + Seek>(zip: &mut ZipArchive<R>, entries
     }
     let temporary = packages.join(TEMPORARY_FOLDER).join(next_temporary_name());
     let result = fs::create_dir_all(&temporary).map_err(|e| ImportProblem::WriteFailed(e.to_string())).and_then(|()| {
-        extract_all(zip, entries, &temporary, limits)?;
+        fill(&temporary)?;
         // What was unpacked is what is installed: the manifest is read back from the folder.
         check_unpacked(&temporary)?;
         let backup = packages.join(BACKUP_FOLDER).join(type_folder).join(id);

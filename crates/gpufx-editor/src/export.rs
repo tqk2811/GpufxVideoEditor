@@ -118,6 +118,15 @@ pub fn finished_message(report: &ExportReport, out: &Path, has_audio: bool) -> M
     }
 }
 
+/// What the status line says once an export of `project` to `out` finished with `finished`: a
+/// warning instead when template slots with no media were left out of it.
+pub fn finished_status(finished: Message, out: &Path, project: &Project) -> crate::editor::Status {
+    match engine::empty_slots(project).len() {
+        0 => crate::editor::Status::Info(finished),
+        count => crate::editor::Status::Warning(Message::ExportLeftEmptySlots { count, path: out.display().to_string() }),
+    }
+}
+
 pub struct ExportWorker {
     done: Arc<AtomicI64>,
     total: i64,
@@ -205,9 +214,20 @@ mod tests {
     }
 
     fn project(video: bool) -> Project {
-        let clip = Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(9000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false };
+        let clip = Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(9000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, ramp: None, freeze: false };
         let kind = if video { TrackKind::Video } else { TrackKind::Audio };
         Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { kind, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new() }
+    }
+
+    #[test]
+    fn an_export_that_left_empty_slots_out_warns() {
+        let finished = Message::ExportCancelled;
+        let mut with_slot = project(true);
+        assert_eq!(finished_status(finished.clone(), Path::new("o.mp4"), &with_slot), crate::editor::Status::Info(finished.clone()));
+        let clip = &mut with_slot.tracks[0].clips[0];
+        clip.source.clear();
+        clip.slot = Some(engine::ClipSlot { index: 1, kind: engine::SlotKind::Video, label_key: None, aspect: None });
+        assert_eq!(finished_status(finished, Path::new("o.mp4"), &with_slot), crate::editor::Status::Warning(Message::ExportLeftEmptySlots { count: 1, path: "o.mp4".to_owned() }));
     }
 
     #[test]

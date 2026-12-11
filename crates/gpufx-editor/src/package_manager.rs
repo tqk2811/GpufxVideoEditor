@@ -29,6 +29,7 @@ use crate::packages::{classify, PackageKind};
 use crate::sticker_install::STICKER_TYPE;
 use crate::subtitle_style_install::SUBTITLE_STYLE_TYPE;
 use crate::audio_filter_install::AUDIO_FILTER_TYPE;
+use crate::template_install::TEMPLATE_TYPE;
 use crate::text_style_install::TEXT_STYLE_TYPE;
 
 /// The folder under `packages` that a removed pack is moved to before it is deleted.
@@ -54,10 +55,11 @@ pub enum PackTab {
     Sfx,
     Music,
     Font,
+    Template,
 }
 
 impl PackTab {
-    pub const ALL: [PackTab; 10] = [Self::Effect, Self::Transition, Self::TextStyle, Self::SubtitleStyle, Self::ClipAnimation, Self::AudioFilter, Self::Sticker, Self::Sfx, Self::Music, Self::Font];
+    pub const ALL: [PackTab; 11] = [Self::Effect, Self::Transition, Self::TextStyle, Self::SubtitleStyle, Self::ClipAnimation, Self::AudioFilter, Self::Sticker, Self::Sfx, Self::Music, Self::Font, Self::Template];
 
     /// The name the agent uses for the tab.
     pub fn code(self) -> &'static str {
@@ -72,6 +74,7 @@ impl PackTab {
             Self::Sfx => AudioPackKind::Sfx.name(),
             Self::Music => AudioPackKind::Music.name(),
             Self::Font => FONT_TYPE,
+            Self::Template => TEMPLATE_TYPE,
         }
     }
 
@@ -112,7 +115,8 @@ pub struct InstalledPack {
     pub problem: Option<String>,
     /// A root searched earlier holds a pack of the same key, which is the one used.
     pub shadowed: bool,
-    /// The English search tags of a wrapped shader package's `manifest.json`; empty for other packs.
+    /// The English search tags of a wrapped shader package's or a template's `manifest.json`; empty
+    /// for other packs.
     pub tags: Vec<String>,
     /// The pack's name, description and tags in the languages it brings (`i18n/<code>.json`).
     pub i18n: Localized,
@@ -161,7 +165,7 @@ pub fn list_installed_with(roots: &[PathBuf], user_root: Option<&Path>, read: im
             };
             found.push(pack);
         }
-        let folder_types: [(PackTab, &str, Vec<ListedPack>); 8] = [
+        let folder_types: [(PackTab, &str, Vec<ListedPack>); 9] = [
             (PackTab::TextStyle, TEXT_STYLE_TYPE, crate::text_style_install::list_installed(root)),
             (PackTab::SubtitleStyle, SUBTITLE_STYLE_TYPE, crate::subtitle_style_install::list_installed(root)),
             (PackTab::ClipAnimation, CLIP_ANIMATION_TYPE, crate::clip_animation_install::list_installed(root)),
@@ -170,6 +174,7 @@ pub fn list_installed_with(roots: &[PathBuf], user_root: Option<&Path>, read: im
             (PackTab::Sfx, AudioPackKind::Sfx.name(), crate::asset_install::list_installed(root, AudioPackKind::Sfx)),
             (PackTab::Music, AudioPackKind::Music.name(), crate::asset_install::list_installed(root, AudioPackKind::Music)),
             (PackTab::Font, FONT_TYPE, crate::font_install::list_installed(root)),
+            (PackTab::Template, TEMPLATE_TYPE, crate::template_install::list_installed(root)),
         ];
         for (tab, type_folder, listed) in folder_types {
             for pack in listed {
@@ -185,6 +190,8 @@ pub fn list_installed_with(roots: &[PathBuf], user_root: Option<&Path>, read: im
             pack.i18n = translations.pack();
             if is_shader_key(&pack.key) {
                 pack.tags = d3d12_backend::read_wrapper(&pack.path).and_then(Result::ok).map(|wrapper| wrapper.tags).unwrap_or_default();
+            } else if pack.tab == PackTab::Template {
+                pack.tags = crate::template_install::tags_of(&pack.path);
             }
             // A content pack holds one item; its manifest names the set it was cut from.
             pack.collection = if pack.path.is_dir() && !is_shader_key(&pack.key) {
@@ -505,6 +512,24 @@ pub fn restore_packs(project_file: &Path, keys: &[String], user_root: &Path) -> 
     Ok(restored)
 }
 
+/// Copies the packs of `keys` under `from` (laid out as a package root) to the same keys under
+/// `user_packages`, the `packages` folder of the user's root, but those a root of `roots` or the
+/// user's root already holds, turned off or not. The caller holds the install lock. Returns the
+/// keys copied.
+pub(crate) fn install_missing_packs(from: &Path, keys: &[String], roots: &[PathBuf], user_packages: &Path) -> Result<Vec<String>, String> {
+    let mut installed = Vec::new();
+    for key in keys {
+        let source = from.join(key);
+        let to = user_packages.join(key);
+        if !safe_key(key) || !is_pack(&source) || installed_path(roots, key).is_some() || fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        copy_into_place(&source, &to, &user_packages.join(RESTORING_FOLDER)).map_err(|e| format!("installing {key} failed: {e}"))?;
+        installed.push(key.clone());
+    }
+    Ok(installed)
+}
+
 /// The pack of `key` at `path` in `packs`, found again after the list was read anew.
 pub fn find_pack<'a>(packs: &'a [InstalledPack], key: &str, path: &Path) -> Option<&'a InstalledPack> {
     packs.iter().find(|pack| pack.key == key && pack.path == path)
@@ -638,7 +663,7 @@ mod tests {
     }
 
     fn clip(source: &str) -> Clip {
-        Clip { source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
+        Clip { source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, ramp: None, freeze: false }
     }
 
     fn project_using(effect: &str) -> Project {

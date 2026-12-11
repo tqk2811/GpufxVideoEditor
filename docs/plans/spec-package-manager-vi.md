@@ -53,7 +53,7 @@ Gói hiệu ứng gpufx (manifest có `used_for` chứa `gpufx`, xem `external/F
 ## Giao diện
 
 - Nút mở: menu File > "Quản lý gói...". Cửa sổ egui `Window` không modal, giữ theme hiện tại.
-- Tab: Hiệu ứng, Chuyển cảnh, Kiểu chữ, Kiểu phụ đề, Animation, Sticker, Hiệu ứng âm thanh, Nhạc, Font. Cột: bật, tên, phiên bản, nguồn, số mục, dung lượng, nút Mở thư mục và Gỡ. Ô lọc theo tên, id, phiên bản.
+- Tab: Hiệu ứng, Chuyển cảnh, Kiểu chữ, Kiểu phụ đề, Animation, Sticker, Hiệu ứng âm thanh, Nhạc, Font, Template. Cột: bật, tên, phiên bản, nguồn, số mục, dung lượng, nút Mở thư mục và Gỡ. Ô lọc theo tên, id, phiên bản.
 - Danh sách được đọc trên luồng riêng vì đọc gói shader phải mở gói.
 
 ## MCP

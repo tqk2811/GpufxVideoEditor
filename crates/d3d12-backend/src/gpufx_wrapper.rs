@@ -57,6 +57,9 @@ pub enum ManifestKind {
     /// A JSON object with `format` and `"type":"gpufx"`: a wrapper, with its checked manifest or why
     /// it is invalid. A wrapper that is invalid otherwise is still one, so its problem is reported.
     Wrapper(Result<WrapperManifest, String>),
+    /// A JSON object with `format` and `"type":"template"`: a template pack, with its checked
+    /// manifest or why it is invalid (see [`crate::template_pack`]).
+    Template(Result<crate::template_pack::TemplateManifest, String>),
     /// A JSON object with no `type`: a gpufx package without the editor's wrapper.
     BareGpufx,
     /// Anything else: another pack type, or not a JSON object.
@@ -72,6 +75,12 @@ pub fn classify_manifest(bytes: &[u8]) -> ManifestKind {
             return ManifestKind::Wrapper(Err("the manifest is too large".to_owned()));
         }
         return ManifestKind::Wrapper(parse_wrapper_manifest(bytes));
+    }
+    if object.contains_key("format") && object.get("type").and_then(Value::as_str) == Some(crate::template_pack::TEMPLATE_TYPE) {
+        if bytes.len() as u64 > MAX_WRAPPER_MANIFEST_BYTES {
+            return ManifestKind::Template(Err("the manifest is too large".to_owned()));
+        }
+        return ManifestKind::Template(crate::template_pack::parse_template_manifest(bytes));
     }
     if object.contains_key("type") {
         ManifestKind::Other
@@ -124,7 +133,7 @@ pub fn parse_wrapper_manifest(bytes: &[u8]) -> Result<WrapperManifest, String> {
 pub fn read_wrapper(folder: &Path) -> Option<Result<WrapperManifest, String>> {
     match classify_folder(folder) {
         ManifestKind::Wrapper(manifest) => Some(manifest),
-        ManifestKind::BareGpufx | ManifestKind::Other => None,
+        ManifestKind::Template(_) | ManifestKind::BareGpufx | ManifestKind::Other => None,
     }
 }
 
@@ -158,6 +167,10 @@ mod tests {
         assert_eq!(classify_manifest(br#"{"id":"a","used_for":["gpufx"]}"#), ManifestKind::BareGpufx);
         assert_eq!(classify_manifest(br#"{"type":"gpufx"}"#), ManifestKind::Other, "no format");
         assert_eq!(classify_manifest(br#"{"format":1,"type":"sticker"}"#), ManifestKind::Other);
+        let template = br#"{"format":1,"type":"template","id":"t","name":"T","version":"1","aspect":"9:16","duration_ms":1000}"#;
+        assert!(matches!(classify_manifest(template), ManifestKind::Template(Ok(_))));
+        assert!(matches!(classify_manifest(br#"{"format":1,"type":"template","id":"t"}"#), ManifestKind::Template(Err(_))), "an invalid template is still one");
+        assert_eq!(classify_manifest(br#"{"type":"template"}"#), ManifestKind::Other, "no format");
         assert_eq!(classify_manifest(b"nope"), ManifestKind::Other);
         assert_eq!(classify_manifest(b"[1]"), ManifestKind::Other);
     }

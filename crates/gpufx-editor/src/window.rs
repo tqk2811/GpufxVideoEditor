@@ -742,7 +742,7 @@ impl Session {
         self.state.finish_agent_export(&outcome);
         let out = self.export_out.take().unwrap_or_default();
         let status = match outcome {
-            ExportOutcome::Finished(report) => Status::Info(finished_message(&report, &out, self.state.project().output.audio.is_some())),
+            ExportOutcome::Finished(report) => crate::export::finished_status(finished_message(&report, &out, self.state.project().output.audio.is_some()), &out, self.state.project()),
             ExportOutcome::Cancelled => Status::Info(Message::ExportCancelled),
             ExportOutcome::Failed(message) => Status::Error(message),
         };
@@ -1605,6 +1605,7 @@ impl Session {
                 self.font_pack_installed();
                 self.refresh_pack_list_if_open();
             }
+            Action::TemplateInstalled => self.packs_changed(),
             Action::ClipAnimationPackInstalled => {
                 self.clip_animation_library = Some(spawn_clip_animation_scan(self.package_roots.clone(), self.window.clone()));
                 self.refresh_pack_list_if_open();

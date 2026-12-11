@@ -13,20 +13,22 @@ Video mẫu dùng để kiểm thiết kế: "Em tập làm bác sĩ" (dọc 108
 ## Gói template
 
 - Phát hành dạng `<name>.zip.gpufxpack`, cùng đuôi với gói bọc gpufx; `classify_manifest` phân loại theo `type`.
-- Cài ở `packages/template/<id>/` (gói user) hoặc thư mục kèm app, giải nén một tầng như gói bọc gpufx.
+- Cài ở `packages/template/<id viết thường>/` (gói user) hoặc thư mục kèm app, giải nén một tầng như gói bọc gpufx. Cài từ zip hoặc từ thư mục (nút "Cài từ thư mục..."), qua thư mục tạm và khoá cài như gói khác. Code: manifest ở `crates/d3d12-backend/src/template_pack.rs`, cài/liệt kê ở `crates/gpufx-editor/src/template_install.rs`; cửa sổ quản lý gói có tab Template.
 - Nội dung:
-  - `manifest.json`: `{"format":1,"type":"template","id":"...","version":"...","aspect":"9:16","duration_ms":15000,"tags":[...],"requires":["gpufx/capcut/tilt-slide", ...]}`. Trường lạ là lỗi.
-  - `i18n/<mã>.json`: tên, mô tả, nhãn từng ô chờ.
+  - `manifest.json`: `{"format":1,"type":"template","id":"...","name":"...","description":"...","version":"...","aspect":"9:16","duration_ms":15000,"tags":[...],"requires":["gpufx/capcut/tilt-slide", ...],"labels":{"<label_key>":"<nhãn tiếng Anh>"}}`. Trường lạ là lỗi. `name`, `description` (tuỳ chọn) và `labels` (tuỳ chọn) là chữ tiếng Anh, như manifest các gói khác (bộ đọc bản dịch bỏ qua `i18n/en.json`). `aspect` là `<rộng>:<cao>` số nguyên dương; `duration_ms` từ 1 tới 1 giờ; mỗi mục `requires` là khoá gói (từ hai phần, không `..`).
+  - `i18n/<mã>.json`: tên, mô tả; nhãn ô chờ là `items.<label_key>.name`.
+  - Ngoài các mục dưới đây, gói chỉ được có tệp văn bản (`.txt`, `.md`) ở gốc; `media/` chỉ nhận tệp media (video, âm thanh, ảnh, font, phụ đề); `packages/` chỉ nhận `<loại>/<id>/...` với loại là gói editor dùng được (`gpufx`, `sticker`, `sfx`, `music`, `text-style`, `subtitle-style`, `clip-animation`, `audio-filter`, `font`, không có `template`), riêng gpufx là `gpufx/<nhóm>/<tên>/...` hoặc zip trần `gpufx/<nhóm>/<tên>.zip`. Cài kiểm `project.json` đọc được và đúng cấu trúc (không tìm tệp).
   - `project.json`: project gốc, mọi đường dẫn tương đối trong gói.
   - `preview.webp` hoặc `preview.mp4`: ảnh/clip xem trước, editor render lúc lưu template.
   - `media/`: media cố định của template (nhạc, ảnh nền, sticker riêng).
   - `packages/<khoá>`: bản sao các gói hiệu ứng, sticker, animation, font mà template dùng, lấy lại cách chép của lưu kèm gói (`project_bundle.rs`).
-- Cài template: cài luôn các gói trong `packages/` chưa có (cùng id mà bản đã cài cũ hơn thì hỏi). Gỡ template không gỡ các gói đó.
-- Gói kèm theo đã có id trùng gói kèm app thì dùng bản kèm app, không chép.
+- Cài template: cài luôn các gói trong `packages/` chưa có ở gốc nào (kể cả gói đang tắt), chép vào cùng khoá dưới gốc user. Bản sao vẫn giữ trong thư mục template. Gỡ template không gỡ các gói đó.
+- Gói kèm theo mà gốc nào đã có cùng khoá (gói kèm app hay gói user) thì dùng bản đã có, không chép. TẠM (2026-12-11, chờ user chốt): chưa so phiên bản và chưa hỏi khi bản đã cài cũ hơn; thiết kế cũ ghi "cùng id mà bản đã cài cũ hơn thì hỏi".
 
 ## Ô chờ (placeholder)
 
-- Clip trong project được đánh dấu `slot: {index, kind: "video"|"image"|"media"|"audio"|"text", label_key}`. `media` nhận cả video lẫn ảnh.
+- Clip trong project được đánh dấu `slot: {index, kind: "video"|"image"|"media"|"audio"|"text", label_key, aspect}` (`engine::ClipSlot` trong `crates/engine/src/project.rs`). `media` nhận cả video lẫn ảnh. `index` từ 1 tới 999, là số hiện trên khung chờ. `label_key` và `aspect` (rộng/cao của media lúc tạo, khung chờ giữ tỉ lệ này; không có thì theo khung xuất) tuỳ chọn. Trường lạ là lỗi.
+- Ô chưa có media: `source` rỗng (`Clip::is_empty_slot`, ô chữ không bao giờ rỗng). Ô video/ảnh/media nằm trên track video hoặc sticker, ô âm thanh trên track âm thanh, ô chữ trên clip chữ; sai thì `validate` báo `InvalidSlot`. Ô rỗng không cần tệp, không vẽ, không phát tiếng (`layers_at_frame`, `audio_segments`); chuyển cảnh có một bên rỗng thì chỉ hiện bên kia. Preview vẽ khung đen có số ô ở vị trí nghỉ của clip (`placement`, chưa tính keyframe) (`crates/gpufx-editor/src/ui/slot_overlay.rs`). Xuất xong mà còn ô rỗng thì dòng trạng thái báo cảnh báo thay cho thông báo xuất xong (`export::finished_status`); xuất qua MCP chưa báo.
 - Ô `audio` (nhạc nền) giữ media mặc định đóng trong `media/` của gói; người dùng thay được. Các ô khác không giữ media.
 - Thời lượng ô = thời lượng clip trên timeline. Effect, keyframe, animation vào/ra, transition, transform, mask của clip đều thuộc ô và được giữ.
 - Ô chữ: chỉ thay nội dung, giữ kiểu chữ, animation chữ.
