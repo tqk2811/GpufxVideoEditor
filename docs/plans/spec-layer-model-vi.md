@@ -55,7 +55,7 @@ Mọi toạ độ trong project dùng **quy ước UV của GPU: 0..1, gốc ở
 
 | Trường | Ý nghĩa |
 |---|---|
-| `id` | Số định danh bền của layer trong project (dùng cho chọn, undo, MCP, template), không đổi khi sắp xếp lại. |
+| `id` | Số định danh bền của layer trong project (dùng cho chọn, undo, MCP, template), không đổi khi sắp xếp lại (user chốt 2026-12-12). |
 | `kind` | `video` / `sticker` / `text` / `subtitle` / `group` (quyết định 6). |
 | `name` | Tên tuỳ chọn hiện trên khối. |
 | `start`, `duration` | Vị trí và độ dài khối trên track (thời gian project). Mọi thời gian bên trong layer (clip, keyframe, path, con của nhóm) tính **từ đầu layer**, nên kéo layer thì nội dung và chuyển động đi theo (user chốt 2026-12-12). |
@@ -162,7 +162,7 @@ Với mỗi khung hình, duyệt track từ dưới lên; trên mỗi track lấ
 3. **Censor / adjustment** của layer: clip censor hoặc adjustment trên một layer sửa canvas khung **của chính layer đó** (nội dung clip dưới nó trong cùng layer thì không có, vì một layer chỉ hiện một clip một lúc; nên ý nghĩa thực tế nằm ở nhóm, xem mục dưới). Trong layer nhóm: layer con kiểu censor/adjustment sửa canvas nhóm đã ghép từ các con nằm dưới nó.
 4. **Effect và opacity cấp layer**: chạy `layer.effects` theo thứ tự lên canvas khung đã ghép (sau censor/adjustment), rồi nhân `layer.opacity` (keyframe được) khi đặt canvas ở bước 5. Clip opacity × layer opacity × opacity các nhóm cha. Effect cấp layer làm mất đường nhanh (cần canvas trung gian). Nhóm dùng y hệt (user chốt 2026-12-12).
 5. **Đặt canvas lên khung xuất** theo `LayerMotion` tại thời điểm: tâm `(x, y)`, `scale`, `rotation` quanh `anchor`, cộng path và follow/lock. Dùng lại đường xoay/đặt của `place_rotated` ([compositor.rs:1968](../../crates/d3d12-backend/src/compositor.rs#L1968)) và `place_canvas` ([compositor.rs:2320](../../crates/d3d12-backend/src/compositor.rs#L2320)).
-6. **Nhóm**: canvas nhóm cỡ khung nhóm; duyệt track con như ở cấp project với thời gian tính từ đầu nhóm; mỗi con vẽ như bước 1–5 nhưng "khung xuất" của con là khung nhóm; xong đặt canvas nhóm theo `LayerMotion` của nhóm. Đệ quy; giới hạn độ sâu (vd 8), vượt thì `validate` báo lỗi có đường dẫn layer.
+6. **Nhóm**: canvas nhóm cỡ khung nhóm; duyệt track con như ở cấp project với thời gian tính từ đầu nhóm; mỗi con vẽ như bước 1–5 nhưng "khung xuất" của con là khung nhóm; xong đặt canvas nhóm theo `LayerMotion` của nhóm. Đệ quy; giới hạn độ sâu 8 cấp, vượt thì `validate` báo lỗi có đường dẫn layer (user chốt 2026-12-12).
 
 Toán (một chiều, không xoay): khung có cỡ `Fw × Fh` pixel; nguồn `Sw × Sh` sau crop; `cover` cho hệ số `k = max(Fw/Sw, Fh/Sh) × zoom`; tâm nội dung ở pixel `(pan.x·Fw, pan.y·Fh)`; toạ độ `u` sang pixel `u·F`. Đặt layer: pixel `p` của canvas sang khung xuất bằng `T(x,y) · T(anchor) · R(rotation) · K(skew_x, skew_y) · S(scale·scale_x, scale·scale_y) · T(-anchor)` với `rotation`, `anchor`, `skew`, `scale_x/y` đã tính phần phương trình tại thời điểm đó (`K` là ma trận kéo xiên); `stretch` dùng hệ số riêng `Fw/Sw`, `Fh/Sh` cho hai chiều. Có xoay thì ma trận đầy đủ như `place_rotated`.
 
@@ -214,7 +214,7 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 
 ### Thao tác sửa và undo (`edit.rs`)
 
-- `ClipKey { track, clip }` thành `ClipKey { layer: LayerId, clip }`; layer đánh địa chỉ bằng `id` bền, không bằng chỉ số (cây nhóm làm chỉ số không ổn định). Âm thanh: `AudioClipKey { track, clip }`.
+- `ClipKey { track, clip }` thành `ClipKey { layer: LayerId, clip }`; layer đánh địa chỉ bằng `id` bền, không bằng chỉ số (cây nhóm làm chỉ số không ổn định) (user chốt 2026-12-12). Âm thanh: `AudioClipKey { track, clip }`.
 - Thao tác mới: `add_layer(kind, parent)`, `move_layer(id, parent, index)`, `group_layers(ids)` / `ungroup(id)` (thay `make_compound` [edit.rs:1699](../../crates/engine/src/edit.rs#L1699) / `break_compound` [edit.rs:1767](../../crates/engine/src/edit.rs#L1767)), `set_layer_frame`, `set_layer_motion`, `set_layer_keyframe`, `set_layer_path`, `set_layer_follow`, `set_clip_content`, `set_content_keyframe`.
 - `add_track` ([edit.rs:363](../../crates/engine/src/edit.rs#L363)) giữ cho track hình, thêm `add_audio_track`.
 - Thao tác thời gian trên layer: `move_layer_time(id, start, track)` dời cả khối (clip, keyframe, path đi theo vì tính từ đầu layer); `trim_layer(id, edge, t)` cắt khối và **cắt luôn clip bên trong** theo, keyframe giữ nguyên thời điểm trên project (cắt mép trái thì trừ bù vào thời gian keyframe và clip); `split_layer(id, t)` tách thành hai layer, mỗi bên chép khung/chuyển động/effect và nhận phần clip, keyframe của mình (bên phải dời mốc). Trim/split clip bên trong layer không đổi `start`/`duration` của layer, trừ khi clip vượt ra ngoài thì layer nới theo.
