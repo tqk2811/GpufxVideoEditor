@@ -8,6 +8,7 @@ Tài liệu viết trên nhánh `feat/layer-model`, tách từ `feat/templates` 
 
 1. Project dựa trên **layer**. Một layer (= track, chỉ phần hình) có một **khung** (frame) cắt mọi thứ vẽ trong nó, và giữ **toàn bộ chuyển động**: vị trí, xoay, zoom/scale, keyframe của các thuộc tính đó, motion path, bám/khoá theo vật thể tracking (cả khung đi theo vật thể). (user chốt 2026-12-12)
 2. **Clip** trong layer là nội dung: mỗi clip có xoay/zoom/pan riêng (và crop trong, kiểu fit), tất cả bị khung layer cắt. Animation vào/ra ở lại **clip** và chạy trong khung. Opacity, effect, tách nền/matte, speed, reverse… ở lại clip. (user chốt 2026-12-12)
+   - **Layer (kể cả nhóm) cũng có opacity và effect riêng**, áp lên ảnh đã ghép của cả layer, sau opacity/effect của clip; nhóm là layer nên dùng chung cơ chế này. Opacity layer keyframe được. (user chốt 2026-12-12)
 3. Chữ: mỗi chữ là một layer riêng; khung **không** phủ cả màn hình mà ôm sát chữ (tự co giãn theo chữ); chuyển động/xoay ở mức layer. Khung chính là layer; kích thước gốc chỉ có 2 cách: đặt tay (mặc định bằng khung cha) hoặc tự co theo chữ; zoom layer áp sau kích thước gốc (xem [LayerFrame](#layerframe)). (user chốt 2026-12-12)
 4. **Bỏ compound clip**, thay bằng **layer nhóm** (group): layer chứa layer con, thu gọn được trên timeline; chuyển động của nhóm áp lên mọi con, bị khung nhóm cắt. (user chốt 2026-12-12)
 5. Censor và adjustment là **clip** trong một layer (không phải loại layer riêng) và chỉ tác động lên **layer chứa nó** (trong nhóm thì tác động lên nội dung của nhóm nằm dưới nó), không bao giờ tác động layer khác. Khác hiện nay (adjustment tác động mọi track bên dưới). (user chốt 2026-12-12)
@@ -46,7 +47,8 @@ Tài liệu viết trên nhánh `feat/layer-model`, tách từ `feat/templates` 
 | `name` | Tên tuỳ chọn hiện trên header. |
 | `locked`, `hidden` | Như `Track` hiện nay. |
 | `frame` | `LayerFrame`: khung cắt. |
-| `motion` | `LayerMotion`: vị trí, xoay, scale, keyframe, path, follow/lock. |
+| `motion` | `LayerMotion`: vị trí, xoay, scale, opacity, keyframe (X/Y/Scale/Rotation/Opacity), path, follow/lock. |
+| `effects` | Effect áp lên ảnh đã ghép của layer (như `Clip::effects`, nhưng cho cả layer/nhóm). |
 | `clips`, `transitions` | Với layer thường. Layer `group` không có clip. |
 | `children` | Chỉ với `group`: các layer con, cùng quy ước thứ tự. |
 | `collapsed` | Chỉ với `group`: trạng thái thu gọn trên timeline (lưu trong project để F5/mở lại giữ nguyên). |
@@ -127,7 +129,7 @@ Với mỗi khung hình, duyệt cây layer từ dưới lên; mỗi layer cho r
 1. **Nội dung → canvas khung.** Tạo ảnh trong suốt cỡ khung (pixel = kích thước khung khi `scale = 1` nhân độ phân giải xuất; layer chữ `auto_size` lấy từ hộp lớn nhất của chữ). Vẽ từng clip đang hiện vào đó theo `ClipContent`: `crop` trên nguồn → `fit` vào khung → `zoom`, `pan`, `rotation` quanh tâm khung → effect, matte, opacity, animation vào/ra của clip. Phần ra ngoài khung bị cắt vì canvas chỉ có cỡ khung.
 2. **Transition** giữa hai clip trên cùng layer chạy trong canvas khung (cả hai bên đã fit vào khung), không chạy trên khung xuất (quyết định 2). `LayerContent::Transition` ([schedule.rs:110](../../crates/engine/src/schedule.rs#L110)) giữ nguyên ý, đổi đích vẽ.
 3. **Censor / adjustment** của layer: clip censor hoặc adjustment trên một layer sửa canvas khung **của chính layer đó** (nội dung clip dưới nó trong cùng layer thì không có, vì một layer chỉ hiện một clip một lúc; nên ý nghĩa thực tế nằm ở nhóm, xem mục dưới). Trong layer nhóm: layer con kiểu censor/adjustment sửa canvas nhóm đã ghép từ các con nằm dưới nó.
-4. **Effect cấp layer**: không có trong bản đầu (effect ở clip, quyết định 2). Effect/opacity cấp nhóm là câu hỏi mở.
+4. **Effect và opacity cấp layer**: chạy `layer.effects` theo thứ tự lên canvas khung đã ghép (sau censor/adjustment), rồi nhân `layer.opacity` (keyframe được) khi đặt canvas ở bước 5. Clip opacity × layer opacity × opacity các nhóm cha. Effect cấp layer làm mất đường nhanh (cần canvas trung gian). Nhóm dùng y hệt (user chốt 2026-12-12).
 5. **Đặt canvas lên khung xuất** theo `LayerMotion` tại thời điểm: tâm `(x, y)`, `scale`, `rotation` quanh `anchor`, cộng path và follow/lock. Dùng lại đường xoay/đặt của `place_rotated` ([compositor.rs:1968](../../crates/d3d12-backend/src/compositor.rs#L1968)) và `place_canvas` ([compositor.rs:2320](../../crates/d3d12-backend/src/compositor.rs#L2320)).
 6. **Nhóm**: canvas nhóm cỡ khung nhóm; mỗi con vẽ như bước 1–5 nhưng "khung xuất" của con là khung nhóm; xong đặt canvas nhóm theo `LayerMotion` của nhóm. Đệ quy; giới hạn độ sâu (vd 8), vượt thì `validate` báo lỗi có đường dẫn layer.
 
@@ -163,7 +165,8 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 | Adjustment | [render.rs:578](../../crates/engine/src/render.rs#L578) | Clip, chỉ tác động layer/nhóm chứa nó. |
 | Censor | [project.rs:475](../../crates/engine/src/project.rs#L475), [render.rs:565](../../crates/engine/src/render.rs#L565) | Clip, như adjustment. |
 | Animation vào/ra | [project.rs:303](../../crates/engine/src/project.rs#L303), `clip_animation.rs` | Clip, chạy trong khung. |
-| Opacity, effect, matte, speed, ramp, reverse, freeze | [project.rs:253-323](../../crates/engine/src/project.rs#L253-L323) | Clip. |
+| Opacity, effect | [project.rs:253-323](../../crates/engine/src/project.rs#L253-L323) | Cả hai: clip (nội dung) và layer/nhóm (ảnh đã ghép của layer). |
+| Matte, speed, ramp, reverse, freeze | [project.rs:253-323](../../crates/engine/src/project.rs#L253-L323) | Clip. |
 | Âm thanh của clip (gain, fade, denoise, voice, filter) | [project.rs:266-314](../../crates/engine/src/project.rs#L266-L314) | Clip; không chịu ảnh hưởng chuyển động layer. |
 | Track âm thanh | [project.rs:162](../../crates/engine/src/project.rs#L162) | `audio_tracks` riêng. |
 | Chữ | `text_clip.rs`, [project.rs:299](../../crates/engine/src/project.rs#L299) | Layer `text`, `auto_size` bật; một chữ một layer. |
@@ -193,7 +196,7 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 
 ### Inspector
 
-- Chọn header layer → tab **Layer**: khung (rộng, tỉ lệ, tự co theo chữ), vị trí, scale, xoay, keyframe, path, follow. Chọn clip → tab **Nội dung** (fit, pan, zoom, xoay, crop, opacity), cộng các tab Hình/Âm thanh/Animation hiện có ([inspector.rs:190-236](../../crates/gpufx-editor/src/ui/inspector.rs#L190-L236)). Chọn clip vẫn có lối tắt sang tab Layer của layer chứa nó.
+- Chọn header layer → tab **Layer**: khung (rộng, tỉ lệ, tự co theo chữ), vị trí, scale, xoay, opacity, effect của layer, keyframe, path, follow. Chọn clip → tab **Nội dung** (fit, pan, zoom, xoay, crop, opacity), cộng các tab Hình/Âm thanh/Animation hiện có ([inspector.rs:190-236](../../crates/gpufx-editor/src/ui/inspector.rs#L190-L236)). Chọn clip vẫn có lối tắt sang tab Layer của layer chứa nó.
 - `crop_rows` ([inspector.rs:440](../../crates/gpufx-editor/src/ui/inspector.rs#L440)) và Ken Burns ([inspector.rs:926](../../crates/gpufx-editor/src/ui/inspector.rs#L926)) chuyển vào tab Nội dung. Menu gộp/tách compound ([inspector.rs:501-606](../../crates/gpufx-editor/src/ui/inspector.rs#L501-L606)) thành Nhóm/Bỏ nhóm.
 
 ### Timeline
@@ -249,7 +252,6 @@ Giai đoạn 2 và 3 chạy song song trên hai nhánh từ giai đoạn 1; 4, 5
 
 ## Câu hỏi còn mở
 
-- Nhóm có effect và opacity cấp nhóm không (vd làm mờ cả nhóm, effect màu cho nhóm)? Bản đầu: không có, dùng adjustment trong nhóm thay effect; opacity nhóm chưa có cách thay.
 - Mốc thời gian keyframe và motion path của layer: đầu project (đề xuất) hay đầu clip đầu tiên của layer?
 - `fit: stretch` có cần không (hiện nay hình không bao giờ bị méo)?
 - Kéo một clip từ layer này sang layer khác: nội dung giữ `ClipContent`, nhưng hình sẽ nhảy vì khung khác; có cần bù để giữ vị trí trên màn hình không?
