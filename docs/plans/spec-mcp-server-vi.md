@@ -1,6 +1,6 @@
 # Đặc tả MCP server cho agent
 
-Ngày lập: 2026-11-09. Trạng thái: **đã code trên nhánh `feat/mcp-server`**; các mục "Đề xuất" trong bảng dưới vẫn chờ user chốt. Kế hoạch tổng ở [plan-video-editor-vi.md](plan-video-editor-vi.md).
+Ngày lập: 2026-11-09. Trạng thái: **đã code trên nhánh `feat/mcp-server`**; mọi mục trong bảng dưới đã chốt (2026-12-12). Kế hoạch tổng ở [plan-video-editor-vi.md](plan-video-editor-vi.md).
 
 Mục tiêu: agent dựng video qua MCP với cùng các lệnh mà giao diện dùng, tự xem kết quả bằng ảnh chụp, và xuất file.
 
@@ -11,12 +11,12 @@ Mục tiêu: agent dựng video qua MCP với cùng các lệnh mà giao diện 
 | Chế độ chạy | Cả hai: trên project file không cần mở app, và điều khiển cửa sổ editor đang mở | Đã chốt |
 | Chụp hình | Có, theo thời điểm hoặc frame index | Đã chốt |
 | Vị trí server | Nằm trong `gpufx-editor` (module `mcp`), giao tiếp MCP Streamable HTTP ở `/mcp`; bỏ stdio và crate `gpufx-mcp` (2026-12-01) | Đã chốt |
-| Thư viện MCP | `rmcp` (SDK Rust chính thức), kiểm phiên bản khi làm | Đề xuất |
+| Thư viện MCP | `rmcp` (SDK Rust chính thức), đang dùng 3.9 | Đã chốt |
 | Nối vào app đang mở | Cửa sổ editor tự chạy server HTTP, bật trong File > MCP server, mặc định tắt; bỏ named pipe | Đã chốt |
 | Địa chỉ, cổng, token | Mặc định `127.0.0.1:47615`, đổi được địa chỉ (cả `0.0.0.0`) và cổng; token tuỳ chọn (`Authorization: Bearer`), không HTTPS | Đã chốt |
-| Chạy không cửa sổ | `gpufx-editor --mcp-headless [--bind ADDR] [--port N] [--token T] [project]`, cùng server HTTP trên `FileSession` | Tạm chọn |
+| Chạy không cửa sổ | `gpufx-editor --mcp-headless [--bind ADDR] [--port N] [--token T] [project]`, cùng server HTTP trên `FileSession` | Đã chốt |
 | Cài gói từ xa | `POST /packages` (zip làm body) rồi tool `package_install`, kèm `package_remove`, `package_set_enabled`, `package_list` | Đã chốt |
-| Chụp khung gốc của file chưa đưa vào timeline | Chưa làm (cần thêm đường dựng project tạm theo kích thước file, ở cả hai chế độ), thêm sau nếu user cần | Đề xuất |
+| Chụp khung gốc của file chưa đưa vào timeline | Chưa làm (cần thêm đường dựng project tạm theo kích thước file, ở cả hai chế độ), thêm sau nếu user cần | Đã chốt: chưa làm |
 
 ## Kiến trúc
 
