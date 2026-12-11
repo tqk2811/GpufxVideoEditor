@@ -56,32 +56,32 @@ Chồng vài khung trước lên khung hiện tại tạo vệt bóng mờ. Ghi 
 
 ## skill "dựng lại animation" cho agent qua MCP
 
-Theo `NiazMorshed2007/reanimate` (MIT, skill Claude Code): agent xem video mẫu từng khung, dựng lại bằng keyframe qua MCP, rồi chụp khung của bản dựng so với mẫu để tự sửa tới khi khớp. Phía editor cần tool nạp khung của video mẫu và tool so ảnh (chênh lệch, SSIM) để agent đo độ khớp. Ghi ngày 2026-12-11.
+Theo [NiazMorshed2007/reanimate](https://github.com/NiazMorshed2007/reanimate) (MIT, skill Claude Code, "dựng lại animation từng khung rồi chứng minh bản sao chuyển động giống hệt"): agent xem video mẫu từng khung, dựng lại bằng keyframe qua MCP, rồi chụp khung của bản dựng so với mẫu để tự sửa tới khi khớp. Phía editor cần tool nạp khung của video mẫu và tool so ảnh (chênh lệch, SSIM) để agent đo độ khớp. Ghi ngày 2026-12-11.
 
 ## bộ skill + prompt mẫu cho agent dùng MCP của editor
 
-Theo `remotion-dev/skills` (skill chính chủ cho coding agent) và `Vincentwei1021/mg-styles-15` (MIT, 15 phong cách motion, mỗi phong cách một prompt): viết bộ skill mô tả cách dựng video bằng MCP của editor (luồng thường gặp, quy ước tick, lỗi hay gặp), kèm thư viện prompt theo phong cách (kinetic typography, glitch, lower third...). Dùng mg-styles-15 làm danh sách phong cách để thử editor còn thiếu effect nào. Ghi ngày 2026-12-11.
+Theo [remotion-dev/skills](https://github.com/remotion-dev/skills) (skill chính chủ cho coding agent) và [Vincentwei1021/mg-styles-15](https://github.com/Vincentwei1021/mg-styles-15) (MIT, 15 phong cách motion, mỗi phong cách một prompt): viết bộ skill mô tả cách dựng video bằng MCP của editor (luồng thường gặp, quy ước tick, lỗi hay gặp), kèm thư viện prompt theo phong cách (kinetic typography, glitch, lower third...). Dùng mg-styles-15 làm danh sách phong cách để thử editor còn thiếu effect nào. Ghi ngày 2026-12-11.
 
 ## mẫu "launch film" giới thiệu sản phẩm
 
-Theo `Leonxlnx/cinetic` (MIT): agent dựng phim giới thiệu sản phẩm theo kịch bản cảnh. Gần mục `template project`: làm vài template dạng này (chữ lớn, ảnh chụp màn hình bay vào, chuyển cảnh theo nhịp nhạc). Ghi ngày 2026-12-11.
+Theo [Leonxlnx/cinetic](https://github.com/Leonxlnx/cinetic) (MIT): agent dựng phim giới thiệu sản phẩm theo kịch bản cảnh. Gần mục `template project`: làm vài template dạng này (chữ lớn, ảnh chụp màn hình bay vào, chuyển cảnh theo nhịp nhạc). Ghi ngày 2026-12-11.
 
 ## clip công thức toán / đồ thị động
 
-Theo `ManimCommunity/manim` (MIT): không nhúng manim (Python, LaTeX), mà cho phép nhập video manim đã render, hoặc một loại clip chữ công thức (render LaTeX/MathML sang ảnh vector) có hiệu ứng "viết dần" nét. Ghi ngày 2026-12-11.
+Theo [ManimCommunity/manim](https://github.com/ManimCommunity/manim) (MIT): không nhúng manim (Python, LaTeX), mà cho phép nhập video manim đã render, hoặc một loại clip chữ công thức (render LaTeX/MathML sang ảnh vector) có hiệu ứng "viết dần" nét. Ghi ngày 2026-12-11.
 
 ## đọc mã EffectCraft để học compositing
 
-`storytold/effectcraft` (Apache-2.0, Rust thuần): tool motion graphics và compositing. Cùng ngôn ngữ, giấy phép cho phép chép code kèm ghi công; đáng đọc phần shape layer, mask, blend mode, graph compositing để so với engine. Chưa đọc kỹ, cần khảo sát trước khi quyết. Ghi ngày 2026-12-11.
+[storytold/effectcraft](https://github.com/storytold/effectcraft) (Apache-2.0, Rust thuần): tool motion graphics và compositing. Cùng ngôn ngữ, giấy phép cho phép chép code kèm ghi công; đáng đọc phần shape layer, mask, blend mode, graph compositing để so với engine. Chưa đọc kỹ, cần khảo sát trước khi quyết. Ghi ngày 2026-12-11.
 
 ## tìm nhạc và âm thanh miễn phí từ Openverse
 
-API `api.openverse.org/v1/` tìm audio/ảnh giấy phép CC kèm thông tin tác giả. Thêm ô tìm trong thư viện media (và tool MCP) để tải về, tự ghi license vào project để xuất phần ghi công. Cần xét giới hạn gọi API và lọc giấy phép (bỏ NC/ND khi dùng thương mại). Ghi ngày 2026-12-11.
+API [Openverse](https://api.openverse.org/v1/) tìm audio/ảnh giấy phép CC kèm thông tin tác giả. Thêm ô tìm trong thư viện media (và tool MCP) để tải về, tự ghi license vào project để xuất phần ghi công. Cần xét giới hạn gọi API và lọc giấy phép (bỏ NC/ND khi dùng thương mại). Ghi ngày 2026-12-11.
 
 ## dò nhịp tốt hơn theo librosa
 
-Đã có `beats_detect` (spectral flux + quy hoạch động kiểu Ellis, giống `beat_track` của librosa). Có thể học thêm từ librosa (ISC): dò onset từng nốt để hút clip vào cả nốt lẻ, ước tempo động theo đoạn, đường năng lượng (RMS) để keyframe scale/độ sáng nhảy theo nhạc. Ghi ngày 2026-12-11.
+Đã có `beats_detect` (spectral flux + quy hoạch động kiểu Ellis, giống `beat_track` của librosa). Có thể học thêm từ [librosa](https://github.com/librosa/librosa) (ISC): dò onset từng nốt để hút clip vào cả nốt lẻ, ước tempo động theo đoạn, đường năng lượng (RMS) để keyframe scale/độ sáng nhảy theo nhạc. Ghi ngày 2026-12-11.
 
 ## nhận dạng giọng nói tích hợp (WhisperX)
 
-`subtitle_add_words` đã nhận mốc từng từ từ bên ngoài. `m-bain/whisperX` (BSD-2) cho mốc từng từ chính xác nhờ forced alignment và tách người nói. Có thể chạy như server local giống TTS (xem memory tts-local-server) để editor tự tạo phụ đề karaoke từ một nút bấm, đổi màu theo người nói. Model nặng, cần GPU CUDA. Ghi ngày 2026-12-11.
+`subtitle_add_words` đã nhận mốc từng từ từ bên ngoài. [m-bain/whisperX](https://github.com/m-bain/whisperX) (BSD-2) cho mốc từng từ chính xác nhờ forced alignment và tách người nói. Có thể chạy như server local giống server TTS local dùng cho lồng tiếng để editor tự tạo phụ đề karaoke từ một nút bấm, đổi màu theo người nói. Model nặng, cần GPU CUDA. Ghi ngày 2026-12-11.
