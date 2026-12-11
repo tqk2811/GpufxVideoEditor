@@ -67,8 +67,8 @@ Khung chính là layer: hình chữ nhật cắt mọi thứ bên trong. Chỉ c
 
 ### LayerMotion
 
-- Tĩnh: `x`, `y` (tâm khung, phần khung xuất), `scale`, `rotation` (độ, chiều kim đồng hồ), `anchor` (điểm xoay trong khung, mặc định tâm).
-- `keyframes: BTreeMap<LayerProperty, Vec<Keyframe>>` với `LayerProperty = X | Y | Scale | Rotation`; dùng lại `Keyframe`, `sample_keyframes`, `upsert_keyframe` ([keyframe.rs:66](../../crates/engine/src/keyframe.rs#L66), [keyframe.rs:76](../../crates/engine/src/keyframe.rs#L76), [keyframe.rs:126](../../crates/engine/src/keyframe.rs#L126)). Thời gian keyframe tính từ đầu layer (user chốt 2026-12-12).
+- Tĩnh: `x`, `y` (tâm khung, phần khung xuất), `scale`, `rotation` (độ, chiều kim đồng hồ), `skew_x`, `skew_y` (độ kéo xiên khung thành hình bình hành, mặc định 0; user chốt 2026-12-12), `anchor` (điểm xoay trong khung, mặc định tâm).
+- `keyframes: BTreeMap<LayerProperty, Vec<Keyframe>>` với `LayerProperty = X | Y | Scale | Rotation | SkewX | SkewY | Opacity`; dùng lại `Keyframe`, `sample_keyframes`, `upsert_keyframe` ([keyframe.rs:66](../../crates/engine/src/keyframe.rs#L66), [keyframe.rs:76](../../crates/engine/src/keyframe.rs#L76), [keyframe.rs:126](../../crates/engine/src/keyframe.rs#L126)). Thời gian keyframe tính từ đầu layer (user chốt 2026-12-12).
 - `path: Option<MotionPath>` ([motion_path.rs:35](../../crates/engine/src/motion_path.rs#L35)): biến `t` là giây từ đầu layer, `d` là `duration` của layer.
 - `follow: Option<Follow>`, `lock: Option<TrackLock>` ([tracking.rs:137](../../crates/engine/src/tracking.rs#L137), [tracking.rs:171](../../crates/engine/src/tracking.rs#L171)): cả khung bám vật thể. Vật thể được tracking trên nguồn của một clip (`TrackLink` [tracking.rs:109](../../crates/engine/src/tracking.rs#L109)), nên ánh xạ nguồn→thời gian project lấy qua clip đó.
 
@@ -78,7 +78,7 @@ Thay `placement` + `crop` + phần chuyển động trong `ClipMotion`:
 
 | Trường | Ý nghĩa |
 |---|---|
-| `fit` | `cover` (lấp khung, cắt phần thừa — mặc định), `contain` (vừa khung, viền trong suốt), `stretch` (bị cấm vì không méo hình? — xem câu hỏi mở; bản đầu chỉ `cover`/`contain`). |
+| `fit` | `cover` (lấp khung, cắt phần thừa — mặc định), `contain` (vừa khung, viền trong suốt), `stretch` (ép nguồn vào đúng khung, méo theo ngang/dọc; user chốt 2026-12-12). |
 | `pan` | `[x, y]` dời nội dung trong khung, phần chiều khung. |
 | `zoom` | Nhân thêm trên kích thước `fit`. |
 | `rotation` | Xoay nội dung trong khung. |
@@ -145,9 +145,9 @@ Với mỗi khung hình, duyệt track từ dưới lên; trên mỗi track lấ
 5. **Đặt canvas lên khung xuất** theo `LayerMotion` tại thời điểm: tâm `(x, y)`, `scale`, `rotation` quanh `anchor`, cộng path và follow/lock. Dùng lại đường xoay/đặt của `place_rotated` ([compositor.rs:1968](../../crates/d3d12-backend/src/compositor.rs#L1968)) và `place_canvas` ([compositor.rs:2320](../../crates/d3d12-backend/src/compositor.rs#L2320)).
 6. **Nhóm**: canvas nhóm cỡ khung nhóm; duyệt track con như ở cấp project với thời gian tính từ đầu nhóm; mỗi con vẽ như bước 1–5 nhưng "khung xuất" của con là khung nhóm; xong đặt canvas nhóm theo `LayerMotion` của nhóm. Đệ quy; giới hạn độ sâu (vd 8), vượt thì `validate` báo lỗi có đường dẫn layer.
 
-Toán (một chiều, không xoay): khung có cỡ `Fw × Fh` pixel; nguồn `Sw × Sh` sau crop; `cover` cho hệ số `k = max(Fw/Sw, Fh/Sh) × zoom`; tâm nội dung ở `(Fw/2 + pan.x·Fw, Fh/2 + pan.y·Fh)`. Đặt layer: pixel `p` của canvas sang khung xuất bằng `T(x,y) · R(rotation) · S(scale) · T(-anchor)`. Có xoay thì ma trận đầy đủ như `place_rotated`.
+Toán (một chiều, không xoay): khung có cỡ `Fw × Fh` pixel; nguồn `Sw × Sh` sau crop; `cover` cho hệ số `k = max(Fw/Sw, Fh/Sh) × zoom`; tâm nội dung ở `(Fw/2 + pan.x·Fw, Fh/2 + pan.y·Fh)`. Đặt layer: pixel `p` của canvas sang khung xuất bằng `T(x,y) · R(rotation) · K(skew_x, skew_y) · S(scale) · T(-anchor)` (`K` là ma trận kéo xiên); `stretch` dùng hệ số riêng `Fw/Sw`, `Fh/Sh` cho hai chiều. Có xoay thì ma trận đầy đủ như `place_rotated`.
 
-**Đường nhanh** (tối ưu bên trong, không phải một kiểu khung): layer bằng đúng khung xuất, không chuyển động (scale 1, không xoay, không keyframe/path/follow), không nằm trong nhóm có chuyển động → canvas khung chính là khung xuất, vẽ thẳng nội dung lên khung xuất như hiện nay, không cần ảnh trung gian. Đây là trường hợp phổ biến (video nền), phải giữ chi phí như `place` hiện tại ([compositor.rs:1609](../../crates/d3d12-backend/src/compositor.rs#L1609)).
+**Đường nhanh** (tối ưu bên trong, không phải một kiểu khung): layer bằng đúng khung xuất, không chuyển động (scale 1, không xoay, không xiên, không keyframe/path/follow), không nằm trong nhóm có chuyển động → canvas khung chính là khung xuất, vẽ thẳng nội dung lên khung xuất như hiện nay, không cần ảnh trung gian. Đây là trường hợp phổ biến (video nền), phải giữ chi phí như `place` hiện tại ([compositor.rs:1609](../../crates/d3d12-backend/src/compositor.rs#L1609)).
 
 Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không được thay ảnh trống khi lỗi (quyết định 9). Compositor không hỗ trợ (backend thử nghiệm) thì báo lỗi như `censor` hiện nay ([render.rs:130](../../crates/engine/src/render.rs#L130)).
 
@@ -164,7 +164,7 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 |---|---|---|
 | Vị trí/kích thước clip (`placement`) | [project.rs:292](../../crates/engine/src/project.rs#L292), [edit.rs:1243](../../crates/engine/src/edit.rs#L1243) | Layer: `motion.x/y/scale` + `frame`. |
 | Đặt theo keyframe (`set_placement_at`) | [edit.rs:1405](../../crates/engine/src/edit.rs#L1405) | Layer: keyframe X/Y/Scale. |
-| Keyframe X/Y/Width/Rotation | [keyframe.rs:140](../../crates/engine/src/keyframe.rs#L140), [edit.rs:1326](../../crates/engine/src/edit.rs#L1326) | Layer (X/Y/Scale/Rotation). |
+| Keyframe X/Y/Width/Rotation | [keyframe.rs:140](../../crates/engine/src/keyframe.rs#L140), [edit.rs:1326](../../crates/engine/src/edit.rs#L1326) | Layer (X/Y/Scale/Rotation, thêm SkewX/SkewY). |
 | Keyframe Opacity | như trên | Clip. |
 | Xoay tĩnh | [keyframe.rs:192](../../crates/engine/src/keyframe.rs#L192) | Layer; clip có thêm xoay nội dung riêng. |
 | Motion path | [motion_path.rs:35](../../crates/engine/src/motion_path.rs#L35), [edit.rs:1272](../../crates/engine/src/edit.rs#L1272) | Layer. |
@@ -268,6 +268,5 @@ Giai đoạn 2 và 3 chạy song song trên hai nhánh từ giai đoạn 1; 4, 5
 
 ## Câu hỏi còn mở
 
-- `fit: stretch` có cần không (hiện nay hình không bao giờ bị méo)?
 - Kéo một clip từ layer này sang layer khác: nội dung giữ `ClipContent`, nhưng hình sẽ nhảy vì khung khác; có cần bù để giữ vị trí trên màn hình không?
 - Nhóm có `kind` lọc nguồn không, hay nhóm nhận mọi loại con?
