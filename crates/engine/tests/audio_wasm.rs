@@ -237,25 +237,63 @@ fn a_plugin_with_memory_gives_the_same_samples_wherever_reading_starts() {
 }
 
 #[test]
-fn a_plugin_that_fails_is_passed_through_and_reported_once() {
+fn a_plugin_that_fails_gives_silence_and_is_reported_once() {
     let input: Vec<f32> = (0..2 * 2000).map(|i| (i % 7) as f32 * 0.1).collect();
     for (name, parts) in [
         ("trap", Parts { frame: "unreachable", ..GAIN }),
         ("loop", Parts { frame: "(loop $forever (br $forever))", ..GAIN }),
         ("status", Parts { status: 3, ..GAIN }),
         ("abort", Parts { imports: r#"(import "env" "abort" (func $abort (param i32 i32 i32 i32)))"#, frame: "(call $abort (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))", ..GAIN }),
+        ("nan", Parts { frame: "(local.set $l (f32.div (f32.const 0) (f32.const 0)))", ..GAIN }),
     ] {
         let chain = chain_of(&Parts { params: &[("gain", 0.0, 4.0, 2.0)], ..parts }, &format!("{name}.wasm"), &[]);
         let _ = take_audio_plugin_errors();
         for _ in 0..3 {
             let mut frames = input.clone();
             VoiceProcessor::new(&chain).run_block(0, &mut frames);
-            assert_eq!(frames, input, "{name}: the input goes through");
+            assert!(frames.iter().all(|sample| *sample == 0.0), "{name}: silence, not the dry input");
         }
         let errors = take_audio_plugin_errors();
         assert_eq!(errors.len(), 1, "{name}: {errors:?}");
         assert!(errors[0].contains(&format!("{name}.wasm")), "{errors:?}");
+        let (plugin, why) = chain.plugin_failure().expect("marked failed");
+        assert_eq!(plugin, format!("{name}.wasm"));
+        assert!(!why.is_empty());
     }
+}
+
+#[test]
+fn a_clip_with_a_failing_plugin_or_bad_values_is_a_problem_naming_it() {
+    // gpufx_init fails only for a gain above 3, so the preset (2) starts and a clip's 3.5 does not.
+    let picky = Parts { params: &[("gain", 0.0, 4.0, 1.0)], init: "(global.set $g0 (f32.load (local.get $params))) (if (f32.gt (global.get $g0) (f32.const 3)) (then (unreachable)))", ..GAIN };
+    let chain = chain_of(&picky, "picky.wasm", &[("gain", 2.0)]);
+    let table = engine::AudioFilters::new([("pack/item".to_owned(), chain)]);
+    let mut clip = common::clip("a", 0, 0, 90_000);
+    clip.audio_filter = Some("pack/item".to_owned());
+    let project = |clip: &engine::Clip| common::project(3000, vec![common::audio_track(vec![clip.clone()])]);
+    assert!(engine::audio_filter_problems(&project(&clip), &table, true).is_empty());
+    // Values the plugin does not take are refused, not clamped or dropped.
+    for (id, value, words) in [("gain", 9.0, "from 0 to 4"), ("other", 1.0, "no plugin parameter \"other\""), ("gain", f64::NAN, "must be from")] {
+        clip.audio_filter_params = [(id.to_owned(), value)].into();
+        let problems = engine::audio_filter_problems(&project(&clip), &table, true);
+        assert_eq!(problems.len(), 1, "{id}={value}");
+        assert!(problems[0].to_string().contains(words), "{}", problems[0]);
+        assert!(problems[0].to_string().contains("track 0, clip 0, audio filter pack/item"), "{}", problems[0]);
+    }
+    // A value in range whose init fails shows when probed, and names the plugin.
+    clip.audio_filter_params = [("gain".to_owned(), 3.5)].into();
+    assert!(clip.audio_filter_problem_in(&table).is_none(), "not started yet");
+    let problems = engine::audio_filter_problems(&project(&clip), &table, true);
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].reason.contains("picky.wasm failed"), "{}", problems[0]);
+    let _ = take_audio_plugin_errors();
+    // A filter of a pack that is not there, and values without a filter.
+    clip.audio_filter = Some("gone/item".to_owned());
+    clip.audio_filter_params.clear();
+    assert!(clip.audio_filter_problem_in(&table).unwrap().contains("not installed"));
+    clip.audio_filter = None;
+    clip.audio_filter_params = [("gain".to_owned(), 1.0)].into();
+    assert!(clip.audio_filter_problem_in(&table).is_some());
 }
 
 #[test]
@@ -308,7 +346,11 @@ fn the_controls_must_match_the_module_and_a_clip_sets_its_own_values() {
     assert_eq!(run(&chain), vec![0.5, -0.5]);
     let set = |pairs: &[(&str, f64)]| chain.with_clip_params(&pairs.iter().map(|(id, value)| (id.to_string(), *value)).collect());
     assert_eq!(run(&set(&[("gain", 3.0)])), vec![0.75, -0.75]);
-    assert_eq!(run(&set(&[("gain", 9.0)])), vec![1.0, -1.0], "held to 4");
+    assert_eq!(run(&set(&[("gain", 9.0)])), vec![1.0, -1.0], "held to 4 at run time, but refused by the check");
+    let given = |pairs: &[(&str, f64)]| pairs.iter().map(|(id, value)| (id.to_string(), *value)).collect::<BTreeMap<String, f64>>();
+    assert!(chain.check_clip_params(&given(&[("gain", 9.0)])).is_err());
+    assert!(chain.check_clip_params(&given(&[("other", 1.0)])).is_err());
+    assert!(chain.check_clip_params(&given(&[("gain", 4.0)])).is_ok());
     assert_eq!(set(&[("other", 1.0)]), chain);
     assert_ne!(set(&[("gain", 3.0)]), chain, "another value is another chain, so a new cache and a new init");
     // On a clip.

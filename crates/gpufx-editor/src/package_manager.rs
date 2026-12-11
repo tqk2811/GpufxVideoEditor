@@ -192,6 +192,13 @@ pub fn list_installed_with(roots: &[PathBuf], user_root: Option<&Path>, read: im
             } else {
                 PackCollection { id: pack.id.to_ascii_lowercase(), name: pack.name.clone(), i18n: pack.i18n.clone() }
             };
+            // A pack whose plugin failed while playing is broken too: the user must remove it.
+            if pack.tab == PackTab::AudioFilter && pack.problem.is_none() {
+                let prefix = format!("{}/", pack.id);
+                if let Some((name, why)) = engine::failed_audio_plugins().into_iter().find(|(name, _)| name.starts_with(&prefix)) {
+                    pack.problem = Some(format!("the plugin {name} failed: {why}"));
+                }
+            }
             pack.enabled = !disabled.contains(&pack.key);
             pack.shadowed = !seen.insert(pack.key.clone());
             packs.push(pack);

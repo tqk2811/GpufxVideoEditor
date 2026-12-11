@@ -24,9 +24,11 @@
 //! The engine compiles with NaN canonicalisation and without threads or relaxed SIMD, so a module
 //! gives the same samples on every machine. Every call has a budget of fuel (counted
 //! instructions, the same on every machine, unlike a clock) and an instance has at most
-//! [`MAX_WASM_MEMORY`] of memory. A plugin that traps, returns an error or runs out of fuel is left
-//! out of the rest of its run (its input goes through unchanged) and the failure is reported once
-//! ([`take_audio_plugin_errors`]); preview and export never stop on it.
+//! [`MAX_WASM_MEMORY`] of memory. A plugin (module and values) that cannot start, traps, returns
+//! an error, runs out of fuel or writes a sample that is not finite is marked failed for the rest of
+//! the process ([`audio_plugin_failure`]): its stage then gives silence, never its dry input, the
+//! failure is reported once ([`take_audio_plugin_errors`]), and an export refuses a project that
+//! uses it (see [`crate::audio_filter_problems`]).
 //!
 //! A module is compiled once per process, cached by its bytes. Each thread keeps its own instances
 //! (a run takes one, calls `gpufx_reset` and gives it back when it is done).
@@ -192,8 +194,28 @@ pub struct WasmPlugin {
 }
 
 impl WasmPlugin {
-    /// The same module with the values of `given` over this plugin's, each held to its range;
-    /// ids the module does not have are left out.
+    /// Checks the values a clip sets for this plugin: each id of `given` the module has must be a
+    /// finite number in its range. Ids the module does not have are not checked here (another
+    /// stage of the chain may have them; [`crate::FilterChain::check_clip_params`] checks that).
+    pub fn check_values(&self, given: &BTreeMap<String, f64>) -> Result<(), String> {
+        for param in &self.module.params {
+            if let Some(&value) = given.get(&param.id) {
+                if !(value.is_finite() && (f64::from(param.min)..=f64::from(param.max)).contains(&value)) {
+                    return Err(format!("the parameter \"{}\" must be from {} to {}, not {value}", param.id, param.min, param.max));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the module declares parameter `id`.
+    pub fn has_param(&self, id: &str) -> bool {
+        self.module.params.iter().any(|param| param.id == id)
+    }
+
+    /// The same module with the values of `given` over this plugin's. Callers check them first
+    /// ([`WasmPlugin::check_values`]); a value out of range is still held to it here so the module
+    /// never gets one, and ids the module does not have are left out.
     pub fn with_values(&self, given: &BTreeMap<String, f64>) -> WasmPlugin {
         let values = self
             .module
@@ -482,7 +504,11 @@ impl Running {
         for (i, frame) in frames.iter_mut().enumerate() {
             for (channel, value) in frame.iter_mut().enumerate() {
                 let at = self.output + (i * MIX_CHANNELS + channel) * 4;
-                *value = f64::from(f32::from_le_bytes(data[at..at + 4].try_into().expect("four bytes")));
+                let sample = f32::from_le_bytes(data[at..at + 4].try_into().expect("four bytes"));
+                if !sample.is_finite() {
+                    return Err(format!("gpufx_process wrote {sample} (frame {i}, channel {channel}); samples must be finite"));
+                }
+                *value = f64::from(sample);
             }
         }
         Ok(())
@@ -494,44 +520,86 @@ thread_local! {
     static POOL: std::cell::RefCell<HashMap<(u64, Vec<u32>), Vec<Running>>> = Default::default();
 }
 
-fn errors() -> &'static Mutex<(HashSet<String>, Vec<String>)> {
-    static ERRORS: OnceLock<Mutex<(HashSet<String>, Vec<String>)>> = OnceLock::new();
-    ERRORS.get_or_init(Default::default)
+/// The plugins that failed in this process, by [`WasmPlugin::key`], with why; and the reports not
+/// taken yet.
+#[derive(Default)]
+struct Failures {
+    failed: HashMap<(u64, Vec<u32>), (String, String)>,
+    pending: Vec<String>,
 }
 
-/// Records that `plugin` failed, once per module.
+fn failures() -> &'static Mutex<Failures> {
+    static FAILURES: OnceLock<Mutex<Failures>> = OnceLock::new();
+    FAILURES.get_or_init(Default::default)
+}
+
+/// Marks `plugin` failed for the rest of the process and reports it, once per plugin.
 fn report(plugin: &WasmPlugin, message: String) {
-    let mut errors = errors().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if errors.0.insert(format!("{:016x}", plugin.module.hash)) {
-        let text = format!("the audio plugin {} failed and is left out: {message}", plugin.name);
+    let mut failures = failures().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !failures.failed.contains_key(&plugin.key()) {
+        let text = format!("the audio plugin {} failed: {message}", plugin.name);
         eprintln!("{text}");
-        errors.1.push(text);
+        failures.failed.insert(plugin.key(), (plugin.name.clone(), message));
+        failures.pending.push(text);
     }
 }
 
-/// The plugin failures since the last call, each module reported once per process.
+/// Why `plugin` failed in this process, if it did: its stage gives silence and an export refuses it.
+pub fn audio_plugin_failure(plugin: &WasmPlugin) -> Option<String> {
+    failures().lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed.get(&plugin.key()).map(|(_, why)| why.clone())
+}
+
+/// Every plugin that failed in this process: its name (`"<pack id>/wasm/<file>"` for a pack's) and
+/// why, sorted, for the package manager to mark the pack broken.
+pub fn failed_audio_plugins() -> Vec<(String, String)> {
+    let mut failed: Vec<(String, String)> = failures().lock().unwrap_or_else(std::sync::PoisonError::into_inner).failed.values().cloned().collect();
+    failed.sort();
+    failed.dedup_by(|a, b| a.0 == b.0);
+    failed
+}
+
+/// Starts `plugin` once (unless it failed already) so a failure of `gpufx_init` shows before a run
+/// needs it; the instance is kept for the next run of this thread.
+pub fn probe_audio_plugin(plugin: &Arc<WasmPlugin>) -> Result<(), String> {
+    if let Some(message) = audio_plugin_failure(plugin) {
+        return Err(message);
+    }
+    let runner = WasmRunner::new(&WasmSlot(Some(plugin.clone())), 0);
+    match runner.running {
+        Some(_) => Ok(()),
+        None => Err(audio_plugin_failure(plugin).unwrap_or_else(|| "it did not start".to_owned())),
+    }
+}
+
+/// The plugin failures since the last call, each plugin reported once per process.
 pub fn take_audio_plugin_errors() -> Vec<String> {
-    std::mem::take(&mut errors().lock().unwrap_or_else(std::sync::PoisonError::into_inner).1)
+    std::mem::take(&mut failures().lock().unwrap_or_else(std::sync::PoisonError::into_inner).pending)
 }
 
 /// A `wasm` stage of a processor: an instance of the plugin, reset, for one run.
 pub(crate) struct WasmRunner {
     plugin: Option<Arc<WasmPlugin>>,
     running: Option<Running>,
+    /// The plugin failed: the stage gives silence.
+    silent: bool,
     clip_start: i64,
 }
 
 impl std::fmt::Debug for WasmRunner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WasmRunner").field("plugin", &self.plugin.as_ref().map(|plugin| &plugin.name)).field("running", &self.running.is_some()).finish()
+        f.debug_struct("WasmRunner").field("plugin", &self.plugin.as_ref().map(|plugin| &plugin.name)).field("running", &self.running.is_some()).field("silent", &self.silent).finish()
     }
 }
 
 impl WasmRunner {
     /// A runner of `slot` for a clip whose audio starts at timeline sample `clip_start`. Without a
-    /// plugin, or when it cannot start, the stage passes its input through.
+    /// plugin the stage passes its input through; with one that failed or cannot start, it gives
+    /// silence.
     pub(crate) fn new(slot: &WasmSlot, clip_start: i64) -> Self {
-        let Some(plugin) = slot.0.clone() else { return WasmRunner { plugin: None, running: None, clip_start } };
+        let Some(plugin) = slot.0.clone() else { return WasmRunner { plugin: None, running: None, silent: false, clip_start } };
+        if audio_plugin_failure(&plugin).is_some() {
+            return WasmRunner { plugin: Some(plugin), running: None, silent: true, clip_start };
+        }
         let pooled = POOL.with(|pool| pool.borrow_mut().get_mut(&plugin.key()).and_then(Vec::pop));
         let running = match pooled.map_or_else(|| start(&plugin.module, &plugin.values), Ok).and_then(|mut running| running.reset().map(|()| running)) {
             Ok(running) => Some(running),
@@ -540,18 +608,24 @@ impl WasmRunner {
                 None
             }
         };
-        WasmRunner { plugin: Some(plugin), running, clip_start }
+        let silent = running.is_none();
+        WasmRunner { plugin: Some(plugin), running, silent, clip_start }
     }
 
     /// Runs `frames`, whose first frame is timeline sample `start`, in place.
     pub(crate) fn run(&mut self, start: i64, frames: &mut [[f64; 2]]) {
+        if self.silent {
+            frames.fill([0.0; 2]);
+            return;
+        }
         let Some(running) = self.running.as_mut() else { return };
         for (index, piece) in frames.chunks_mut(WASM_MAX_FRAMES).enumerate() {
             let at = start + (index * WASM_MAX_FRAMES) as i64;
-            let before: Vec<[f64; 2]> = piece.to_vec();
             if let Err(message) = running.process(at - self.clip_start, piece) {
-                piece.copy_from_slice(&before);
+                // The whole call goes silent, the pieces done before too: never half a block.
+                frames.fill([0.0; 2]);
                 self.running = None;
+                self.silent = true;
                 if let Some(plugin) = &self.plugin {
                     report(plugin, message);
                 }

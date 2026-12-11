@@ -279,8 +279,36 @@ impl FilterChain {
         self.stages.iter().all(|stage| matches!(stage, FilterStage::RingMod { .. } | FilterStage::Drive { .. } | FilterStage::Stereo { .. } | FilterStage::Gain { .. }))
     }
 
-    /// The chain with the plugin parameters a clip sets (`id -> value`) over those of the preset,
-    /// held to the module's ranges. Every `wasm` stage with a parameter of that id takes it.
+    /// Checks the plugin parameters a clip sets: every id must be a parameter of a `wasm` stage of
+    /// the chain and every value a finite number in its range. Nothing is clamped or dropped quietly:
+    /// a clip whose values fail this is an error the user sees (user chốt 2026-12-11).
+    pub fn check_clip_params(&self, given: &BTreeMap<String, f64>) -> Result<(), String> {
+        let plugins: Vec<&Arc<crate::audio_wasm::WasmPlugin>> = self.plugins().collect();
+        for id in given.keys() {
+            if !plugins.iter().any(|plugin| plugin.has_param(id)) {
+                return Err(format!("the audio filter has no plugin parameter \"{id}\""));
+            }
+        }
+        plugins.iter().try_for_each(|plugin| plugin.check_values(given))
+    }
+
+    /// The loaded plugins of the chain's `wasm` stages, in order.
+    pub fn plugins(&self) -> impl Iterator<Item = &Arc<crate::audio_wasm::WasmPlugin>> {
+        self.stages.iter().filter_map(|stage| match stage {
+            FilterStage::Wasm { plugin, .. } => plugin.0.as_ref(),
+            _ => None,
+        })
+    }
+
+    /// The first plugin of the chain that failed in this process, with why
+    /// ([`crate::audio_wasm::audio_plugin_failure`]).
+    pub fn plugin_failure(&self) -> Option<(String, String)> {
+        self.plugins().find_map(|plugin| crate::audio_wasm::audio_plugin_failure(plugin).map(|why| (plugin.name.clone(), why)))
+    }
+
+    /// The chain with the plugin parameters a clip sets (`id -> value`) over those of the preset
+    /// (check them first with [`FilterChain::check_clip_params`]). Every `wasm` stage with a
+    /// parameter of that id takes it.
     pub fn with_clip_params(&self, given: &BTreeMap<String, f64>) -> FilterChain {
         let mut chain = self.clone();
         if given.is_empty() {
@@ -367,6 +395,58 @@ fn voice_table() -> &'static RwLock<Arc<AudioFilters>> {
 /// Replaces the audio filters of packs every clip of the process can name.
 pub fn set_audio_filters(effects: AudioFilters) {
     *voice_table().write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(effects);
+}
+
+/// A clip whose audio filter cannot play ([`crate::project::Clip::audio_filter_problem_in`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioFilterProblem {
+    /// `None` on the project's own tracks, else the id of the compound the clip is in.
+    pub compound: Option<String>,
+    pub track: usize,
+    pub clip: usize,
+    pub filter: Option<String>,
+    pub reason: String,
+}
+
+impl std::fmt::Display for AudioFilterProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(compound) = &self.compound {
+            write!(f, "compound {compound}, ")?;
+        }
+        write!(f, "track {}, clip {}", self.track, self.clip)?;
+        if let Some(filter) = &self.filter {
+            write!(f, ", audio filter {filter}")?;
+        }
+        write!(f, ": {}", self.reason)
+    }
+}
+
+/// Every clip of `project` (and of its compounds) whose audio filter cannot play, in `table`. With
+/// `probe`, each plugin used is started once first, so a plugin whose `gpufx_init` fails shows here
+/// before any sound is mixed; an export does that and refuses the project when this is not empty.
+pub fn audio_filter_problems(project: &crate::project::Project, table: &AudioFilters, probe: bool) -> Vec<AudioFilterProblem> {
+    let mut problems = Vec::new();
+    let timelines = std::iter::once((None, &project.tracks)).chain(project.compounds.iter().map(|compound| (Some(compound.id.to_string()), &compound.tracks)));
+    for (compound, tracks) in timelines {
+        for (t, track) in tracks.iter().enumerate() {
+            for (c, clip) in track.clips.iter().enumerate() {
+                if clip.audio_filter.is_none() && clip.audio_filter_params.is_empty() {
+                    continue;
+                }
+                if probe && clip.audio_filter_problem_in(table).is_none() {
+                    if let Some(chain) = clip.audio_filter_chain_in(table) {
+                        for plugin in chain.plugins() {
+                            let _ = crate::audio_wasm::probe_audio_plugin(plugin);
+                        }
+                    }
+                }
+                if let Some(reason) = clip.audio_filter_problem_in(table) {
+                    problems.push(AudioFilterProblem { compound: compound.clone(), track: t, clip: c, filter: clip.audio_filter.clone(), reason });
+                }
+            }
+        }
+    }
+    problems
 }
 
 /// The audio filters of packs now set.

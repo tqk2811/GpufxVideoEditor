@@ -123,7 +123,11 @@ impl PackTranslations {
     /// lower-cased, and of two files whose codes differ only in case the first is kept.
     /// `en.json` is skipped: the manifest is the English, so the editor and the agent show the same.
     pub fn from_files(files: impl IntoIterator<Item = (String, String)>) -> Self {
-        let mut files: Vec<(String, PackFile)> = files.into_iter().filter(|(code, _)| usable_code(code) && !code.eq_ignore_ascii_case(crate::i18n::catalog::ENGLISH_CODE)).filter_map(|(code, text)| parse_file(&text).map(|file| (code.to_ascii_lowercase(), file))).take(MAX_FILES).collect();
+        Self::from_files_with(files, false)
+    }
+
+    fn from_files_with(files: impl IntoIterator<Item = (String, String)>, english: bool) -> Self {
+        let mut files: Vec<(String, PackFile)> = files.into_iter().filter(|(code, _)| usable_code(code) && (english || !code.eq_ignore_ascii_case(crate::i18n::catalog::ENGLISH_CODE))).filter_map(|(code, text)| parse_file(&text).map(|file| (code.to_ascii_lowercase(), file))).take(MAX_FILES).collect();
         files.sort_by(|a, b| a.0.cmp(&b.0));
         files.dedup_by(|a, b| a.0 == b.0);
         Self { files }
@@ -131,6 +135,17 @@ impl PackTranslations {
 
     /// The files of `<folder>/i18n`.
     pub fn read_folder(folder: &Path) -> Self {
+        Self::read_folder_with(folder, false)
+    }
+
+    /// The `params` of every file of `<folder>/i18n`, `en.json` included: the labels of the
+    /// controls of an audio filter's WASM plugins are keys there, with no English text in the
+    /// manifest (spec-audio-wasm-plugin-vi.md).
+    pub fn read_folder_params_with_english(folder: &Path) -> ParamTranslations {
+        Self::read_folder_with(folder, true).params()
+    }
+
+    fn read_folder_with(folder: &Path, english: bool) -> Self {
         let Ok(entries) = std::fs::read_dir(folder.join(PACK_LANGUAGE_FOLDER)) else { return Self::default() };
         let files: Vec<(String, String)> = entries
             .flatten()
@@ -145,7 +160,7 @@ impl PackTranslations {
             })
             .take(MAX_FILES)
             .collect();
-        Self::from_files(files)
+        Self::from_files_with(files, english)
     }
 
     /// The files of the pack at `path`. A gpufx effect package brings its translations only through
@@ -278,6 +293,11 @@ impl ParamTranslations {
     /// The label of `param` in `code`, if translated.
     pub fn label(&self, code: &str, param: &str) -> Option<&str> {
         self.get(code, param).and_then(|text| text.label.as_deref())
+    }
+
+    /// The label of key `key` in `code`, else in English, else `fallback` (the control's id).
+    pub fn label_or<'a>(&'a self, code: &str, key: &str, fallback: &'a str) -> &'a str {
+        self.label(code, key).or_else(|| self.label(crate::i18n::catalog::ENGLISH_CODE, key)).unwrap_or(fallback)
     }
 
     /// The translated parameters in `code`, as `{"<param>": {"label", "description"}}` with only the

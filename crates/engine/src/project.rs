@@ -1705,6 +1705,24 @@ impl Clip {
         }
     }
 
+    /// Why the audio filter of the clip cannot play, if so: a pack filter that is not installed (or
+    /// whose pack was refused), plugin values the chain does not take
+    /// ([`crate::audio_filter::FilterChain::check_clip_params`]), or a plugin that failed in this
+    /// process. Such a clip plays silence and an export refuses it (user chốt 2026-12-11).
+    pub fn audio_filter_problem_in(&self, table: &crate::audio_filter::AudioFilters) -> Option<String> {
+        let Some(id) = self.audio_filter.as_deref() else {
+            return (!self.audio_filter_params.is_empty()).then(|| "plugin parameters are set but the clip has no audio filter".to_owned());
+        };
+        let Some(chain) = crate::audio_filter::resolve_audio_filter_in(table, id) else {
+            return Some(format!("the audio filter \"{id}\" is not installed, or its pack could not be read"));
+        };
+        if let Err(problem) = chain.check_clip_params(&self.audio_filter_params) {
+            return Some(problem);
+        }
+        let chain = if self.audio_filter_params.is_empty() { chain } else { Arc::new(chain.with_clip_params(&self.audio_filter_params)) };
+        chain.plugin_failure().map(|(plugin, why)| format!("the plugin {plugin} failed: {why}"))
+    }
+
     /// The pitch shift in whole cents with that of the audio filter, at most an octave either way.
     pub fn total_pitch_cents(&self) -> i32 {
         self.total_pitch_cents_in(&crate::audio_filter::audio_filters())

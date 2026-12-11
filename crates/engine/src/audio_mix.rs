@@ -66,6 +66,10 @@ pub trait AudioSource {
 pub struct MixReport {
     /// Channel samples that were outside `[-1, 1]` and were clamped; a stereo frame can count twice.
     pub clamped_samples: u64,
+    /// Clip segments that played silence because their audio filter cannot play (a missing pack,
+    /// bad plugin values or a failed plugin; see [`crate::project::Clip::audio_filter_problem_in`]).
+    /// An export refuses the project then.
+    pub silenced_segments: u64,
 }
 
 /// Mixes the timeline from sample `start` into `out`, interleaved stereo: `out.len() / 2` frames,
@@ -95,13 +99,21 @@ pub fn mix_audio_with<S: AudioSource + ?Sized>(
     // One snapshot of the audio filters for the whole mix: the schedule's pitch and the chains
     // below must come from the same table even if `set_audio_filters` runs meanwhile.
     let table = crate::audio_filter::audio_filters();
+    let mut silenced = 0u64;
     let segments = audio_segments_in(project, &table, start, frames as i64, &mut |key, path| source.source_len(key, path));
     stretch.retain(&segments);
     for segment in segments {
         let len = segment.len as usize;
         scratch.clear();
         scratch.resize(len * MIX_CHANNELS, 0.0);
-        let chain = segment.audio_filter.and_then(|fx| Some((fx, project.tracks.get(segment.key.track)?.clips.get(segment.key.clip)?.audio_filter_chain_in(&table)?)));
+        let clip = project.tracks.get(segment.key.track).and_then(|track| track.clips.get(segment.key.clip));
+        // A clip whose audio filter cannot play is silent, never dry (user chốt 2026-12-11).
+        if clip.is_some_and(|clip| (clip.audio_filter.is_some() || !clip.audio_filter_params.is_empty()) && clip.audio_filter_problem_in(&table).is_some()) {
+            silenced += 1;
+            continue;
+        }
+        let chain = segment.audio_filter.and_then(|fx| Some((fx, clip?.audio_filter_chain_in(&table)?)));
+        let plugins = chain.as_ref().is_some_and(|(_, chain)| chain.plugins().next().is_some());
         match chain {
             None => stretch.read(source, &segment, &mut scratch)?,
             Some((_, chain)) if chain.is_stateless() => {
@@ -117,6 +129,11 @@ pub fn mix_audio_with<S: AudioSource + ?Sized>(
                 result?;
             }
         }
+        // A plugin that failed during this block: the whole segment goes silent.
+        if plugins && clip.is_some_and(|clip| clip.audio_filter_problem_in(&table).is_some()) {
+            silenced += 1;
+            continue;
+        }
         let offset = (segment.start - start) as usize * MIX_CHANNELS;
         let target = &mut out[offset..offset + len * MIX_CHANNELS];
         for (i, (from, to)) in scratch
@@ -130,7 +147,7 @@ pub fn mix_audio_with<S: AudioSource + ?Sized>(
         }
     }
 
-    let mut report = MixReport::default();
+    let mut report = MixReport { silenced_segments: silenced, ..MixReport::default() };
     for sample in &mut out[..frames * MIX_CHANNELS] {
         // A NaN compares unequal to everything, so it is both silenced and counted.
         let clamped = if sample.is_nan() { 0.0 } else { sample.clamp(-1.0, 1.0) };

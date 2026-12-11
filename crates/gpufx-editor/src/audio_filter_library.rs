@@ -11,7 +11,7 @@ use d3d12_backend::{scan_audio_filter_folders, audio_filter_reference, AudioFilt
 use engine::{FilterChain, AudioFilters};
 
 use crate::audio_library::LibraryProblem;
-use crate::i18n::pack::{Localized, PackCollection, PackTranslations};
+use crate::i18n::pack::{Localized, PackCollection, PackTranslations, ParamTranslations};
 
 /// One audio filter of a pack.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,9 +25,32 @@ pub struct LibraryAudioFilter {
     pub chain: FilterChain,
     /// The name, description and tags in the languages its pack brings.
     pub i18n: Localized,
+    /// The texts of the labels of its plugins' controls, by key, `en` included.
+    pub labels: ParamTranslations,
 }
 
 impl LibraryAudioFilter {
+    /// The controls of the chain's `wasm` stages, in order (ids are unique within an item).
+    pub fn controls(&self) -> impl Iterator<Item = &engine::WasmControl> {
+        self.chain.stages.iter().flat_map(|stage| match stage {
+            engine::FilterStage::Wasm { controls, .. } => controls.as_slice(),
+            _ => &[],
+        })
+    }
+
+    /// The value of control `id` the chain starts with: the preset's `params`, else the default.
+    pub fn preset_value(&self, id: &str) -> Option<f64> {
+        self.chain.stages.iter().find_map(|stage| match stage {
+            engine::FilterStage::Wasm { params, controls, .. } => controls.iter().find(|control| control.id == id).map(|control| params.get(id).copied().unwrap_or(control.default)),
+            _ => None,
+        })
+    }
+
+    /// The label of `control` in language `code`, else English, else its id.
+    pub fn control_label<'a>(&'a self, code: &str, control: &'a engine::WasmControl) -> &'a str {
+        self.labels.label_or(code, &control.label, &control.id)
+    }
+
     /// The name in language `code`, else the manifest's.
     pub fn display_name(&self, code: &str) -> &str {
         self.i18n.name(code, &self.name)
@@ -73,6 +96,7 @@ impl AudioFilterLibrary {
 
 fn library_pack(manifest: AudioFilterManifest, folder: &std::path::Path, translations: &PackTranslations) -> AudioFilterPack {
     let id = manifest.id.to_ascii_lowercase();
+    let labels = PackTranslations::read_folder_params_with_english(folder);
     let effects = manifest
         .items
         .iter()
@@ -84,6 +108,7 @@ fn library_pack(manifest: AudioFilterManifest, folder: &std::path::Path, transla
             tags: if item.tags.is_empty() { manifest.tags.clone() } else { item.tags.clone() },
             chain: item.voice_chain(),
             i18n: translations.item(&item.id),
+            labels: labels.clone(),
         })
         .collect();
     let collection = PackCollection::read_folder(folder, &id, &manifest.name, translations);

@@ -457,6 +457,7 @@ pub fn edit_error_code(error: &EditError) -> &'static str {
         EditError::CompoundRefused { .. } => "compound_refused",
         EditError::NotImage { .. } => "not_image",
         EditError::KenBurnsStrength { .. } => "out_of_range",
+        EditError::AudioFilterParams { .. } => "invalid_params",
         EditError::MarkerNotFound { .. } => "marker_not_found",
         EditError::Invalid(_) => "invalid_project",
     }

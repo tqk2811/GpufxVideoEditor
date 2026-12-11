@@ -122,7 +122,7 @@ pub fn install_audio_filter_pack(source: &Path, user_root: &Path, overwrite: boo
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::package_import::install_zip;
     use crate::audio_filter_library::tests::{manifest_json, ITEM};
@@ -175,7 +175,7 @@ mod tests {
     }
 
     /// A module that multiplies by its parameter `gain` (0 to 4, 1 by default).
-    fn gain_module() -> Vec<u8> {
+    pub(crate) fn gain_module() -> Vec<u8> {
         let mut info = b"gain".to_vec();
         info.resize(32, 0);
         for value in [0.0f32, 4.0, 1.0] {
@@ -208,7 +208,7 @@ mod tests {
         .unwrap()
     }
 
-    fn wasm_manifest(id: &str) -> String {
+    pub(crate) fn wasm_manifest(id: &str) -> String {
         manifest_json(id).replace(r#"{"kind":"stereo","width":0}"#, r#"{"kind":"wasm","module":"gain.wasm","params":{"gain":2},"controls":[{"id":"gain","label":"gain","min":0,"max":4,"default":1,"step":0.1}]}"#)
     }
 

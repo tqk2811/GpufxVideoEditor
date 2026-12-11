@@ -334,7 +334,7 @@ fn refusal_message(project: &Project, error: &EditError) -> Message {
         EditError::KeyframeNotFound { key, .. } => Message::EditKeyframeNotFound(label(key.track)),
         EditError::NoPlacement { key } => Message::EditNoPlacement(label(key.track)),
         EditError::MarkerNotFound { marker } => Message::EditMarkerNotFound(marker + 1),
-        EditError::NotText { .. } | EditError::NotCensor { .. } | EditError::MotionTrackNotFound { .. } | EditError::TrackRunStale { .. } | EditError::NotFollowing { .. } | EditError::BakePerspective { .. } | EditError::NotLocked { .. } | EditError::NotCompound { .. } | EditError::CompoundRefused { .. } | EditError::NotImage { .. } | EditError::KenBurnsStrength { .. } => Message::EditInvalid(error.to_string()),
+        EditError::NotText { .. } | EditError::NotCensor { .. } | EditError::MotionTrackNotFound { .. } | EditError::TrackRunStale { .. } | EditError::NotFollowing { .. } | EditError::BakePerspective { .. } | EditError::NotLocked { .. } | EditError::NotCompound { .. } | EditError::CompoundRefused { .. } | EditError::NotImage { .. } | EditError::KenBurnsStrength { .. } | EditError::AudioFilterParams { .. } => Message::EditInvalid(error.to_string()),
         EditError::Invalid(errors) => Message::EditInvalid(errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")),
     }
 }
@@ -2477,6 +2477,29 @@ impl EditorState {
     pub fn set_audio_filter(&mut self, filter: Option<String>) {
         let Some(key) = self.selection else { return };
         self.run(|project| engine::set_audio_filter(project, key, filter.clone()));
+    }
+
+    /// Moves the value of plugin parameter `id` of the selected clip's audio filter, merged like the
+    /// other sliders. A value the plugin does not take is refused with an error, never clamped.
+    pub fn live_audio_filter_param(&mut self, id: &str, value: f64) {
+        let Some(key) = self.selection else { return };
+        let table = self.audio_filter_library.table();
+        self.live_edit(|project| {
+            let mut params = clip_in(project, key)?.audio_filter_params.clone();
+            params.insert(id.to_owned(), value);
+            engine::set_audio_filter_params(project, key, params, &table)
+        });
+    }
+
+    /// Gives plugin parameter `id` of the selected clip back the preset's value: one undo step.
+    pub fn reset_audio_filter_param(&mut self, id: &str) {
+        let Some(key) = self.selection else { return };
+        let table = self.audio_filter_library.table();
+        self.run(|project| {
+            let mut params = clip_in(project, key)?.audio_filter_params.clone();
+            params.remove(id);
+            engine::set_audio_filter_params(project, key, params, &table)
+        });
     }
 
     pub fn live_fades(&mut self, fade_in: Time, fade_out: Time) {
@@ -5098,6 +5121,41 @@ mod tests {
         state.commit_live();
         assert!(state.audio_revision() > audio);
         assert_eq!(state.project().tracks[0].clips[0].gain_db, -6.0);
+    }
+
+    #[test]
+    fn plugin_params_of_an_audio_filter_merge_while_dragged_undo_and_reset_to_the_preset() {
+        let dir = std::env::temp_dir().join(format!("gpufx-editor-filter-params-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("packages/audio-filter/shock");
+        std::fs::create_dir_all(folder.join("wasm")).unwrap();
+        std::fs::write(folder.join("manifest.json"), crate::audio_filter_install::tests::wasm_manifest("shock")).unwrap();
+        std::fs::write(folder.join("LICENSE.txt"), "MIT").unwrap();
+        std::fs::write(folder.join("wasm/gain.wasm"), crate::audio_filter_install::tests::gain_module()).unwrap();
+        let mut state = state_with_clip();
+        state.audio_filter_library = crate::audio_filter_library::scan_audio_filter_packs(std::slice::from_ref(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        let effect = state.audio_filter_library.find("shock/inner-voice").expect("read").1.clone();
+        assert_eq!(effect.controls().map(|control| control.id.as_str()).collect::<Vec<_>>(), vec!["gain"]);
+        assert_eq!(effect.preset_value("gain"), Some(2.0));
+        assert_eq!(effect.control_label("vi", effect.controls().next().unwrap()), "gain", "the label key, then the id, without language files");
+        let params = |state: &EditorState| state.project().tracks[0].clips[0].audio_filter_params.clone();
+        state.set_audio_filter(Some("shock/inner-voice".to_owned()));
+        state.live_audio_filter_param("gain", 3.0);
+        state.live_audio_filter_param("gain", 3.5);
+        state.commit_live();
+        assert_eq!(params(&state).get("gain"), Some(&3.5));
+        // A value the plugin does not take is refused, the clip keeps its value.
+        state.live_audio_filter_param("gain", 9.0);
+        state.commit_live();
+        assert_eq!(params(&state).get("gain"), Some(&3.5));
+        state.reset_audio_filter_param("gain");
+        assert!(params(&state).is_empty());
+        state.undo();
+        assert_eq!(params(&state).get("gain"), Some(&3.5), "the reset was one step");
+        state.undo();
+        assert!(params(&state).is_empty(), "the drag was one step");
+        assert_eq!(state.project().tracks[0].clips[0].audio_filter.as_deref(), Some("shock/inner-voice"));
     }
 
     #[test]

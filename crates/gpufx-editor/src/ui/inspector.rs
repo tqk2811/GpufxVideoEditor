@@ -388,6 +388,8 @@ fn sound_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: &e
     voice_rows(ui, state, &clip.voice, clip.audio_filter.as_deref());
     ui.separator();
     audio_filter_row(ui, state, clip.audio_filter.as_deref());
+    audio_filter_problem_row(ui, state, clip);
+    audio_filter_param_rows(ui, state, clip);
     ui.separator();
     beats_rows(ui, state, key, clip);
 }
@@ -729,6 +731,75 @@ fn audio_filter_row(ui: &mut egui::Ui, state: &mut EditorState, current: Option<
     });
     if let Some(effect) = chosen.filter(|effect| effect.as_deref() != current) {
         state.set_audio_filter(effect);
+    }
+}
+
+/// The mark on a clip whose audio filter cannot play (a missing or broken pack, plugin values the
+/// plugin does not take, a plugin that failed), naming the filter and why, with a button that
+/// removes the filter: the clip is silent and cannot be exported until then (user chốt 2026-12-11).
+fn audio_filter_problem_row(ui: &mut egui::Ui, state: &mut EditorState, clip: &engine::Clip) {
+    if clip.audio_filter.is_none() && clip.audio_filter_params.is_empty() {
+        return;
+    }
+    // Before the first scan of the packs every pack filter would look missing.
+    if !state.audio_filter_library.loaded && clip.audio_filter.as_deref().is_some_and(engine::is_pack_audio_filter) {
+        return;
+    }
+    let Some(problem) = clip.audio_filter_problem_in(&engine::audio_filters()) else { return };
+    let language = state.language();
+    let detail = match clip.audio_filter.as_deref() {
+        Some(filter) => format!("{filter}: {problem}"),
+        None => problem,
+    };
+    ui.colored_label(theme::refused(), format!("\u{26a0} {}", language.t(Message::AudioFilterBroken(detail))));
+    if ui.add_enabled(!state.is_holding(), egui::Button::new(language.t(Message::RemoveAudioFilter))).clicked() {
+        state.set_audio_filter(None);
+    }
+}
+
+/// A slider for each parameter the plugins of the clip's audio filter declare (`controls`), labelled
+/// in the pack's language files (else English, else the id), with a button back to the preset's
+/// value. The values go into `Clip::audio_filter_params`, one undo step per drag.
+fn audio_filter_param_rows(ui: &mut egui::Ui, state: &mut EditorState, clip: &engine::Clip) {
+    let Some(reference) = clip.audio_filter.as_deref() else { return };
+    let Some((_, effect)) = state.audio_filter_library.find(reference) else { return };
+    let controls: Vec<engine::WasmControl> = effect.controls().cloned().collect();
+    if controls.is_empty() {
+        return;
+    }
+    let language = state.language();
+    let code = language.code();
+    let rows: Vec<(engine::WasmControl, String, f64)> = controls
+        .into_iter()
+        .map(|control| {
+            let label = effect.control_label(code, &control).to_owned();
+            let preset = effect.preset_value(&control.id).unwrap_or(control.default);
+            (control, label, preset)
+        })
+        .collect();
+    ui.colored_label(theme::text_dim(), language.t(Message::FieldPluginParams));
+    let reset_tooltip = language.t(Message::ResetToPreset);
+    for (control, label, preset) in rows {
+        let set = clip.audio_filter_params.get(&control.id).copied();
+        let mut value = set.unwrap_or(preset);
+        let range = control.min..=control.max;
+        let step = control.step.unwrap_or((control.max - control.min) / 100.0).max(f64::EPSILON);
+        let decimals = if step >= 1.0 { 0 } else { (-step.log10()).ceil().clamp(0.0, 4.0) as usize };
+        let suffix = control.unit.as_deref().map(|unit| format!(" {unit}")).unwrap_or_default();
+        ui.colored_label(theme::text_dim(), label);
+        let changed = ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() - 66.0 - RESET_BUTTON_SIDE).max(40.0);
+            let mut changed = numeric::add_slider(ui, slider(&mut value, range.clone()).step_by(step)).changed();
+            changed |= drag_field(ui, &mut value, range.clone(), step, decimals, &suffix, None).1;
+            let clicked = ui.add_enabled_ui(set.is_some() && !state.is_holding(), |ui| icons::button_of_size(ui, Icon::Undo, &reset_tooltip, false, RESET_BUTTON_SIDE).clicked()).inner;
+            (changed, clicked)
+        });
+        let (changed, reset) = changed.inner;
+        if reset {
+            state.reset_audio_filter_param(&control.id);
+        } else if changed && Some(value) != set {
+            state.live_audio_filter_param(&control.id, value);
+        }
     }
 }
 
