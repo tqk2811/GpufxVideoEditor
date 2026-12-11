@@ -28,7 +28,7 @@ use crate::i18n::pack::{Localized, PackCollection, PackTranslations};
 use crate::packages::{classify, PackageKind};
 use crate::sticker_install::STICKER_TYPE;
 use crate::subtitle_style_install::SUBTITLE_STYLE_TYPE;
-use crate::voice_effect_install::VOICE_EFFECT_TYPE;
+use crate::audio_filter_install::AUDIO_FILTER_TYPE;
 use crate::text_style_install::TEXT_STYLE_TYPE;
 
 /// The folder under `packages` that a removed pack is moved to before it is deleted.
@@ -49,7 +49,7 @@ pub enum PackTab {
     TextStyle,
     SubtitleStyle,
     ClipAnimation,
-    VoiceEffect,
+    AudioFilter,
     Sticker,
     Sfx,
     Music,
@@ -57,7 +57,7 @@ pub enum PackTab {
 }
 
 impl PackTab {
-    pub const ALL: [PackTab; 10] = [Self::Effect, Self::Transition, Self::TextStyle, Self::SubtitleStyle, Self::ClipAnimation, Self::VoiceEffect, Self::Sticker, Self::Sfx, Self::Music, Self::Font];
+    pub const ALL: [PackTab; 10] = [Self::Effect, Self::Transition, Self::TextStyle, Self::SubtitleStyle, Self::ClipAnimation, Self::AudioFilter, Self::Sticker, Self::Sfx, Self::Music, Self::Font];
 
     /// The name the agent uses for the tab.
     pub fn code(self) -> &'static str {
@@ -67,7 +67,7 @@ impl PackTab {
             Self::TextStyle => TEXT_STYLE_TYPE,
             Self::SubtitleStyle => SUBTITLE_STYLE_TYPE,
             Self::ClipAnimation => CLIP_ANIMATION_TYPE,
-            Self::VoiceEffect => VOICE_EFFECT_TYPE,
+            Self::AudioFilter => AUDIO_FILTER_TYPE,
             Self::Sticker => STICKER_TYPE,
             Self::Sfx => AudioPackKind::Sfx.name(),
             Self::Music => AudioPackKind::Music.name(),
@@ -165,7 +165,7 @@ pub fn list_installed_with(roots: &[PathBuf], user_root: Option<&Path>, read: im
             (PackTab::TextStyle, TEXT_STYLE_TYPE, crate::text_style_install::list_installed(root)),
             (PackTab::SubtitleStyle, SUBTITLE_STYLE_TYPE, crate::subtitle_style_install::list_installed(root)),
             (PackTab::ClipAnimation, CLIP_ANIMATION_TYPE, crate::clip_animation_install::list_installed(root)),
-            (PackTab::VoiceEffect, VOICE_EFFECT_TYPE, crate::voice_effect_install::list_installed(root)),
+            (PackTab::AudioFilter, AUDIO_FILTER_TYPE, crate::audio_filter_install::list_installed(root)),
             (PackTab::Sticker, STICKER_TYPE, crate::sticker_install::list_installed(root)),
             (PackTab::Sfx, AudioPackKind::Sfx.name(), crate::asset_install::list_installed(root, AudioPackKind::Sfx)),
             (PackTab::Music, AudioPackKind::Music.name(), crate::asset_install::list_installed(root, AudioPackKind::Music)),
@@ -638,7 +638,7 @@ mod tests {
     }
 
     fn clip(source: &str) -> Clip {
-        Clip { source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
+        Clip { source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
     }
 
     fn project_using(effect: &str) -> Project {

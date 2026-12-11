@@ -8,7 +8,7 @@ pub mod previews;
 pub mod protocol;
 pub mod run;
 pub mod text;
-pub mod voice;
+pub mod audio_filter;
 
 pub use protocol::{AgentEdit, AgentError, AgentRequest, AgentResult, CaptureTarget};
 pub use run::{check_export, execute, prepare, AgentHost, PendingFrame, Prepared, Step};

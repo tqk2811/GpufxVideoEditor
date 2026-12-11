@@ -41,7 +41,7 @@ pub mod time;
 pub mod tracker;
 pub mod tracking;
 pub mod validate;
-pub mod voice_fx;
+pub mod audio_filter;
 
 pub use audio_clock::{
     audio_channel, sample_time, AudioClock, AudioConsumer, AudioProducer, PrepareReport, PullReport,
@@ -49,13 +49,13 @@ pub use audio_clock::{
 pub use audio_mix::{mix_audio, mix_audio_with, AudioSource, MixReport};
 pub use stretch::StretchStates;
 pub use audio_schedule::{
-    audio_sample_count, audio_segments, audio_segments_in, audio_segments_with, sample_position, AudioSegment, GainEnvelope, VoiceFx, MIX_CHANNELS,
+    audio_sample_count, audio_segments, audio_segments_in, audio_segments_with, sample_position, AudioSegment, GainEnvelope, FilterSpan, MIX_CHANNELS,
     MIX_SAMPLE_RATE,
 };
 pub use edit::{
     add_censor_clip, censor_clip, add_adjustment_clip, adjustment_clip, compound_clip, make_compound, break_compound, set_censor, set_follow, set_lock, set_effect_region, set_motion_track, remove_motion_track, set_track_sample, set_track_smooth, bake_follow, bake_lock, MAX_BAKED_KEYFRAMES, apply_track_run, fit_track_run, TrackRun,
     add_clip, add_effect, add_subtitle_track, add_text_clip, restyle_track, text_clip, ClipRestyle, set_text, set_animation, add_track, remove_track, add_transition, add_transition_report, set_animation_report, ReleasedHold, clip_at, delete_clip, move_clip,
-    nearest_free_start, remove_effect, remove_keyframe, remove_transition, set_effect_params, set_effect_params_at, set_fades, set_gain, set_denoise, set_matte, set_voice, add_marker, add_marker_report, remove_marker, move_marker, move_marker_report, set_marker, set_beats, set_source_beats, split_clip_at_times, beat_layout, arrange_on_beats,
+    nearest_free_start, remove_effect, remove_keyframe, remove_transition, set_effect_params, set_effect_params_at, set_fades, set_gain, set_denoise, set_matte, set_voice, set_audio_filter, add_marker, add_marker_report, remove_marker, move_marker, move_marker_report, set_marker, set_beats, set_source_beats, split_clip_at_times, beat_layout, arrange_on_beats,
     set_frame_rate, set_keyframe, set_ken_burns, set_motion_path, set_motion_value, set_muted, set_opacity, set_output_size, set_placement, set_placement_at, set_reverse, set_rotation, set_speed, set_speed_ramp, freeze_frame, FREEZE_FRAME_LENGTH, set_track_hidden, set_track_locked, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, EditError, EditHistory,
 };
 pub use karaoke::{clip_words, karaoke_problem, KaraokeLook, KaraokeMode, KaraokeWord, TextKaraoke, WordState, WordStyle, MAX_KARAOKE_SCALE};
@@ -85,5 +85,5 @@ pub use time::{Time, TICKS_PER_SECOND};
 pub use motion_path::{MotionPath, PathField, PathPreset};
 pub use reframe::{auto_reframe, ReframeOptions};
 pub use tracking::{box_corners, follow_region, follow_region_quad, Follow, FollowPose, FrameMapping, MotionTrack, Quad, RegionBox, TrackLink, TrackLock, TrackPoint, TrackSample, MAX_FOLLOW_OFFSET, MAX_FOLLOW_SMOOTH, MAX_LOCK_ZOOM, MIN_LOCK_ZOOM, MAX_QUAD_COORDINATE, MAX_TRACK_SAMPLES};
-pub use voice_fx::{check_voice_chain, check_voice_stage, is_known_voice_effect_id, is_pack_voice_effect, resolve_voice_effect, resolve_voice_effect_in, set_voice_effects, voice_effects, VoiceCache, VoiceChain, VoiceEffects, VoiceProcessor, VoiceStage, BUILTIN_VOICE_EFFECTS, MAX_VOICE_PREROLL, MAX_VOICE_STAGES, ROBOT_VOICE_EFFECT, VOICE_CHUNK, VOICE_CROSSFADE, VOICE_EFFECT_SEPARATOR};
+pub use audio_filter::{check_filter_chain, check_filter_stage, is_known_audio_filter_id, is_pack_audio_filter, resolve_audio_filter, resolve_audio_filter_in, set_audio_filters, audio_filters, FilterCache, FilterChain, AudioFilters, VoiceProcessor, FilterStage, BUILTIN_AUDIO_FILTERS, MAX_FILTER_PREROLL, MAX_FILTER_STAGES, ROBOT_AUDIO_FILTER, VOICE_CHUNK, VOICE_CROSSFADE, AUDIO_FILTER_SEPARATOR};
 pub use validate::{text_style_problems, validate, AcceptAll, Resolver, TextStyleProblem, ValidationError};

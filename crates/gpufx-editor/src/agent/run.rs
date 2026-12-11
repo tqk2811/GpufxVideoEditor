@@ -869,23 +869,24 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             };
             state.apply_agent_command(|project| engine::set_ken_burns(project, key, preset, strength, seed.unwrap_or(own_seed), output_aspect, source_aspect)).map_err(refused)?;
         }
-        AgentEdit::ClipSetVoice { clip, semitones, effect } => {
+        AgentEdit::ClipSetVoice { clip, semitones, audio_filter } => {
             if let Some(semitones) = semitones.filter(|semitones| !(-engine::MAX_PITCH_SEMITONES..=engine::MAX_PITCH_SEMITONES).contains(semitones)) {
                 return Err(AgentError::new("out_of_range", format!("semitones {semitones} is outside -{max} to {max}", max = engine::MAX_PITCH_SEMITONES)));
             }
-            if let Some(effect) = effect.as_deref() {
-                super::voice::check_voice_effect(&state.voice_effect_library, effect)?;
+            if let Some(filter) = audio_filter.as_deref() {
+                super::audio_filter::check_audio_filter(&state.audio_filter_library, filter)?;
             }
             state
                 .apply_agent_command(|project| {
-                    let current = current_clip(project, clip)?.voice.clone();
-                    let effect = match effect.as_deref() {
-                        None => current.effect,
+                    let current = current_clip(project, clip)?;
+                    let audio_filter = match audio_filter.as_deref() {
+                        None => current.audio_filter.clone(),
                         Some("" | "none") => None,
-                        Some(effect) => Some(effect.to_owned()),
+                        Some(filter) => Some(filter.to_owned()),
                     };
-                    let voice = engine::ClipVoice { semitones: semitones.unwrap_or(current.semitones), effect };
-                    engine::set_voice(project, clip.into(), voice)
+                    let voice = engine::ClipVoice { semitones: semitones.unwrap_or(current.voice.semitones) };
+                    let next = engine::set_voice(project, clip.into(), voice)?;
+                    engine::set_audio_filter(&next, clip.into(), audio_filter)
                 })
                 .map_err(refused)?;
         }
@@ -1467,9 +1468,9 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
             let state = &*host.state();
             Ok(animation_list(&state.clip_animation_library, filter.as_deref().unwrap_or(""), limit, state.language().code()))
         }
-        AgentRequest::VoiceEffectList { filter, limit } => {
+        AgentRequest::AudioFilterList { filter, limit } => {
             let state = &*host.state();
-            Ok(super::voice::voice_effect_list(&state.voice_effect_library, filter.as_deref().unwrap_or(""), limit, state.language().code()))
+            Ok(super::audio_filter::audio_filter_list(&state.audio_filter_library, filter.as_deref().unwrap_or(""), limit, state.language().code()))
         }
         AgentRequest::TextStyleList { kind, filter, limit } => {
             let state = &*host.state();
@@ -2090,27 +2091,29 @@ mod tests {
         assert_eq!(now(&host).denoise, engine::ClipDenoise { mode: engine::DenoiseMode::Voice, strength: 0.6 });
         set(&mut host, AgentEdit::ClipSetDenoise { clip, mode: None, strength: Some(0.3) }).expect("strength only");
         assert_eq!(now(&host).denoise, engine::ClipDenoise { mode: engine::DenoiseMode::Voice, strength: 0.3 });
-        set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: None, effect: Some("robot".to_owned()) }).expect("effect");
-        set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: Some(9.0), effect: None }).expect("semitones");
-        assert_eq!(now(&host).voice, engine::ClipVoice { semitones: 9.0, effect: Some("robot".to_owned()) });
+        set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: None, audio_filter: Some("robot".to_owned()) }).expect("audio filter");
+        set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: Some(9.0), audio_filter: None }).expect("semitones");
+        assert_eq!(now(&host).voice, engine::ClipVoice { semitones: 9.0 });
+        assert_eq!(now(&host).audio_filter.as_deref(), Some("robot"));
         // Each is one undo step.
         host.state.undo();
-        assert_eq!(now(&host).voice, engine::ClipVoice { semitones: 0.0, effect: Some("robot".to_owned()) });
+        assert_eq!(now(&host).voice, engine::ClipVoice { semitones: 0.0 });
+        assert_eq!(now(&host).audio_filter.as_deref(), Some("robot"));
         // A pack effect is named by its pack and item, installed or not; none removes it.
-        set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: None, effect: Some("avs-voice-mind-inner-voice/inner-voice".to_owned()) }).expect("pack effect");
-        assert_eq!(now(&host).voice.effect.as_deref(), Some("avs-voice-mind-inner-voice/inner-voice"));
-        set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: None, effect: Some("none".to_owned()) }).expect("no effect");
-        assert_eq!(now(&host).voice.effect, None);
-        assert!(set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: None, effect: Some("helium".to_owned()) }).is_err(), "an unknown built-in id");
+        set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: None, audio_filter: Some("avs-filter-mind-inner-voice/inner-voice".to_owned()) }).expect("pack effect");
+        assert_eq!(now(&host).audio_filter.as_deref(), Some("avs-filter-mind-inner-voice/inner-voice"));
+        set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: None, audio_filter: Some("none".to_owned()) }).expect("no effect");
+        assert_eq!(now(&host).audio_filter, None);
+        assert!(set(&mut host, AgentEdit::ClipSetVoice { clip, semitones: None, audio_filter: Some("helium".to_owned()) }).is_err(), "an unknown built-in id");
         let loud = AgentEdit::ClipSetDenoise { clip, mode: None, strength: Some(1.5) };
         assert_eq!(code(set(&mut host, loud)), "out_of_range");
-        let high = AgentEdit::ClipSetVoice { clip, semitones: Some(13.0), effect: None };
+        let high = AgentEdit::ClipSetVoice { clip, semitones: Some(13.0), audio_filter: None };
         assert_eq!(code(set(&mut host, high)), "out_of_range");
-        let missing = AgentEdit::ClipSetVoice { clip: ClipRef { track: 0, clip: 5 }, semitones: Some(1.0), effect: None };
+        let missing = AgentEdit::ClipSetVoice { clip: ClipRef { track: 0, clip: 5 }, semitones: Some(1.0), audio_filter: None };
         assert!(set(&mut host, missing).is_err());
         // The wire form names the values as the project file does.
-        let wire = serde_json::to_value(AgentEdit::ClipSetVoice { clip, semitones: None, effect: Some("robot".to_owned()) }).unwrap();
-        assert_eq!(wire, json!({"edit": "clip_set_voice", "clip": {"track": 0, "clip": 0}, "semitones": null, "effect": "robot"}));
+        let wire = serde_json::to_value(AgentEdit::ClipSetVoice { clip, semitones: None, audio_filter: Some("robot".to_owned()) }).unwrap();
+        assert_eq!(wire, json!({"edit": "clip_set_voice", "clip": {"track": 0, "clip": 0}, "semitones": null, "audio_filter": "robot"}));
     }
 
     #[test]

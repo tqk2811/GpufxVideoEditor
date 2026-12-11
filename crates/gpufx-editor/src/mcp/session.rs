@@ -191,7 +191,7 @@ fn scan_libraries(state: &mut EditorState, roots: &[PathBuf]) {
     state.font_paths = ProjectPaths::roots_only(std::path::Path::new(crate::editor::FONT_PATHS_FILE), roots.to_vec());
     state.audio_library = scan_audio_packs(roots);
     state.sticker_library = scan_sticker_packs(roots);
-    state.voice_effect_library = crate::voice_effect_library::load_voice_effects(roots);
+    state.audio_filter_library = crate::audio_filter_library::load_audio_filters(roots);
 }
 
 impl PackageHost for FileSession {

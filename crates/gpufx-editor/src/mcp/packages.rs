@@ -64,7 +64,7 @@ fn install(host: &mut dyn PackageHost, file: &Path) -> AgentResult {
         ImportOutcome::ClipAnimationInstalled(pack) => ("clip_animation", pack.id, pack.name),
         ImportOutcome::TextStyleInstalled(pack) => ("text_style", pack.id, pack.name),
         ImportOutcome::SubtitleStyleInstalled(pack) => ("subtitle_style", pack.id, pack.name),
-        ImportOutcome::VoiceEffectInstalled(pack) => ("voice_effect", pack.id, pack.name),
+        ImportOutcome::AudioFilterInstalled(pack) => ("audio_filter", pack.id, pack.name),
         ImportOutcome::FontInstalled(pack) => ("font", pack.id, pack.name),
     };
     host.reload();

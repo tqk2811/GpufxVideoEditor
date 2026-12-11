@@ -24,7 +24,7 @@ pub fn clip(source: &str, start: i64, source_in: i64, duration: i64) -> Clip {
         text: None,
         animation: Default::default(),
         denoise: Default::default(),
-        voice: Default::default(),
+        voice: Default::default(), audio_filter: None,
         reverse: false,
         matte: Default::default(),
         follow: None,

@@ -413,7 +413,7 @@ pub enum Message {
     StickerPackInstalled { name: String, replaced: bool },
     FontPackInstalled { name: String, replaced: bool },
     ClipAnimationPackInstalled { name: String, replaced: bool },
-    VoiceEffectPackInstalled { name: String, replaced: bool },
+    AudioFilterPackInstalled { name: String, replaced: bool },
     TextStylePackInstalled { name: String, replaced: bool },
     /// The Sticker tab has not finished reading the installed packs.
     ReadingStickerPacks,
@@ -752,14 +752,14 @@ pub enum Message {
     VoiceChipmunk,
     VoiceDeep,
     VoiceRobot,
-    /// The label of the voice effect picker.
-    FieldVoiceEffect,
-    /// The choice of no voice effect.
-    VoiceEffectNone,
-    /// No voice effect pack is installed.
-    VoiceEffectNoPacks,
+    /// The label of the audio filter picker.
+    FieldAudioFilter,
+    /// The choice of no audio filter.
+    AudioFilterNone,
+    /// No audio filter pack is installed.
+    AudioFilterNoPacks,
     /// The clip names a pack effect that is not installed.
-    VoiceEffectMissing(String),
+    AudioFilterMissing(String),
     FieldPitch,
     FieldBeats,
     DetectBeats,
@@ -1418,10 +1418,10 @@ impl Message {
         Message::VoiceChipmunk => Text::key("voiceChipmunk"),
         Message::VoiceDeep => Text::key("voiceDeep"),
         Message::VoiceRobot => Text::key("voiceRobot"),
-        Message::FieldVoiceEffect => Text::key("fieldVoiceEffect"),
-        Message::VoiceEffectNone => Text::key("voiceEffectNone"),
-        Message::VoiceEffectNoPacks => Text::key("voiceEffectNoPacks"),
-        Message::VoiceEffectMissing(reference) => Text::key("voiceEffectMissing").arg("effect", reference),
+        Message::FieldAudioFilter => Text::key("fieldAudioFilter"),
+        Message::AudioFilterNone => Text::key("audioFilterNone"),
+        Message::AudioFilterNoPacks => Text::key("audioFilterNoPacks"),
+        Message::AudioFilterMissing(reference) => Text::key("audioFilterMissing").arg("effect", reference),
         Message::FieldPitch => Text::key("fieldPitch"),
         Message::FieldBeats => Text::key("fieldBeats"),
         Message::DetectBeats => Text::key("detectBeats"),
@@ -1644,7 +1644,7 @@ impl Message {
         Message::FontPackInstalled { name, replaced } => Text::key("fontPackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
         Message::TextStylePackInstalled { name, replaced } => Text::key("textStylePackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
         Message::ClipAnimationPackInstalled { name, replaced } => Text::key("clipAnimationPackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
-        Message::VoiceEffectPackInstalled { name, replaced } => Text::key("voiceEffectPackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
+        Message::AudioFilterPackInstalled { name, replaced } => Text::key("audioFilterPackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
         Message::AudioPackInstalled { name, replaced } => Text::key("audioPackInstalled").arg("verb", install_verb(*replaced)).arg("name", name),
         Message::PackageInstalled { name, transition, replaced } => Text::key("packageInstalled").arg("verb", install_verb(*replaced)).arg("name", name).arg("tab", Text::key(if *transition { "transitions" } else { "tabEffects" })),
         Message::StickerPackProblems(count) => Text::key("stickerPackProblems").count("count", *count as i64),
@@ -1744,7 +1744,7 @@ fn pack_tab(tab: PackTab) -> Text {
         PackTab::TextStyle => "packTab.textStyle",
         PackTab::SubtitleStyle => "packTab.subtitleStyle",
         PackTab::ClipAnimation => "packTab.clipAnimation",
-        PackTab::VoiceEffect => "packTab.voiceEffect",
+        PackTab::AudioFilter => "packTab.audioFilter",
         PackTab::Sticker => "packTab.sticker",
         PackTab::Sfx => "packTab.sfx",
         PackTab::Music => "packTab.music",
@@ -2051,7 +2051,7 @@ mod tests {
         Message::StickerPackInstalled { name: s(), replaced: true },
         Message::FontPackInstalled { name: s(), replaced: true },
         Message::ClipAnimationPackInstalled { name: s(), replaced: true },
-        Message::VoiceEffectPackInstalled { name: s(), replaced: true },
+        Message::AudioFilterPackInstalled { name: s(), replaced: true },
         Message::TextStylePackInstalled { name: s(), replaced: true },
         Message::ReadingStickerPacks,
         Message::StickerPackProblems(2),
@@ -2342,10 +2342,10 @@ mod tests {
         Message::VoiceChipmunk,
         Message::VoiceDeep,
         Message::VoiceRobot,
-        Message::FieldVoiceEffect,
-        Message::VoiceEffectNone,
-        Message::VoiceEffectNoPacks,
-        Message::VoiceEffectMissing(s()),
+        Message::FieldAudioFilter,
+        Message::AudioFilterNone,
+        Message::AudioFilterNoPacks,
+        Message::AudioFilterMissing(s()),
         Message::FieldPitch,
         Message::FieldBeats,
         Message::DetectBeats,
@@ -2540,7 +2540,7 @@ mod tests {
             }
         }
         use crate::package_manager::PackTab as Tab;
-        for tab in [Tab::Effect, Tab::Transition, Tab::TextStyle, Tab::SubtitleStyle, Tab::ClipAnimation, Tab::VoiceEffect, Tab::Sticker, Tab::Sfx, Tab::Music, Tab::Font] {
+        for tab in [Tab::Effect, Tab::Transition, Tab::TextStyle, Tab::SubtitleStyle, Tab::ClipAnimation, Tab::AudioFilter, Tab::Sticker, Tab::Sfx, Tab::Music, Tab::Font] {
             all.push(Message::PackTabName(tab));
         }
         let entry_problems = [
@@ -2616,7 +2616,7 @@ mod tests {
             Message::FontPackInstalled { name: s(), replaced: false },
             Message::TextStylePackInstalled { name: s(), replaced: false },
             Message::ClipAnimationPackInstalled { name: s(), replaced: false },
-            Message::VoiceEffectPackInstalled { name: s(), replaced: false },
+            Message::AudioFilterPackInstalled { name: s(), replaced: false },
             Message::AudioPackInstalled { name: s(), replaced: false },
             Message::PackageInstalled { name: s(), transition: false, replaced: false },
             Message::PackageInstalled { name: s(), transition: true, replaced: true },

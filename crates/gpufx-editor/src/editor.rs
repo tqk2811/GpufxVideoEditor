@@ -113,8 +113,8 @@ pub struct EditorState {
     pub clip_animation_library: ClipAnimationLibrary,
     /// The text and subtitle style packs installed on this machine.
     pub text_style_library: TextStyleLibrary,
-    /// The voice effect packs installed on this machine.
-    pub voice_effect_library: crate::voice_effect_library::VoiceEffectLibrary,
+    /// The audio filter packs installed on this machine.
+    pub audio_filter_library: crate::audio_filter_library::AudioFilterLibrary,
     /// The transition list of the left panel.
     pub picker: PickerState,
     /// The effect list of the clip inspector's Effects tab.
@@ -676,7 +676,7 @@ pub fn new_clip(source: &str, start: Time, duration: Time) -> Clip {
         text: None,
         animation: Default::default(),
         denoise: Default::default(),
-        voice: Default::default(),
+        voice: Default::default(), audio_filter: None,
         reverse: false,
         matte: Default::default(),
         follow: None,
@@ -742,7 +742,7 @@ impl EditorState {
             font_paths: ProjectPaths::roots_only(Path::new(FONT_PATHS_FILE), Vec::new()),
             clip_animation_library: ClipAnimationLibrary::default(),
             text_style_library: TextStyleLibrary::default(),
-            voice_effect_library: Default::default(),
+            audio_filter_library: Default::default(),
             picker: PickerState { kind: PackageKind::Transition, ..PickerState::default() },
             effect_picker: PickerState::default(),
             encoders: Vec::new(),
@@ -2453,30 +2453,30 @@ impl EditorState {
         self.run(|project| engine::set_marker(project, marker, label, color));
     }
 
-    /// Gives the selected clip the voice of `preset`: one undo step.
+    /// Gives the selected clip the pitch and audio filter of `preset`: one undo step.
     pub fn apply_voice_preset(&mut self, preset: engine::VoicePreset) {
         let Some(key) = self.selection else { return };
-        self.run(|project| engine::set_voice(project, key, preset.voice()));
+        self.run(|project| {
+            let next = engine::set_voice(project, key, preset.voice())?;
+            engine::set_audio_filter(&next, key, preset.audio_filter())
+        });
     }
 
-    /// Moves the pitch shift of the selected clip, keeping its effect, merged like the other
+    /// Moves the pitch shift of the selected clip, keeping its audio filter, merged like the other
     /// sliders.
     pub fn live_pitch(&mut self, semitones: f64) {
         let Some(key) = self.selection else { return };
         self.live_edit(|project| {
-            let voice = engine::ClipVoice { semitones, ..clip_in(project, key)?.voice.clone() };
-            engine::set_voice(project, key, voice)
+            clip_in(project, key)?;
+            engine::set_voice(project, key, engine::ClipVoice { semitones })
         });
     }
 
-    /// Sets the voice effect of the selected clip (a built-in id or `"<pack id>/<item id>"`), or
+    /// Sets the audio filter of the selected clip (a built-in id or `"<pack id>/<item id>"`), or
     /// removes it with `None`, keeping its pitch: one undo step.
-    pub fn set_voice_effect(&mut self, effect: Option<String>) {
+    pub fn set_audio_filter(&mut self, filter: Option<String>) {
         let Some(key) = self.selection else { return };
-        self.run(|project| {
-            let voice = engine::ClipVoice { effect: effect.clone(), ..clip_in(project, key)?.voice.clone() };
-            engine::set_voice(project, key, voice)
-        });
+        self.run(|project| engine::set_audio_filter(project, key, filter.clone()));
     }
 
     pub fn live_fades(&mut self, fade_in: Time, fade_out: Time) {
@@ -5116,9 +5116,10 @@ mod tests {
         state.live_pitch(3.0);
         state.live_pitch(-4.5);
         state.commit_live();
-        state.set_voice_effect(Some("avs-voice-fx-robot/robot".to_owned()));
-        assert_eq!(clip(&state).voice, engine::ClipVoice { semitones: -4.5, effect: Some("avs-voice-fx-robot/robot".to_owned()) });
-        assert_eq!(engine::VoicePreset::of(&clip(&state).voice), None);
+        state.set_audio_filter(Some("avs-filter-fx-robot/robot".to_owned()));
+        assert_eq!(clip(&state).voice, engine::ClipVoice { semitones: -4.5 });
+        assert_eq!(clip(&state).audio_filter.as_deref(), Some("avs-filter-fx-robot/robot"));
+        assert_eq!(engine::VoicePreset::of(&clip(&state).voice, clip(&state).audio_filter.as_deref()), None);
         state.undo();
         assert_eq!(clip(&state).voice.semitones, -4.5, "the effect was its own step");
         state.undo();

@@ -78,7 +78,8 @@ fn a_reversed_clip_mixed_after_a_seek_matches_a_sequential_mix_with_every_effect
     let mut c = reversed_clip();
     c.speed = 1.5;
     c.denoise = ClipDenoise { mode: DenoiseMode::General, strength: 0.6 };
-    c.voice = ClipVoice { semitones: 3.0, effect: Some("robot".to_owned()) };
+    c.voice = ClipVoice { semitones: 3.0 };
+    c.audio_filter = Some("robot".to_owned());
     c.duration = t(SECOND);
     let p = project_of(vec![c]);
     let total = sample_position(t(2 * SECOND)) as usize;

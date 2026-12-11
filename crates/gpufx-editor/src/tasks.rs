@@ -186,8 +186,8 @@ pub enum Action {
     ClipAnimationPackInstalled,
     /// A text or subtitle style pack was installed: the library must be read again.
     TextStylePackInstalled,
-    /// A voice effect pack was installed: the library must be read again.
-    VoiceEffectPackInstalled,
+    /// An audio filter pack was installed: the library must be read again.
+    AudioFilterPackInstalled,
     /// Save to the file, with what the Save dialog chose (or nothing extra for a plain save).
     SaveTo(PathBuf, SaveChoice),
     StartExport(PathBuf),
@@ -624,9 +624,9 @@ impl Tasks {
                     state.show_installed_text_style_pack(&installed.name, installed.replaced);
                     Action::TextStylePackInstalled
                 }
-                Ok(ImportOutcome::VoiceEffectInstalled(installed)) => {
-                    state.report_info(Message::VoiceEffectPackInstalled { name: installed.name, replaced: installed.replaced });
-                    Action::VoiceEffectPackInstalled
+                Ok(ImportOutcome::AudioFilterInstalled(installed)) => {
+                    state.report_info(Message::AudioFilterPackInstalled { name: installed.name, replaced: installed.replaced });
+                    Action::AudioFilterPackInstalled
                 }
                 Ok(ImportOutcome::FontInstalled(installed)) => {
                     state.show_installed_font_pack(&installed);
@@ -715,11 +715,11 @@ mod tests {
     }
 
     #[test]
-    fn an_installed_voice_effect_pack_asks_for_the_library() {
+    fn an_installed_audio_filter_pack_asks_for_the_library() {
         let (mut tasks, mut state) = (Tasks::default(), EditorState::default());
         let load = start_package_import(&mut tasks, &mut state);
-        let installed = crate::voice_effect_install::InstalledVoiceEffectPack { id: "v".to_owned(), name: "V".to_owned(), replaced: false };
-        assert_eq!(tasks.on_arrival(&mut state, imported(load, Ok(ImportOutcome::VoiceEffectInstalled(installed)))), Action::VoiceEffectPackInstalled);
+        let installed = crate::audio_filter_install::InstalledAudioFilterPack { id: "v".to_owned(), name: "V".to_owned(), replaced: false };
+        assert_eq!(tasks.on_arrival(&mut state, imported(load, Ok(ImportOutcome::AudioFilterInstalled(installed)))), Action::AudioFilterPackInstalled);
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::packages::{classify, PackageKind};
 use crate::sticker_install::{install_sticker_pack, InstalledStickerPack, STICKER_TYPE};
 use crate::subtitle_style_install::{install_subtitle_style_pack, InstalledSubtitleStylePack, SUBTITLE_STYLE_TYPE};
 use crate::text_style_install::{install_text_style_pack, InstalledTextStylePack, TEXT_STYLE_TYPE};
-use crate::voice_effect_install::{install_voice_effect_pack, InstalledVoiceEffectPack, VOICE_EFFECT_TYPE};
+use crate::audio_filter_install::{install_audio_filter_pack, InstalledAudioFilterPack, AUDIO_FILTER_TYPE};
 
 pub(crate) const MIB: u64 = 1 << 20;
 /// The folder under `packages/gpufx` that imported shader packages go to.
@@ -139,7 +139,7 @@ pub enum ImportOutcome {
     ClipAnimationInstalled(InstalledClipAnimationPack),
     TextStyleInstalled(InstalledTextStylePack),
     SubtitleStyleInstalled(InstalledSubtitleStylePack),
-    VoiceEffectInstalled(InstalledVoiceEffectPack),
+    AudioFilterInstalled(InstalledAudioFilterPack),
     FontInstalled(InstalledFontPack),
     /// A package with this name is there, and overwriting was not allowed.
     AlreadyInstalled { name: String },
@@ -232,7 +232,7 @@ enum Declared {
     ClipAnimation,
     TextStyle,
     SubtitleStyle,
-    VoiceEffect,
+    AudioFilter,
     Font,
     /// The editor's wrapper around a gpufx package.
     Wrapper,
@@ -253,7 +253,7 @@ fn declared_package(manifest: &[u8]) -> Result<Declared, ImportProblem> {
         Some(Value::String(kind)) if is_clip_animation_type(kind) => Ok(Declared::ClipAnimation),
         Some(Value::String(kind)) if kind == TEXT_STYLE_TYPE => Ok(Declared::TextStyle),
         Some(Value::String(kind)) if kind == SUBTITLE_STYLE_TYPE => Ok(Declared::SubtitleStyle),
-        Some(Value::String(kind)) if kind == VOICE_EFFECT_TYPE => Ok(Declared::VoiceEffect),
+        Some(Value::String(kind)) if kind == AUDIO_FILTER_TYPE => Ok(Declared::AudioFilter),
         Some(Value::String(kind)) if kind == FONT_TYPE => Ok(Declared::Font),
         Some(Value::String(kind)) if NON_SHADER_TYPES.contains(&kind.as_str()) => Err(ImportProblem::NotSupportedYet(kind.clone())),
         Some(Value::String(kind)) => Err(ImportProblem::UnknownType(kind.clone())),
@@ -402,7 +402,7 @@ pub fn install_zip(source: &Path, user_root: &Path, overwrite: bool) -> Result<I
         Declared::ClipAnimation => return install_clip_animation_pack(source, user_root, overwrite),
         Declared::TextStyle => return install_text_style_pack(source, user_root, overwrite),
         Declared::SubtitleStyle => return install_subtitle_style_pack(source, user_root, overwrite),
-        Declared::VoiceEffect => return install_voice_effect_pack(source, user_root, overwrite),
+        Declared::AudioFilter => return install_audio_filter_pack(source, user_root, overwrite),
         Declared::Font => return install_font_pack(source, user_root, overwrite),
         Declared::Wrapper => return crate::gpufx_wrapper_install::install_wrapper_zip(&read_bounded(source, crate::gpufx_wrapper_install::MAX_WRAPPER_ARCHIVE_BYTES)?, user_root, overwrite),
         Declared::Shader(_) => {}
@@ -541,7 +541,7 @@ mod tests {
         assert_eq!(declared_package(br#"{"type":"clip-animation"}"#), Ok(Declared::ClipAnimation));
         assert_eq!(declared_package(br#"{"type":"text-style"}"#), Ok(Declared::TextStyle));
         assert_eq!(declared_package(br#"{"type":"subtitle-style"}"#), Ok(Declared::SubtitleStyle));
-        assert_eq!(declared_package(br#"{"type":"voice-effect"}"#), Ok(Declared::VoiceEffect));
+        assert_eq!(declared_package(br#"{"type":"audio-filter"}"#), Ok(Declared::AudioFilter));
         assert_eq!(declared_package(br#"{"type":"font"}"#), Ok(Declared::Font));
         assert_eq!(declared_package(br#"{"type":"music"}"#), Ok(Declared::Audio(AudioPackKind::Music)));
         assert_eq!(declared_package(br#"{"type":"effect"}"#), Err(ImportProblem::UnknownType("effect".to_owned())), "a shader package has no type");

@@ -1,19 +1,19 @@
-//! The one strict reader of the voice effect packs installed on a machine, for the editor and for
+//! The one strict reader of the audio filter packs installed on a machine, for the editor and for
 //! an export alike.
 //!
-//! A pack is a folder `<root>/packages/voice-effect/<id lower-cased>/` (or a zip of the same files):
+//! A pack is a folder `<root>/packages/audio-filter/<id lower-cased>/` (or a zip of the same files):
 //!
 //! ```text
-//! manifest.json   {"format":1,"type":"voice-effect","id","name","version",
+//! manifest.json   {"format":1,"type":"audio-filter","id","name","version",
 //!                  "license":{"spdx","files"},"items":[{"id","name","pitch"?,"chain":[...]}],
 //!                  "collection"?,"collection_name"?,"description"?,"category"?,"tags"?}
 //! LICENSE.txt     the files license.files names
 //! i18n/<code>.json  the translated names (see the editor's pack translations)
 //! ```
 //!
-//! An item is a [`engine::VoiceChain`]: `pitch` in semitones (-12 to 12, 0 when absent) and
-//! `chain`, the stages in their order (see [`engine::VoiceStage`] for each kind and its ranges), at
-//! most [`engine::MAX_VOICE_STAGES`]. An item may carry its own `description`, `category` and
+//! An item is a [`engine::FilterChain`]: `pitch` in semitones (-12 to 12, 0 when absent) and
+//! `chain`, the stages in their order (see [`engine::FilterStage`] for each kind and its ranges), at
+//! most [`engine::MAX_FILTER_STAGES`]. An item may carry its own `description`, `category` and
 //! `tags`, which only the libraries read. A clip names an item as `"<pack id>/<item id>"`, the pack
 //! id lower-cased.
 //!
@@ -25,28 +25,28 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use engine::{check_voice_chain, VoiceChain, VoiceEffects, VoiceStage, VOICE_EFFECT_SEPARATOR};
+use engine::{check_filter_chain, FilterChain, AudioFilters, FilterStage, AUDIO_FILTER_SEPARATOR};
 use serde::Deserialize;
 
 use crate::clip_animation_pack::{ManifestProblem, PackLicense, PackReadProblem};
 use crate::paths::{is_safe_id, is_safe_pack_file};
 
-/// What the `type` of a voice effect pack says, and the folder under `packages` it goes to.
-pub const VOICE_EFFECT_FOLDER: &str = "voice-effect";
+/// What the `type` of an audio filter pack says, and the folder under `packages` it goes to.
+pub const AUDIO_FILTER_FOLDER: &str = "audio-filter";
 /// The format of a manifest this build reads.
-pub const VOICE_EFFECT_FORMAT: u32 = 1;
+pub const AUDIO_FILTER_FORMAT: u32 = 1;
 /// The most items a manifest may list.
-pub const MAX_VOICE_EFFECT_ITEMS: usize = 4096;
+pub const MAX_AUDIO_FILTER_ITEMS: usize = 4096;
 
-/// Whether `kind` is the type of a voice effect pack.
-pub fn is_voice_effect_type(kind: &str) -> bool {
-    kind == VOICE_EFFECT_FOLDER
+/// Whether `kind` is the type of an audio filter pack.
+pub fn is_audio_filter_type(kind: &str) -> bool {
+    kind == AUDIO_FILTER_FOLDER
 }
 
 /// What `manifest.json` of a pack holds.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct VoiceEffectManifest {
+pub struct AudioFilterManifest {
     pub format: u32,
     #[serde(rename = "type")]
     pub kind: String,
@@ -54,7 +54,7 @@ pub struct VoiceEffectManifest {
     pub name: String,
     pub version: String,
     pub license: PackLicense,
-    pub items: Vec<VoiceEffectItem>,
+    pub items: Vec<AudioFilterItem>,
     /// The set the pack was cut from (each content pack holds one item) and its English name, read
     /// by the libraries; the description, category and tags are what the scripts copy from it.
     #[serde(default)]
@@ -69,10 +69,10 @@ pub struct VoiceEffectManifest {
     pub tags: Vec<String>,
 }
 
-/// One voice effect of a pack.
+/// One audio filter of a pack.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct VoiceEffectItem {
+pub struct AudioFilterItem {
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -85,30 +85,30 @@ pub struct VoiceEffectItem {
     #[serde(default)]
     pub pitch: f64,
     /// The stages, in the order they run.
-    pub chain: Vec<VoiceStage>,
+    pub chain: Vec<FilterStage>,
 }
 
-impl VoiceEffectItem {
+impl AudioFilterItem {
     /// What the engine runs for the item.
-    pub fn voice_chain(&self) -> VoiceChain {
-        VoiceChain { pitch: self.pitch, stages: self.chain.clone() }
+    pub fn voice_chain(&self) -> FilterChain {
+        FilterChain { pitch: self.pitch, stages: self.chain.clone() }
     }
 }
 
 /// Parses `manifest.json`, with or without a byte order mark. The fields are exactly those of the
 /// format.
-pub fn parse_voice_effect_manifest(bytes: &[u8]) -> Result<VoiceEffectManifest, ManifestProblem> {
+pub fn parse_audio_filter_manifest(bytes: &[u8]) -> Result<AudioFilterManifest, ManifestProblem> {
     serde_json::from_slice(crate::strip_bom(bytes)).map_err(|e| ManifestProblem::BadManifest(e.to_string()))
 }
 
 /// Checks what a manifest says, apart from its files: the type, format, id, names, licence and
 /// every item with its chain. The installer makes the same check, so a pack that installs reads.
-pub fn check_voice_effect_fields(manifest: &VoiceEffectManifest) -> Result<(), ManifestProblem> {
+pub fn check_audio_filter_fields(manifest: &AudioFilterManifest) -> Result<(), ManifestProblem> {
     let bad = |message: String| Err(ManifestProblem::BadManifest(message));
-    if !is_voice_effect_type(&manifest.kind) {
+    if !is_audio_filter_type(&manifest.kind) {
         return Err(ManifestProblem::UnknownType(manifest.kind.clone()));
     }
-    if manifest.format != VOICE_EFFECT_FORMAT {
+    if manifest.format != AUDIO_FILTER_FORMAT {
         return bad(format!("format {} is not supported", manifest.format));
     }
     if !is_safe_id(&manifest.id) {
@@ -123,12 +123,12 @@ pub fn check_voice_effect_fields(manifest: &VoiceEffectManifest) -> Result<(), M
     if manifest.items.is_empty() {
         return bad("items is empty".to_owned());
     }
-    if manifest.items.len() > MAX_VOICE_EFFECT_ITEMS {
-        return bad(format!("items lists {} effects, more than the {MAX_VOICE_EFFECT_ITEMS} allowed", manifest.items.len()));
+    if manifest.items.len() > MAX_AUDIO_FILTER_ITEMS {
+        return bad(format!("items lists {} effects, more than the {MAX_AUDIO_FILTER_ITEMS} allowed", manifest.items.len()));
     }
     let mut ids = HashSet::new();
     for item in &manifest.items {
-        if !is_safe_id(&item.id) || item.id.contains(VOICE_EFFECT_SEPARATOR) {
+        if !is_safe_id(&item.id) || item.id.contains(AUDIO_FILTER_SEPARATOR) {
             return bad(format!("the item id \"{}\" is not a safe id", item.id));
         }
         if item.name.trim().is_empty() {
@@ -137,16 +137,16 @@ pub fn check_voice_effect_fields(manifest: &VoiceEffectManifest) -> Result<(), M
         if !ids.insert(item.id.to_lowercase()) {
             return bad(format!("the item id \"{}\" is used twice", item.id));
         }
-        check_voice_chain(&item.voice_chain()).map_err(|message| ManifestProblem::BadManifest(format!("the item \"{}\": {message}", item.id)))?;
+        check_filter_chain(&item.voice_chain()).map_err(|message| ManifestProblem::BadManifest(format!("the item \"{}\": {message}", item.id)))?;
     }
     Ok(())
 }
 
 /// Reads and checks the pack in `folder`: its manifest and that its licence files are there.
-pub fn read_voice_effect_pack(folder: &Path) -> Result<VoiceEffectManifest, String> {
+pub fn read_audio_filter_pack(folder: &Path) -> Result<AudioFilterManifest, String> {
     let bytes = std::fs::read(folder.join("manifest.json")).map_err(|e| format!("its manifest cannot be read ({e})"))?;
-    let manifest = parse_voice_effect_manifest(&bytes).map_err(|e| e.to_string())?;
-    check_voice_effect_fields(&manifest).map_err(|e| e.to_string())?;
+    let manifest = parse_audio_filter_manifest(&bytes).map_err(|e| e.to_string())?;
+    check_audio_filter_fields(&manifest).map_err(|e| e.to_string())?;
     for file in &manifest.license.files {
         if !is_safe_pack_file(&manifest.id, file) {
             return Err(format!("the licence file name \"{file}\" is not a plain path inside the pack"));
@@ -160,9 +160,9 @@ pub fn read_voice_effect_pack(folder: &Path) -> Result<VoiceEffectManifest, Stri
 
 /// Every accepted pack under the roots, and every pack refused.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct VoiceEffectScan {
+pub struct AudioFilterScan {
     /// The manifests in the order they were read; the `id` of each is the folder name, any case.
-    pub packs: Vec<VoiceEffectManifest>,
+    pub packs: Vec<AudioFilterManifest>,
     /// The folder of each pack of `packs`, in the same order.
     pub folders: Vec<PathBuf>,
     pub problems: Vec<PackReadProblem>,
@@ -170,12 +170,12 @@ pub struct VoiceEffectScan {
 
 /// Reads the packs under every root. A pack in an earlier root hides one of the same id in a later
 /// one, but only when it is accepted; a pack turned off in the package manager is skipped.
-pub fn scan_voice_effect_folders(roots: &[PathBuf]) -> VoiceEffectScan {
-    let mut scan = VoiceEffectScan::default();
+pub fn scan_audio_filter_folders(roots: &[PathBuf]) -> AudioFilterScan {
+    let mut scan = AudioFilterScan::default();
     let mut taken: HashSet<String> = HashSet::new();
     let disabled = crate::paths::read_disabled_packs(roots);
     for root in roots {
-        let Ok(entries) = std::fs::read_dir(root.join("packages").join(VOICE_EFFECT_FOLDER)) else { continue };
+        let Ok(entries) = std::fs::read_dir(root.join("packages").join(AUDIO_FILTER_FOLDER)) else { continue };
         let mut folders: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
         folders.sort();
         for folder in folders {
@@ -184,10 +184,10 @@ pub fn scan_voice_effect_folders(roots: &[PathBuf]) -> VoiceEffectScan {
                 continue;
             }
             let id = label.to_ascii_lowercase();
-            if taken.contains(&id) || disabled.contains(&crate::paths::pack_key(&format!("{VOICE_EFFECT_FOLDER}/{label}"))) {
+            if taken.contains(&id) || disabled.contains(&crate::paths::pack_key(&format!("{AUDIO_FILTER_FOLDER}/{label}"))) {
                 continue;
             }
-            match read_voice_effect_pack(&folder).and_then(|manifest| {
+            match read_audio_filter_pack(&folder).and_then(|manifest| {
                 if manifest.id.eq_ignore_ascii_case(&label) {
                     Ok(manifest)
                 } else {
@@ -207,18 +207,18 @@ pub fn scan_voice_effect_folders(roots: &[PathBuf]) -> VoiceEffectScan {
 }
 
 /// What a clip stores to name `item` of the pack `pack_id`.
-pub fn voice_effect_reference(pack_id: &str, item_id: &str) -> String {
-    format!("{}{VOICE_EFFECT_SEPARATOR}{item_id}", pack_id.to_ascii_lowercase())
+pub fn audio_filter_reference(pack_id: &str, item_id: &str) -> String {
+    format!("{}{AUDIO_FILTER_SEPARATOR}{item_id}", pack_id.to_ascii_lowercase())
 }
 
-/// The chains of the accepted packs under every root, for [`engine::set_voice_effects`].
-pub fn voice_effects_of(packs: &[VoiceEffectManifest]) -> VoiceEffects {
-    VoiceEffects::new(packs.iter().flat_map(|manifest| manifest.items.iter().map(|item| (voice_effect_reference(&manifest.id, &item.id), item.voice_chain()))))
+/// The chains of the accepted packs under every root, for [`engine::set_audio_filters`].
+pub fn audio_filters_of(packs: &[AudioFilterManifest]) -> AudioFilters {
+    AudioFilters::new(packs.iter().flat_map(|manifest| manifest.items.iter().map(|item| (audio_filter_reference(&manifest.id, &item.id), item.voice_chain()))))
 }
 
-/// The voice effects of the packs under every root, for a process that renders without the editor.
-pub fn read_voice_effects(roots: &[PathBuf]) -> VoiceEffects {
-    voice_effects_of(&scan_voice_effect_folders(roots).packs)
+/// The audio filters of the packs under every root, for a process that renders without the editor.
+pub fn read_audio_filters(roots: &[PathBuf]) -> AudioFilters {
+    audio_filters_of(&scan_audio_filter_folders(roots).packs)
 }
 
 #[cfg(test)]
@@ -228,29 +228,29 @@ pub(crate) mod tests {
     pub(crate) const ITEM: &str = r#"{"id":"inner-voice","name":"Inner Voice","pitch":-0.5,"chain":[{"kind":"high_pass","hz":160},{"kind":"low_pass","hz":5500,"q":0.7},{"kind":"reverb","room_size":0.3,"damping":0.6,"wet":0.3,"dry":0.9,"pre_delay_ms":6,"width":0.2},{"kind":"stereo","width":0}]}"#;
 
     pub(crate) fn manifest_json(id: &str, item: &str) -> String {
-        format!(r#"{{"format":1,"type":"voice-effect","id":"{id}","name":"Mind","version":"0.1.0","license":{{"spdx":"MIT","files":["LICENSE.txt"]}},"items":[{item}],"collection":"avs-voice-mind","collection_name":"Voice: Mind"}}"#)
+        format!(r#"{{"format":1,"type":"audio-filter","id":"{id}","name":"Mind","version":"0.1.0","license":{{"spdx":"MIT","files":["LICENSE.txt"]}},"items":[{item}],"collection":"avs-filter-mind","collection_name":"Voice: Mind"}}"#)
     }
 
     fn write(root: &Path, folder: &str, text: &str) {
-        let dir = root.join("packages").join(VOICE_EFFECT_FOLDER).join(folder);
+        let dir = root.join("packages").join(AUDIO_FILTER_FOLDER).join(folder);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("manifest.json"), text).unwrap();
         std::fs::write(dir.join("LICENSE.txt"), "MIT").unwrap();
     }
 
     fn check(text: &str) -> Result<(), ManifestProblem> {
-        check_voice_effect_fields(&parse_voice_effect_manifest(text.as_bytes())?)
+        check_audio_filter_fields(&parse_audio_filter_manifest(text.as_bytes())?)
     }
 
     #[test]
     fn a_good_manifest_is_read_and_its_item_is_a_chain() {
-        let manifest = parse_voice_effect_manifest(manifest_json("Mind", ITEM).as_bytes()).unwrap();
-        check_voice_effect_fields(&manifest).unwrap();
+        let manifest = parse_audio_filter_manifest(manifest_json("Mind", ITEM).as_bytes()).unwrap();
+        check_audio_filter_fields(&manifest).unwrap();
         let chain = manifest.items[0].voice_chain();
         assert_eq!((chain.pitch, chain.stages.len()), (-0.5, 4));
-        assert_eq!(voice_effect_reference(&manifest.id, &manifest.items[0].id), "mind/inner-voice");
+        assert_eq!(audio_filter_reference(&manifest.id, &manifest.items[0].id), "mind/inner-voice");
         // A byte order mark is allowed.
-        assert!(parse_voice_effect_manifest(format!("\u{feff}{}", manifest_json("Mind", ITEM)).as_bytes()).is_ok());
+        assert!(parse_audio_filter_manifest(format!("\u{feff}{}", manifest_json("Mind", ITEM)).as_bytes()).is_ok());
     }
 
     #[test]
@@ -261,7 +261,7 @@ pub(crate) mod tests {
             ("an unknown item field", good.replace(r#""pitch":-0.5"#, r#""pitch":-0.5,"speed":1"#)),
             ("an unknown stage field", good.replace(r#""hz":160"#, r#""hz":160,"slope":24"#)),
             ("an unknown stage kind", good.replace(r#""kind":"high_pass""#, r#""kind":"phaser""#)),
-            ("another type", good.replace(r#""type":"voice-effect""#, r#""type":"clip-animation""#)),
+            ("another type", good.replace(r#""type":"audio-filter""#, r#""type":"clip-animation""#)),
             ("format 2", good.replace(r#""format":1"#, r#""format":2"#)),
             ("an unsafe id", manifest_json("../mind", ITEM)),
             ("no items", good.replace(&format!("[{ITEM}]"), "[]")),
@@ -273,7 +273,7 @@ pub(crate) mod tests {
             ("an item id with a slash", good.replace(r#""id":"inner-voice""#, r#""id":"a/b""#)),
             ("no licence file", good.replace(r#""files":["LICENSE.txt"]"#, r#""files":[]"#)),
             ("an item twice", good.replace(&format!("[{ITEM}]"), &format!("[{ITEM},{}]", ITEM.replace("Inner Voice", "Again")))),
-            ("too many stages", good.replace(r#""chain":["#, &format!(r#""chain":[{}"#, r#"{"kind":"gain","db":0},"#.repeat(engine::MAX_VOICE_STAGES)))),
+            ("too many stages", good.replace(r#""chain":["#, &format!(r#""chain":[{}"#, r#"{"kind":"gain","db":0},"#.repeat(engine::MAX_FILTER_STAGES)))),
         ] {
             assert!(check(&text).is_err(), "{name} was accepted");
         }
@@ -282,7 +282,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_licence_file_name_that_leaves_the_pack_is_refused() {
-        let dir = std::env::temp_dir().join(format!("gpufx-voice-effect-licence-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("gpufx-audio-filter-licence-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("x"), "outside").unwrap();
@@ -292,16 +292,16 @@ pub(crate) mod tests {
         for name in ["../x", "/x", "C:/x", "a\\..\\x", "./x", "a//x", "bad|name"] {
             let text = manifest_json("mind", ITEM).replace(r#""files":["LICENSE.txt"]"#, &format!(r#""files":["{}"]"#, name.replace('\\', "\\\\")));
             std::fs::write(pack.join("manifest.json"), text).unwrap();
-            assert!(read_voice_effect_pack(&pack).is_err(), "{name} was accepted");
+            assert!(read_audio_filter_pack(&pack).is_err(), "{name} was accepted");
         }
         std::fs::write(pack.join("manifest.json"), manifest_json("mind", ITEM)).unwrap();
-        assert!(read_voice_effect_pack(&pack).is_ok());
+        assert!(read_audio_filter_pack(&pack).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_first_accepted_pack_wins_and_a_broken_or_disabled_pack_is_left_out() {
-        let dir = std::env::temp_dir().join(format!("gpufx-voice-effect-scan-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("gpufx-audio-filter-scan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (a, b) = (dir.join("a"), dir.join("b"));
         // Root a: "mind" is broken, so root b's "mind" is used; "Fx" hides b's "fx".
@@ -311,11 +311,11 @@ pub(crate) mod tests {
         write(&b, "fx", &manifest_json("fx", &ITEM.replace("inner-voice", "radio")));
         write(&b, "elsewhere", &manifest_json("mismatch", ITEM));
         write(&b, "off", &manifest_json("off", ITEM));
-        std::fs::write(b.join("packages").join(crate::paths::DISABLED_PACKS_FILE), r#"["voice-effect/off"]"#).unwrap();
+        std::fs::write(b.join("packages").join(crate::paths::DISABLED_PACKS_FILE), r#"["audio-filter/off"]"#).unwrap();
         let roots = [a.clone(), b.clone()];
-        let scan = scan_voice_effect_folders(&roots);
+        let scan = scan_audio_filter_folders(&roots);
         assert_eq!(scan.problems.iter().map(|problem| problem.pack.as_str()).collect::<Vec<_>>(), vec!["mind", "elsewhere"]);
-        let effects = read_voice_effects(&roots);
+        let effects = read_audio_filters(&roots);
         assert!(effects.get("mind/inner-voice").is_some() && effects.get("fx/phone").is_some());
         assert!(effects.get("fx/radio").is_none() && effects.get("off/inner-voice").is_none());
         assert_eq!(effects.len(), 2);

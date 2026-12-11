@@ -10,9 +10,9 @@ Clip gộp (`compound:<id>`, `Project::compounds`, `engine::make_compound`/`brea
 - Matte (xoá nền) trên clip gộp bị bỏ qua. Project bên trong được dựng lại (clone) mỗi khi project đổi, so sánh tracks mỗi khung.
 Ghi ngày 2026-12-09.
 
-### [Vừa] Hiệu ứng giọng có trạng thái: xử lý theo khối 1 giây + preroll tới 3 giây tốn CPU
+### [Vừa] Bộ lọc âm thanh có trạng thái: xử lý theo khối 1 giây + preroll tới 3 giây tốn CPU
 
-`crates/engine/src/voice_fx.rs` (`VoiceCache`) chạy chuỗi có trạng thái (reverb, echo, chorus, whisper, lọc) theo khối 1 giây, mỗi khối chạy lại từ preroll tối đa 3 giây trước nó, nên mỗi giây âm thanh tốn tới 4 giây xử lý. Cần đo với project có 8 clip dùng "giọng trong đầu" cùng lúc. Hướng xử lý: giữ processor chạy liên tục khi đọc tuần tự (chỉ dựng lại preroll khi seek); `read_clip_audio` trong `crates/engine/src/audio_mix.rs` lập lịch cả project cho mỗi lần đọc, nên lọc segment theo clip thay vì cả project; `audio_identity` cùng file clone cả `Clip` mỗi khối để so khớp, nên đổi sang so khoá nhẹ (hash hoặc revision) thay vì clone. Ghi ngày 2026-12-11.
+`crates/engine/src/audio_filter.rs` (`FilterCache`) chạy chuỗi có trạng thái (reverb, echo, chorus, whisper, lọc) theo khối 1 giây, mỗi khối chạy lại từ preroll tối đa 3 giây trước nó, nên mỗi giây âm thanh tốn tới 4 giây xử lý. Cần đo với project có 8 clip dùng "giọng trong đầu" cùng lúc. Hướng xử lý: giữ processor chạy liên tục khi đọc tuần tự (chỉ dựng lại preroll khi seek); `read_clip_audio` trong `crates/engine/src/audio_mix.rs` lập lịch cả project cho mỗi lần đọc, nên lọc segment theo clip thay vì cả project; `audio_identity` cùng file clone cả `Clip` mỗi khối để so khớp, nên đổi sang so khoá nhẹ (hash hoặc revision) thay vì clone. Ghi ngày 2026-12-11.
 
 ### [Thấp] Speed ramp: clip có ramp phát không tiếng, chưa tách được
 
@@ -598,7 +598,7 @@ Editor gọi `encoder_available` (`crates/d3d12-backend/src/encoder.rs`) trong t
 
 ### [Thấp] Đổi cao độ lên không lọc chống aliasing, và khử nhiễu trễ khoảng 60 ms sau mỗi lần tua
 
-`crates/engine/src/stretch.rs` (`ClipStretch::render`, nhánh `pitch_cents != 0`) lấy mẫu lại tín hiệu WSOLA bằng cubic Catmull-Rom, không lọc thông thấp trước khi bỏ mẫu, nên dịch lên `r` lần thì phần trên `24 kHz / r` gập xuống (giọng nói gần như không có năng lượng ở đó, nhạc thì có). Nên thay bằng nội suy sinc có cửa sổ khi dịch lên. `crates/engine/src/denoise.rs` sau mỗi lần tua hoặc đổi chế độ phải tính trước mẫu đầu tiên: chế độ "giọng nói" hai lượt RNNoise (mỗi lượt 1,5 giây âm thanh), chế độ "chung" đọc khoảng 7 giây nguồn quanh chunk để lấy hồ sơ nhiễu (`PROFILE_SPAN`); khoảng 45-60 ms ở bản release với một clip, phần lớn là giải mã nguồn (`cost_per_second_of_audio` trong `crates/engine/tests/voice_fx.rs`; đổi độ mạnh không tính lại); vài clip cùng khử nhiễu thì cộng dồn và preview có thể hụt tiếng một chút ngay sau khi tua. Nếu thành vấn đề thì tính trước các khối quanh đầu phát trên luồng chuẩn bị. Ghi ngày 2026-11-16.
+`crates/engine/src/stretch.rs` (`ClipStretch::render`, nhánh `pitch_cents != 0`) lấy mẫu lại tín hiệu WSOLA bằng cubic Catmull-Rom, không lọc thông thấp trước khi bỏ mẫu, nên dịch lên `r` lần thì phần trên `24 kHz / r` gập xuống (giọng nói gần như không có năng lượng ở đó, nhạc thì có). Nên thay bằng nội suy sinc có cửa sổ khi dịch lên. `crates/engine/src/denoise.rs` sau mỗi lần tua hoặc đổi chế độ phải tính trước mẫu đầu tiên: chế độ "giọng nói" hai lượt RNNoise (mỗi lượt 1,5 giây âm thanh), chế độ "chung" đọc khoảng 7 giây nguồn quanh chunk để lấy hồ sơ nhiễu (`PROFILE_SPAN`); khoảng 45-60 ms ở bản release với một clip, phần lớn là giải mã nguồn (`cost_per_second_of_audio` trong `crates/engine/tests/audio_filter.rs`; đổi độ mạnh không tính lại); vài clip cùng khử nhiễu thì cộng dồn và preview có thể hụt tiếng một chút ngay sau khi tua. Nếu thành vấn đề thì tính trước các khối quanh đầu phát trên luồng chuẩn bị. Ghi ngày 2026-11-16.
 
 ### [Thấp] Khử nhiễu "giọng nói" còn làm tiếng ồn còn lại "thở" khoảng 1,5 dB mỗi giây
 
@@ -636,6 +636,6 @@ RNNoise trong `crates/engine/src/denoise.rs` (`DenoiseCache::run`) khởi độn
 
 `crates/gpufx-editor/src/gpufx_wrapper_install.rs` đọc toàn bộ zip bọc vào bộ nhớ rồi dựng thêm bản đọc của zip bên trong để kiểm, gói lớn (tới giới hạn vài trăm MiB) tốn RAM gấp đôi. Nên kiểm và giải nén theo stream thẳng vào thư mục staging. Ghi ngày 2026-11-20.
 
-### [Thấp] Đuôi reverb/echo của hiệu ứng giọng bị cắt ở cuối clip
+### [Thấp] Đuôi reverb/echo của bộ lọc âm thanh bị cắt ở cuối clip
 
-Chuỗi hiệu ứng giọng chỉ chạy trong phần âm của clip (`VoiceFx::span` trong `crates/engine/src/audio_schedule.rs`), nên đuôi reverb/echo vượt cuối clip bị cắt đột ngột và chịu fade out của clip. Nếu muốn đuôi tự nhiên cần cho clip phát thêm đuôi sau cuối (kéo dài span, trộn với clip kế tiếp). Ghi ngày 2026-12-11.
+Chuỗi bộ lọc âm thanh chỉ chạy trong phần âm của clip (`FilterSpan::span` trong `crates/engine/src/audio_schedule.rs`), nên đuôi reverb/echo vượt cuối clip bị cắt đột ngột và chịu fade out của clip. Nếu muốn đuôi tự nhiên cần cho clip phát thêm đuôi sau cuối (kéo dài span, trộn với clip kế tiếp). Ghi ngày 2026-12-11.

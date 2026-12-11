@@ -44,7 +44,7 @@
 //!   the file begins) is the end of the source. Everything below sees only the mirrored audio, so
 //!   noise reduction, stretch, pitch and voice apply to the reversed sound.
 //! * **Voice.** Per clip, in this order: noise reduction of the source audio ([`crate::denoise`]),
-//!   the stretch with the pitch shift ([`crate::stretch`]), the voice effect ([`crate::voice_fx`]), and
+//!   the stretch with the pitch shift ([`crate::stretch`]), the audio filter ([`crate::audio_filter`]), and
 //!   last the gain and fades.
 //! * **Total length.** Audio stops with the last video frame, see [`audio_sample_count`].
 
@@ -164,14 +164,14 @@ pub struct AudioSegment<'a> {
     /// segment, `source_start` and the stretch included, counts in the mirrored source, whose
     /// sample `v` is file sample `mirror - v`; see the module rules.
     pub reverse: Option<i64>,
-    /// Set for a clip with a voice effect, which applies after the stretch and before the gain.
-    pub voice_effect: Option<VoiceFx>,
+    /// Set for a clip with an audio filter, which applies after the stretch and before the gain.
+    pub audio_filter: Option<FilterSpan>,
 }
 
-/// The voice effect of one clip (see [`crate::voice_fx`]): its chain is that of the clip's
-/// [`crate::ClipVoice::effect`], which the mixer looks up.
+/// The audio filter of one clip (see [`crate::audio_filter`]): its chain is that of the clip's
+/// [`crate::Clip::audio_filter`], which the mixer looks up.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct VoiceFx {
+pub struct FilterSpan {
     /// The timeline samples where the clip's audio sounds, crossfades included; the chain runs
     /// over them only.
     pub span: (i64, i64),
@@ -191,14 +191,14 @@ pub fn audio_segments_with<'a>(
     len: i64,
     source_len: &mut dyn FnMut(ClipKey, &str) -> Option<i64>,
 ) -> Vec<AudioSegment<'a>> {
-    audio_segments_in(project, &crate::voice_fx::voice_effects(), start, len, source_len)
+    audio_segments_in(project, &crate::audio_filter::audio_filters(), start, len, source_len)
 }
 
-/// Like [`audio_segments_with`], with the voice effects of `table`, one snapshot of
-/// [`crate::voice_effects`], so that a mix that also looks the chains up in it sees one table.
+/// Like [`audio_segments_with`], with the audio filters of `table`, one snapshot of
+/// [`crate::audio_filters`], so that a mix that also looks the chains up in it sees one table.
 pub fn audio_segments_in<'a>(
     project: &'a Project,
-    table: &crate::voice_fx::VoiceEffects,
+    table: &crate::audio_filter::AudioFilters,
     start: i64,
     len: i64,
     source_len: &mut dyn FnMut(ClipKey, &str) -> Option<i64>,
@@ -236,7 +236,7 @@ pub fn audio_segments_in<'a>(
             let crossfade_in = crossfade_in.map(|w| fitted(w, table, t, track, c - 1, source_len).1);
             let crossfade_out = crossfade_out.map(|w| fitted(w, table, t, track, c, source_len).0);
             let source_base = sample_position(clip.source_in);
-            let pitch_cents = clip.voice.total_pitch_cents_in(table);
+            let pitch_cents = clip.total_pitch_cents_in(table);
             let stretch = (clip.has_speed() || pitch_cents != 0).then_some(Stretch {
                 clip_start,
                 source_base,
@@ -256,7 +256,7 @@ pub fn audio_segments_in<'a>(
                 stretch,
                 denoise: DenoiseSpec::of(&clip.denoise),
                 reverse: clip.plays_reversed().then(|| sample_position(clip.source_in).saturating_add(sample_position(clip.source_end())).saturating_sub(1)),
-                voice_effect: clip.voice.chain_in(table).map(|_| VoiceFx { span: (span_start, span_end) }),
+                audio_filter: clip.audio_filter_chain_in(table).map(|_| FilterSpan { span: (span_start, span_end) }),
             });
         }
     }
@@ -265,11 +265,11 @@ pub fn audio_segments_in<'a>(
 
 /// The file sample clip `clip` reads at timeline sample `sample`, by the rules of the module (the
 /// nominal position for a clip at another speed). Outside `0..length of the file` there is none.
-fn file_position(clip: &Clip, table: &crate::voice_fx::VoiceEffects, sample: i64) -> i64 {
+fn file_position(clip: &Clip, table: &crate::audio_filter::AudioFilters, sample: i64) -> i64 {
     let clip_start = sample_position(clip.media_span().0);
     let source_base = sample_position(clip.source_in);
     let elapsed = sample.saturating_sub(clip_start);
-    let pitch_cents = clip.voice.total_pitch_cents_in(table);
+    let pitch_cents = clip.total_pitch_cents_in(table);
     let v = if clip.has_speed() || pitch_cents != 0 {
         Stretch { clip_start, source_base, speed_milli: clip.speed_milli(), pitch_cents }.nominal(elapsed)
     } else {
@@ -303,7 +303,7 @@ pub const ANTI_CLICK_SAMPLES: i64 = 128;
 /// `earlier` of track `t` and the next, fade out and in over: the part where both clips have
 /// audio (see the module rules). When that part is shorter than [`ANTI_CLICK_SAMPLES`], the
 /// earlier clip ramps down over the last of its audio and the later one up over the first of its.
-fn fitted(window: Window, table: &crate::voice_fx::VoiceEffects, t: usize, track: &Track, earlier: usize, source_len: &mut dyn FnMut(ClipKey, &str) -> Option<i64>) -> (Window, Window) {
+fn fitted(window: Window, table: &crate::audio_filter::AudioFilters, t: usize, track: &Track, earlier: usize, source_len: &mut dyn FnMut(ClipKey, &str) -> Option<i64>) -> (Window, Window) {
     let (a, b) = (&track.clips[earlier], &track.clips[earlier + 1]);
     let a_len = source_len(ClipKey { track: t, clip: earlier }, &a.source);
     let b_len = source_len(ClipKey { track: t, clip: earlier + 1 }, &b.source);

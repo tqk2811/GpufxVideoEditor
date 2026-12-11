@@ -502,7 +502,7 @@ pub fn text_clip(start: Time, duration: Time, text: TextContent) -> Clip {
         text: Some(text),
         animation: ClipAnimation::default(),
         denoise: Default::default(),
-        voice: Default::default(),
+        voice: Default::default(), audio_filter: None,
         reverse: false,
         matte: Default::default(),
         follow: None,
@@ -1010,12 +1010,20 @@ pub fn set_denoise(project: &Project, key: ClipKey, denoise: ClipDenoise) -> Res
     finish(project, next)
 }
 
-/// Sets the pitch shift and voice effect of a clip. A shift beyond an octave is refused as
-/// invalid.
+/// Sets the pitch shift of a clip. A shift beyond an octave is refused as invalid.
 pub fn set_voice(project: &Project, key: ClipKey, voice: ClipVoice) -> Result<Project, EditError> {
     unlocked(project, key.track)?;
     let mut next = project.clone();
     clip_mut(&mut next, key)?.voice = voice;
+    finish(project, next)
+}
+
+/// Sets the audio filter of a clip: a built-in id, `"<pack id>/<item id>"`, or none. An id that
+/// is not built in or from a pack is refused as invalid.
+pub fn set_audio_filter(project: &Project, key: ClipKey, audio_filter: Option<String>) -> Result<Project, EditError> {
+    unlocked(project, key.track)?;
+    let mut next = project.clone();
+    clip_mut(&mut next, key)?.audio_filter = audio_filter;
     finish(project, next)
 }
 

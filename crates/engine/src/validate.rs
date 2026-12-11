@@ -277,7 +277,7 @@ pub enum ValidationError {
     /// A clip `voice.semitones` is not a number from -12 to 12.
     InvalidPitch { track: usize, clip: usize, semitones: f64 },
     /// A clip `voice.effect` is neither a built-in effect nor `"<pack id>/<item id>"`.
-    UnknownVoiceEffect { track: usize, clip: usize, effect: String },
+    UnknownAudioFilter { track: usize, clip: usize, effect: String },
     /// A clip `matte` value is out of its range: `field` names it.
     InvalidMatte { track: usize, clip: usize, field: &'static str, value: f64 },
     /// `output.audio.bitrate` is zero.
@@ -491,8 +491,8 @@ impl fmt::Display for ValidationError {
             InvalidPitch { track, clip, semitones } => {
                 write!(f, "track {track}, clip {clip}: voice semitones {semitones} must be from -{MAX_PITCH_SEMITONES} to {MAX_PITCH_SEMITONES}")
             }
-            UnknownVoiceEffect { track, clip, effect } => {
-                write!(f, "track {track}, clip {clip}: unknown voice effect \"{effect}\" (a built-in effect or \"<pack id>/<item id>\")")
+            UnknownAudioFilter { track, clip, effect } => {
+                write!(f, "track {track}, clip {clip}: unknown audio filter \"{effect}\" (a built-in effect or \"<pack id>/<item id>\")")
             }
             InvalidMatte { track, clip, field, value } => {
                 write!(f, "track {track}, clip {clip}: matte {field} {value} is out of range")
@@ -921,8 +921,8 @@ fn validate_tracks(project: &Project, resolver: &dyn Resolver, nested: bool) -> 
             if !(-MAX_PITCH_SEMITONES..=MAX_PITCH_SEMITONES).contains(&clip.voice.semitones) {
                 errors.push(InvalidPitch { track: t, clip: c, semitones: clip.voice.semitones });
             }
-            if let Some(effect) = clip.voice.effect.as_deref().filter(|effect| !crate::voice_fx::is_known_voice_effect_id(effect)) {
-                errors.push(UnknownVoiceEffect { track: t, clip: c, effect: effect.to_owned() });
+            if let Some(effect) = clip.audio_filter.as_deref().filter(|effect| !crate::audio_filter::is_known_audio_filter_id(effect)) {
+                errors.push(UnknownAudioFilter { track: t, clip: c, effect: effect.to_owned() });
             }
             let matte = &clip.matte;
             for (field, value, range) in [

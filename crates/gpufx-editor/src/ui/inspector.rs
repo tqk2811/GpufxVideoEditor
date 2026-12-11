@@ -385,7 +385,9 @@ fn sound_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: &e
     ui.separator();
     denoise_rows(ui, state, &clip.denoise);
     ui.separator();
-    voice_rows(ui, state, &clip.voice);
+    voice_rows(ui, state, &clip.voice, clip.audio_filter.as_deref());
+    ui.separator();
+    audio_filter_row(ui, state, clip.audio_filter.as_deref());
     ui.separator();
     beats_rows(ui, state, key, clip);
 }
@@ -646,11 +648,11 @@ fn denoise_rows(ui: &mut egui::Ui, state: &mut EditorState, denoise: &engine::Cl
     }
 }
 
-/// The voice change of the clip: presets, the pitch in semitones and the voice effect.
-fn voice_rows(ui: &mut egui::Ui, state: &mut EditorState, voice: &engine::ClipVoice) {
+/// The voice change of the clip: presets and the pitch in semitones.
+fn voice_rows(ui: &mut egui::Ui, state: &mut EditorState, voice: &engine::ClipVoice, audio_filter: Option<&str>) {
     let language = state.language();
     ui.colored_label(theme::text_dim(), language.t(Message::FieldVoiceChange));
-    let current = engine::VoicePreset::of(voice);
+    let current = engine::VoicePreset::of(voice, audio_filter);
     ui.horizontal_wrapped(|ui| {
         for preset in engine::VoicePreset::ALL {
             let label = match preset {
@@ -676,39 +678,37 @@ fn voice_rows(ui: &mut egui::Ui, state: &mut EditorState, voice: &engine::ClipVo
     if changed.inner {
         state.live_pitch(semitones);
     }
-    voice_effect_row(ui, state, voice);
 }
 
-/// The name of the voice effect `effect` in the language of the editor: the built-in robot, an
+/// The name of the audio filter `effect` in the language of the editor: the built-in robot, an
 /// installed pack effect, or the reference of one that is not installed.
-fn voice_effect_label(state: &EditorState, effect: Option<&str>) -> String {
+fn audio_filter_label(state: &EditorState, effect: Option<&str>) -> String {
     let language = state.language();
     match effect {
-        None => language.t(Message::VoiceEffectNone),
-        Some(engine::ROBOT_VOICE_EFFECT) => language.t(Message::VoiceRobot),
-        Some(reference) => match state.voice_effect_library.find(reference) {
+        None => language.t(Message::AudioFilterNone),
+        Some(engine::ROBOT_AUDIO_FILTER) => language.t(Message::VoiceRobot),
+        Some(reference) => match state.audio_filter_library.find(reference) {
             Some((_, found)) => found.display_name(language.code()).to_owned(),
-            None => language.t(Message::VoiceEffectMissing(reference.to_owned())),
+            None => language.t(Message::AudioFilterMissing(reference.to_owned())),
         },
     }
 }
 
-/// The voice effect of the clip: none, the built-in robot or an effect of an installed pack,
+/// The audio filter of the clip: none, the built-in robot or an effect of an installed pack,
 /// grouped by the collection of its pack.
-fn voice_effect_row(ui: &mut egui::Ui, state: &mut EditorState, voice: &engine::ClipVoice) {
+fn audio_filter_row(ui: &mut egui::Ui, state: &mut EditorState, current: Option<&str>) {
     let language = state.language();
     let code = language.code();
-    ui.colored_label(theme::text_dim(), language.t(Message::FieldVoiceEffect));
-    let current = voice.effect.as_deref();
+    ui.colored_label(theme::text_dim(), language.t(Message::FieldAudioFilter));
     let mut chosen: Option<Option<String>> = None;
-    egui::ComboBox::from_id_salt("voice-effect").selected_text(voice_effect_label(state, current)).width(ui.available_width()).show_ui(ui, |ui| {
-        if ui.selectable_label(current.is_none(), language.t(Message::VoiceEffectNone)).clicked() {
+    egui::ComboBox::from_id_salt("audio-filter").selected_text(audio_filter_label(state, current)).width(ui.available_width()).show_ui(ui, |ui| {
+        if ui.selectable_label(current.is_none(), language.t(Message::AudioFilterNone)).clicked() {
             chosen = Some(None);
         }
-        if ui.selectable_label(current == Some(engine::ROBOT_VOICE_EFFECT), language.t(Message::VoiceRobot)).clicked() {
-            chosen = Some(Some(engine::ROBOT_VOICE_EFFECT.to_owned()));
+        if ui.selectable_label(current == Some(engine::ROBOT_AUDIO_FILTER), language.t(Message::VoiceRobot)).clicked() {
+            chosen = Some(Some(engine::ROBOT_AUDIO_FILTER.to_owned()));
         }
-        let library = &state.voice_effect_library;
+        let library = &state.audio_filter_library;
         let groups = crate::i18n::pack::group_by_collection(library.effects().map(|(pack, effect)| (&pack.collection, effect)), code);
         for (collection, effects) in groups {
             ui.separator();
@@ -724,11 +724,11 @@ fn voice_effect_row(ui: &mut egui::Ui, state: &mut EditorState, voice: &engine::
         }
         if library.packs.is_empty() {
             ui.separator();
-            ui.colored_label(theme::text_dim(), language.t(Message::VoiceEffectNoPacks));
+            ui.colored_label(theme::text_dim(), language.t(Message::AudioFilterNoPacks));
         }
     });
     if let Some(effect) = chosen.filter(|effect| effect.as_deref() != current) {
-        state.set_voice_effect(effect);
+        state.set_audio_filter(effect);
     }
 }
 

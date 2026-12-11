@@ -97,9 +97,13 @@ fn each_edit_tool_gives_what_the_engine_command_gives() {
         step(&mut session, "clip_set_path", json!({"clip": clip0, "x": "0.2*cos(tau*p)", "y": "0.1*t", "rotation": "dir"}), next)
     };
     expected = {
-        let voice = engine::ClipVoice { semitones: -6.0, effect: Some("robot".to_owned()) };
+        let voice = engine::ClipVoice { semitones: -6.0 };
         let next = engine::set_voice(&expected, key(0, 1), voice).unwrap();
-        step(&mut session, "clip_set_voice", json!({"clip": {"track": 0, "clip": 1}, "preset": "deep", "effect": "robot"}), next)
+        step(&mut session, "clip_set_voice", json!({"clip": {"track": 0, "clip": 1}, "preset": "deep"}), next)
+    };
+    expected = {
+        let next = engine::set_audio_filter(&expected, key(0, 1), Some("robot".to_owned())).unwrap();
+        step(&mut session, "clip_set_audio_filter", json!({"clip": {"track": 0, "clip": 1}, "filter": "robot"}), next)
     };
     let opacity = engine::KeyframeTarget::Property(engine::ClipProperty::Opacity);
     expected = {

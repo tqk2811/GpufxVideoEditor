@@ -30,10 +30,18 @@ fn key() -> ClipKey {
 }
 
 /// A clip of `seconds` at the start of the timeline, reading the source from `source_in` seconds.
-fn clip_with(seconds: i64, source_in: i64, denoise: ClipDenoise, voice: ClipVoice, speed: f64) -> engine::Clip {
+/// The pitch shift and the audio filter of a clip.
+#[derive(Default)]
+struct Sound {
+    voice: ClipVoice,
+    filter: Option<String>,
+}
+
+fn clip_with(seconds: i64, source_in: i64, denoise: ClipDenoise, voice: Sound, speed: f64) -> engine::Clip {
     let mut clip = clip("a", 0, source_in * SECOND, seconds * SECOND);
     clip.denoise = denoise;
-    clip.voice = voice;
+    clip.voice = voice.voice;
+    clip.audio_filter = voice.filter;
     clip.speed = speed;
     clip
 }
@@ -42,8 +50,8 @@ fn denoise(mode: DenoiseMode, strength: f64) -> ClipDenoise {
     ClipDenoise { mode, strength }
 }
 
-fn voice(semitones: f64, effect: Option<&str>) -> ClipVoice {
-    ClipVoice { semitones, effect: effect.map(str::to_owned) }
+fn voice(semitones: f64, effect: Option<&str>) -> Sound {
+    Sound { voice: ClipVoice { semitones }, filter: effect.map(str::to_owned) }
 }
 
 /// White noise from a hash of the position, so any position can be read at any time.
@@ -149,8 +157,8 @@ fn both_modes_lower_the_noise_and_keep_the_signal() {
     for (mode, clean) in [(DenoiseMode::Voice, Clean::Voiced), (DenoiseMode::General, Clean::Tone(1000.0))] {
         let seconds = 4;
         let frames = seconds as usize * RATE;
-        let dry = project_of(vec![clip_with(seconds, 10, ClipDenoise::default(), ClipVoice::default(), 1.0)]);
-        let wet = project_of(vec![clip_with(seconds, 10, denoise(mode, 1.0), ClipVoice::default(), 1.0)]);
+        let dry = project_of(vec![clip_with(seconds, 10, ClipDenoise::default(), Sound::default(), 1.0)]);
+        let wet = project_of(vec![clip_with(seconds, 10, denoise(mode, 1.0), Sound::default(), 1.0)]);
         // Leave out the first second: the comparison is about the settled sound.
         let from = 10 * RATE as i64 + RATE as i64;
         let before = &mix(&dry, &mut source(clean, 0.05), 0, frames)[2 * RATE..];
@@ -175,7 +183,7 @@ fn both_modes_lower_the_noise_and_keep_the_signal() {
 fn half_strength_does_half_the_work() {
     for mode in [DenoiseMode::Voice, DenoiseMode::General] {
         let level = |strength: f64| {
-            let project = project_of(vec![clip_with(3, 0, denoise(mode, strength), ClipVoice::default(), 1.0)]);
+            let project = project_of(vec![clip_with(3, 0, denoise(mode, strength), Sound::default(), 1.0)]);
             let out = mix(&project, &mut source(Clean::Tone(1000.0), 0.0).with_noise_only(), 0, 3 * RATE);
             rms(&out[2 * RATE..])
         };
@@ -241,13 +249,13 @@ fn the_robot_effect_modulates_the_level_at_its_rate() {
 }
 
 /// Every effect and their combinations, to check against seeks.
-fn variants() -> Vec<(&'static str, ClipDenoise, ClipVoice, f64)> {
+fn variants() -> Vec<(&'static str, ClipDenoise, Sound, f64)> {
     let _table = install_test_effects();
     vec![
         ("pack inner voice", ClipDenoise::default(), voice(0.0, Some("test/mind")), 1.0),
         ("pack echo with pitch and denoise", denoise(DenoiseMode::General, 0.6), voice(2.0, Some("test/echo")), 1.25),
-        ("voice denoise", denoise(DenoiseMode::Voice, 1.0), ClipVoice::default(), 1.0),
-        ("general denoise", denoise(DenoiseMode::General, 0.7), ClipVoice::default(), 1.0),
+        ("voice denoise", denoise(DenoiseMode::Voice, 1.0), Sound::default(), 1.0),
+        ("general denoise", denoise(DenoiseMode::General, 0.7), Sound::default(), 1.0),
         ("pitch up", ClipDenoise::default(), voice(7.0, None), 1.0),
         ("pitch down at speed", ClipDenoise::default(), voice(-5.0, None), 1.5),
         ("robot", ClipDenoise::default(), voice(0.0, Some("robot")), 1.0),
@@ -309,7 +317,7 @@ fn denoise_reads_the_source_forward_only() {
 #[test]
 fn the_end_of_the_source_stays_silent_after_denoise() {
     for mode in [DenoiseMode::Voice, DenoiseMode::General] {
-        let project = project_of(vec![clip_with(3, 0, denoise(mode, 1.0), ClipVoice::default(), 1.0)]);
+        let project = project_of(vec![clip_with(3, 0, denoise(mode, 1.0), Sound::default(), 1.0)]);
         let mut short = Noisy { clean: Clean::Tone(440.0), noise: 0.05, length: 60_000 };
         let out = mix(&project, &mut short, 0, 3 * RATE);
         assert!(out[2 * 60_000..].iter().all(|sample| *sample == 0.0), "{mode:?}: sound past the end of the file");
@@ -322,7 +330,7 @@ fn a_file_ending_before_the_first_window_of_its_last_second_mixes() {
     // The second second starts at 48000 but its first gate window at 48128 (the hop is 512): a
     // file ending between them has a chunk with no window in it.
     for length in [48_001, 48_100, 48_128, 96_000 + 100] {
-        let project = project_of(vec![clip_with(3, 0, denoise(DenoiseMode::General, 1.0), ClipVoice::default(), 1.0)]);
+        let project = project_of(vec![clip_with(3, 0, denoise(DenoiseMode::General, 1.0), Sound::default(), 1.0)]);
         let mut short = Noisy { clean: Clean::Tone(440.0), noise: 0.05, length };
         let out = mix(&project, &mut short, 0, 3 * RATE);
         assert!(out[2 * length as usize..].iter().all(|sample| *sample == 0.0), "{length}: sound past the end of the file");
@@ -331,11 +339,11 @@ fn a_file_ending_before_the_first_window_of_its_last_second_mixes() {
 
 #[test]
 fn defaults_are_left_out_of_the_file_and_settings_survive_a_round_trip() {
-    let plain = project_of(vec![clip_with(1, 0, ClipDenoise::default(), ClipVoice::default(), 1.0)]);
+    let plain = project_of(vec![clip_with(1, 0, ClipDenoise::default(), Sound::default(), 1.0)]);
     let json = serde_json::to_string(&plain).unwrap();
     assert!(!json.contains("denoise") && !json.contains("voice"), "{json}");
     // A strength with the mode off is not worth keeping either.
-    let off = project_of(vec![clip_with(1, 0, denoise(DenoiseMode::Off, 0.3), ClipVoice::default(), 1.0)]);
+    let off = project_of(vec![clip_with(1, 0, denoise(DenoiseMode::Off, 0.3), Sound::default(), 1.0)]);
     assert!(!serde_json::to_string(&off).unwrap().contains("denoise"));
 
     let set = project_of(vec![clip_with(1, 0, denoise(DenoiseMode::General, 0.4), voice(-3.5, Some("robot")), 1.0)]);
@@ -352,15 +360,15 @@ fn defaults_are_left_out_of_the_file_and_settings_survive_a_round_trip() {
 
 #[test]
 fn out_of_range_settings_are_refused() {
-    let project = project_of(vec![clip_with(1, 0, ClipDenoise::default(), ClipVoice::default(), 1.0)]);
+    let project = project_of(vec![clip_with(1, 0, ClipDenoise::default(), Sound::default(), 1.0)]);
     assert!(set_denoise(&project, key(), denoise(DenoiseMode::General, 0.5)).is_ok());
-    assert!(set_voice(&project, key(), voice(-12.0, Some("robot"))).is_ok());
+    assert!(set_voice(&project, key(), voice(-12.0, Some("robot")).voice).is_ok());
     for strength in [-0.1, 1.5, f64::NAN] {
         let refused = set_denoise(&project, key(), denoise(DenoiseMode::General, strength));
         assert!(refused.is_err(), "strength {strength}");
     }
     for semitones in [12.5, -13.0, f64::INFINITY] {
-        assert!(set_voice(&project, key(), voice(semitones, None)).is_err(), "{semitones} st");
+        assert!(set_voice(&project, key(), voice(semitones, None).voice).is_err(), "{semitones} st");
     }
     let mut bad = project.clone();
     bad.tracks[0].clips[0].voice.semitones = 20.0;
@@ -371,13 +379,13 @@ fn out_of_range_settings_are_refused() {
 }
 
 /// Milliseconds of work per second of audio for each effect, mixing in blocks as playback does.
-/// Run it in release: `cargo test -p engine --release --test voice_fx -- --ignored --nocapture`.
+/// Run it in release: `cargo test -p engine --release --test audio_filter -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn cost_per_second_of_audio() {
     let seconds = 20;
     let frames = seconds as usize * RATE;
-    let mut cases = vec![("plain", ClipDenoise::default(), ClipVoice::default(), 1.0)];
+    let mut cases = vec![("plain", ClipDenoise::default(), Sound::default(), 1.0)];
     cases.extend(variants());
     for (name, denoise, voice, speed) in cases {
         let project = project_of(vec![clip_with(seconds, 0, denoise, voice, speed)]);
@@ -405,7 +413,7 @@ fn cost_per_second_of_audio() {
 fn chunk_boundaries_keep_the_level_of_a_steady_tone() {
     for mode in [DenoiseMode::General, DenoiseMode::Voice] {
         let seconds = 4;
-        let project = project_of(vec![clip_with(seconds, 0, denoise(mode, 1.0), ClipVoice::default(), 1.0)]);
+        let project = project_of(vec![clip_with(seconds, 0, denoise(mode, 1.0), Sound::default(), 1.0)]);
         let out = mix(&project, &mut source(Clean::Tone(1000.0), 0.0), 0, seconds as usize * RATE);
         // The peak of each 10 ms window from the second second on: the tone fills every window.
         let peaks: Vec<f32> = out[2 * RATE..].chunks_exact(2 * 480).map(|window| window.iter().fold(0.0f32, |peak, s| peak.max(s.abs()))).collect();
@@ -437,7 +445,7 @@ fn a_new_strength_keeps_the_runs_and_equals_a_fresh_mix() {
         }
     }
     for mode in [DenoiseMode::Voice, DenoiseMode::General] {
-        let at = |strength: f64| project_of(vec![clip_with(3, 0, denoise(mode, strength), ClipVoice::default(), 1.0)]);
+        let at = |strength: f64| project_of(vec![clip_with(3, 0, denoise(mode, strength), Sound::default(), 1.0)]);
         let start = RATE as i64 + 4_321;
         let mut states = StretchStates::default();
         let mut counting = Counting { inner: source(Clean::Voiced, 0.05), frames: 0 };
@@ -469,7 +477,7 @@ fn a_split_robot_clip_keeps_its_phase_across_the_cut() {
 fn steady_noise_stays_level_after_general_denoise() {
     for mode in [DenoiseMode::General, DenoiseMode::Voice] {
         let seconds = 10;
-        let project = project_of(vec![clip_with(seconds, 3, denoise(mode, 1.0), ClipVoice::default(), 1.0)]);
+        let project = project_of(vec![clip_with(seconds, 3, denoise(mode, 1.0), Sound::default(), 1.0)]);
         let out = mix(&project, &mut source(Clean::Tone(1000.0), 0.0).with_noise_only(), 0, seconds as usize * RATE);
         // The level of each tenth of a second from the second second on, averaged over the
         // seconds by its place in the second: the chunks are one second long.
@@ -491,19 +499,19 @@ fn steady_noise_stays_level_after_general_denoise() {
     }
 }
 
-/// Taken by every test that sets the table of voice effects and holds it until the test ends: the
+/// Taken by every test that sets the table of audio filters and holds it until the test ends: the
 /// table is one per process and tests run in parallel, so without it one test could replace the
 /// table while another mixes with it.
 static TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The voice effects of packs the tests name, set in the table of the process. The guard it
+/// The audio filters of packs the tests name, set in the table of the process. The guard it
 /// returns keeps other tests from setting the table until the caller drops it.
 fn install_test_effects() -> std::sync::MutexGuard<'static, ()> {
     let guard = TABLE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mind: engine::VoiceChain = serde_json::from_str(r#"{"pitch":-1,"stages":[{"kind":"high_pass","hz":150},{"kind":"low_pass","hz":5000},{"kind":"reverb","room_size":0.35,"damping":0.6,"wet":0.35,"dry":0.9,"pre_delay_ms":8,"width":0.3},{"kind":"stereo","width":0}]}"#).unwrap();
-    let echo: engine::VoiceChain = serde_json::from_str(r#"{"stages":[{"kind":"delay","time_ms":180,"feedback":0.45,"mix":0.5,"tone_hz":2500},{"kind":"chorus","rate_hz":0.8,"depth_ms":2,"mix":0.4},{"kind":"whisper","amount":0.2}]}"#).unwrap();
-    let shift: engine::VoiceChain = serde_json::from_str(r#"{"pitch":5}"#).unwrap();
-    engine::set_voice_effects(engine::VoiceEffects::new([("test/mind".to_owned(), mind), ("test/echo".to_owned(), echo), ("test/shift".to_owned(), shift)]));
+    let mind: engine::FilterChain = serde_json::from_str(r#"{"pitch":-1,"stages":[{"kind":"high_pass","hz":150},{"kind":"low_pass","hz":5000},{"kind":"reverb","room_size":0.35,"damping":0.6,"wet":0.35,"dry":0.9,"pre_delay_ms":8,"width":0.3},{"kind":"stereo","width":0}]}"#).unwrap();
+    let echo: engine::FilterChain = serde_json::from_str(r#"{"stages":[{"kind":"delay","time_ms":180,"feedback":0.45,"mix":0.5,"tone_hz":2500},{"kind":"chorus","rate_hz":0.8,"depth_ms":2,"mix":0.4},{"kind":"whisper","amount":0.2}]}"#).unwrap();
+    let shift: engine::FilterChain = serde_json::from_str(r#"{"pitch":5}"#).unwrap();
+    engine::set_audio_filters(engine::AudioFilters::new([("test/mind".to_owned(), mind), ("test/echo".to_owned(), echo), ("test/shift".to_owned(), shift)]));
     guard
 }
 
@@ -513,7 +521,7 @@ fn a_pack_reverb_rings_on_after_the_source_falls_silent_within_the_clip() {
     // The source has one second of audio; the clip lasts three.
     let mut short = Noisy { clean: Clean::Tone(440.0), noise: 0.0, length: RATE as i64 };
     let wet = mix(&project_of(vec![clip_with(3, 0, ClipDenoise::default(), voice(0.0, Some("test/mind")), 1.0)]), &mut short, 0, 3 * RATE);
-    let dry = mix(&project_of(vec![clip_with(3, 0, ClipDenoise::default(), ClipVoice::default(), 1.0)]), &mut short, 0, 3 * RATE);
+    let dry = mix(&project_of(vec![clip_with(3, 0, ClipDenoise::default(), Sound::default(), 1.0)]), &mut short, 0, 3 * RATE);
     let level = |out: &[f32], from: usize, to: usize| (out[2 * from..2 * to].iter().map(|v| v * v).sum::<f32>() / (2 * (to - from)) as f32).sqrt();
     let after = (RATE + RATE / 20, RATE + RATE / 4);
     assert!(level(&dry, after.0, after.1) == 0.0);
@@ -526,7 +534,7 @@ fn a_pack_reverb_rings_on_after_the_source_falls_silent_within_the_clip() {
 fn a_pack_effect_that_is_not_installed_leaves_the_sound_as_it_is() {
     let _table = install_test_effects();
     let missing = project_of(vec![clip_with(2, 0, ClipDenoise::default(), voice(0.0, Some("missing/inner-voice")), 1.0)]);
-    let plain = project_of(vec![clip_with(2, 0, ClipDenoise::default(), ClipVoice::default(), 1.0)]);
+    let plain = project_of(vec![clip_with(2, 0, ClipDenoise::default(), Sound::default(), 1.0)]);
     assert!(validate(&missing, &AcceptAll).is_empty());
     assert!(mix(&missing, &mut source(Clean::Voiced, 0.0), 0, RATE) == mix(&plain, &mut source(Clean::Voiced, 0.0), 0, RATE));
 }
@@ -540,13 +548,13 @@ fn the_pitch_of_a_pack_effect_adds_to_the_clip_pitch() {
 }
 
 #[test]
-fn a_voice_effect_that_is_neither_built_in_nor_of_a_pack_is_invalid() {
+fn a_audio_filter_that_is_neither_built_in_nor_of_a_pack_is_invalid() {
     let project = project_of(vec![clip_with(1, 0, ClipDenoise::default(), voice(0.0, Some("helium")), 1.0)]);
     let errors = validate(&project, &AcceptAll);
-    assert!(errors.iter().any(|e| matches!(e, ValidationError::UnknownVoiceEffect { .. })), "{errors:?}");
+    assert!(errors.iter().any(|e| matches!(e, ValidationError::UnknownAudioFilter { .. })), "{errors:?}");
 }
 
-/// The runs a voice effect keeps between blocks are made again when the clip's audio changes, so an
+/// The runs an audio filter keeps between blocks are made again when the clip's audio changes, so an
 /// edit is heard at once, and kept when only its gain changes.
 #[test]
 fn an_edit_of_the_clip_is_heard_through_the_runs_kept_by_the_effect() {

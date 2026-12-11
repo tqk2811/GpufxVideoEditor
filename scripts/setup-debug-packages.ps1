@@ -11,7 +11,7 @@
 # - the packages of a shallow clone of FFmpegGpuFilter-packages-capcut go through the same staging, group capcut.
 # The effect packages are zips, not links to the checkouts: editing a shader or manifest there needs a rerun of
 # this script (cargo is needed to build the gpufx CLI, py for the wrappers).
-# - packages\sfx, music, sticker, clip-animation, text-style, subtitle-style, voice-effect: the packs of the
+# - packages\sfx, music, sticker, clip-animation, text-style, subtitle-style, audio-filter: the packs of the
 #   GpufxVideoEditor-Assets and GpufxVideoEditor-Assets-capcut releases ($releases below), one item per pack. Only the aggregate of each release
 #   (*-packs.zip, a stored zip of the per-item pack zips) is downloaded and unpacked two levels: aggregate ->
 #   pack zips -> pack folders, the way the editor installs them, with the translations (i18n\) of the
@@ -42,11 +42,11 @@ $releases = @(
     @{ Repo = 'tqk2811/GpufxVideoEditor-Assets'; Tag = 'stickers-v0.2.0' }
     @{ Repo = 'tqk2811/GpufxVideoEditor-Assets'; Tag = 'animations-v0.2.0' }
     @{ Repo = 'tqk2811/GpufxVideoEditor-Assets'; Tag = 'text-styles-v0.1.0' }
-    @{ Repo = 'tqk2811/GpufxVideoEditor-Assets'; Tag = 'voice-v0.1.0' }
+    @{ Repo = 'tqk2811/GpufxVideoEditor-Assets'; Tag = 'audio-filters-v0.1.0' }
     @{ Repo = 'tqk2811/GpufxVideoEditor-Assets-capcut'; Tag = 'v0.2.0' }
 )
 # The type folders the releases and the CapCut private packs fill; emptied before they are filled again.
-$contentTypes = @('sfx', 'music', 'sticker', 'clip-animation', 'text-style', 'subtitle-style', 'voice-effect')
+$contentTypes = @('sfx', 'music', 'sticker', 'clip-animation', 'text-style', 'subtitle-style', 'audio-filter')
 $capcutRepos = @(
     @{ Repo = 'tqk2811/FFmpegGpuFilter-packages-capcut'; Group = 'capcut' }
 )
@@ -234,7 +234,7 @@ function Install-PackZip([string]$ZipPath) {
     } finally {
         $archive.Dispose()
     }
-    if ($manifest.type -notin @('sfx', 'music', 'sticker', 'clip-animation', 'text-animation', 'text-style', 'subtitle-style', 'voice-effect', 'font')) { throw "$ZipPath has an unknown type '$($manifest.type)'" }
+    if ($manifest.type -notin @('sfx', 'music', 'sticker', 'clip-animation', 'text-animation', 'text-style', 'subtitle-style', 'audio-filter', 'font')) { throw "$ZipPath has an unknown type '$($manifest.type)'" }
     # text-animation is the older name of clip-animation; the editor installs both to clip-animation.
     $typeFolder = if ($manifest.type -eq 'text-animation') { 'clip-animation' } else { $manifest.type }
     $packDir = Join-Path $contentStaging "$typeFolder\$($manifest.id.ToLowerInvariant())"

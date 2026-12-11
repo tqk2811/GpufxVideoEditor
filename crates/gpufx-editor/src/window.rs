@@ -294,7 +294,7 @@ impl Session {
         let font_library = spawn_font_scan(package_roots.clone(), window_for_scan.clone());
         let clip_animation_library = spawn_clip_animation_scan(package_roots.clone(), window_for_scan.clone());
         let text_style_library = spawn_text_style_scan(package_roots.clone(), window_for_scan.clone());
-        state.voice_effect_library = crate::voice_effect_library::load_voice_effects(&package_roots);
+        state.audio_filter_library = crate::audio_filter_library::load_audio_filters(&package_roots);
         let encoder_probe = spawn_encoder_probe(window_for_scan.clone());
         let catalog = spawn_catalog_scan(package_roots.clone(), window_for_scan);
         state.encoders = encoder_options(|name| if encoder_exists(name) { EncoderStatus::Probing } else { EncoderStatus::Missing }, cfg!(feature = "ffmpeg-gpl"));
@@ -1613,8 +1613,8 @@ impl Session {
                 self.text_style_library = Some(spawn_text_style_scan(self.package_roots.clone(), self.window.clone()));
                 self.refresh_pack_list_if_open();
             }
-            Action::VoiceEffectPackInstalled => {
-                self.state.voice_effect_library = crate::voice_effect_library::load_voice_effects(&self.package_roots);
+            Action::AudioFilterPackInstalled => {
+                self.state.audio_filter_library = crate::audio_filter_library::load_audio_filters(&self.package_roots);
                 self.refresh_pack_list_if_open();
             }
             Action::SaveTo(path, choice) => self.save_project(path, choice),
@@ -1815,7 +1815,7 @@ impl Session {
         self.font_library = Some(spawn_font_scan(roots.clone(), self.window.clone()));
         self.clip_animation_library = Some(spawn_clip_animation_scan(roots.clone(), self.window.clone()));
         self.text_style_library = Some(spawn_text_style_scan(roots.clone(), self.window.clone()));
-        self.state.voice_effect_library = crate::voice_effect_library::load_voice_effects(&roots);
+        self.state.audio_filter_library = crate::audio_filter_library::load_audio_filters(&roots);
         // The font paths read the packs turned off when they were made.
         self.state.font_paths = ProjectPaths::roots_only(Path::new(crate::editor::FONT_PATHS_FILE), roots);
         self.build_paths();

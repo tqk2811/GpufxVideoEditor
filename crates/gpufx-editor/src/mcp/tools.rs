@@ -763,7 +763,7 @@ params!(PackagesListParams { #[doc = "Every word must be in some field, ignoring
 params!(ListPackagesParams { kind: Option<String> });
 params!(AssetListParams { r#type: Option<String>, #[doc = "Every word must be in some field, ignoring case and accents; best matches first."] filter: Option<String>, #[doc = "At most this many items (of each list), after ranking; all when absent."] limit: Option<NonZeroUsize> });
 params!(FontListParams { #[doc = "Every word must be in some field, ignoring case and accents; best matches first."] filter: Option<String>, #[doc = "At most this many items (of each list), after ranking; all when absent."] limit: Option<NonZeroUsize> });
-params!(VoiceEffectListParams { #[doc = "Every word must be in some field, ignoring case and accents; best matches first."] filter: Option<String>, #[doc = "At most this many items (of each list), after ranking; all when absent."] limit: Option<NonZeroUsize> });
+params!(AudioFilterListParams { #[doc = "Every word must be in some field, ignoring case and accents; best matches first."] filter: Option<String>, #[doc = "At most this many items (of each list), after ranking; all when absent."] limit: Option<NonZeroUsize> });
 params!(ClipAnimationListParams { #[doc = "Every word must be in some field, ignoring case and accents; best matches first."] filter: Option<String>, #[doc = "At most this many items (of each list), after ranking; all when absent."] limit: Option<NonZeroUsize> });
 params!(TrackAddParams { expected_revision: u64, kind: TrackKindParam });
 params!(TrackLockedParams { expected_revision: u64, track: usize, locked: bool });
@@ -1043,7 +1043,8 @@ pub enum VoicePresetParam {
 }
 
 params!(DenoiseParams { expected_revision: u64, clip: ClipParam, mode: Option<DenoiseModeParam>, strength: Option<f64> });
-params!(VoiceParams { expected_revision: u64, clip: ClipParam, preset: Option<VoicePresetParam>, semitones: Option<f64>, #[doc = "none, robot (ring modulation at 50 Hz), or \"<pack id>/<item id>\" of a voice effect pack (see voice_effect_list)."] effect: Option<String> });
+params!(VoiceParams { expected_revision: u64, clip: ClipParam, preset: Option<VoicePresetParam>, semitones: Option<f64> });
+params!(AudioFilterParams { expected_revision: u64, clip: ClipParam, #[doc = "none, robot (ring modulation at 50 Hz), or \"<pack id>/<item id>\" of an audio filter pack (see audio_filter_list)."] filter: String });
 
 fn clip_set_denoise(p: DenoiseParams) -> Result<AgentRequest, AgentError> {
     // What is left out keeps the clip's current value.
@@ -1056,20 +1057,21 @@ fn clip_set_denoise(p: DenoiseParams) -> Result<AgentRequest, AgentError> {
 }
 
 fn clip_set_voice(p: VoiceParams) -> Result<AgentRequest, AgentError> {
-    // A preset gives both values first; semitones or effect, when given, override it, and what
-    // neither gives keeps the clip's current value.
-    let preset = p.preset.map(|preset| {
-        match preset {
-            VoicePresetParam::Normal => engine::VoicePreset::Normal,
-            VoicePresetParam::Chipmunk => engine::VoicePreset::Chipmunk,
-            VoicePresetParam::Deep => engine::VoicePreset::Deep,
-            VoicePresetParam::Robot => engine::VoicePreset::Robot,
-        }
-        .voice()
+    // A preset gives the pitch and the audio filter first; semitones, when given, overrides the
+    // pitch, and what is left out keeps the clip's current value.
+    let preset = p.preset.map(|preset| match preset {
+        VoicePresetParam::Normal => engine::VoicePreset::Normal,
+        VoicePresetParam::Chipmunk => engine::VoicePreset::Chipmunk,
+        VoicePresetParam::Deep => engine::VoicePreset::Deep,
+        VoicePresetParam::Robot => engine::VoicePreset::Robot,
     });
-    let semitones = p.semitones.or(preset.as_ref().map(|voice| voice.semitones));
-    let effect = p.effect.or(preset.map(|voice| voice.effect.unwrap_or_else(|| "none".to_owned())));
-    edit(p.expected_revision, AgentEdit::ClipSetVoice { clip: p.clip.into(), semitones, effect })
+    let semitones = p.semitones.or(preset.map(|preset| preset.voice().semitones));
+    let audio_filter = preset.map(|preset| preset.audio_filter().unwrap_or_else(|| "none".to_owned()));
+    edit(p.expected_revision, AgentEdit::ClipSetVoice { clip: p.clip.into(), semitones, audio_filter })
+}
+
+fn clip_set_audio_filter(p: AudioFilterParams) -> Result<AgentRequest, AgentError> {
+    edit(p.expected_revision, AgentEdit::ClipSetVoice { clip: p.clip.into(), semitones: None, audio_filter: Some(p.filter) })
 }
 
 params!(MutedParams { expected_revision: u64, clip: ClipParam, muted: bool });
@@ -1349,8 +1351,10 @@ pub fn all_tools() -> Vec<ToolDef> {
         tool!("clip_set_matte", "Sets the AI background removal of a video or image clip (the person is kept, the background becomes transparent so lower tracks show through): model off, quality (MODNet, finer edges) or fast (PP-HumanSeg lite); threshold 0 to 1 (0 keeps the soft matte, above 0 makes it hard at that level); feather 0 to 20 and edge -20 (shrink) to 20 (grow), in pixels of a 1080-line output; invert (keep the background instead); temporal 0 to 4 (average the matte over that many earlier source frames, off when 0). Each may be left out, which keeps the clip's current value. Ignored on text clips. A model that is not installed leaves the clip drawn without its matte. Refused with out_of_range for a value outside its range.", MatteParams, clip_set_matte),
         tool!("clip_set_path", "Moves a clip along a path given as equations, or removes its path (remove true). x = f(t) and y = g(t) are offsets in parts of the frame width and height, laid on top of the clip's place and X/Y keyframes (which stay where the path starts from); rotation, optional, is clockwise degrees added to its rotation. Variables: t (seconds since the start of the path, which is the clip start for a new path; after a split or a start trim it goes on from where the cut was), d (the span of the path in seconds: the clip length for a new path, kept as it was by splits and trims), p (t / d, 0 to 1); rotation also has dir, the heading of the path on screen in the same degrees (0 is to the right, 90 down), so rotation \"dir\" turns the clip along its path. A path set here starts again from the clip start. Numbers, + - * / ^, parentheses, pi, tau, e and the functions sin cos tan asin acos atan atan2 abs sign min max clamp mix step smoothstep pow sqrt exp log floor ceil round fract. A value that is not finite counts as 0. Example circle: x \"0.2*cos(tau*p)\", y \"0.2*sin(tau*p)\". Refused with invalid_expression when an expression does not parse.", PathParams, clip_set_path),
         tool!("clip_ken_burns", "Gives a still image clip a slow zoom or pan (the Ken Burns effect): keyframes of its place at the first and at the last frame, eased, which replace its own x, y and width keyframes (opacity and rotation stay). The picture starts from the size that covers the whole frame and is scaled up by at most strength (0 to 1, default 0.15), so no edge of the frame is ever empty (not guaranteed for a clip that is also rotated). preset: zoom_in, zoom_out, pan_left, pan_right, pan_up, pan_down or random (a zoom towards or from a place that seed picks). One undo step. Refused with not_image for anything but an image file, out_of_range for a strength outside 0 to 1, and keyframe_outside_clip for a clip no longer than a frame.", KenBurnsParams, clip_ken_burns),
-        tool!("clip_set_voice", "Sets the voice change of a clip: a pitch shift in semitones (-12 to 12, the speed stays) and an effect: none, robot (built in, ring modulation at 50 Hz) or the id \"<pack id>/<item id>\" of an installed voice effect pack that voice_effect_list gives (inner voice, whisper, telephone, radio, cave, ...). A pack effect runs its own chain of filters, reverb, echo and the like on the clip's sound and may add its own pitch shift to semitones (the sum stays within 12); a reverb or echo tail stops at the end of the clip. preset (normal: 0, chipmunk: +9, deep: -6, robot: 0 with the robot effect) gives both first; semitones or effect, when given, override it, and what neither gives keeps the clip's current value. Refused with out_of_range for semitones beyond 12 either way, and with invalid_params for an effect that is not built in or not installed.", VoiceParams, clip_set_voice),
-        tool!("voice_effect_list", "The voice effects clip_set_voice can give a clip: robot (built_in: true), then the effects of the installed voice effect packs, each with its id (\"<pack id>/<item id>\"), name, description, category, tags, pitch (semitones it adds), stages (the kinds of its processing stages in order, such as high_pass, reverb, delay, ring_mod) and pack {id, name, collection}. filter keeps the effects whose name, id, category, tags, description or pack match it, best first. state is loading while the packs are still being read. When the editor shows a language other than English and the pack translates an item into it, the item also has translation: {language, name, description, category, tags}, with only the translated fields; filter also matches them.", VoiceEffectListParams, |p| Ok(AgentRequest::VoiceEffectList { filter: p.filter, limit: p.limit.map(NonZeroUsize::get) })),
+        tool!("clip_set_voice", "Sets the voice change of a clip: a pitch shift in semitones (-12 to 12, the speed stays). preset (normal: 0, chipmunk: +9, deep: -6, robot: 0 with the built-in robot audio filter) gives the pitch and the audio filter first, so it replaces the clip's filter (none for all but robot); semitones, when given, overrides the pitch, and what is left out keeps the clip's current value. Use clip_set_audio_filter to set only the audio filter. Refused with out_of_range for semitones beyond 12 either way.", VoiceParams, clip_set_voice),
+        tool!("clip_set_audio_filter", "Sets the audio filter of a clip, keeping its pitch shift: none, robot (built in, ring modulation at 50 Hz) or the id \"<pack id>/<item id>\" of an installed audio filter pack that audio_filter_list gives (inner voice, whisper, telephone, radio, cave, ...). A pack filter runs its own chain of stages, reverb, echo and the like on the clip's sound, after the pitch shift, and may add its own pitch shift to the clip's semitones (the sum stays within 12); a reverb or echo tail stops at the end of the clip. It applies to any sound, not only voices. Refused with invalid_params for a filter that is not built in or not installed.", AudioFilterParams, clip_set_audio_filter),
+
+        tool!("audio_filter_list", "The audio filters clip_set_audio_filter can give a clip: robot (built_in: true), then the effects of the installed audio filter packs, each with its id (\"<pack id>/<item id>\"), name, description, category, tags, pitch (semitones it adds), stages (the kinds of its processing stages in order, such as high_pass, reverb, delay, ring_mod) and pack {id, name, collection}. filter keeps the effects whose name, id, category, tags, description or pack match it, best first. state is loading while the packs are still being read. When the editor shows a language other than English and the pack translates an item into it, the item also has translation: {language, name, description, category, tags}, with only the translated fields; filter also matches them.", AudioFilterListParams, |p| Ok(AgentRequest::AudioFilterList { filter: p.filter, limit: p.limit.map(NonZeroUsize::get) })),
         tool!("clip_set_transform", "Sets the static place (x, y, width, all in parts of the frame), opacity (0 to 1) and rotation (clockwise degrees) of a clip. What is absent stays. A number with keyframes ignores its static value.", TransformParams, |p| edit(p.expected_revision, AgentEdit::ClipSetTransform { clip: p.clip.into(), placement: p.placement.map(Into::into), opacity: p.opacity, rotation: p.rotation })),
         tool!("keyframe_set", "Sets a keyframe at `at`, ticks from the start of the clip (clip.start, not the clip_time of an effect), from 0 up to but not including the duration. Give property (x, y, width, opacity, rotation), or effect (its index) and param (a float parameter of that effect). Replaces one at the same tick; easing (linear, ease_in, ease_out, ease_in_out) is how the value moves to the next keyframe, and absent keeps the one replaced. Refused with keyframe_outside_clip.", KeyframeSetParams, |p| { let target = keyframe_target(p.property, p.effect, p.param)?; edit(p.expected_revision, AgentEdit::KeyframeSet { clip: p.clip.into(), target, at: ticks(p.at), value: p.value, easing: p.easing.map(Into::into) }) }),
         tool!("keyframe_remove", "Removes the keyframe at `at` of a property, or of a parameter of an effect, as in keyframe_set, also one that lies outside the clip. After the last one inside the clip the static value applies again. Refused with keyframe_not_found.", KeyframeRemoveParams, |p| { let target = keyframe_target(p.property, p.effect, p.param)?; edit(p.expected_revision, AgentEdit::KeyframeRemove { clip: p.clip.into(), target, at: ticks(p.at) }) }),

@@ -184,8 +184,8 @@ fn run() -> Result<(), Failure> {
 
     // The presets of the clip animation packs, which the editor that started this export reads too.
     engine::set_pack_presets(d3d12_backend::read_pack_presets(&arguments.package_roots));
-    // The same for the voice effect packs, so the sound of the export is the sound of the preview.
-    engine::set_voice_effects(d3d12_backend::read_voice_effects(&arguments.package_roots));
+    // The same for the audio filter packs, so the sound of the export is the sound of the preview.
+    engine::set_audio_filters(d3d12_backend::read_audio_filters(&arguments.package_roots));
     let paths = Arc::new(ProjectPaths::new(&arguments.project, arguments.package_roots.clone()));
     let has_audio = project.output.audio.is_some();
     let total = frame_count(&project);

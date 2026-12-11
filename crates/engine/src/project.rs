@@ -297,9 +297,14 @@ pub struct Clip {
     /// Noise reduction of the sound. Left out of the file when off.
     #[serde(default, skip_serializing_if = "ClipDenoise::is_off")]
     pub denoise: ClipDenoise,
-    /// Pitch shift and voice effect of the sound. Left out of the file when neutral.
+    /// Pitch shift and audio filter of the sound. Left out of the file when neutral.
     #[serde(default, skip_serializing_if = "ClipVoice::is_neutral")]
     pub voice: ClipVoice,
+    /// Audio filter of the sound, applied after the pitch shift: a built-in id (`robot`) or
+    /// `"<pack id>/<item id>"` of an `audio-filter` pack (see [`crate::audio_filter`]). Left out of
+    /// the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_filter: Option<String>,
     /// Whether the moving part plays backwards: the same source range, `source_in` to
     /// [`Clip::source_end`], from its last frame to its first. The start hold then shows the last
     /// source frame and the end hold the first. Ignored on a still. Left out of the file when off.
@@ -1357,48 +1362,24 @@ impl ClipDenoise {
     }
 }
 
-/// The frequency of the ring modulation of the built-in `robot` voice effect.
+/// The frequency of the ring modulation of the built-in `robot` audio filter.
 pub const ROBOT_HZ: f64 = 50.0;
 /// The largest pitch shift either way, in semitones: one octave.
 pub const MAX_PITCH_SEMITONES: f64 = 12.0;
 
-/// Voice change of a clip: a pitch shift that keeps the speed, then an effect.
+/// Voice change of a clip: a pitch shift that keeps the speed. The audio filter after it is
+/// [`Clip::audio_filter`].
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ClipVoice {
     /// Pitch shift in semitones, from -12 to 12; 0 keeps the pitch.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub semitones: f64,
-    /// Effect after the shift: a built-in id (`robot`) or `"<pack id>/<item id>"` of a
-    /// `voice-effect` pack (see [`crate::voice_fx`]); none when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effect: Option<String>,
 }
 
 impl ClipVoice {
     /// Whether it leaves the sound as it is, so the file leaves it out.
     pub fn is_neutral(&self) -> bool {
-        self.semitones == 0.0 && self.effect.is_none()
-    }
-
-    /// The chain of the effect, when it has one that is built in or installed.
-    pub fn chain(&self) -> Option<std::sync::Arc<crate::voice_fx::VoiceChain>> {
-        self.chain_in(&crate::voice_fx::voice_effects())
-    }
-
-    /// Like [`ClipVoice::chain`], in `table`, one snapshot of [`crate::voice_effects`].
-    pub fn chain_in(&self, table: &crate::voice_fx::VoiceEffects) -> Option<std::sync::Arc<crate::voice_fx::VoiceChain>> {
-        self.effect.as_deref().and_then(|id| crate::voice_fx::resolve_voice_effect_in(table, id))
-    }
-
-    /// The pitch shift in whole cents with that of the effect, at most an octave either way.
-    pub fn total_pitch_cents(&self) -> i32 {
-        self.total_pitch_cents_in(&crate::voice_fx::voice_effects())
-    }
-
-    /// Like [`ClipVoice::total_pitch_cents`], in `table`, one snapshot of [`crate::voice_effects`].
-    pub fn total_pitch_cents_in(&self, table: &crate::voice_fx::VoiceEffects) -> i32 {
-        let max = (MAX_PITCH_SEMITONES * 100.0) as i32;
-        (self.pitch_cents() + self.chain_in(table).map_or(0, |chain| chain.pitch_cents())).clamp(-max, max)
+        self.semitones == 0.0
     }
 
     /// The pitch shift in whole cents, the unit the mixer works in.
@@ -1486,7 +1467,7 @@ fn is_zero_u32(value: &u32) -> bool {
 }
 
 /// Ready-made voice changes, for the editor's buttons and the agent tools. They are not stored:
-/// choosing one sets [`ClipVoice`] to its values.
+/// choosing one sets [`ClipVoice`] and [`Clip::audio_filter`] to its values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoicePreset {
     /// Back to the clip's own voice.
@@ -1503,19 +1484,24 @@ impl VoicePreset {
     /// Every preset, in the order the editor shows them.
     pub const ALL: [VoicePreset; 4] = [VoicePreset::Normal, VoicePreset::Chipmunk, VoicePreset::Deep, VoicePreset::Robot];
 
-    /// What the preset sets.
+    /// The pitch shift the preset sets.
     pub fn voice(self) -> ClipVoice {
         match self {
             VoicePreset::Normal => ClipVoice::default(),
-            VoicePreset::Chipmunk => ClipVoice { semitones: 9.0, effect: None },
-            VoicePreset::Deep => ClipVoice { semitones: -6.0, effect: None },
-            VoicePreset::Robot => ClipVoice { semitones: 0.0, effect: Some(crate::voice_fx::ROBOT_VOICE_EFFECT.to_owned()) },
+            VoicePreset::Chipmunk => ClipVoice { semitones: 9.0 },
+            VoicePreset::Deep => ClipVoice { semitones: -6.0 },
+            VoicePreset::Robot => ClipVoice::default(),
         }
     }
 
-    /// The preset whose values `voice` has, if any.
-    pub fn of(voice: &ClipVoice) -> Option<VoicePreset> {
-        Self::ALL.into_iter().find(|preset| preset.voice() == *voice)
+    /// The audio filter the preset sets: the built-in `robot` for Robot, none for the others.
+    pub fn audio_filter(self) -> Option<String> {
+        (self == VoicePreset::Robot).then(|| crate::audio_filter::ROBOT_AUDIO_FILTER.to_owned())
+    }
+
+    /// The preset whose values `voice` and `audio_filter` have, if any.
+    pub fn of(voice: &ClipVoice, audio_filter: Option<&str>) -> Option<VoicePreset> {
+        Self::ALL.into_iter().find(|preset| preset.voice() == *voice && preset.audio_filter().as_deref() == audio_filter)
     }
 }
 
@@ -1699,6 +1685,27 @@ pub fn is_image_source(source: &str) -> bool {
 }
 
 impl Clip {
+    /// The chain of the audio filter, when it has one that is built in or installed.
+    pub fn audio_filter_chain(&self) -> Option<std::sync::Arc<crate::audio_filter::FilterChain>> {
+        self.audio_filter_chain_in(&crate::audio_filter::audio_filters())
+    }
+
+    /// Like [`Clip::audio_filter_chain`], in `table`, one snapshot of [`crate::audio_filters`].
+    pub fn audio_filter_chain_in(&self, table: &crate::audio_filter::AudioFilters) -> Option<std::sync::Arc<crate::audio_filter::FilterChain>> {
+        self.audio_filter.as_deref().and_then(|id| crate::audio_filter::resolve_audio_filter_in(table, id))
+    }
+
+    /// The pitch shift in whole cents with that of the audio filter, at most an octave either way.
+    pub fn total_pitch_cents(&self) -> i32 {
+        self.total_pitch_cents_in(&crate::audio_filter::audio_filters())
+    }
+
+    /// Like [`Clip::total_pitch_cents`], in `table`, one snapshot of [`crate::audio_filters`].
+    pub fn total_pitch_cents_in(&self, table: &crate::audio_filter::AudioFilters) -> i32 {
+        let max = (MAX_PITCH_SEMITONES * 100.0) as i32;
+        (self.voice.pitch_cents() + self.audio_filter_chain_in(table).map_or(0, |chain| chain.pitch_cents())).clamp(-max, max)
+    }
+
     /// Whether the clip shows a still image: it has no sound and no source length to run out of.
     pub fn is_image(&self) -> bool {
         is_image_source(&self.source)
@@ -1931,7 +1938,7 @@ pub(crate) mod tests_support {
 
     /// A plain clip of one second at the start of the timeline.
     pub(crate) fn clip() -> Clip {
-        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
+        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
     }
 }
 
