@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/poc", "crates/engine", "crates/d3d12-backend", "crates/gpufx-render", "crates/gpufx-editor", "crates/gpufx-text", "crates/gpufx-shared", "crates/gpufx-shared-gpu", "crates/gpufx-shared-wgpu", "crates/gpufx-shared-naga"]
+members = ["crates/poc", "crates/engine", "crates/d3d12-backend", "crates/gpufx-render", "crates/gpufx-editor", "crates/gpufx-text", "crates/gpufx-shared", "crates/gpufx-shared-gpu", "crates/gpufx-shared-wgpu", "crates/gpufx-shared-naga", "crates/gpufx-shared-wasm"]
 # gpufx-core belongs to the workspace of its own repository (it inherits package fields from it).
 exclude = ["external/FFmpegGpuFilter"]
 
@@ -10,3 +10,52 @@ edition = "2021"
 
 [profile.release]
 debug = "line-tables-only"
+
+# wasmtime and the crates under it (crates/gpufx-shared-wasm) are built optimized in debug builds too.
+# At opt-level 0 they export every generic instantiation ("share generics"), and
+# gpufx_shared_wasm.dll alone went over the 65535 exports an MSVC DLL can have (LNK1189). Optimized,
+# a crate keeps its instantiations to itself, and cranelift compiles the plugins far faster.
+[profile.dev.package.wasmtime]
+opt-level = 2
+[profile.dev.package.wasmtime-environ]
+opt-level = 2
+[profile.dev.package.wasmtime-internal-core]
+opt-level = 2
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 2
+[profile.dev.package.wasmtime-internal-unwinder]
+opt-level = 2
+[profile.dev.package.wasmtime-internal-jit-icache-coherence]
+opt-level = 2
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+[profile.dev.package.cranelift-assembler-x64]
+opt-level = 2
+[profile.dev.package.cranelift-bforest]
+opt-level = 2
+[profile.dev.package.cranelift-entity]
+opt-level = 2
+[profile.dev.package.cranelift-control]
+opt-level = 2
+[profile.dev.package.cranelift-native]
+opt-level = 2
+[profile.dev.package.cranelift-bitset]
+opt-level = 2
+[profile.dev.package.regalloc2]
+opt-level = 2
+[profile.dev.package.wasmparser]
+opt-level = 2
+[profile.dev.package.wasmprinter]
+opt-level = 2
+[profile.dev.package.wasm-encoder]
+opt-level = 2
+[profile.dev.package.pulley-interpreter]
+opt-level = 2
+[profile.dev.package.gimli]
+opt-level = 2
+[profile.dev.package.object]
+opt-level = 2
+[profile.dev.package.postcard]
+opt-level = 2

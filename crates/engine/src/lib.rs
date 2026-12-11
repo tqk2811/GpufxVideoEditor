@@ -42,6 +42,7 @@ pub mod tracker;
 pub mod tracking;
 pub mod validate;
 pub mod audio_filter;
+pub mod audio_wasm;
 
 pub use audio_clock::{
     audio_channel, sample_time, AudioClock, AudioConsumer, AudioProducer, PrepareReport, PullReport,
@@ -86,4 +87,5 @@ pub use motion_path::{MotionPath, PathField, PathPreset};
 pub use reframe::{auto_reframe, ReframeOptions};
 pub use tracking::{box_corners, follow_region, follow_region_quad, Follow, FollowPose, FrameMapping, MotionTrack, Quad, RegionBox, TrackLink, TrackLock, TrackPoint, TrackSample, MAX_FOLLOW_OFFSET, MAX_FOLLOW_SMOOTH, MAX_LOCK_ZOOM, MIN_LOCK_ZOOM, MAX_QUAD_COORDINATE, MAX_TRACK_SAMPLES};
 pub use audio_filter::{check_filter_chain, check_filter_stage, is_known_audio_filter_id, is_pack_audio_filter, resolve_audio_filter, resolve_audio_filter_in, set_audio_filters, audio_filters, FilterCache, FilterChain, AudioFilters, VoiceProcessor, FilterStage, BUILTIN_AUDIO_FILTERS, MAX_FILTER_PREROLL, MAX_FILTER_STAGES, ROBOT_AUDIO_FILTER, VOICE_CHUNK, VOICE_CROSSFADE, AUDIO_FILTER_SEPARATOR};
+pub use audio_wasm::{is_wasm_module_name, load_wasm_module, take_audio_plugin_errors, WasmModule, WasmParam, WasmPlugin, WasmSlot, MAX_WASM_MODULE_BYTES, WASM_ABI_VERSION};
 pub use validate::{text_style_problems, validate, AcceptAll, Resolver, TextStyleProblem, ValidationError};

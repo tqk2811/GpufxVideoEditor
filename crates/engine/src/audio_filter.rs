@@ -46,6 +46,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::audio_schedule::{MIX_CHANNELS, MIX_SAMPLE_RATE};
+use crate::audio_wasm::{is_wasm_module_name, WasmRunner, WasmSlot};
 use crate::project::{MAX_PITCH_SEMITONES, ROBOT_HZ};
 use crate::render::RenderError;
 
@@ -144,7 +145,21 @@ pub enum FilterStage {
     Stereo { width: f64 },
     /// Gain, `db` -48 to 24.
     Gain { db: f64 },
+    /// A WASM plugin of the pack (see [`crate::audio_wasm`]): `module` is a file of the pack's
+    /// `wasm` folder, `params` sets some of the parameters the module declares (the others keep
+    /// their defaults). The reader of packs loads the module into `plugin`; a stage without one
+    /// passes its input through.
+    Wasm {
+        module: String,
+        #[serde(default)]
+        params: BTreeMap<String, f64>,
+        #[serde(skip)]
+        plugin: WasmSlot,
+    },
 }
+
+/// The most parameters a `wasm` stage may set.
+const MAX_STAGE_PARAMS: usize = crate::audio_wasm::MAX_WASM_PARAMS;
 
 /// An audio filter: a pitch shift and the stages run after it.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -163,6 +178,25 @@ fn check_range(what: &str, value: f64, low: f64, high: f64) -> Result<(), String
         Ok(())
     } else {
         Err(format!("{what} must be from {low} to {high}, not {value}"))
+    }
+}
+
+/// Checks a `wasm` stage: the module's name and the values set.
+fn check_wasm_stage(stage: &FilterStage) -> Result<(), String> {
+    let FilterStage::Wasm { module, params, plugin } = stage else { return Ok(()) };
+    if !is_wasm_module_name(module) {
+        return Err(format!("wasm.module \"{module}\" is not a plain file name ending in .wasm"));
+    }
+    if params.len() > MAX_STAGE_PARAMS {
+        return Err(format!("wasm.params sets {} parameters, more than the {MAX_STAGE_PARAMS} allowed", params.len()));
+    }
+    if let Some((id, value)) = params.iter().find(|(id, value)| id.is_empty() || !value.is_finite()) {
+        return Err(format!("wasm.params \"{id}\" is {value}"));
+    }
+    // Loaded: the values must be the module's (the reader checks them against its ranges).
+    match &plugin.0 {
+        Some(loaded) => loaded.module.resolve(params).and_then(|values| if values == loaded.values { Ok(()) } else { Err("wasm.params do not match the loaded plugin".to_owned()) }),
+        None => Ok(()),
     }
 }
 
@@ -197,6 +231,7 @@ pub fn check_filter_stage(stage: &FilterStage) -> Result<(), String> {
         FilterStage::Whisper { amount } => check_range("whisper.amount", amount, 0.0, 1.0),
         FilterStage::Stereo { width } => check_range("stereo.width", width, 0.0, 2.0),
         FilterStage::Gain { db } => check_range("gain.db", db, -48.0, 24.0),
+        FilterStage::Wasm { .. } => check_wasm_stage(stage),
     }
 }
 
@@ -258,6 +293,7 @@ impl FilterChain {
                 FilterStage::Chorus { depth_ms, delay_ms, .. } => ms(depth_ms + delay_ms) + 1.0,
                 FilterStage::Whisper { .. } => 0.3 * SAMPLE_RATE,
                 FilterStage::RingMod { .. } | FilterStage::Drive { .. } | FilterStage::Stereo { .. } | FilterStage::Gain { .. } => 0.0,
+                FilterStage::Wasm { ref plugin, .. } => plugin.0.as_ref().map_or(0.0, |loaded| loaded.module.preroll_samples()),
             };
         }
         (total.ceil() as i64).clamp(0, MAX_FILTER_PREROLL)
@@ -631,7 +667,7 @@ impl Whisper {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Stage {
     Filter(Biquad),
     Reverb(Box<Reverb>),
@@ -642,17 +678,25 @@ enum Stage {
     Whisper(Whisper),
     Stereo(f64),
     Gain(f64),
+    Wasm(WasmRunner),
 }
 
 /// A chain ready to run, with its memory.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct VoiceProcessor {
     stages: Vec<Stage>,
 }
 
 impl VoiceProcessor {
-    /// A fresh processor of `chain`, all its memory silent.
+    /// A fresh processor of `chain`, all its memory silent, for a clip whose audio starts at
+    /// timeline sample 0 (see [`VoiceProcessor::for_clip`]).
     pub fn new(chain: &FilterChain) -> Self {
+        Self::for_clip(chain, 0)
+    }
+
+    /// A fresh processor of `chain` for a clip whose audio starts at timeline sample `clip_start`,
+    /// which the `wasm` stages count their `clip_frame` from. Their instances are reset.
+    pub fn for_clip(chain: &FilterChain, clip_start: i64) -> Self {
         let stages = chain
             .stages
             .iter()
@@ -669,6 +713,7 @@ impl VoiceProcessor {
                 FilterStage::Whisper { amount } => Stage::Whisper(Whisper::new(amount)),
                 FilterStage::Stereo { width } => Stage::Stereo(width),
                 FilterStage::Gain { db } => Stage::Gain(10f64.powf(db / 20.0)),
+                FilterStage::Wasm { ref plugin, .. } => Stage::Wasm(WasmRunner::new(plugin, clip_start)),
             })
             .collect();
         VoiceProcessor { stages }
@@ -676,40 +721,55 @@ impl VoiceProcessor {
 
     /// Runs one stereo frame, timeline sample `sample`, through every stage.
     pub fn run(&mut self, sample: i64, frame: [f32; 2]) -> [f32; 2] {
-        let mut x = [f64::from(frame[0]), f64::from(frame[1])];
-        for stage in &mut self.stages {
-            x = match stage {
-                Stage::Filter(filter) => [filter.run(0, x[0]), filter.run(1, x[1])],
-                Stage::Reverb(reverb) => reverb.run(x),
-                Stage::Delay(delay) => delay.run(x),
-                Stage::Chorus(chorus) => chorus.run(sample, x),
-                Stage::RingMod { hz, mix } => {
-                    let carrier = ((sample as f64 * *hz / SAMPLE_RATE).fract() * TAU).sin();
-                    let factor = 1.0 - *mix + *mix * carrier;
-                    [x[0] * factor, x[1] * factor]
-                }
-                Stage::Drive { fade, k, norm } => {
-                    let shaped = |v: f64| (v * *k).tanh() * *norm * *fade + v * (1.0 - *fade);
-                    [shaped(x[0]), shaped(x[1])]
-                }
-                Stage::Whisper(whisper) => whisper.run(sample, x),
-                Stage::Stereo(width) => {
-                    let mid = (x[0] + x[1]) * 0.5;
-                    let side = (x[0] - x[1]) * 0.5 * *width;
-                    [mid + side, mid - side]
-                }
-                Stage::Gain(gain) => [x[0] * *gain, x[1] * *gain],
-            };
-        }
-        [x[0] as f32, x[1] as f32]
+        let mut x = [[f64::from(frame[0]), f64::from(frame[1])]];
+        self.run_frames(sample, &mut x);
+        [x[0][0] as f32, x[0][1] as f32]
     }
 
     /// Runs the interleaved stereo `frames`, whose first frame is timeline sample `start`.
     pub fn run_block(&mut self, start: i64, frames: &mut [f32]) {
-        for (i, frame) in frames.chunks_exact_mut(MIX_CHANNELS).enumerate() {
-            let out = self.run(start + i as i64, [frame[0], frame[1]]);
-            frame[0] = out[0];
-            frame[1] = out[1];
+        let mut x: Vec<[f64; 2]> = frames.chunks_exact(MIX_CHANNELS).map(|frame| [f64::from(frame[0]), f64::from(frame[1])]).collect();
+        self.run_frames(start, &mut x);
+        for (frame, out) in frames.chunks_exact_mut(MIX_CHANNELS).zip(&x) {
+            frame[0] = out[0] as f32;
+            frame[1] = out[1] as f32;
+        }
+    }
+
+    /// Runs `frames`, whose first frame is timeline sample `start`, stage after stage. Each stage
+    /// keeps its own memory only, so this gives what running frame after frame gives.
+    pub fn run_frames(&mut self, start: i64, frames: &mut [[f64; 2]]) {
+        for stage in &mut self.stages {
+            if let Stage::Wasm(runner) = stage {
+                runner.run(start, frames);
+                continue;
+            }
+            for (i, x) in frames.iter_mut().enumerate() {
+                let sample = start + i as i64;
+                *x = match stage {
+                    Stage::Filter(filter) => [filter.run(0, x[0]), filter.run(1, x[1])],
+                    Stage::Reverb(reverb) => reverb.run(*x),
+                    Stage::Delay(delay) => delay.run(*x),
+                    Stage::Chorus(chorus) => chorus.run(sample, *x),
+                    Stage::RingMod { hz, mix } => {
+                        let carrier = ((sample as f64 * *hz / SAMPLE_RATE).fract() * TAU).sin();
+                        let factor = 1.0 - *mix + *mix * carrier;
+                        [x[0] * factor, x[1] * factor]
+                    }
+                    Stage::Drive { fade, k, norm } => {
+                        let shaped = |v: f64| (v * *k).tanh() * *norm * *fade + v * (1.0 - *fade);
+                        [shaped(x[0]), shaped(x[1])]
+                    }
+                    Stage::Whisper(whisper) => whisper.run(sample, *x),
+                    Stage::Stereo(width) => {
+                        let mid = (x[0] + x[1]) * 0.5;
+                        let side = (x[0] - x[1]) * 0.5 * *width;
+                        [mid + side, mid - side]
+                    }
+                    Stage::Gain(gain) => [x[0] * *gain, x[1] * *gain],
+                    Stage::Wasm(_) => *x,
+                };
+            }
         }
     }
 }
@@ -806,20 +866,27 @@ impl FilterCache {
         let begin = (first - self.preroll).max(self.span.0);
         let end = (first + len as i64).min(self.span.1);
         if begin < end {
-            let mut processor = VoiceProcessor::new(&self.chain);
+            // Every run starts fresh (a wasm plugin is reset) and is cut into pieces on the grid
+            // of input chunks, so it is the same whichever read made it.
+            let mut processor = VoiceProcessor::for_clip(&self.chain, self.span.0);
+            let mut frames: Vec<[f64; 2]> = Vec::new();
             let mut t = begin;
             while t < end {
                 let input_chunk = t.div_euclid(VOICE_CHUNK);
                 let until = ((input_chunk + 1) * VOICE_CHUNK).min(end);
                 let input = self.input(input_chunk, read_input)?;
                 let base = input_chunk * VOICE_CHUNK;
-                for s in t..until {
+                frames.clear();
+                frames.extend((t..until).map(|s| {
                     let i = (s - base) as usize * MIX_CHANNELS;
-                    let frame = processor.run(s, [input[i], input[i + 1]]);
+                    [f64::from(input[i]), f64::from(input[i + 1])]
+                }));
+                processor.run_frames(t, &mut frames);
+                for (s, frame) in (t..until).zip(&frames) {
                     if s >= first {
                         let o = (s - first) as usize * MIX_CHANNELS;
-                        samples[o] = frame[0];
-                        samples[o + 1] = frame[1];
+                        samples[o] = frame[0] as f32;
+                        samples[o + 1] = frame[1] as f32;
                     }
                 }
                 t = until;
