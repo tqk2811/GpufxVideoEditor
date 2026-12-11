@@ -8,7 +8,7 @@ Tài liệu viết trên nhánh `feat/layer-model`, tách từ `feat/templates` 
 
 1. Project dựa trên **layer**. Một layer (= track, chỉ phần hình) có một **khung** (frame) cắt mọi thứ vẽ trong nó, và giữ **toàn bộ chuyển động**: vị trí, xoay, zoom/scale, keyframe của các thuộc tính đó, motion path, bám/khoá theo vật thể tracking (cả khung đi theo vật thể). (user chốt 2026-12-12)
 2. **Clip** trong layer là nội dung: mỗi clip có xoay/zoom/pan riêng (và crop trong, kiểu fit), tất cả bị khung layer cắt. Animation vào/ra ở lại **clip** và chạy trong khung. Opacity, effect, tách nền/matte, speed, reverse… ở lại clip. (user chốt 2026-12-12)
-3. Chữ: mỗi chữ là một layer riêng; khung **không** phủ cả màn hình mà ôm sát chữ (tự co giãn theo chữ); chuyển động/xoay ở mức layer. (user chốt 2026-12-12)
+3. Chữ: mỗi chữ là một layer riêng; khung **không** phủ cả màn hình mà ôm sát chữ (tự co giãn theo chữ); chuyển động/xoay ở mức layer. Khung chính là layer; kích thước gốc chỉ có 2 cách: đặt tay (mặc định bằng khung cha) hoặc tự co theo chữ; zoom layer áp sau kích thước gốc (xem [LayerFrame](#layerframe)). (user chốt 2026-12-12)
 4. **Bỏ compound clip**, thay bằng **layer nhóm** (group): layer chứa layer con, thu gọn được trên timeline; chuyển động của nhóm áp lên mọi con, bị khung nhóm cắt. (user chốt 2026-12-12)
 5. Censor và adjustment là **clip** trong một layer (không phải loại layer riêng) và chỉ tác động lên **layer chứa nó** (trong nhóm thì tác động lên nội dung của nhóm nằm dưới nó), không bao giờ tác động layer khác. Khác hiện nay (adjustment tác động mọi track bên dưới). (user chốt 2026-12-12)
 6. Loại layer giữ: Video/Sticker/Text/Subtitle (để lọc nguồn, icon, inspector), thêm Group. (user chốt 2026-12-12)
@@ -55,11 +55,12 @@ Tài liệu viết trên nhánh `feat/layer-model`, tách từ `feat/templates` 
 
 ### LayerFrame
 
-- `aspect`: tỉ lệ rộng/cao của khung. Kích thước khung tính theo khung xuất: `width` là phần chiều rộng xuất khi `scale = 1`, chiều cao suy ra từ `aspect` và tỉ lệ khung xuất.
-- `fit: "full" | "fixed" | "auto"`:
-  - `full`: khung = cả màn hình (mặc định cho layer video, xem câu hỏi mở).
-  - `fixed`: khung có `width` và `aspect` cố định.
-  - `auto`: chỉ cho layer chữ: khung ôm sát hộp chữ cộng lề `padding` (quyết định 3).
+Khung chính là layer: hình chữ nhật cắt mọi thứ bên trong. Chỉ có 2 cách xác định kích thước gốc (kích thước khi zoom = 100%) (user chốt 2026-12-12):
+
+- **Đặt tay**: `width` (phần chiều rộng của khung cha — khung xuất, hoặc khung nhóm chứa nó) và `aspect` (rộng/cao). Layer mới tạo mặc định bằng đúng khung cha (`width: 1`, `aspect` của khung cha); muốn ô nhỏ thì kéo nhỏ lại. Áp cho video, ảnh, sticker, nhóm, ô collage, ô template.
+- **Tự co theo chữ** (`auto_size: true`, chỉ layer chữ, mặc định bật): kích thước gốc tính từ chữ, font, cỡ chữ cộng lề `padding`. Kéo tay kích thước thì tự tắt `auto_size` và chuyển sang đặt tay. Khi chữ có animation (phình ra, bay ra ngoài hộp tĩnh), khung ôm **hộp lớn nhất của cả animation** để chữ không bị cắt (user chốt 2026-12-12).
+- **Zoom của layer áp sau kích thước gốc**: khung và nội dung cùng to/nhỏ theo một tỉ lệ, nên zoom không bao giờ làm khung cắt chữ. Đổi cỡ chữ là sửa nội dung (kích thước gốc tính lại); zoom layer chỉ phóng to khi hiển thị. Chữ được vẽ ở độ phân giải cuối cùng trên khung xuất (zoom 200% thì vẽ cỡ chữ gấp đôi thật), không phóng ảnh chữ nhỏ lên, để không mờ (user chốt 2026-12-12).
+- Layer phụ đề: rộng bằng khung xuất, cao vừa dải chữ ở đáy, không nhảy kích thước theo từng câu (user chốt 2026-12-12).
 - `clip_content: bool` luôn true trong bản đầu (không có tuỳ chọn tắt cắt); giữ ý nghĩa cắt cho rõ ràng.
 
 ### LayerMotion
@@ -93,7 +94,7 @@ Các trường còn lại của `Clip` giữ nguyên: `effects`, `speed`, `ramp`
   "layers": [
     {
       "id": 1, "kind": "video",
-      "frame": { "fit": "full" },
+      "frame": { "width": 1 },
       "motion": {},
       "clips": [ { "source": "a.mp4", "start": 0, "source_in": 0, "duration": 90000,
                    "content": { "fit": "cover", "zoom": 1.2, "pan": [0.05, 0] } } ],
@@ -101,16 +102,16 @@ Các trường còn lại của `Clip` giữ nguyên: `effects`, `speed`, `ramp`
     },
     {
       "id": 2, "kind": "group", "name": "Che mặt", "collapsed": true,
-      "frame": { "fit": "fixed", "width": 0.6, "aspect": 1.0 },
+      "frame": { "width": 0.6, "aspect": 1.0 },
       "motion": { "x": 0.5, "y": 0.4, "keyframes": { "rotation": [ { "at": 0, "value": 0 }, { "at": 30000, "value": 15 } ] } },
       "children": [
-        { "id": 3, "kind": "video", "frame": { "fit": "full" }, "clips": [ { "source": "b.mp4", "start": 0, "source_in": 0, "duration": 60000 } ] },
-        { "id": 4, "kind": "sticker", "frame": { "fit": "full" }, "clips": [ { "source": "censor", "start": 0, "duration": 60000, "censor": { "shape": "rect", "points": [] } } ] }
+        { "id": 3, "kind": "video", "frame": { "width": 1 }, "clips": [ { "source": "b.mp4", "start": 0, "source_in": 0, "duration": 60000 } ] },
+        { "id": 4, "kind": "sticker", "frame": { "width": 1 }, "clips": [ { "source": "censor", "start": 0, "duration": 60000, "censor": { "shape": "rect", "points": [] } } ] }
       ]
     },
     {
       "id": 5, "kind": "text",
-      "frame": { "fit": "auto", "padding": 0.02 },
+      "frame": { "auto_size": true, "padding": 0.02 },
       "motion": { "x": 0.5, "y": 0.85, "follow": null },
       "clips": [ { "source": "text", "start": 0, "duration": 30000, "text": { "content": "Xin chào" }, "animation": { "in": "fade" } } ]
     }
@@ -123,7 +124,7 @@ Các trường còn lại của `Clip` giữ nguyên: `effects`, `speed`, `ramp`
 
 Với mỗi khung hình, duyệt cây layer từ dưới lên; mỗi layer cho ra một ảnh đã đặt lên khung xuất rồi ghép lên `canvas`:
 
-1. **Nội dung → canvas khung.** Tạo ảnh trong suốt cỡ khung (pixel = kích thước khung khi `scale = 1` nhân độ phân giải xuất; layer `auto` lấy từ hộp chữ). Vẽ từng clip đang hiện vào đó theo `ClipContent`: `crop` trên nguồn → `fit` vào khung → `zoom`, `pan`, `rotation` quanh tâm khung → effect, matte, opacity, animation vào/ra của clip. Phần ra ngoài khung bị cắt vì canvas chỉ có cỡ khung.
+1. **Nội dung → canvas khung.** Tạo ảnh trong suốt cỡ khung (pixel = kích thước khung khi `scale = 1` nhân độ phân giải xuất; layer chữ `auto_size` lấy từ hộp lớn nhất của chữ). Vẽ từng clip đang hiện vào đó theo `ClipContent`: `crop` trên nguồn → `fit` vào khung → `zoom`, `pan`, `rotation` quanh tâm khung → effect, matte, opacity, animation vào/ra của clip. Phần ra ngoài khung bị cắt vì canvas chỉ có cỡ khung.
 2. **Transition** giữa hai clip trên cùng layer chạy trong canvas khung (cả hai bên đã fit vào khung), không chạy trên khung xuất (quyết định 2). `LayerContent::Transition` ([schedule.rs:110](../../crates/engine/src/schedule.rs#L110)) giữ nguyên ý, đổi đích vẽ.
 3. **Censor / adjustment** của layer: clip censor hoặc adjustment trên một layer sửa canvas khung **của chính layer đó** (nội dung clip dưới nó trong cùng layer thì không có, vì một layer chỉ hiện một clip một lúc; nên ý nghĩa thực tế nằm ở nhóm, xem mục dưới). Trong layer nhóm: layer con kiểu censor/adjustment sửa canvas nhóm đã ghép từ các con nằm dưới nó.
 4. **Effect cấp layer**: không có trong bản đầu (effect ở clip, quyết định 2). Effect/opacity cấp nhóm là câu hỏi mở.
@@ -132,7 +133,7 @@ Với mỗi khung hình, duyệt cây layer từ dưới lên; mỗi layer cho r
 
 Toán (một chiều, không xoay): khung có cỡ `Fw × Fh` pixel; nguồn `Sw × Sh` sau crop; `cover` cho hệ số `k = max(Fw/Sw, Fh/Sh) × zoom`; tâm nội dung ở `(Fw/2 + pan.x·Fw, Fh/2 + pan.y·Fh)`. Đặt layer: pixel `p` của canvas sang khung xuất bằng `T(x,y) · R(rotation) · S(scale) · T(-anchor)`. Có xoay thì ma trận đầy đủ như `place_rotated`.
 
-**Đường nhanh**: layer `fit: full`, không chuyển động (scale 1, không xoay, không keyframe/path/follow), không nằm trong nhóm có chuyển động → canvas khung chính là khung xuất, vẽ thẳng nội dung lên khung xuất như hiện nay, không cần ảnh trung gian. Đây là trường hợp phổ biến (video nền), phải giữ chi phí như `place` hiện tại ([compositor.rs:1609](../../crates/d3d12-backend/src/compositor.rs#L1609)).
+**Đường nhanh** (tối ưu bên trong, không phải một kiểu khung): layer bằng đúng khung xuất, không chuyển động (scale 1, không xoay, không keyframe/path/follow), không nằm trong nhóm có chuyển động → canvas khung chính là khung xuất, vẽ thẳng nội dung lên khung xuất như hiện nay, không cần ảnh trung gian. Đây là trường hợp phổ biến (video nền), phải giữ chi phí như `place` hiện tại ([compositor.rs:1609](../../crates/d3d12-backend/src/compositor.rs#L1609)).
 
 Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không được thay ảnh trống khi lỗi (quyết định 9). Compositor không hỗ trợ (backend thử nghiệm) thì báo lỗi như `censor` hiện nay ([render.rs:130](../../crates/engine/src/render.rs#L130)).
 
@@ -140,7 +141,7 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 
 - Hiện nay: clip adjustment sửa ảnh của **mọi** track bên dưới ([render.rs:578-590](../../crates/engine/src/render.rs#L578-L590)); censor cũng vậy ([render.rs:565-576](../../crates/engine/src/render.rs#L565-L576)).
 - Mới: chỉ tác động nội dung layer chứa nó (quyết định 5). Một layer chỉ hiện một clip mỗi lúc, nên muốn che một video thì **đặt video và censor vào chung một nhóm**: nhóm { layer censor (trên), layer video (dưới) }. Censor chỉ che video đó, các layer ngoài nhóm không bị ảnh hưởng. Adjustment tương tự: nhóm { adjustment, các layer cần chỉnh }.
-- Muốn chỉnh màu cả video: đặt mọi layer vào một nhóm khung `full` và thêm layer adjustment trên cùng trong nhóm.
+- Muốn chỉnh màu cả video: đặt mọi layer vào một nhóm bằng khung xuất và thêm layer adjustment trên cùng trong nhóm.
 - Lệnh "Thêm censor" / "Thêm adjustment" trên UI và MCP: khi đang chọn một layer không phải nhóm, tự tạo nhóm bọc layer đó cùng layer censor/adjustment mới (một bước undo), để người dùng không phải tự dựng nhóm.
 
 ## Ánh xạ tính năng hiện có
@@ -165,8 +166,8 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 | Opacity, effect, matte, speed, ramp, reverse, freeze | [project.rs:253-323](../../crates/engine/src/project.rs#L253-L323) | Clip. |
 | Âm thanh của clip (gain, fade, denoise, voice, filter) | [project.rs:266-314](../../crates/engine/src/project.rs#L266-L314) | Clip; không chịu ảnh hưởng chuyển động layer. |
 | Track âm thanh | [project.rs:162](../../crates/engine/src/project.rs#L162) | `audio_tracks` riêng. |
-| Chữ | `text_clip.rs`, [project.rs:299](../../crates/engine/src/project.rs#L299) | Layer `text` khung `auto`; một chữ một layer. |
-| Phụ đề | [project.rs:244](../../crates/engine/src/project.rs#L244), `subtitle_track.rs` | Layer `subtitle`; khung mặc định xem câu hỏi mở. |
+| Chữ | `text_clip.rs`, [project.rs:299](../../crates/engine/src/project.rs#L299) | Layer `text`, `auto_size` bật; một chữ một layer. |
+| Phụ đề | [project.rs:244](../../crates/engine/src/project.rs#L244), `subtitle_track.rs` | Layer `subtitle`; rộng bằng khung xuất, cao vừa dải chữ ở đáy. |
 | Ô chờ template | [project.rs:342](../../crates/engine/src/project.rs#L342), [template_apply.rs:154](../../crates/gpufx-editor/src/template_apply.rs#L154), [template_apply.rs:173](../../crates/gpufx-editor/src/template_apply.rs#L173) | Layer (`slot`), khung = tỉ lệ ô. |
 
 ### Thiết kế tạm của ce6dc24 trở thành gì
@@ -182,7 +183,7 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 - `ClipKey { track, clip }` thành `ClipKey { layer: LayerId, clip }`; layer đánh địa chỉ bằng `id` bền, không bằng chỉ số (cây nhóm làm chỉ số không ổn định). Âm thanh: `AudioClipKey { track, clip }`.
 - Thao tác mới: `add_layer(kind, parent)`, `move_layer(id, parent, index)`, `group_layers(ids)` / `ungroup(id)` (thay `make_compound` [edit.rs:1699](../../crates/engine/src/edit.rs#L1699) / `break_compound` [edit.rs:1767](../../crates/engine/src/edit.rs#L1767)), `set_layer_frame`, `set_layer_motion`, `set_layer_keyframe`, `set_layer_path`, `set_layer_follow`, `set_clip_content`, `set_content_keyframe`.
 - `add_track` ([edit.rs:363](../../crates/engine/src/edit.rs#L363)) tách thành `add_layer` và `add_audio_track`.
-- Mỗi thao tác vẫn trả `Project` mới, một bước undo; lỗi qua `EditError` có layer id (quyết định 9). Gom nhóm phải giữ nguyên hình đang thấy (chuyển động của các con không đổi, nhóm mới khung `full`, không chuyển động).
+- Mỗi thao tác vẫn trả `Project` mới, một bước undo; lỗi qua `EditError` có layer id (quyết định 9). Gom nhóm phải giữ nguyên hình đang thấy (chuyển động của các con không đổi, nhóm mới bằng khung cha, không chuyển động).
 - Chèn/kéo clip: clip chỉ vào layer có `kind` nhận nguồn (`accepts_source` [project.rs:191](../../crates/engine/src/project.rs#L191) giữ lại, bỏ nhánh Audio/compound). Thả media lên vùng trống tạo layer mới.
 
 ### Keyframe
@@ -192,7 +193,7 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 
 ### Inspector
 
-- Chọn header layer → tab **Layer**: khung (fit, rộng, tỉ lệ), vị trí, scale, xoay, keyframe, path, follow. Chọn clip → tab **Nội dung** (fit, pan, zoom, xoay, crop, opacity), cộng các tab Hình/Âm thanh/Animation hiện có ([inspector.rs:190-236](../../crates/gpufx-editor/src/ui/inspector.rs#L190-L236)). Chọn clip vẫn có lối tắt sang tab Layer của layer chứa nó.
+- Chọn header layer → tab **Layer**: khung (rộng, tỉ lệ, tự co theo chữ), vị trí, scale, xoay, keyframe, path, follow. Chọn clip → tab **Nội dung** (fit, pan, zoom, xoay, crop, opacity), cộng các tab Hình/Âm thanh/Animation hiện có ([inspector.rs:190-236](../../crates/gpufx-editor/src/ui/inspector.rs#L190-L236)). Chọn clip vẫn có lối tắt sang tab Layer của layer chứa nó.
 - `crop_rows` ([inspector.rs:440](../../crates/gpufx-editor/src/ui/inspector.rs#L440)) và Ken Burns ([inspector.rs:926](../../crates/gpufx-editor/src/ui/inspector.rs#L926)) chuyển vào tab Nội dung. Menu gộp/tách compound ([inspector.rs:501-606](../../crates/gpufx-editor/src/ui/inspector.rs#L501-L606)) thành Nhóm/Bỏ nhóm.
 
 ### Timeline
@@ -249,9 +250,6 @@ Giai đoạn 2 và 3 chạy song song trên hai nhánh từ giai đoạn 1; 4, 5
 ## Câu hỏi còn mở
 
 - Nhóm có effect và opacity cấp nhóm không (vd làm mờ cả nhóm, effect màu cho nhóm)? Bản đầu: không có, dùng adjustment trong nhóm thay effect; opacity nhóm chưa có cách thay.
-- Khung mặc định của layer phụ đề: cả màn hình, hay ôm chữ như layer chữ (mỗi câu một kích thước, khung nhảy theo câu)?
-- Khung mặc định của layer video mới: `full` (cả màn hình), hay theo tỉ lệ media đầu tiên thả vào?
-- Khung `auto` của chữ khi animation chữ làm chữ phình ra/bay ra ngoài hộp tĩnh: khung tính theo hộp tĩnh (animation bị cắt) hay theo hộp lớn nhất của cả animation?
 - Mốc thời gian keyframe và motion path của layer: đầu project (đề xuất) hay đầu clip đầu tiên của layer?
 - `fit: stretch` có cần không (hiện nay hình không bao giờ bị méo)?
 - Kéo một clip từ layer này sang layer khác: nội dung giữ `ClipContent`, nhưng hình sẽ nhảy vì khung khác; có cần bù để giữ vị trí trên màn hình không?
