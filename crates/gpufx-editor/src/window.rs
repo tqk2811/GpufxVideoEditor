@@ -54,8 +54,8 @@ const MIN_FRAME_GAP: Duration = Duration::from_millis(8);
 /// How often the export bar moves.
 const EXPORT_REPAINT: Duration = Duration::from_millis(100);
 
-const MEDIA_EXTENSIONS: [&str; 15] = ["mp4", "mov", "mkv", "webm", "avi", "m4v", "mp3", "wav", "m4a", "flac", "png", "jpg", "jpeg", "webp", "gif"];
-const AUDIO_EXTENSIONS: [&str; 6] = ["mp3", "wav", "m4a", "flac", "aac", "ogg"];
+pub(crate) const MEDIA_EXTENSIONS: [&str; 15] = ["mp4", "mov", "mkv", "webm", "avi", "m4v", "mp3", "wav", "m4a", "flac", "png", "jpg", "jpeg", "webp", "gif"];
+pub(crate) const AUDIO_EXTENSIONS: [&str; 6] = ["mp3", "wav", "m4a", "flac", "aac", "ogg"];
 
 /// Hidden check of the frame path: names a media file to open at one second, and the app reports
 /// the first frame it shows on stdout and exits a few seconds later. Debug builds only.
@@ -766,11 +766,20 @@ impl Session {
         if self.state.is_exporting() {
             return;
         }
-        let compare = self.state.ui.compare;
+        // While the template dialog is up, the preview shows the template as filled, at the
+        // dialog's time; it has revisions of its own (see `TemplateSession::preview_revision`).
+        let template = self.state.ui.template_apply.session.as_ref().map(|session| (session.preview_revision(), session.project().clone(), session.time));
+        let compare = if template.is_some() { crate::preview::CompareMode::Off } else { self.state.ui.compare };
         // Each comparison mode is a project state of its own for the requests.
-        let revision = crate::preview::compare_revision(self.state.revision(), compare);
-        let due = frame_index(self.state.project(), self.state.playhead());
-        let run = self.playback.as_ref().filter(|_| self.state.is_playing()).map(|playback| PlaybackRun { started: playback.thread().shared().run(), revision });
+        let revision = match &template {
+            Some((revision, _, _)) => *revision,
+            None => crate::preview::compare_revision(self.state.revision(), compare),
+        };
+        let due = match &template {
+            Some((_, project, time)) => frame_index(project, *time),
+            None => frame_index(self.state.project(), self.state.playhead()),
+        };
+        let run = self.playback.as_ref().filter(|_| self.state.is_playing() && template.is_none()).map(|playback| PlaybackRun { started: playback.thread().shared().run(), revision });
         let frame = self.playback_frames.pick(run, due);
         // While playing, a fast clip may show only keyframes; when playback stops the frame under
         // the playhead is asked for again, so the exact frame replaces the approximate one.
@@ -781,7 +790,9 @@ impl Session {
             return;
         }
         let stale = self.snapshot.as_ref().is_none_or(|(known, _, _)| *known != revision);
-        if stale {
+        if let (true, Some((_, project, _))) = (stale, &template) {
+            self.snapshot = Some((revision, project.clone(), None));
+        } else if stale {
             let project = self.state.project();
             // Preview only: the export takes the project from the state, never from here.
             let (shown, original) = match compare {
@@ -2087,6 +2098,16 @@ impl Session {
                 self.refresh_pack_list();
             }
             UiRequest::RefreshPacks => self.refresh_pack_list(),
+            UiRequest::OpenTemplatePicker => {
+                self.state.ui.template_apply.picker_open = true;
+                self.refresh_pack_list();
+            }
+            UiRequest::UseTemplate { index } => {
+                if let Some(folder) = self.state.ui.packages.packs.get(index).map(|pack| pack.path.clone()) {
+                    self.state.open_template(&folder);
+                }
+            }
+            UiRequest::NewFromTemplate => self.begin_task(Request::NewFromTemplate),
             UiRequest::SetPackEnabled { index, enabled, collection } => self.set_pack_enabled(&self.listed_packs(index, collection), enabled),
             UiRequest::RemovePack { index, collection } => {
                 let packs: Vec<InstalledPack> = self.listed_packs(index, collection).into_iter().filter(|pack| !collection || pack.removable()).collect();

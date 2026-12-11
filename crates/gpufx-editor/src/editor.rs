@@ -499,6 +499,8 @@ pub struct UiState {
     pub bundle_progress: Option<(usize, usize)>,
     /// The package manager window.
     pub packages: crate::ui::package_manager::PackageManagerUi,
+    /// The template picker and the dialog that fills a template.
+    pub template_apply: crate::ui::template_apply::TemplateApplyUi,
     /// The MCP server window, and how the server stands.
     pub mcp: crate::ui::mcp_settings::McpPanel,
     /// The video clip whose preview takes a box drawn for a new motion track, with its source
@@ -952,6 +954,33 @@ impl EditorState {
         // Revisions only grow, so this one is never reached again.
         self.saved_revision = self.revision.wrapping_sub(1);
         self.status = Status::Info(Message::RecoveryRestored(shown));
+    }
+
+    /// Opens the template dialog on the template installed in `folder`, stopping playback: the
+    /// preview shows the template while the dialog is up.
+    pub fn open_template(&mut self, folder: &Path) {
+        match crate::template_apply::TemplateSession::open(folder) {
+            Ok(session) => {
+                if self.playing {
+                    self.toggle_playback();
+                }
+                self.ui.template_apply.picker_open = false;
+                self.ui.template_apply.session = Some(session);
+            }
+            Err(message) => self.status = Status::Error(Message::TemplateOpenFailed(message)),
+        }
+    }
+
+    /// Puts the project the template dialog made in place of the open one and closes the dialog.
+    /// The new project is not saved yet. Returns whether there was one.
+    pub fn open_template_project(&mut self) -> bool {
+        let Some((project, name)) = self.ui.template_apply.made.take() else { return false };
+        self.ui.template_apply.session = None;
+        self.replace_project(project, None);
+        // Revisions only grow, so this one is never reached again.
+        self.saved_revision = self.revision.wrapping_sub(1);
+        self.status = Status::Info(Message::TemplateCreated(name));
+        true
     }
 
     /// An empty project, replacing the current one.

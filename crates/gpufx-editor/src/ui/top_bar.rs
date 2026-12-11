@@ -88,6 +88,10 @@ fn file_menu(ui: &mut egui::Ui, language: Language, theme_choice: theme::ThemeCh
                     ui.close();
                 }
             }
+            if ui.button(language.t(Message::MenuNewFromTemplate)).clicked() {
+                requests.push(UiRequest::OpenTemplatePicker);
+                ui.close();
+            }
             ui.separator();
             if ui.button(language.t(Message::MenuPackageManager)).clicked() {
                 requests.push(UiRequest::OpenPackageManager);
