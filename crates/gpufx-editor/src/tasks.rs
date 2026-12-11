@@ -59,8 +59,9 @@ pub enum FileDialog {
     /// A zip of the robust tracker's model to install.
     ImportTrackingModel,
     /// Where to write the template the Save as template dialog describes, while the project is
-    /// still at `revision`.
-    SaveTemplate { revision: u64 },
+    /// still at `revision`; or, with `agent`, the template an agent's `template_save` with no
+    /// `out` describes, which was taken from the project when the agent asked.
+    SaveTemplate { revision: u64, agent: bool },
     /// Where project `index` of the history went, for the launcher's Find again.
     LocateRecent { index: usize },
 }
@@ -208,6 +209,9 @@ pub enum Action {
     TextStylePackInstalled,
     /// An audio filter pack was installed: the library must be read again.
     AudioFilterPackInstalled,
+    /// The user picked where the template of an agent's `template_save` goes, or closed the
+    /// dialog (`None`).
+    AgentTemplatePicked(Option<PathBuf>),
     /// Save to the file, with what the Save dialog chose (or nothing extra for a plain save).
     SaveTo(PathBuf, SaveChoice),
     StartExport(PathBuf),
@@ -292,6 +296,20 @@ impl Tasks {
         self.overwrite.as_ref().map(|pending| pending.name.as_str())
     }
 
+    /// Opens the Save dialog for an agent's `template_save`, unless a dialog or prompt is up.
+    pub fn begin_agent_template(&mut self, state: &EditorState) -> Option<FileDialog> {
+        if self.modal.is_some() {
+            return None;
+        }
+        self.modal = Some(Modal::Dialog);
+        Some(FileDialog::SaveTemplate { revision: state.revision(), agent: true })
+    }
+
+    /// Whether a file dialog or a prompt is up.
+    pub fn has_modal(&self) -> bool {
+        self.modal.is_some()
+    }
+
     /// Whether a finished load waits for a drag, an export or a prompt to end.
     pub fn has_waiting_load(&self) -> bool {
         self.finished.is_some()
@@ -364,7 +382,7 @@ impl Tasks {
             Request::ImportMatteModel { model } => self.start_dialog(FileDialog::ImportMatteModel { model }),
             Request::LocateRecent { index } => self.start_dialog(FileDialog::LocateRecent { index }),
             Request::ImportTrackingModel => self.start_dialog(FileDialog::ImportTrackingModel),
-            Request::SaveTemplate => self.start_dialog(FileDialog::SaveTemplate { revision: state.revision() }),
+            Request::SaveTemplate => self.start_dialog(FileDialog::SaveTemplate { revision: state.revision(), agent: false }),
         }
     }
 
@@ -491,6 +509,9 @@ impl Tasks {
         match arrival {
             Arrival::FilePicked { dialog, path } => {
                 self.modal = None;
+                if let FileDialog::SaveTemplate { agent: true, .. } = dialog {
+                    return Action::AgentTemplatePicked(path);
+                }
                 let Some(path) = path else {
                     self.open_base = None;
                     return Action::Nothing;
@@ -553,7 +574,7 @@ impl Tasks {
                         state.import_subtitles_file(&path);
                         Action::Nothing
                     }
-                    FileDialog::SaveTemplate { revision } if revision != state.revision() => {
+                    FileDialog::SaveTemplate { revision, .. } if revision != state.revision() => {
                         state.ui.template_save.open = false;
                         Action::Nothing
                     }
@@ -1455,6 +1476,22 @@ mod tests {
         assert_eq!(state.loading(), None);
         assert!(matches!(state.status(), Status::Error(Message::TaskFailed(detail)) if detail.contains("boom")), "{:?}", state.status());
         assert_eq!(tasks.begin(&mut state, Request::OpenProject), Action::ShowFileDialog(FileDialog::OpenProject), "a new request can start");
+    }
+
+    #[test]
+    fn an_agent_template_dialog_answers_the_agent_even_when_the_project_changed() {
+        let (mut tasks, mut state) = (Tasks::default(), with_tracks());
+        let dialog = tasks.begin_agent_template(&state).expect("nothing is up");
+        assert!(tasks.has_modal());
+        assert_eq!(tasks.begin_agent_template(&state), None, "one dialog at a time");
+        assert_eq!(tasks.begin(&mut state, Request::OpenProject), Action::Nothing, "the user waits for the dialog too");
+        state.add_track(TrackKind::Video);
+        let picked = tasks.on_arrival(&mut state, Arrival::FilePicked { dialog, path: Some(PathBuf::from("t.zip.gpufxpack")) });
+        assert_eq!(picked, Action::AgentTemplatePicked(Some(PathBuf::from("t.zip.gpufxpack"))), "the agent's template was taken when it asked");
+        assert!(!tasks.has_modal());
+        let dialog = tasks.begin_agent_template(&state).unwrap();
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::FilePicked { dialog, path: None }), Action::AgentTemplatePicked(None), "closing the dialog cancels");
+        assert!(tasks.is_idle());
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub struct Prepared {
     animation: Option<AnimationTiming>,
     packages_problem: Option<AgentError>,
     package_list: Option<Value>,
+    /// What a template tool read from disk.
+    template: Option<super::template::Read>,
 }
 
 /// What [`execute`] gives: the answer.
@@ -52,6 +54,20 @@ pub enum Step {
     Done(AgentResult),
     /// A frame being rendered; [`PendingFrame::finish`] may block, so it runs off the UI thread.
     Frame(PendingFrame),
+    /// A template being saved; [`super::template::PendingTemplate::finish`] blocks until it is
+    /// written (and in a window until the user picked where), so it runs off the UI thread.
+    Template(super::template::PendingTemplate),
+}
+
+impl Step {
+    /// The answer, waiting for a capture or a template save when there is one.
+    pub fn finish(self) -> AgentResult {
+        match self {
+            Step::Done(result) => result,
+            Step::Frame(frame) => frame.finish(),
+            Step::Template(template) => template.finish(),
+        }
+    }
 }
 
 /// A capture on its way: the picture arrives on `rgba`.
@@ -107,15 +123,31 @@ pub trait AgentHost {
     fn recent_file(&self) -> Option<PathBuf> {
         crate::recent::default_file()
     }
+    /// Where `template_save` installs a template; the user's root of `LOCALAPPDATA` by default.
+    fn user_root(&self) -> Option<PathBuf> {
+        crate::project_file::user_package_root()
+    }
+    /// Writes the template pack `template_save` described to `out` and installs it as
+    /// `request.user_root` says; the outcome arrives on the receiver. With no `out` a window asks
+    /// the user where in its Save dialog (`cancelled` when the user closes it); this default, used
+    /// with no window, refuses it with `out_required` and saves on the calling thread.
+    fn save_template(&mut self, mut request: crate::template_save::SaveRequest, out: Option<PathBuf>) -> Result<Receiver<Result<crate::template_save::SaveOutcome, AgentError>>, AgentError> {
+        let out = out.ok_or_else(|| AgentError::new("out_required", "give out: with no editor window there is no Save dialog to ask the user where the template goes"))?;
+        request.out = out;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _ = sender.send(crate::template_save::save_template(&request).map_err(|message| AgentError::new("save_failed", message)));
+        Ok(receiver)
+    }
 }
 
 /// Reads what `request` needs from disk.
 pub fn prepare(request: AgentRequest, package_roots: &[PathBuf]) -> Prepared {
-    let mut prepared = Prepared { request, loaded: None, probe: None, animation: None, packages_problem: None, package_list: None };
+    let mut prepared = Prepared { request, loaded: None, probe: None, animation: None, packages_problem: None, package_list: None, template: None };
     match &prepared.request {
         AgentRequest::ProjectOpen { path, .. } => prepared.loaded = Some(load(path, package_roots)),
         AgentRequest::PackagesList { filter, limit } => prepared.package_list = Some(package_list(package_roots, filter.as_deref(), *limit)),
         AgentRequest::InstalledPacks { kind } => prepared.package_list = Some(installed_packs(package_roots, kind.as_deref())),
+        AgentRequest::TemplateList | AgentRequest::TemplateApply { .. } => prepared.template = Some(super::template::read(&prepared.request, package_roots)),
         AgentRequest::Edit { edit: AgentEdit::ClipAdd { source, .. }, .. } => {
             prepared.probe = Some(probe(source, package_roots));
             prepared.animation = animation(source, package_roots);
@@ -1213,7 +1245,7 @@ fn track_status(state: &mut EditorState, job: Option<u64>) -> Result<Value, Agen
     Ok(answer)
 }
 
-fn replaceable<H: AgentHost>(host: &mut H, discard_changes: bool) -> Result<(), AgentError> {
+pub(super) fn replaceable<H: AgentHost>(host: &mut H, discard_changes: bool) -> Result<(), AgentError> {
     if host.tasks_busy() {
         return Err(busy(TASKS_BUSY));
     }
@@ -1485,7 +1517,7 @@ fn frame_capture<H: AgentHost>(host: &mut H, target: CaptureTarget, max_width: u
 
 /// Runs a prepared request against the host's state. `revision` is added to every object it answers.
 pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
-    let Prepared { request, loaded, probe, animation, packages_problem, package_list } = prepared;
+    let Prepared { request, loaded, probe, animation, packages_problem, package_list, template } = prepared;
     let result = match request {
         AgentRequest::SessionStatus => Ok(session_status(host)),
         AgentRequest::ProjectNew { discard_changes } => replaceable(host, discard_changes).map(|()| {
@@ -1557,6 +1589,11 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
             let state = host.state();
             export_record(state, job).map(|record| export_json(state, &record))
         }
+        AgentRequest::TemplateList | AgentRequest::TemplateApply { .. } => super::template::execute(host, &request, template),
+        AgentRequest::TemplateSave { .. } => match super::template::save(host, &request) {
+            Ok(pending) => return Step::Template(pending),
+            Err(error) => Err(error),
+        },
         AgentRequest::ExportCancel { job } => match export_record(host.state(), job) {
             Ok(record) => {
                 if record.outcome.is_none() {
@@ -1613,6 +1650,7 @@ mod tests {
             match execute(self, prepare(request, &[])) {
                 Step::Done(result) => result,
                 Step::Frame(_) => panic!("no capture in these tests"),
+                Step::Template(template) => template.finish(),
             }
         }
     }

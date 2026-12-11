@@ -41,7 +41,20 @@ impl Gpu {
     /// Opens the high-performance Direct3D 12 adapter, or the first adapter whose name contains
     /// the `GPUFX_ADAPTER` environment variable (for example `Intel` or `NVIDIA`).
     pub fn create() -> Result<Self, String> {
-        Self::open(false)?.ok_or_else(|| "no D3D12 adapter".to_owned())
+        Self::open(false, false)?.ok_or_else(|| "no D3D12 adapter".to_owned())
+    }
+
+    /// Opens the WARP software adapter, which renders on the CPU: slow, but there on every
+    /// Windows. For work that must not be skipped when no hardware adapter works, such as the
+    /// preview picture of a template.
+    pub fn create_software() -> Result<Self, String> {
+        Self::open(false, true)?.ok_or_else(|| "no D3D12 software adapter".to_owned())
+    }
+
+    /// Whether the device renders on the CPU (WARP), not on a graphics card.
+    pub fn is_software(&self) -> bool {
+        let info = self.adapter.get_info();
+        info.device_type == wgpu::DeviceType::Cpu || info.name.contains("Microsoft Basic Render")
     }
 
     /// Like [`Gpu::create`], but `Ok(None)` when the machine has no hardware adapter: no adapter
@@ -49,17 +62,17 @@ impl Gpu {
     /// alone. Every other failure is an `Err`, including a `GPUFX_ADAPTER` that matches nothing
     /// and a device that fails to open.
     pub fn create_hardware() -> Result<Option<Self>, String> {
-        Self::open(true)
+        Self::open(true, false)
     }
 
-    fn open(hardware_only: bool) -> Result<Option<Self>, String> {
+    fn open(hardware_only: bool, software: bool) -> Result<Option<Self>, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::DX12, ..wgpu::InstanceDescriptor::new_without_display_handle() });
         let adapter = match std::env::var("GPUFX_ADAPTER") {
-            Ok(wanted) if !wanted.is_empty() => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
+            Ok(wanted) if !wanted.is_empty() && !software => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12))
                 .into_iter()
                 .find(|a| a.get_info().name.to_lowercase().contains(&wanted.to_lowercase()))
                 .ok_or_else(|| format!("no D3D12 adapter name contains {wanted}"))?,
-            _ => match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() })) {
+            _ => match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: software, ..Default::default() })) {
                 Ok(adapter) => adapter,
                 Err(wgpu::RequestAdapterError::NotFound { .. }) if hardware_only => return Ok(None),
                 Err(e) => return Err(format!("no D3D12 adapter: {e}")),

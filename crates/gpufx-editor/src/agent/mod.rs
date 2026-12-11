@@ -7,6 +7,7 @@ pub mod image;
 pub mod previews;
 pub mod protocol;
 pub mod run;
+pub mod template;
 pub mod text;
 pub mod audio_filter;
 

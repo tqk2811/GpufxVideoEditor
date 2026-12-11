@@ -396,11 +396,36 @@ pub fn preview_time(project: &Project) -> Time {
         .unwrap_or(Time::ZERO)
 }
 
-/// Renders the preview of `project` (the template project) on the GPU, with the placeholders
-/// drawn in, as WebP bytes.
-pub fn render_preview(project: &Project, paths: Arc<ProjectPaths>) -> Result<Vec<u8>, String> {
+/// The preview picture of a template.
+pub struct Preview {
+    /// WebP bytes.
+    pub webp: Vec<u8>,
+    /// Why no graphics card drew it, when the CPU (the WARP software adapter) did.
+    pub cpu: Option<String>,
+}
+
+/// Renders the preview of `project` (the template project) with the placeholders drawn in, on the
+/// GPU, or on the CPU (WARP) when no graphics card can (user chốt 2026-12-11: the preview is never
+/// skipped; the CPU fallback is said in [`Preview::cpu`]). `Err` only when the CPU fails too.
+pub fn render_preview(project: &Project, paths: Arc<ProjectPaths>) -> Result<Preview, String> {
+    let reason = match d3d12_backend::Gpu::create() {
+        Ok(gpu) if gpu.is_software() => {
+            let reason = format!("the only D3D12 adapter is the software one ({})", gpu.adapter_name);
+            return render_preview_on(Arc::new(gpu), project, paths).map(|webp| Preview { webp, cpu: Some(reason) }).map_err(|e| format!("the preview could not be rendered, even on the CPU: {e}"));
+        }
+        Ok(gpu) => match render_preview_on(Arc::new(gpu), project, paths.clone()) {
+            Ok(webp) => return Ok(Preview { webp, cpu: None }),
+            Err(e) => format!("the GPU failed: {e}"),
+        },
+        Err(e) => format!("no GPU: {e}"),
+    };
+    let gpu = d3d12_backend::Gpu::create_software().map_err(|e| format!("the preview could not be rendered ({reason}) and the CPU renderer did not open: {e}"))?;
+    render_preview_on(Arc::new(gpu), project, paths).map(|webp| Preview { webp, cpu: Some(reason.clone()) }).map_err(|e| format!("the preview could not be rendered ({reason}), and on the CPU neither: {e}"))
+}
+
+/// Renders the preview on `gpu`, as WebP bytes.
+pub fn render_preview_on(gpu: Arc<d3d12_backend::Gpu>, project: &Project, paths: Arc<ProjectPaths>) -> Result<Vec<u8>, String> {
     use engine::render::{Compositor, FrameRenderer};
-    let gpu = Arc::new(d3d12_backend::Gpu::create()?);
     let (width, height) = (project.output.width, project.output.height);
     let mut compositor = d3d12_backend::D3d12Compositor::new(gpu, paths, width, height)?;
     let time = preview_time(project);
@@ -422,8 +447,8 @@ pub struct SaveRequest {
     pub aspects: BTreeMap<(usize, usize), f64>,
     /// Where the `.zip.gpufxpack` goes.
     pub out: PathBuf,
-    /// The user's root, where the template is installed.
-    pub user_root: PathBuf,
+    /// The user's root, where the template is installed; `None` leaves it uninstalled.
+    pub user_root: Option<PathBuf>,
     /// A folder for the work, removed afterwards.
     pub work: PathBuf,
     /// Renders the preview; off in tests without a GPU.
@@ -435,33 +460,31 @@ pub struct SaveRequest {
 pub struct SaveOutcome {
     pub out: PathBuf,
     pub manifest: TemplateManifest,
-    pub installed: ImportOutcome,
-    /// Why the preview is missing, when it is.
-    pub preview_problem: Option<String>,
+    /// `None` when the request installs nothing.
+    pub installed: Option<ImportOutcome>,
+    /// Why no graphics card drew the preview, when the CPU did.
+    pub cpu_preview: Option<String>,
 }
 
 /// Saves `request.project` as a template: the slots made, the folder built, zipped to
 /// `request.out` and installed (replacing an installed template of the same id).
 pub fn save_template(request: &SaveRequest) -> Result<SaveOutcome, String> {
     let project = template_project(&request.project, &request.choices, |key| request.aspects.get(&(key.track, key.clip)).copied())?;
-    let mut preview_problem = None;
-    let preview = if request.preview {
-        match render_preview(&project, request.paths.clone()) {
-            Ok(bytes) => Some(bytes),
-            Err(problem) => {
-                preview_problem = Some(problem);
-                None
-            }
-        }
+    let (preview, cpu_preview) = if request.preview {
+        let preview = render_preview(&project, request.paths.clone())?;
+        (Some(preview.webp), preview.cpu)
     } else {
-        None
+        (None, None)
     };
     let folder = request.work.join(crate::package_manager::next_unique());
     let result = (|| {
         let manifest = build_folder(&project, &request.paths, &request.info, &request.choices, preview.as_deref(), &folder)?;
         zip_folder(&folder, &request.out)?;
-        let installed = crate::template_install::install_template_pack(&request.out, &request.user_root, true).map_err(|problem| format!("{problem:?}"))?;
-        Ok(SaveOutcome { out: request.out.clone(), manifest, installed, preview_problem: preview_problem.clone() })
+        let installed = match &request.user_root {
+            Some(user_root) => Some(crate::template_install::install_template_pack(&request.out, user_root, true).map_err(|problem| format!("{problem:?}"))?),
+            None => None,
+        };
+        Ok(SaveOutcome { out: request.out.clone(), manifest, installed, cpu_preview: cpu_preview.clone() })
     })();
     let _ = fs::remove_dir_all(&folder);
     result
@@ -573,7 +596,7 @@ mod tests {
             choices,
             aspects,
             out: dir.join("out/my-vlog.zip.gpufxpack"),
-            user_root: user_root.clone(),
+            user_root: Some(user_root.clone()),
             work: dir.join("work"),
             preview: false,
         };
@@ -583,7 +606,7 @@ mod tests {
         assert_eq!(outcome.manifest.duration_ms, 2000);
         assert_eq!(outcome.manifest.tags, vec!["vlog".to_owned(), "fun".to_owned()]);
         assert_eq!(outcome.manifest.labels.get("slot1").map(String::as_str), Some("Opening"));
-        assert!(matches!(outcome.installed, ImportOutcome::TemplateInstalled(_)), "{:?}", outcome.installed);
+        assert!(matches!(outcome.installed, Some(ImportOutcome::TemplateInstalled(_))), "{:?}", outcome.installed);
         assert!(request.out.is_file() && fs::read_dir(dir.join("work")).map_or(true, |mut entries| entries.next().is_none()), "the work folder is cleaned up");
 
         let folder = user_root.join("packages/template/my-vlog");
@@ -621,7 +644,23 @@ mod tests {
         let mut made = template_project(&project(&dir), &choices, |_| None).unwrap();
         made.tracks.truncate(2);
         made.output.audio = None;
-        let bytes = render_preview(&made, Arc::new(ProjectPaths::new(&dir.join("t.json"), crate::project_file::package_roots()))).unwrap();
+        let preview = render_preview(&made, Arc::new(ProjectPaths::new(&dir.join("t.json"), crate::project_file::package_roots()))).unwrap();
+        assert!(preview.webp.starts_with(b"RIFF"), "a WebP");
+        assert!(preview.cpu.is_none(), "a graphics card drew it");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_preview_renders_on_the_cpu_too() {
+        let dir = scratch("preview-cpu");
+        let mut choices = slot_choices(&project(&dir), |_| None);
+        choices.iter_mut().for_each(|choice| choice.marked = choice.kind != SlotKind::Audio);
+        let mut made = template_project(&project(&dir), &choices, |_| None).unwrap();
+        made.tracks.truncate(2);
+        made.output.audio = None;
+        let gpu = d3d12_backend::Gpu::create_software().expect("WARP comes with Windows");
+        assert!(gpu.is_software());
+        let bytes = render_preview_on(Arc::new(gpu), &made, Arc::new(ProjectPaths::new(&dir.join("t.json"), crate::project_file::package_roots()))).unwrap();
         assert!(bytes.starts_with(b"RIFF"), "a WebP");
         let _ = fs::remove_dir_all(&dir);
     }

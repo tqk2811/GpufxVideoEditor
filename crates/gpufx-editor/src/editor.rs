@@ -900,6 +900,11 @@ impl EditorState {
         self.status = Status::Info(message);
     }
 
+    /// Something worked, but not the way it should have; shown in a colour that stands out.
+    pub fn report_warning(&mut self, message: Message) {
+        self.status = Status::Warning(message);
+    }
+
     pub fn report_refused(&mut self, message: Message) {
         self.status = Status::Refused(message);
     }
