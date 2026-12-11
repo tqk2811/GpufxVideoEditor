@@ -345,11 +345,12 @@ impl EditorState {
         self.run(|project| engine::set_follow(project, key, Some(follow)));
     }
 
-    /// Turns following the scale or the turn of the object on or off for overlay `key`.
-    pub fn set_follow_options(&mut self, key: ClipKey, follow_scale: bool, follow_rotation: bool) {
+    /// Turns following the object's scale (the overlay's size, its distance to the object) or turn
+    /// on or off for overlay `key`.
+    pub fn set_follow_options(&mut self, key: ClipKey, follow_scale: bool, follow_distance_scale: bool, follow_rotation: bool) {
         let Some(follow) = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).and_then(|clip| clip.follow) else { return };
         let link = TrackLink { follow_scale, follow_rotation, ..follow.link };
-        self.run(|project| engine::set_follow(project, key, Some(Follow { link, ..follow })));
+        self.run(|project| engine::set_follow(project, key, Some(Follow { link, follow_distance_scale, ..follow })));
     }
 
     /// Pins overlay `key` to its track's four corners in perspective, or not. One undo step.
@@ -657,9 +658,9 @@ mod tests {
         assert!((overlay_x(&state, at) - before).abs() < 1e-9, "no jump at the playhead");
         // Half a second later the object went an eighth of the frame right.
         assert!((overlay_x(&state, Time::from_ticks(3 * SECOND / 2)) - before - 0.125).abs() < 1e-6);
-        state.set_follow_options(key, true, true);
+        state.set_follow_options(key, true, true, true);
         let follow = state.project().tracks[1].clips[0].follow.unwrap();
-        assert!(follow.link.follow_scale && follow.link.follow_rotation);
+        assert!(follow.link.follow_scale && follow.follow_distance_scale && follow.link.follow_rotation);
         state.undo();
         state.undo();
         assert!(state.project().tracks[1].clips[0].follow.is_none(), "each step undoes");

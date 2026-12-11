@@ -668,13 +668,13 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 .map_err(refused)?;
             result.insert("clip".to_owned(), clip_json(clip_at(state.project(), track, start)));
         }
-        AgentEdit::ClipFollowSet { clip, track_id, reference, at, follow_scale, follow_rotation, smooth, perspective } => state
+        AgentEdit::ClipFollowSet { clip, track_id, reference, at, follow_scale, follow_distance_scale, follow_rotation, smooth, perspective } => state
             .apply_agent_command(|project| {
                 let shown = current_clip(project, reference)?;
                 let at = at.unwrap_or(shown.start);
                 let anchor_source_time = shown.source_time_at(at.saturating_sub(shown.start)).max(Time::ZERO);
                 let link = engine::TrackLink { track_id, anchor_source_time, follow_scale, follow_rotation, smooth };
-                engine::set_follow(project, clip.into(), Some(engine::Follow { link, ref_track: reference.track, ref_clip: reference.clip, offset: [0.0, 0.0], perspective, follow_distance_scale: false }))
+                engine::set_follow(project, clip.into(), Some(engine::Follow { link, ref_track: reference.track, ref_clip: reference.clip, offset: [0.0, 0.0], perspective, follow_distance_scale }))
             })
             .map_err(refused)?,
         AgentEdit::ClipFollowClear { clip } => state.apply_agent_command(|project| engine::set_follow(project, clip.into(), None)).map_err(refused)?,
@@ -2004,7 +2004,7 @@ mod tests {
         assert_eq!(host.state.project().motion_tracks[0].samples.len(), 2);
         assert_eq!(code(edit(&mut host, AgentEdit::TrackSetSample { track_id: Some(id + 5), clip: None, sample: sample(0, 0.2) })), "motion_track_not_found");
 
-        let follow = |track_id| AgentEdit::ClipFollowSet { clip: censor_clip, track_id, reference: video, at: None, follow_scale: false, follow_rotation: false, smooth: 0.0, perspective: false };
+        let follow = |track_id| AgentEdit::ClipFollowSet { clip: censor_clip, track_id, reference: video, at: None, follow_scale: false, follow_distance_scale: false, follow_rotation: false, smooth: 0.0, perspective: false };
         assert_eq!(code(edit(&mut host, follow(id + 5))), "invalid_project");
         edit(&mut host, follow(id)).expect("follow");
         let followed = host.state.project().tracks[censor_clip.track].clips[0].follow.expect("set");

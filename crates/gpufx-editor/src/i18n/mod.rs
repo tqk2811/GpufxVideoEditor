@@ -835,6 +835,8 @@ pub enum Message {
     AddCensorFollowing,
     FollowTrack,
     FollowScale,
+    /// Scale the distance from the object to the overlay (and its offset) with the object's size.
+    FollowDistanceScale,
     FollowRotation,
     /// Pin the overlay's corners to the object's four corners in perspective (corner pin).
     FollowPerspective,
@@ -1471,6 +1473,7 @@ impl Message {
         Message::AddCensorFollowing => Text::key("addCensorFollowing"),
         Message::FollowTrack => Text::key("followTrack"),
         Message::FollowScale => Text::key("followScale"),
+        Message::FollowDistanceScale => Text::key("followDistanceScale"),
         Message::FollowRotation => Text::key("followRotation"),
         Message::FollowPerspective => Text::key("followPerspective"),
         Message::FollowBakePerspective => Text::key("followBakePerspective"),
@@ -2390,6 +2393,7 @@ mod tests {
         Message::AddCensorFollowing,
         Message::FollowTrack,
         Message::FollowScale,
+        Message::FollowDistanceScale,
         Message::FollowRotation,
         Message::FollowPerspective,
         Message::FollowPerspectiveHint,

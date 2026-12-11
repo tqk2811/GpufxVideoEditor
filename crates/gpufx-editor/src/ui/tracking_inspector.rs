@@ -278,10 +278,12 @@ pub(super) fn follow_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipK
         }
         Some(follow) => {
             ui.colored_label(theme::text_dim(), language.t(Message::FollowingTrack(follow.link.track_id)));
-            let (mut scale, mut rotation) = (follow.link.follow_scale, follow.link.follow_rotation);
-            let changed = ui.checkbox(&mut scale, language.t(Message::FollowScale)).changed() | ui.checkbox(&mut rotation, language.t(Message::FollowRotation)).changed();
+            let (mut scale, mut distance, mut rotation) = (follow.link.follow_scale, follow.follow_distance_scale, follow.link.follow_rotation);
+            let changed = ui.checkbox(&mut scale, language.t(Message::FollowScale)).changed()
+                | ui.checkbox(&mut distance, language.t(Message::FollowDistanceScale)).changed()
+                | ui.checkbox(&mut rotation, language.t(Message::FollowRotation)).changed();
             if changed {
-                state.set_follow_options(key, scale, rotation);
+                state.set_follow_options(key, scale, distance, rotation);
             }
             let mut perspective = follow.perspective;
             if ui.checkbox(&mut perspective, language.t(Message::FollowPerspective)).on_hover_text(language.t(Message::FollowPerspectiveHint)).changed() {
