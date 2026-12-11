@@ -120,6 +120,33 @@ pub fn finished_message(report: &ExportReport, out: &Path, has_audio: bool) -> M
 
 /// What the status line says once an export of `project` to `out` finished with `finished`: a
 /// warning instead when template slots with no media were left out of it.
+/// A template slot with no media that an export leaves out, as an agent is told of it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct EmptySlot {
+    /// The number of the slot, shown on its placeholder.
+    pub index: u32,
+    /// The key of its label in the template's language files, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_key: Option<String>,
+    pub track: usize,
+    pub clip: usize,
+    /// Where the clip starts on the timeline, and how long it lasts, in ticks.
+    pub start: engine::Time,
+    pub duration: engine::Time,
+}
+
+/// The template slots with no media an export of `project` leaves out (see [`engine::empty_slots`]).
+pub fn empty_slot_list(project: &Project) -> Vec<EmptySlot> {
+    engine::empty_slots(project)
+        .into_iter()
+        .filter_map(|key| {
+            let clip = project.tracks.get(key.track)?.clips.get(key.clip)?;
+            let slot = clip.slot.as_ref()?;
+            Some(EmptySlot { index: slot.index, label_key: slot.label_key.clone(), track: key.track, clip: key.clip, start: clip.start, duration: clip.duration })
+        })
+        .collect()
+}
+
 pub fn finished_status(finished: Message, out: &Path, project: &Project) -> crate::editor::Status {
     match engine::empty_slots(project).len() {
         0 => crate::editor::Status::Info(finished),
@@ -202,7 +229,7 @@ impl Drop for ExportWorker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use engine::{Clip, Output, Time, Track, TrackKind, SUPPORTED_VERSION};
 
@@ -216,7 +243,22 @@ mod tests {
     fn project(video: bool) -> Project {
         let clip = Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(9000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, ramp: None, freeze: false };
         let kind = if video { TrackKind::Video } else { TrackKind::Audio };
-        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { kind, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new() }
+        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { kind, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None }
+    }
+
+    /// A video clip, then slot 3 (label `intro`) with no media from 0.3 s, then a filled slot.
+    pub(crate) fn project_with_empty_slot() -> Project {
+        let mut project = project(true);
+        let filled = project.tracks[0].clips[0].clone();
+        let mut empty = filled.clone();
+        empty.source.clear();
+        empty.start = Time::from_ticks(9000);
+        empty.slot = Some(engine::ClipSlot { index: 3, kind: engine::SlotKind::Media, label_key: Some("intro".to_owned()), aspect: None });
+        let mut full = filled;
+        full.start = Time::from_ticks(18000);
+        full.slot = Some(engine::ClipSlot { index: 4, kind: engine::SlotKind::Video, label_key: None, aspect: None });
+        project.tracks[0].clips.extend([empty, full]);
+        project
     }
 
     #[test]
@@ -224,10 +266,13 @@ mod tests {
         let finished = Message::ExportCancelled;
         let mut with_slot = project(true);
         assert_eq!(finished_status(finished.clone(), Path::new("o.mp4"), &with_slot), crate::editor::Status::Info(finished.clone()));
+        assert!(empty_slot_list(&with_slot).is_empty());
         let clip = &mut with_slot.tracks[0].clips[0];
         clip.source.clear();
         clip.slot = Some(engine::ClipSlot { index: 1, kind: engine::SlotKind::Video, label_key: None, aspect: None });
         assert_eq!(finished_status(finished, Path::new("o.mp4"), &with_slot), crate::editor::Status::Warning(Message::ExportLeftEmptySlots { count: 1, path: "o.mp4".to_owned() }));
+        let listed = empty_slot_list(&project_with_empty_slot());
+        assert_eq!(listed, vec![EmptySlot { index: 3, label_key: Some("intro".to_owned()), track: 0, clip: 1, start: Time::from_ticks(9000), duration: Time::from_ticks(9000) }], "a filled slot is not listed");
     }
 
     #[test]

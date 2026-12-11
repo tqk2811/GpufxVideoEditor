@@ -23,7 +23,7 @@ fn project(audio: &str, seconds: i64) -> Project {
         version: SUPPORTED_VERSION,
         output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: Some(AudioOutput { sample_rate: 48_000, channels: 2, bitrate: 192_000 }) },
         tracks: vec![track(TrackKind::Video, audio, seconds), track(TrackKind::Audio, audio, seconds)],
-        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(),
+        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None,
     }
 }
 

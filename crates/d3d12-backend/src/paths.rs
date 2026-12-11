@@ -284,7 +284,28 @@ fn stays_in_pack(type_folder: &Path, id: &str, file: &Path) -> bool {
     file.len() > pack.len() && file[..pack.len()] == pack[..]
 }
 
+/// The suffix of the bundle folder saved beside a project (see [`bundle_folder`]).
+pub const BUNDLE_SUFFIX: &str = ".bundle";
+/// The names a project file ends with, as the editor saves it plain or packed.
+const PROJECT_FILE_SUFFIXES: [&str; 2] = [".json.gpufxproj", ".zip.gpufxproj"];
+
+/// `<folder>/<project stem>.bundle`, beside `project_file`: the copies of the packs (in its
+/// `packages`, laid out as a package root) and of the media the project uses. The stem is the name
+/// without `.json.gpufxproj` or `.zip.gpufxproj`, else without its extension.
+pub fn bundle_folder(project_file: &Path) -> PathBuf {
+    let name = project_file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let lower = name.to_lowercase();
+    let stem = PROJECT_FILE_SUFFIXES.iter().find(|suffix| lower.ends_with(*suffix) && lower.len() > suffix.len()).map(|suffix| name[..name.len() - suffix.len()].to_owned());
+    let stem = stem.unwrap_or_else(|| project_file.file_stem().map_or_else(|| "project".into(), |stem| stem.to_string_lossy().into_owned()));
+    project_file.with_file_name(format!("{stem}{BUNDLE_SUFFIX}"))
+}
+
 /// Resolves the relative paths of a project.
+///
+/// The packs that come with the project are looked for first (user chose 2026-12-11): the
+/// `packages` of its bundle (see [`bundle_folder`]) and, after [`Self::with_template`], those of the
+/// template it was made from, before the installed roots. A pack the user turned off stays off
+/// there too.
 ///
 /// A source is relative to the project file, or names a file of an installed pack as
 /// `asset:<type>/<id>/<file>`, looked for under `<root>/packages/<type>/<id>` of each root in
@@ -297,6 +318,9 @@ fn stays_in_pack(type_folder: &Path, id: &str, file: &Path) -> bool {
 pub struct ProjectPaths {
     base: PathBuf,
     package_roots: Vec<PathBuf>,
+    /// How many of the first `package_roots` come with the project (its bundle, its template)
+    /// rather than being installed.
+    bundled: usize,
     /// Whether a package may be found by the project's folder or an absolute path outside the roots.
     project_packages: bool,
     /// Smaller copies of video sources the preview decodes instead, by the absolute path of the
@@ -317,10 +341,47 @@ fn zip_name(package: &str) -> Option<String> {
 
 impl ProjectPaths {
     /// `project_file` is the path of the project JSON; `package_roots` are searched in order.
+    /// The bundle beside `project_file` comes first when its `packages` folder exists.
     pub fn new(project_file: &Path, package_roots: Vec<PathBuf>) -> Self {
+        Self::build(project_file, package_roots, true)
+    }
+
+    fn build(project_file: &Path, mut package_roots: Vec<PathBuf>, with_bundle: bool) -> Self {
         let base = project_file.parent().filter(|p| !p.as_os_str().is_empty()).map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        // Only the installed roots say which packs are off; the list is checked against every root.
         let disabled = Arc::new(read_disabled_packs(&package_roots));
-        Self { base, package_roots, project_packages: true, proxies: Arc::default(), disabled }
+        let bundle = bundle_folder(project_file);
+        let mut bundled = 0;
+        if with_bundle && bundle.join("packages").is_dir() {
+            package_roots.retain(|root| root != &bundle);
+            package_roots.insert(0, bundle);
+            bundled = 1;
+        }
+        Self { base, package_roots, bundled, project_packages: true, proxies: Arc::default(), disabled }
+    }
+
+    /// The same paths with the packs of the installed template `template` (the project's
+    /// [`engine::Project::template`]) looked for after the bundle and before the installed roots.
+    /// A template that is not installed, or an id that could name a place outside its folder,
+    /// changes nothing.
+    pub fn with_template(mut self, template: Option<&str>) -> Self {
+        let Some(id) = template.filter(|id| is_safe_id(id)).map(str::to_ascii_lowercase) else { return self };
+        let folder = self.package_roots[self.bundled..].iter().map(|root| root.join("packages").join(crate::template_pack::TEMPLATE_TYPE).join(&id)).find(|folder| folder.join("manifest.json").is_file());
+        if let Some(folder) = folder.filter(|folder| !self.package_roots[..self.bundled].contains(folder)) {
+            self.package_roots.insert(self.bundled, folder);
+            self.bundled += 1;
+        }
+        self
+    }
+
+    /// The roots of the packs that come with the project, searched before the installed ones.
+    pub fn bundled_roots(&self) -> &[PathBuf] {
+        &self.package_roots[..self.bundled]
+    }
+
+    /// The roots of the installed packs: the package roots after [`Self::bundled_roots`].
+    pub fn installed_roots(&self) -> &[PathBuf] {
+        &self.package_roots[self.bundled..]
     }
 
     /// The same paths with `proxies`: the files the preview decodes in place of the originals, by
@@ -331,7 +392,7 @@ impl ProjectPaths {
 
     /// The same paths without proxies, so every source is read from its original file.
     pub fn without_proxies(&self) -> Self {
-        Self { base: self.base.clone(), package_roots: self.package_roots.clone(), project_packages: self.project_packages, proxies: Arc::default(), disabled: self.disabled.clone() }
+        Self { base: self.base.clone(), package_roots: self.package_roots.clone(), bundled: self.bundled, project_packages: self.project_packages, proxies: Arc::default(), disabled: self.disabled.clone() }
     }
 
     /// The package roots, in the order they are searched.
@@ -360,9 +421,11 @@ impl ProjectPaths {
     }
 
     /// Like [`Self::new`], but packages come only from the package roots. A package is shader code
-    /// loaded from disk, so what an agent drives must not load one from beside a project.
+    /// loaded from disk, so what an agent drives must not load one from beside a project: the
+    /// bundle beside it is not searched either. [`Self::with_template`] still adds an installed
+    /// template.
     pub fn roots_only(project_file: &Path, package_roots: Vec<PathBuf>) -> Self {
-        Self { project_packages: false, ..Self::new(project_file, package_roots) }
+        Self { project_packages: false, ..Self::build(project_file, package_roots, false) }
     }
 
     /// Whether `package` stays inside the package roots when joined to one: an absolute name or one
@@ -553,6 +616,42 @@ mod tests {
         assert_eq!(agent.package_path("packages/gpufx/group/mix"), Some(root.join("packages/gpufx/group/mix")));
         let absolute = root.join("packages/gpufx/group/mix");
         assert_eq!(agent.package_path(absolute.to_str().unwrap()), Some(absolute.clone()), "the renderer gets absolute names under a root");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn the_bundle_beside_a_project_comes_before_the_installed_packs_of_the_same_key() {
+        let scratch = std::env::temp_dir().join(format!("gpufx-paths-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let (work, user) = (scratch.join("work"), scratch.join("user"));
+        let file = work.join("film.json.gpufxproj");
+        assert_eq!(bundle_folder(&file), work.join("film.bundle"));
+        assert_eq!(bundle_folder(&work.join("film.json")), work.join("film.bundle"));
+        for root in [user.clone(), work.join("film.bundle")] {
+            package_in(&root, "packages/gpufx/g/blur");
+            let sticker = package_in(&root, "packages/sticker/s");
+            std::fs::write(sticker.join("a.png"), root.to_string_lossy().as_bytes()).unwrap();
+        }
+        let bundle = work.join("film.bundle");
+        let paths = ProjectPaths::new(&file, vec![user.clone()]);
+        assert_eq!(paths.bundled_roots(), [bundle.clone()]);
+        assert_eq!(paths.installed_roots(), [user.clone()]);
+        assert_eq!(paths.package_path("blur"), Some(bundle.join("packages/gpufx/g/blur")));
+        assert_eq!(paths.package_path("packages/gpufx/g/blur"), Some(bundle.join("packages/gpufx/g/blur")));
+        assert_eq!(paths.asset_path("asset:sticker/s/a.png").unwrap(), bundle.join("packages/sticker/s/a.png"));
+        // A root listed twice is searched once, first.
+        assert_eq!(ProjectPaths::new(&file, vec![bundle.clone(), user.clone()]).package_roots(), [bundle.clone(), user.clone()]);
+        // What an agent drives does not load packs from beside a project.
+        let agent = ProjectPaths::roots_only(&file, vec![user.clone()]);
+        assert!(agent.bundled_roots().is_empty());
+        assert_eq!(agent.package_path("blur"), Some(user.join("packages/gpufx/g/blur")));
+        // Another project in the folder has no bundle.
+        assert!(ProjectPaths::new(&work.join("other.json"), vec![user.clone()]).bundled_roots().is_empty());
+        // A pack the user turned off stays off in the bundle too.
+        std::fs::write(user.join("packages").join(DISABLED_PACKS_FILE), br#"["sticker/s","gpufx/g/blur"]"#).unwrap();
+        let paths = ProjectPaths::new(&file, vec![user.clone()]);
+        assert!(matches!(paths.asset_path("asset:sticker/s/a.png"), Err(AssetProblem::PackDisabled { .. })));
+        assert_eq!(paths.package_path("blur"), None);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 

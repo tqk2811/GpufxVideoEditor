@@ -254,6 +254,9 @@ pub struct AgentExport {
     pub job: u64,
     pub out: PathBuf,
     pub outcome: Option<ExportOutcome>,
+    /// The template slots with no media the export leaves out, read from the project it started
+    /// with.
+    pub empty_slots: Vec<crate::export::EmptySlot>,
 }
 
 /// One held control: the project shows `shown` while `history` stays where it was, and the release
@@ -702,7 +705,7 @@ pub(crate) fn default_project() -> Project {
             audio: Some(AudioOutput { sample_rate: 48_000, channels: 2, bitrate: 192_000 }),
         },
         tracks: Vec::new(),
-        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(),
+        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None,
     }
 }
 
@@ -1341,7 +1344,8 @@ impl EditorState {
     /// Records an export an agent has just started and returns its job number.
     pub fn begin_agent_export(&mut self, out: PathBuf) -> u64 {
         self.agent_job_count += 1;
-        self.agent_export = Some(AgentExport { job: self.agent_job_count, out, outcome: None });
+        let empty_slots = crate::export::empty_slot_list(self.project());
+        self.agent_export = Some(AgentExport { job: self.agent_job_count, out, outcome: None, empty_slots });
         self.agent_job_count
     }
 

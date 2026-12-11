@@ -26,7 +26,7 @@ fn project(clips: Vec<Clip>) -> Arc<Project> {
         version: SUPPORTED_VERSION,
         output: Output { width: 320, height: 180, frame_rate: engine::FrameRate::whole(30), audio: None },
         tracks: vec![Track { kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
-        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(),
+        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None,
     })
 }
 
@@ -51,7 +51,7 @@ fn hardware_gpu() -> Option<Arc<Gpu>> {
 
 fn request(project: &Arc<Project>, frame: i64) -> PreviewRequest {
     static PATHS: std::sync::OnceLock<Arc<ProjectPaths>> = std::sync::OnceLock::new();
-    let paths = PATHS.get_or_init(|| Arc::new(project_paths(None, &package_roots()))).clone();
+    let paths = PATHS.get_or_init(|| Arc::new(project_paths(None, None, &package_roots()))).clone();
     PreviewRequest { revision: 0, project: project.clone(), paths, frame, playing: false, original: None }
 }
 
@@ -298,11 +298,11 @@ fn a_relative_source_follows_the_paths_of_the_request() {
     let roots = package_roots();
     let mut producer = D3d12Producer::new(gpu);
 
-    let beside = Arc::new(project_paths(Some(&clips.join("project.json")), &roots));
+    let beside = Arc::new(project_paths(Some(&clips.join("project.json")), None, &roots));
     let found = PreviewRequest { revision: 0, project: project.clone(), paths: beside, frame: 3, playing: false, original: None };
     producer.produce(&found).expect("found next to the project").expect("a picture");
 
-    let elsewhere = Arc::new(project_paths(Some(Path::new(r"C:\no-such-folder\project.json")), &roots));
+    let elsewhere = Arc::new(project_paths(Some(Path::new(r"C:\no-such-folder\project.json")), None, &roots));
     let missing = PreviewRequest { revision: 1, project, paths: elsewhere, frame: 3, playing: false, original: None };
     assert!(matches!(producer.produce(&missing), Err(ProduceError::Failed(_))), "the old decoder must not serve the moved project");
 }
@@ -316,7 +316,7 @@ fn a_capture_is_not_stopped_by_a_newer_request_but_stops_at_once_on_closing() {
     producer.set_abort(newer);
     producer.set_closing(closing.clone());
     let timeline = project(vec![clip("clip-a.mp4", at_frame(60))]);
-    let paths = Arc::new(project_paths(None, &package_roots()));
+    let paths = Arc::new(project_paths(None, None, &package_roots()));
     producer.capture(&timeline, &paths, 30).expect("a newer preview request does not stop a capture");
     closing.store(true, Ordering::SeqCst);
     let error = producer.capture(&timeline, &paths, 30).expect_err("closing stops the capture");

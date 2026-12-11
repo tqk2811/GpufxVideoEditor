@@ -375,7 +375,7 @@ fn write_replacing(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
 pub fn install_package(source: &Path, user_root: &Path, overwrite: bool) -> Result<ImportOutcome, ImportProblem> {
     if source.is_dir() {
         if crate::template_install::is_template_folder(source) {
-            return crate::template_install::install_template_folder(source, user_root, overwrite, &crate::project_file::package_roots());
+            return crate::template_install::install_template_folder(source, user_root, overwrite);
         }
         return crate::gpufx_wrapper_install::install_wrapper_folder(source, user_root, overwrite);
     }
@@ -420,7 +420,7 @@ pub fn install_zip(source: &Path, user_root: &Path, overwrite: bool) -> Result<I
         Declared::AudioFilter => return install_audio_filter_pack(source, user_root, overwrite),
         Declared::Font => return install_font_pack(source, user_root, overwrite),
         // The packs a template brings are kept out when a root holds them, the app's included.
-        Declared::Template => return crate::template_install::install_template_pack(source, user_root, overwrite, &crate::project_file::package_roots()),
+        Declared::Template => return crate::template_install::install_template_pack(source, user_root, overwrite),
         Declared::Wrapper => return crate::gpufx_wrapper_install::install_wrapper_zip(&read_bounded(source, crate::gpufx_wrapper_install::MAX_WRAPPER_ARCHIVE_BYTES)?, user_root, overwrite),
         Declared::Shader(_) => {}
     }

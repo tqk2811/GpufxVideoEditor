@@ -40,6 +40,11 @@ pub struct Project {
     /// the file when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compounds: Vec<Compound>,
+    /// The id of the installed template the project was made from. The packs that template brings
+    /// (`packages/template/<id>/packages`) are looked for before the installed ones (see
+    /// `d3d12_backend::ProjectPaths::with_template`). Left out of the file when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 /// A sub-timeline shown by compound clips: tracks of its own, with the canvas and frame rate of
@@ -1725,7 +1730,7 @@ impl Project {
     /// The project a compound clip shows: the tracks of `compound` with the output, beats, motion
     /// tracks and compounds of this project, and no markers.
     pub fn compound_project(&self, compound: &Compound) -> Project {
-        Project { version: self.version, output: self.output.clone(), tracks: compound.tracks.clone(), markers: Vec::new(), beats: self.beats.clone(), motion_tracks: self.motion_tracks.clone(), compounds: self.compounds.clone() }
+        Project { version: self.version, output: self.output.clone(), tracks: compound.tracks.clone(), markers: Vec::new(), beats: self.beats.clone(), motion_tracks: self.motion_tracks.clone(), compounds: self.compounds.clone(), template: self.template.clone() }
     }
 
     /// Whether some clip of the project shows `source` with its sound (not as a still).

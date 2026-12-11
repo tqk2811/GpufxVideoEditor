@@ -75,7 +75,7 @@ pub fn project_at(frame_rate: engine::FrameRate, tracks: Vec<Track>) -> Project 
             audio: None,
         },
         tracks,
-        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(),
+        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None,
     }
 }
 

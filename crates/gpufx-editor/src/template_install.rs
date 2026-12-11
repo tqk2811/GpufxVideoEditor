@@ -12,10 +12,10 @@
 //! - `packages/<key>/...`, copies of the packs the project uses, laid out as a package root;
 //! - text files (`.txt`, `.md`) at the root, such as a licence.
 //!
-//! Once the template is in place, each pack of its `packages/` that no root holds (turned off or
-//! not) is copied to the same key under the user's root. A pack any root holds is kept: a pack
-//! that comes with the app is used rather than the template's copy, and a pack the user installed
-//! is not replaced. Removing the template leaves those packs.
+//! The packs of its `packages/` stay there and are not copied to the user's root: a project made
+//! from the template looks for them there first, before the installed roots (see
+//! [`d3d12_backend::ProjectPaths::with_template`]; user chose 2026-12-11). So the template does
+//! not depend on what is installed, and removing it leaves nothing behind.
 //!
 //! Merging this module with the other `*_install` modules was considered: the user chose one
 //! module per type (see [`crate::package_manager`]).
@@ -54,7 +54,7 @@ pub struct InstalledTemplatePack {
     pub id: String,
     pub name: String,
     pub replaced: bool,
-    /// The keys of the packs it brought that were installed with it.
+    /// The keys of the packs it brings, kept inside it.
     pub packs: Vec<String>,
 }
 
@@ -152,10 +152,10 @@ fn file_names(entries: &[ZipEntry]) -> Vec<String> {
     entries.iter().filter(|entry| entry.kind == EntryKind::File).map(|entry| entry.name.replace('\\', "/")).collect()
 }
 
-/// Checks the template zip at `source` and installs it under `user_root`, then the packs it brings
-/// that none of `roots` holds. An installed template of the same id is replaced only when
+/// Checks the template zip at `source` and installs it under `user_root`, with the packs it brings
+/// inside it. An installed template of the same id is replaced only when
 /// `overwrite` allows it.
-pub fn install_template_pack(source: &Path, user_root: &Path, overwrite: bool, roots: &[PathBuf]) -> Result<ImportOutcome, ImportProblem> {
+pub fn install_template_pack(source: &Path, user_root: &Path, overwrite: bool) -> Result<ImportOutcome, ImportProblem> {
     let packages = user_root.join("packages");
     fs::create_dir_all(&packages).map_err(|e| ImportProblem::WriteFailed(e.to_string()))?;
     let _lock = lock_installs(&packages).map_err(|e| ImportProblem::WriteFailed(format!("another install is running ({e})")))?;
@@ -171,12 +171,12 @@ pub fn install_template_pack(source: &Path, user_root: &Path, overwrite: bool, r
 
     let id = manifest.id.to_ascii_lowercase();
     let unpacked = unpack_into_place(&mut zip, &entries, &packages, TEMPLATE_TYPE, &id, &manifest.name, overwrite, TEMPLATE_EXTRACT, &mut rename_with_retries, |temporary| check_unpacked(temporary, &manifest))?;
-    finish(unpacked, &packages, roots, id, manifest.name)
+    finish(unpacked, &packages, id, manifest.name)
 }
 
 /// Checks the template folder `source` and installs a copy of it under `user_root`, as
 /// [`install_template_pack`] does a zip.
-pub fn install_template_folder(source: &Path, user_root: &Path, overwrite: bool, roots: &[PathBuf]) -> Result<ImportOutcome, ImportProblem> {
+pub fn install_template_folder(source: &Path, user_root: &Path, overwrite: bool) -> Result<ImportOutcome, ImportProblem> {
     let mut found = Vec::new();
     crate::gpufx_wrapper_install::walk(source, "", &mut found, TEMPLATE_LIMITS.files)?;
     let entries: Vec<ZipEntry> = found.iter().map(|(entry, _)| entry.clone()).collect();
@@ -191,7 +191,7 @@ pub fn install_template_folder(source: &Path, user_root: &Path, overwrite: bool,
     let id = manifest.id.to_ascii_lowercase();
     let copy = |temporary: &Path| copy_files(&found, temporary);
     let unpacked = place_pack(&packages, TEMPLATE_TYPE, &id, &manifest.name, overwrite, &mut rename_with_retries, copy, |temporary| check_unpacked(temporary, &manifest))?;
-    finish(unpacked, &packages, roots, id, manifest.name)
+    finish(unpacked, &packages, id, manifest.name)
 }
 
 /// Copies the files of `found` (from [`crate::gpufx_wrapper_install::walk`]) under `folder`,
@@ -220,14 +220,13 @@ fn copy_files(found: &[(ZipEntry, PathBuf)], folder: &Path) -> Result<(), Import
     Ok(())
 }
 
-/// Installs the packs a template just placed brings, and says what came of it.
-fn finish(unpacked: Unpacked, packages: &Path, roots: &[PathBuf], id: String, name: String) -> Result<ImportOutcome, ImportProblem> {
+/// Says what came of placing a template.
+fn finish(unpacked: Unpacked, packages: &Path, id: String, name: String) -> Result<ImportOutcome, ImportProblem> {
     let replaced = match unpacked {
         Unpacked::AlreadyThere { name } => return Ok(ImportOutcome::AlreadyInstalled { name }),
         Unpacked::Done { replaced } => replaced,
     };
-    let bundled = packages.join(TEMPLATE_TYPE).join(&id).join(PACKAGES_FOLDER);
-    let packs = crate::package_manager::install_missing_packs(&bundled, &bundled_keys(&bundled), roots, packages).map_err(|e| ImportProblem::WriteFailed(format!("the template is installed, but {e}")))?;
+    let packs = bundled_keys(&packages.join(TEMPLATE_TYPE).join(&id).join(PACKAGES_FOLDER));
     Ok(ImportOutcome::TemplateInstalled(InstalledTemplatePack { id, name, replaced, packs }))
 }
 
@@ -320,25 +319,26 @@ mod tests {
         folder
     }
 
-    fn install(dir: &Path, files: &[(String, Vec<u8>)], from_folder: bool, overwrite: bool, roots: &[PathBuf]) -> Result<ImportOutcome, ImportProblem> {
+    fn install(dir: &Path, files: &[(String, Vec<u8>)], from_folder: bool, overwrite: bool) -> Result<ImportOutcome, ImportProblem> {
         let root = dir.join("root");
         if from_folder {
-            install_template_folder(&as_folder(dir, files), &root, overwrite, roots)
+            install_template_folder(&as_folder(dir, files), &root, overwrite)
         } else {
-            install_template_pack(&as_zip(dir, files), &root, overwrite, roots)
+            install_template_pack(&as_zip(dir, files), &root, overwrite)
         }
     }
 
     #[test]
-    fn a_template_installs_with_the_packs_it_brings_from_a_zip_or_a_folder() {
+    fn a_template_installs_with_the_packs_it_brings_kept_inside_it_from_a_zip_or_a_folder() {
         for from_folder in [false, true] {
             let dir = scratch(if from_folder { "folder" } else { "zip" });
             let root = dir.join("root");
-            let outcome = install(&dir, &files(&[]), from_folder, false, &[]).unwrap();
+            let outcome = install(&dir, &files(&[]), from_folder, false).unwrap();
             assert_eq!(outcome, ImportOutcome::TemplateInstalled(InstalledTemplatePack { id: "vlog-camera".to_owned(), name: "Vlog camera".to_owned(), replaced: false, packs: vec!["sticker/t-tpl-rec".to_owned()] }));
             let folder = root.join("packages/template/vlog-camera");
             assert!(folder.join("project.json").is_file() && folder.join("media/audio/song.mp3").is_file() && folder.join("preview.webp").is_file(), "{from_folder}");
-            assert_eq!(fs::read(root.join("packages/sticker/t-tpl-rec/rec.webp")).unwrap(), b"webp", "the pack it brings is installed");
+            assert_eq!(fs::read(folder.join("packages/sticker/t-tpl-rec/rec.webp")).unwrap(), b"webp", "the pack it brings stays inside it");
+            assert!(!root.join("packages/sticker").exists(), "nothing is copied to the user's root");
             assert!(!root.join("packages/.install-tmp").exists() && !root.join("packages/.restore-tmp").exists(), "no working folder stays");
 
             let packs = crate::package_manager::list_installed(std::slice::from_ref(&root), Some(&root));
@@ -347,33 +347,48 @@ mod tests {
             assert_eq!((template.display_name("vi"), template.display_name("en"), template.version.as_str()), ("Vlog máy quay", "Vlog camera", "1.0.0"));
             assert_eq!(template.tags, vec!["vlog".to_owned()]);
             assert!(template.problem.is_none() && template.removable());
-            assert!(packs.iter().any(|pack| pack.key == "sticker/t-tpl-rec"));
+            assert!(!packs.iter().any(|pack| pack.key == "sticker/t-tpl-rec"), "the packs it brings are not listed as installed");
 
-            assert_eq!(install(&dir, &files(&[]), from_folder, false, &[]), Ok(ImportOutcome::AlreadyInstalled { name: "Vlog camera".to_owned() }));
-            // Replaced: the pack it brings is there now, so it is kept and not counted.
-            fs::write(root.join("packages/sticker/t-tpl-rec/rec.webp"), b"mine").unwrap();
-            assert!(matches!(install(&dir, &files(&[]), from_folder, true, &[]), Ok(ImportOutcome::TemplateInstalled(InstalledTemplatePack { replaced: true, ref packs, .. })) if packs.is_empty()));
-            assert_eq!(fs::read(root.join("packages/sticker/t-tpl-rec/rec.webp")).unwrap(), b"mine", "the user's pack is not replaced");
+            assert_eq!(install(&dir, &files(&[]), from_folder, false), Ok(ImportOutcome::AlreadyInstalled { name: "Vlog camera".to_owned() }));
+            assert!(matches!(install(&dir, &files(&[]), from_folder, true), Ok(ImportOutcome::TemplateInstalled(InstalledTemplatePack { replaced: true, ref packs, .. })) if packs.len() == 1));
 
             crate::package_manager::set_enabled(&root, &template.key, false).unwrap();
             let off = crate::package_manager::list_installed(std::slice::from_ref(&root), Some(&root));
             assert!(!off.iter().find(|pack| pack.key == "template/vlog-camera").unwrap().enabled, "turned off");
             crate::package_manager::uninstall(std::slice::from_ref(&root), &root, template).unwrap();
-            assert!(!folder.exists(), "the template is gone");
-            assert!(root.join("packages/sticker/t-tpl-rec/manifest.json").is_file(), "the packs it brought stay");
+            assert!(!folder.exists(), "the template is gone, with the packs it brought");
             let _ = fs::remove_dir_all(&dir);
         }
     }
 
     #[test]
-    fn a_pack_a_shipped_root_holds_is_not_copied() {
-        let dir = scratch("shipped");
-        let shipped = dir.join("shipped");
-        fs::create_dir_all(shipped.join("packages/sticker/t-tpl-rec")).unwrap();
-        fs::write(shipped.join("packages/sticker/t-tpl-rec/manifest.json"), STICKER_MANIFEST).unwrap();
-        let outcome = install(&dir, &files(&[]), false, false, std::slice::from_ref(&shipped)).unwrap();
-        assert!(matches!(outcome, ImportOutcome::TemplateInstalled(InstalledTemplatePack { ref packs, .. }) if packs.is_empty()));
-        assert!(!dir.join("root/packages/sticker/t-tpl-rec").exists());
+    fn a_project_of_the_template_uses_the_packs_it_brings_before_installed_ones_of_the_same_key() {
+        let dir = scratch("first");
+        let root = dir.join("root");
+        install(&dir, &files(&[]), false, false).unwrap();
+        // The user and the app have their own pack of the same key.
+        for other in [root.clone(), dir.join("shipped")] {
+            fs::create_dir_all(other.join("packages/sticker/t-tpl-rec")).unwrap();
+            fs::write(other.join("packages/sticker/t-tpl-rec/manifest.json"), STICKER_MANIFEST).unwrap();
+            fs::write(other.join("packages/sticker/t-tpl-rec/rec.webp"), b"installed").unwrap();
+        }
+        let roots = vec![dir.join("shipped"), root.clone()];
+        let source = "asset:sticker/t-tpl-rec/rec.webp";
+        let plain = d3d12_backend::ProjectPaths::new(&dir.join("work/film.json"), roots.clone());
+        assert_eq!(fs::read(plain.asset_path(source).unwrap()).unwrap(), b"installed", "a project not made from the template");
+        for paths in [d3d12_backend::ProjectPaths::new(&dir.join("work/film.json"), roots.clone()), d3d12_backend::ProjectPaths::roots_only(&dir.join("work/film.json"), roots.clone())] {
+            let paths = paths.with_template(Some("Vlog-Camera"));
+            assert_eq!(paths.bundled_roots(), [root.join("packages/template/vlog-camera")]);
+            assert_eq!(fs::read(paths.asset_path(source).unwrap()).unwrap(), b"webp", "the template's copy wins");
+        }
+        // Turned off by the user, it stays off even in the template (the user's switch wins).
+        crate::package_manager::set_enabled(&root, "sticker/t-tpl-rec", false).unwrap();
+        let paths = d3d12_backend::ProjectPaths::new(&dir.join("work/film.json"), roots.clone()).with_template(Some("vlog-camera"));
+        assert!(matches!(paths.asset_path(source), Err(d3d12_backend::AssetProblem::PackDisabled { .. })));
+        // A template that is not installed, or an id climbing out, adds nothing.
+        for id in ["missing", "..", "a/b"] {
+            assert!(d3d12_backend::ProjectPaths::new(&dir.join("work/film.json"), roots.clone()).with_template(Some(id)).bundled_roots().is_empty(), "{id}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -390,21 +405,21 @@ mod tests {
                 ("two previews", vec![("preview.mp4", b"x".as_slice())], "TemplateStrayFile"),
                 ("a language file in a subfolder", vec![("i18n/a/vi.json", b"{}".as_slice())], "TemplateStrayFile"),
             ] {
-                let error = install(&dir, &files(&extra), from_folder, false, &[]).unwrap_err();
+                let error = install(&dir, &files(&extra), from_folder, false).unwrap_err();
                 assert!(format!("{error:?}").starts_with(wanted), "{what}: {error:?}");
             }
             let mut no_project = files(&[]);
             no_project.retain(|(name, _)| name != "project.json");
-            assert_eq!(install(&dir, &no_project, from_folder, false, &[]), Err(ImportProblem::TemplateMissingProject));
+            assert_eq!(install(&dir, &no_project, from_folder, false), Err(ImportProblem::TemplateMissingProject));
             let mut bad_project = files(&[]);
             bad_project[1].1 = br#"{"tracks":[]}"#.to_vec();
-            assert!(matches!(install(&dir, &bad_project, from_folder, false, &[]), Err(ImportProblem::TemplateBadProject(_))));
+            assert!(matches!(install(&dir, &bad_project, from_folder, false), Err(ImportProblem::TemplateBadProject(_))));
             let mut slot_on_audio = files(&[]);
             slot_on_audio[1].1 = PROJECT_JSON.replace(r#""kind":"video""#, r#""kind":"audio""#).into_bytes();
-            assert!(matches!(install(&dir, &slot_on_audio, from_folder, false, &[]), Err(ImportProblem::TemplateBadProject(_))), "a slot that cannot go on its track");
+            assert!(matches!(install(&dir, &slot_on_audio, from_folder, false), Err(ImportProblem::TemplateBadProject(_))), "a slot that cannot go on its track");
             let mut loose = files(&[]);
             loose[0].1 = MANIFEST_JSON.replace(r#""tags""#, r#""extra":1,"tags""#).into_bytes();
-            assert!(matches!(install(&dir, &loose, from_folder, false, &[]), Err(ImportProblem::BadManifest(_))));
+            assert!(matches!(install(&dir, &loose, from_folder, false), Err(ImportProblem::BadManifest(_))));
             assert!(!dir.join("root/packages/template").exists() || fs::read_dir(dir.join("root/packages/template")).unwrap().next().is_none(), "{from_folder}: nothing installed");
             assert!(!dir.join("root/packages/sticker").exists());
             let _ = fs::remove_dir_all(&dir);

@@ -217,6 +217,8 @@ Karaoke: `text_add` (trong `style`) và `text_set` nhận `karaoke: {mode?, acti
 
 `export_start` trả ngay một mã công việc, `export_status` trả tiến độ, `export_cancel` huỷ. Ghi đè file có sẵn phải có `overwrite: true`. `codec` là `h264` (mặc định) hoặc `hevc`; `encoder` là `auto` (mặc định, encoder đầu tiên mở được trên máy, ưu tiên phần cứng) hoặc tên một encoder, tên encoder của codec khác bị từ chối với `invalid_encoder`. Mỗi lúc chỉ một lần xuất. Không sửa được trong lúc xuất, ở cả hai chế độ; ở chế độ live preview cũng tạm dừng, giống thao tác từ giao diện.
 
+Project có ô chờ template chưa có media (`slot` với `source` rỗng, xem [spec-template-vi.md](spec-template-vi.md)) thì xuất bỏ qua các ô đó, và câu trả lời của `export_start`, `export_status`, `export_cancel` có thêm `empty_slots: [{index, label_key?, track, clip, start, duration}]` (thời gian tính bằng tick) cùng `warning`, câu tiếng Anh giống cảnh báo trên dòng trạng thái của editor; không còn ô trống thì không có hai trường này. Danh sách đọc từ project lúc bắt đầu xuất (`AgentExport::empty_slots`, `export::empty_slot_list`). Áp dụng cho cả cửa sổ editor lẫn `--mcp-headless` (user chốt 2026-12-11).
+
 `export_start`, `export_status` và `export_cancel` chạy `gpufx-render --progress json` thành tiến trình con, giống hệt cách editor đang làm, và dùng lại giao thức dưới đây.
 
 ### Giao thức tiến độ

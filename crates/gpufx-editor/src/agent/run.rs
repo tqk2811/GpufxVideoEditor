@@ -1392,6 +1392,20 @@ fn export_json(state: &EditorState, record: &AgentExport) -> Value {
     if let (Value::Object(target), Value::Object(fields)) = (&mut value, fields) {
         target.extend(fields);
     }
+    with_empty_slots(value, record)
+}
+
+/// `value` with the template slots with no media the export leaves out, and a warning saying so,
+/// as the editor's status line says it; unchanged when there are none.
+fn with_empty_slots(mut value: Value, record: &AgentExport) -> Value {
+    if record.empty_slots.is_empty() {
+        return value;
+    }
+    let warning = Language::ENGLISH.text(&crate::i18n::Message::ExportLeftEmptySlots { count: record.empty_slots.len(), path: record.out.display().to_string() });
+    if let Value::Object(target) = &mut value {
+        target.insert("warning".to_owned(), json!(warning));
+        target.insert("empty_slots".to_owned(), json!(record.empty_slots));
+    }
     value
 }
 
@@ -1413,7 +1427,8 @@ fn export_start<H: AgentHost>(host: &mut H, out: &Path, overwrite: bool, codec: 
     }
     host.start_export(out.clone(), encoder, overwrite)?;
     let job = host.state().begin_agent_export(out.clone());
-    Ok(json!({"job": job, "out": out}))
+    let record = export_record(host.state(), Some(job))?;
+    Ok(with_empty_slots(json!({"job": job, "out": out}), &record))
 }
 
 /// The export `job` names, or the last one.
@@ -2157,6 +2172,29 @@ mod tests {
         let remove = AgentEdit::KeyframeRemove { clip, target, at: Time::from_ticks(900) };
         host.run(AgentRequest::Edit { expected_revision: revision, edit: remove }).expect("remove");
         assert!(!host.state.project().tracks[0].clips[0].motion.has_keyframes(engine::ClipProperty::Opacity));
+    }
+
+    #[test]
+    fn an_export_that_leaves_template_slots_out_says_which_ones() {
+        let mut host = FakeHost::new("file");
+        let out = std::path::absolute("slots-out.mp4").unwrap();
+        host.state.replace_project(crate::export::tests::project_with_empty_slot(), None);
+        let started = host.run(AgentRequest::ExportStart { out: out.clone(), overwrite: true, codec: None, encoder: None }).expect("started");
+        let slots = json!([{"index": 3, "label_key": "intro", "track": 0, "clip": 1, "start": 9000, "duration": 9000}]);
+        assert_eq!(started["empty_slots"], slots, "{started}");
+        let warning = format!("Exported to {}, leaving out 1 template slot with no media.", out.display());
+        assert_eq!(started["warning"], warning.as_str());
+        let job = started["job"].as_u64();
+        host.state.finish_agent_export(&ExportOutcome::Finished(d3d12_backend::ExportReport { encoder: "libx264".to_owned(), frames: 27, audio_samples: 0, clamped_samples: 0, pcm_sha256: None }));
+        let finished = host.run(AgentRequest::ExportStatus { job }).expect("status");
+        assert_eq!((finished["state"].as_str(), &finished["empty_slots"], finished["warning"].as_str()), (Some("finished"), &slots, Some(warning.as_str())));
+
+        // Every slot filled: no warning.
+        let mut project = crate::export::tests::project_with_empty_slot();
+        project.tracks[0].clips[1].source = "b.mp4".into();
+        host.state.replace_project(project, None);
+        let started = host.run(AgentRequest::ExportStart { out, overwrite: true, codec: None, encoder: None }).expect("started");
+        assert!(started.get("warning").is_none() && started.get("empty_slots").is_none(), "{started}");
     }
 
     #[test]

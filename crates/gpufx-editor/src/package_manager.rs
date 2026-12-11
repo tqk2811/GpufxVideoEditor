@@ -37,7 +37,7 @@ const REMOVING_FOLDER: &str = ".remove-tmp";
 /// The folder under `packages` that a restored pack is copied to before it is renamed into place.
 const RESTORING_FOLDER: &str = ".restore-tmp";
 /// What is added to the stem of a project file to name the folder of its pack copies.
-pub const BACKUP_SUFFIX: &str = ".bundle";
+pub const BACKUP_SUFFIX: &str = d3d12_backend::BUNDLE_SUFFIX;
 /// The folder of shader packages under `packages`.
 const GPUFX_FOLDER: &str = "gpufx";
 
@@ -382,8 +382,7 @@ fn is_pack(path: &Path) -> bool {
 
 /// `<folder>/<project stem>.bundle`: the copies of the packs and the media a project uses.
 pub fn backup_folder(project_file: &Path) -> PathBuf {
-    let stem = crate::project_zip::project_stem(project_file);
-    project_file.with_file_name(format!("{stem}{BACKUP_SUFFIX}"))
+    d3d12_backend::bundle_folder(project_file)
 }
 
 /// Hard links the file `from` at `to`, which must not exist, when both are on one volume; else
@@ -463,8 +462,10 @@ fn copy_into_place_with(from: &Path, to: &Path, working: &Path, rename: impl Fn(
     result
 }
 
-/// Copies every installed pack `project` uses next to `project_file` (see [`backup_folder`]),
-/// replacing older copies. Returns how many were copied.
+/// Copies every pack `project` uses next to `project_file` (see [`backup_folder`]), replacing older
+/// copies: the copy the project resolves to, so a pack its template brings is saved rather than an
+/// installed one of the same key. A pack the bundle already holds is the copy used and stays.
+/// Returns how many were copied.
 pub fn backup_used_packs(project: &Project, paths: &ProjectPaths, project_file: &Path) -> Result<usize, String> {
     let folder = backup_folder(project_file);
     let packages = folder.join("packages");
@@ -473,6 +474,9 @@ pub fn backup_used_packs(project: &Project, paths: &ProjectPaths, project_file: 
     for key in used_keys(project, paths) {
         let Some(from) = installed_path(paths.package_roots(), &key) else { continue };
         let to = packages.join(&key);
+        if from.starts_with(&packages) {
+            continue;
+        }
         if !safe_key(&key) || !to.starts_with(&packages) || to.components().any(|part| !matches!(part, Component::Normal(_) | Component::Prefix(_) | Component::RootDir)) {
             continue;
         }
@@ -482,14 +486,15 @@ pub fn backup_used_packs(project: &Project, paths: &ProjectPaths, project_file: 
     Ok(copied)
 }
 
-/// The packs `project` uses that no root holds, turned off or not, but its copy next to
-/// `project_file` does.
+/// The packs `project` uses that no installed root holds, turned off or not, but its copy next to
+/// `project_file` does. The project already uses that copy (see [`ProjectPaths`]); installing it
+/// only puts the pack in the user's library.
 pub fn packs_to_restore(project: &Project, paths: &ProjectPaths, project_file: &Path) -> Vec<String> {
     let packages = backup_folder(project_file).join("packages");
     if !packages.is_dir() {
         return Vec::new();
     }
-    used_keys(project, paths).into_iter().filter(|key| safe_key(key) && installed_path(paths.package_roots(), key).is_none() && is_pack(&packages.join(key))).collect()
+    used_keys(project, paths).into_iter().filter(|key| safe_key(key) && installed_path(paths.installed_roots(), key).is_none() && is_pack(&packages.join(key))).collect()
 }
 
 /// Installs the copies of `keys` next to `project_file` into the user's root; a pack the user's
@@ -510,24 +515,6 @@ pub fn restore_packs(project_file: &Path, keys: &[String], user_root: &Path) -> 
         restored += 1;
     }
     Ok(restored)
-}
-
-/// Copies the packs of `keys` under `from` (laid out as a package root) to the same keys under
-/// `user_packages`, the `packages` folder of the user's root, but those a root of `roots` or the
-/// user's root already holds, turned off or not. The caller holds the install lock. Returns the
-/// keys copied.
-pub(crate) fn install_missing_packs(from: &Path, keys: &[String], roots: &[PathBuf], user_packages: &Path) -> Result<Vec<String>, String> {
-    let mut installed = Vec::new();
-    for key in keys {
-        let source = from.join(key);
-        let to = user_packages.join(key);
-        if !safe_key(key) || !is_pack(&source) || installed_path(roots, key).is_some() || fs::symlink_metadata(&to).is_ok() {
-            continue;
-        }
-        copy_into_place(&source, &to, &user_packages.join(RESTORING_FOLDER)).map_err(|e| format!("installing {key} failed: {e}"))?;
-        installed.push(key.clone());
-    }
-    Ok(installed)
 }
 
 /// The pack of `key` at `path` in `packs`, found again after the list was read anew.
@@ -670,7 +657,7 @@ mod tests {
         let mut sticker = clip("asset:sticker/mine/images/a.png");
         sticker.effects.push(Effect { package: effect.to_owned(), params: Default::default(), keyframes: Default::default(), region: None });
         let track = Track { kind: TrackKind::Video, clips: vec![clip("video.mp4"), sticker], transitions: Vec::new(), locked: false, hidden: false, subtitle: None };
-        Project { version: engine::SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![track], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new() }
+        Project { version: engine::SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![track], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None }
     }
 
     #[test]
