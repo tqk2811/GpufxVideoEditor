@@ -175,7 +175,7 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 - Hiện nay: clip adjustment sửa ảnh của **mọi** track bên dưới ([render.rs:578-590](../../crates/engine/src/render.rs#L578-L590)); censor cũng vậy ([render.rs:565-576](../../crates/engine/src/render.rs#L565-L576)).
 - Mới: chỉ tác động nội dung layer chứa nó (quyết định 5). Một layer chỉ hiện một clip mỗi lúc, nên muốn che một video thì **đặt video và censor vào chung một nhóm**: nhóm { layer censor (trên), layer video (dưới) }. Censor chỉ che video đó, các layer ngoài nhóm không bị ảnh hưởng. Adjustment tương tự: nhóm { adjustment, các layer cần chỉnh }.
 - Muốn chỉnh màu cả video: đặt mọi layer vào một nhóm bằng khung xuất và thêm layer adjustment trên cùng trong nhóm.
-- Lệnh "Thêm censor" / "Thêm adjustment" trên UI và MCP: khi đang chọn một layer không phải nhóm, tự tạo nhóm bọc layer đó cùng layer censor/adjustment mới (một bước undo), để người dùng không phải tự dựng nhóm.
+- Lệnh "Thêm censor" / "Thêm adjustment" trên UI và MCP **không tự bọc nhóm** (user chốt 2026-12-12): chỉ tạo layer censor/adjustment mới ở chỗ đang chọn (trên track hiện tại, hoặc trong nhóm đang mở). Người dùng muốn giới hạn tác động thì tự chọn các layer rồi bấm Nhóm. Censor/adjustment nằm ở cấp ngoài cùng (không trong nhóm) thì không có gì để tác động; editor hiện cảnh báo ngay trên layer đó và trong inspector ("chưa nằm trong nhóm nên không tác động layer nào"), kèm nút Nhóm, không im lặng (quyết định 9).
 
 ## Ánh xạ tính năng hiện có
 
@@ -251,7 +251,7 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 ### MCP
 
 - Tool mới: `layer_add`, `layer_remove`, `layer_move`, `layer_group`, `layer_ungroup`, `layer_set_frame`, `layer_set_transform`, `layer_keyframe_set/remove`, `layer_set_path`, `layer_follow_set/clear`, `clip_set_content`.
-- Đổi: `clip_set_transform`, `keyframe_set`, `clip_set_path`, `clip_follow_set`, `clip_lock_set`, `clip_ken_burns`, `clip_auto_reframe` ([tools.rs:1352-1393](../../crates/gpufx-editor/src/mcp/tools.rs#L1352-L1393)); `track_add` ([tools.rs:1317](../../crates/gpufx-editor/src/mcp/tools.rs#L1317)) thành `layer_add` + `audio_track_add`; `adjustment_add`, `censor_add` ([tools.rs:1371-1372](../../crates/gpufx-editor/src/mcp/tools.rs#L1371-L1372)) nhận `layer` và tự bọc nhóm.
+- Đổi: `clip_set_transform`, `keyframe_set`, `clip_set_path`, `clip_follow_set`, `clip_lock_set`, `clip_ken_burns`, `clip_auto_reframe` ([tools.rs:1352-1393](../../crates/gpufx-editor/src/mcp/tools.rs#L1352-L1393)); `track_add` ([tools.rs:1317](../../crates/gpufx-editor/src/mcp/tools.rs#L1317)) thành `layer_add` + `audio_track_add`; `adjustment_add`, `censor_add` ([tools.rs:1371-1372](../../crates/gpufx-editor/src/mcp/tools.rs#L1371-L1372)) nhận `layer`/nhóm đích, không tự bọc nhóm; kết quả trả kèm cảnh báo `no_effect` khi layer mới nằm ở cấp ngoài cùng.
 - Bỏ: `compound_make`, `compound_break` ([tools.rs:1369-1370](../../crates/gpufx-editor/src/mcp/tools.rs#L1369-L1370)).
 - Địa chỉ clip trong tool: `{layer: <id>, clip: <index>}`; `project_get` trả cây layer.
 - Cập nhật [spec-mcp-server-vi.md](spec-mcp-server-vi.md): bảng tool, bỏ mục `compound_make` và `compound_break`, thêm mục layer; mã lỗi mới `layer_not_found`, `wrong_layer_kind`, `group_too_deep`.
