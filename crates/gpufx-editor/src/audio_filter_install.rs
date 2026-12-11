@@ -209,7 +209,7 @@ mod tests {
     }
 
     fn wasm_manifest(id: &str) -> String {
-        manifest_json(id).replace(r#"{"kind":"stereo","width":0}"#, r#"{"kind":"wasm","module":"gain.wasm","params":{"gain":2}}"#)
+        manifest_json(id).replace(r#"{"kind":"stereo","width":0}"#, r#"{"kind":"wasm","module":"gain.wasm","params":{"gain":2},"controls":[{"id":"gain","label":"gain","min":0,"max":4,"default":1,"step":0.1}]}"#)
     }
 
     fn wasm_pack(manifest: &str, module: &[u8]) -> Vec<u8> {
@@ -250,6 +250,10 @@ mod tests {
             ("a wasm module with an unknown import", wasm_pack(&wasm_manifest("p"), &wat::parse_str(r#"(module (import "env" "sin" (func)))"#).unwrap()), "BadManifest"),
             ("a parameter the module does not declare", wasm_pack(&wasm_manifest("p").replace(r#""gain":2"#, r#""volume":2"#), &gain_module()), "BadManifest"),
             ("a parameter out of range", wasm_pack(&wasm_manifest("p").replace(r#""gain":2"#, r#""gain":9"#), &gain_module()), "BadManifest"),
+            ("controls with another range than the module", wasm_pack(&wasm_manifest("p").replace(r#""max":4"#, r#""max":5"#), &gain_module()), "BadManifest"),
+            ("controls with another default than the module", wasm_pack(&wasm_manifest("p").replace(r#""default":1"#, r#""default":2"#), &gain_module()), "BadManifest"),
+            ("no controls for the module's parameter", wasm_pack(&wasm_manifest("p").replace(r#","controls":[{"id":"gain","label":"gain","min":0,"max":4,"default":1,"step":0.1}]"#, "").replace(r#""params":{"gain":2}"#, r#""params":{}"#), &gain_module()), "BadManifest"),
+            ("a control the module does not have", wasm_pack(&wasm_manifest("p").replace(r#""step":0.1}]"#, r#""step":0.1},{"id":"mix","label":"mix","min":0,"max":1,"default":1}]"#), &gain_module()), "BadManifest"),
         ] {
             let dir = scratch("bad");
             let error = install_zip(&written(&dir, &bytes), &dir.join("root"), false).unwrap_err();

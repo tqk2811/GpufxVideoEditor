@@ -502,7 +502,7 @@ pub fn text_clip(start: Time, duration: Time, text: TextContent) -> Clip {
         text: Some(text),
         animation: ClipAnimation::default(),
         denoise: Default::default(),
-        voice: Default::default(), audio_filter: None,
+        voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(),
         reverse: false,
         matte: Default::default(),
         follow: None,

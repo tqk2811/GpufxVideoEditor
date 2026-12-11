@@ -46,7 +46,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::audio_schedule::{MIX_CHANNELS, MIX_SAMPLE_RATE};
-use crate::audio_wasm::{is_wasm_module_name, WasmRunner, WasmSlot};
+use crate::audio_wasm::{check_control_fields, is_wasm_module_name, WasmControl, WasmRunner, WasmSlot};
 use crate::project::{MAX_PITCH_SEMITONES, ROBOT_HZ};
 use crate::render::RenderError;
 
@@ -148,11 +148,15 @@ pub enum FilterStage {
     /// A WASM plugin of the pack (see [`crate::audio_wasm`]): `module` is a file of the pack's
     /// `wasm` folder, `params` sets some of the parameters the module declares (the others keep
     /// their defaults). The reader of packs loads the module into `plugin`; a stage without one
-    /// passes its input through.
+    /// passes its input through. `controls` declares the module's parameters for the inspector
+    /// (the reader of packs checks them against the module); a clip may set other values
+    /// ([`crate::project::Clip::audio_filter_params`]).
     Wasm {
         module: String,
         #[serde(default)]
         params: BTreeMap<String, f64>,
+        #[serde(default)]
+        controls: Vec<WasmControl>,
         #[serde(skip)]
         plugin: WasmSlot,
     },
@@ -183,7 +187,15 @@ fn check_range(what: &str, value: f64, low: f64, high: f64) -> Result<(), String
 
 /// Checks a `wasm` stage: the module's name and the values set.
 fn check_wasm_stage(stage: &FilterStage) -> Result<(), String> {
-    let FilterStage::Wasm { module, params, plugin } = stage else { return Ok(()) };
+    let FilterStage::Wasm { module, params, controls, plugin } = stage else { return Ok(()) };
+    check_control_fields(controls)?;
+    for (id, value) in params {
+        if let Some(control) = controls.iter().find(|control| control.id == *id) {
+            check_range(&format!("wasm.params.{id}"), *value, control.min, control.max)?;
+        } else if !controls.is_empty() {
+            return Err(format!("wasm.params \"{id}\" is not in wasm.controls"));
+        }
+    }
     if !is_wasm_module_name(module) {
         return Err(format!("wasm.module \"{module}\" is not a plain file name ending in .wasm"));
     }
@@ -265,6 +277,23 @@ impl FilterChain {
     /// Whether no stage keeps anything from one sample to the next.
     pub fn is_stateless(&self) -> bool {
         self.stages.iter().all(|stage| matches!(stage, FilterStage::RingMod { .. } | FilterStage::Drive { .. } | FilterStage::Stereo { .. } | FilterStage::Gain { .. }))
+    }
+
+    /// The chain with the plugin parameters a clip sets (`id -> value`) over those of the preset,
+    /// held to the module's ranges. Every `wasm` stage with a parameter of that id takes it.
+    pub fn with_clip_params(&self, given: &BTreeMap<String, f64>) -> FilterChain {
+        let mut chain = self.clone();
+        if given.is_empty() {
+            return chain;
+        }
+        for stage in &mut chain.stages {
+            if let FilterStage::Wasm { plugin, .. } = stage {
+                if let Some(loaded) = &plugin.0 {
+                    *plugin = WasmSlot(Some(Arc::new(loaded.with_values(given))));
+                }
+            }
+        }
+        chain
     }
 
     /// The pitch shift in whole cents.

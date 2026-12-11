@@ -1,12 +1,14 @@
 //! The `wasm` stage of the audio filters, with modules written by hand in WAT: the ABI, determinism
 //! over chunks, seeks and reused instances, and the safety of a plugin that fails.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use engine::audio_filter::{FilterCache, FilterChain, FilterStage, VoiceProcessor};
 use engine::render::RenderError;
-use engine::{load_wasm_module, take_audio_plugin_errors, WasmPlugin, WasmSlot};
+use engine::{check_controls, load_wasm_module, take_audio_plugin_errors, WasmControl, WasmPlugin, WasmSlot};
 
 /// The description of a parameter as `gpufx_param_info` writes it, as a WAT data string.
 fn info(id: &str, min: f32, max: f32, default: f32) -> String {
@@ -143,7 +145,7 @@ fn chain_of(parts: &Parts, name: &str, params: &[(&str, f64)]) -> FilterChain {
     let params: BTreeMap<String, f64> = params.iter().map(|(id, value)| (id.to_string(), *value)).collect();
     let values = module.resolve(&params).expect("the values are in range");
     let plugin = WasmSlot(Some(Arc::new(WasmPlugin { name: name.to_owned(), module, values })));
-    FilterChain { pitch: 0.0, stages: vec![FilterStage::Wasm { module: name.to_owned(), params, plugin }] }
+    FilterChain { pitch: 0.0, stages: vec![FilterStage::Wasm { module: name.to_owned(), params, controls: Vec::new(), plugin }] }
 }
 
 fn source(span: (i64, i64)) -> impl Fn(i64, &mut [f32]) -> Result<(), RenderError> + Copy {
@@ -284,6 +286,41 @@ fn a_module_that_breaks_the_abi_is_refused() {
     assert!(load_wasm_module(&wat::parse_str(text).unwrap()).is_err());
     // Too large.
     assert!(load_wasm_module(&vec![0u8; engine::MAX_WASM_MODULE_BYTES + 1]).is_err());
+}
+
+#[test]
+fn the_controls_must_match_the_module_and_a_clip_sets_its_own_values() {
+    let module = load_wasm_module(&module_bytes(&GAIN)).unwrap();
+    let control = |min: f64, max: f64, default: f64| WasmControl { id: "gain".to_owned(), label: "gain".to_owned(), min, max, default, step: Some(0.1), unit: None };
+    assert!(check_controls(&module, &[control(0.0, 4.0, 1.0)]).is_ok());
+    assert!(check_controls(&module, &[control(0.0, 5.0, 1.0)]).is_err());
+    assert!(check_controls(&module, &[control(0.0, 4.0, 2.0)]).is_err());
+    assert!(check_controls(&module, &[]).is_err());
+    let extra = WasmControl { id: "mix".to_owned(), ..control(0.0, 1.0, 1.0) };
+    assert!(check_controls(&module, &[control(0.0, 4.0, 1.0), extra]).is_err());
+    // A clip's values go over the preset's, held to the range; unknown ids are left out.
+    let chain = chain_of(&GAIN, "gain.wasm", &[("gain", 2.0)]);
+    let run = |chain: &FilterChain| {
+        let mut frames = vec![0.25f32, -0.25];
+        VoiceProcessor::new(chain).run_block(0, &mut frames);
+        frames
+    };
+    assert_eq!(run(&chain), vec![0.5, -0.5]);
+    let set = |pairs: &[(&str, f64)]| chain.with_clip_params(&pairs.iter().map(|(id, value)| (id.to_string(), *value)).collect());
+    assert_eq!(run(&set(&[("gain", 3.0)])), vec![0.75, -0.75]);
+    assert_eq!(run(&set(&[("gain", 9.0)])), vec![1.0, -1.0], "held to 4");
+    assert_eq!(set(&[("other", 1.0)]), chain);
+    assert_ne!(set(&[("gain", 3.0)]), chain, "another value is another chain, so a new cache and a new init");
+    // On a clip.
+    let table = engine::AudioFilters::new([("p/i".to_owned(), chain.clone())]);
+    let mut clip = common::clip("a", 0, 0, 90_000);
+    clip.audio_filter = Some("p/i".to_owned());
+    clip.audio_filter_params.insert("gain".to_owned(), 3.0);
+    assert_eq!(run(&clip.audio_filter_chain_in(&table).unwrap()), vec![0.75, -0.75]);
+    assert!(serde_json::to_string(&clip).unwrap().contains(r#""audio_filter_params":{"gain":3.0}"#));
+    clip.audio_filter_params.clear();
+    assert_eq!(run(&clip.audio_filter_chain_in(&table).unwrap()), vec![0.5, -0.5]);
+    assert!(!serde_json::to_string(&clip).unwrap().contains("audio_filter_params"), "left out when empty");
 }
 
 #[test]

@@ -31,7 +31,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use engine::{check_filter_chain, load_wasm_module, FilterChain, AudioFilters, FilterStage, WasmPlugin, WasmSlot, AUDIO_FILTER_SEPARATOR, MAX_WASM_MODULE_BYTES};
+use engine::{check_controls, check_filter_chain, load_wasm_module, FilterChain, AudioFilters, FilterStage, WasmPlugin, WasmSlot, AUDIO_FILTER_SEPARATOR, MAX_WASM_MODULE_BYTES};
 use serde::Deserialize;
 
 use crate::clip_animation_pack::{ManifestProblem, PackLicense, PackReadProblem};
@@ -116,8 +116,9 @@ pub fn wasm_module_path(name: &str) -> String {
 fn load_plugins(folder: &Path, manifest: &mut AudioFilterManifest) -> Result<(), String> {
     let pack_id = manifest.id.clone();
     for item in &mut manifest.items {
+        let mut control_ids = HashSet::new();
         for stage in &mut item.chain {
-            let FilterStage::Wasm { module, params, plugin } = stage else { continue };
+            let FilterStage::Wasm { module, params, controls, plugin } = stage else { continue };
             let file = wasm_module_path(module);
             let problem = |message: String| format!("the item \"{}\": the module \"{file}\": {message}", item.id);
             if !is_safe_pack_file(&pack_id, &file) {
@@ -130,6 +131,10 @@ fn load_plugins(folder: &Path, manifest: &mut AudioFilterManifest) -> Result<(),
             }
             let bytes = std::fs::read(&path).map_err(|e| problem(format!("cannot be read ({e})")))?;
             let loaded = load_wasm_module(&bytes).map_err(problem)?;
+            check_controls(&loaded, controls).map_err(problem)?;
+            if let Some(control) = controls.iter().find(|control| !control_ids.insert(control.id.clone())) {
+                return Err(problem(format!("the parameter \"{}\" is declared by another wasm stage of the item too", control.id)));
+            }
             let values = loaded.resolve(params).map_err(problem)?;
             *plugin = WasmSlot(Some(Arc::new(WasmPlugin { name: format!("{pack_id}/{file}"), module: loaded, values })));
         }

@@ -117,6 +117,71 @@ impl WasmModule {
     }
 }
 
+/// One parameter of a `wasm` stage as its pack declares it for the inspector: the same id and
+/// range as the module's (checked by [`check_controls`]), a label and how to step it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WasmControl {
+    pub id: String,
+    /// The key of the label in the pack's language files.
+    pub label: String,
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+/// Checks `controls` on their own: ids, labels, ranges and steps.
+pub fn check_control_fields(controls: &[WasmControl]) -> Result<(), String> {
+    if controls.len() > MAX_WASM_PARAMS {
+        return Err(format!("wasm.controls lists {} parameters, more than the {MAX_WASM_PARAMS} allowed", controls.len()));
+    }
+    let mut ids = HashSet::new();
+    for control in controls {
+        let id = &control.id;
+        if id.is_empty() || id.len() > PARAM_ID_BYTES || !id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            return Err(format!("wasm.controls: \"{id}\" is not an id of [a-z0-9_], at most {PARAM_ID_BYTES} bytes"));
+        }
+        if !ids.insert(id.as_str()) {
+            return Err(format!("wasm.controls: \"{id}\" is listed twice"));
+        }
+        if control.label.trim().is_empty() {
+            return Err(format!("wasm.controls: \"{id}\" has no label"));
+        }
+        if !(control.min.is_finite() && control.max.is_finite() && control.default.is_finite() && control.min <= control.default && control.default <= control.max) {
+            return Err(format!("wasm.controls: \"{id}\" needs finite min <= default <= max"));
+        }
+        if control.step.is_some_and(|step| !(step.is_finite() && step > 0.0)) {
+            return Err(format!("wasm.controls: the step of \"{id}\" must be above 0"));
+        }
+    }
+    Ok(())
+}
+
+/// Checks that `controls` declare exactly the parameters of `module`, with the same ranges and
+/// defaults (compared as `f32`, what the module gets).
+pub fn check_controls(module: &WasmModule, controls: &[WasmControl]) -> Result<(), String> {
+    for param in &module.params {
+        let Some(control) = controls.iter().find(|control| control.id == param.id) else {
+            return Err(format!("the module has the parameter \"{}\", which wasm.controls does not declare", param.id));
+        };
+        let same = |a: f64, b: f32| (a as f32).to_bits() == b.to_bits() || a as f32 == b;
+        if !(same(control.min, param.min) && same(control.max, param.max) && same(control.default, param.default)) {
+            return Err(format!(
+                "wasm.controls declares \"{}\" as {} to {} (default {}), the module as {} to {} (default {})",
+                param.id, control.min, control.max, control.default, param.min, param.max, param.default
+            ));
+        }
+    }
+    if let Some(control) = controls.iter().find(|control| !module.params.iter().any(|param| param.id == control.id)) {
+        return Err(format!("wasm.controls declares \"{}\", which the module does not have", control.id));
+    }
+    Ok(())
+}
+
 /// A module with the values of its parameters: what a `wasm` stage runs.
 #[derive(Debug)]
 pub struct WasmPlugin {
@@ -127,6 +192,22 @@ pub struct WasmPlugin {
 }
 
 impl WasmPlugin {
+    /// The same module with the values of `given` over this plugin's, each held to its range;
+    /// ids the module does not have are left out.
+    pub fn with_values(&self, given: &BTreeMap<String, f64>) -> WasmPlugin {
+        let values = self
+            .module
+            .params
+            .iter()
+            .zip(&self.values)
+            .map(|(param, value)| match given.get(&param.id) {
+                Some(&wanted) if wanted.is_finite() => (wanted as f32).clamp(param.min, param.max),
+                _ => *value,
+            })
+            .collect();
+        WasmPlugin { name: self.name.clone(), module: self.module.clone(), values }
+    }
+
     fn key(&self) -> (u64, Vec<u32>) {
         (self.module.serial, self.values.iter().map(|value| value.to_bits()).collect())
     }

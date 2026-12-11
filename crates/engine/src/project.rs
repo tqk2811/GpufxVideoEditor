@@ -305,6 +305,11 @@ pub struct Clip {
     /// the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_filter: Option<String>,
+    /// The values the user set for parameters of the audio filter's WASM plugins, by parameter id,
+    /// over the preset's (see [`crate::audio_filter::FilterChain::with_clip_params`]). Left out of
+    /// the file when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub audio_filter_params: BTreeMap<String, f64>,
     /// Whether the moving part plays backwards: the same source range, `source_in` to
     /// [`Clip::source_end`], from its last frame to its first. The start hold then shows the last
     /// source frame and the end hold the first. Ignored on a still. Left out of the file when off.
@@ -1692,7 +1697,12 @@ impl Clip {
 
     /// Like [`Clip::audio_filter_chain`], in `table`, one snapshot of [`crate::audio_filters`].
     pub fn audio_filter_chain_in(&self, table: &crate::audio_filter::AudioFilters) -> Option<std::sync::Arc<crate::audio_filter::FilterChain>> {
-        self.audio_filter.as_deref().and_then(|id| crate::audio_filter::resolve_audio_filter_in(table, id))
+        let chain = self.audio_filter.as_deref().and_then(|id| crate::audio_filter::resolve_audio_filter_in(table, id))?;
+        if self.audio_filter_params.is_empty() {
+            Some(chain)
+        } else {
+            Some(Arc::new(chain.with_clip_params(&self.audio_filter_params)))
+        }
     }
 
     /// The pitch shift in whole cents with that of the audio filter, at most an octave either way.
@@ -1938,7 +1948,7 @@ pub(crate) mod tests_support {
 
     /// A plain clip of one second at the start of the timeline.
     pub(crate) fn clip() -> Clip {
-        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
+        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
     }
 }
 

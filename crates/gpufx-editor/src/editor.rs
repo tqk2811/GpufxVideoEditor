@@ -676,7 +676,7 @@ pub fn new_clip(source: &str, start: Time, duration: Time) -> Clip {
         text: None,
         animation: Default::default(),
         denoise: Default::default(),
-        voice: Default::default(), audio_filter: None,
+        voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(),
         reverse: false,
         matte: Default::default(),
         follow: None,
