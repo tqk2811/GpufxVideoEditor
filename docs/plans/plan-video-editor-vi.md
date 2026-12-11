@@ -147,6 +147,19 @@ Giai đoạn 0 là cửa quyết định, không đạt thì dừng hoặc đổ
 
 File trùng mã với ngôn ngữ có sẵn (ví dụ `vi.json`) thì chỉ cần ghi các key muốn sửa; các key còn lại lấy từ file đi kèm app.
 
+## Gói hiệu ứng giọng (`voice-effect`)
+
+Đã làm (2026-12-11, user chốt làm loại gói mới; các điểm ghi "tạm" chờ user chốt). Hiệu ứng giọng của clip (giọng trong đầu, nghĩ thầm, điện thoại, hang động...) là item của gói zip `"type": "voice-effect"`, cài/gỡ/tắt qua trình quản lý gói như các loại khác (tab "Hiệu ứng giọng"), thư mục `packages/voice-effect/<id>`.
+
+- Manifest (format 1, một file, không có thư mục item): `id`, `name`, `version`, `license {spdx, files}`, `items`, cùng `collection`, `collection_name`, `description`, `category`, `tags` tuỳ chọn như mọi gói nội dung. Mỗi item: `id`, `name`, tuỳ chọn `description`, `category`, `tags`, `pitch` (bán cung, -12 đến 12, cộng vào cao độ của clip, tổng vẫn trong 12) và `chain`: tối đa 16 khối, mỗi khối `{"kind": ...}`. Đọc chặt (`deny_unknown_fields`, giá trị ngoài khoảng là từ chối cả gói): `low_pass`/`high_pass`/`band_pass` (`hz` 20-20000, `q` 0,1-18), `peaking` (+`gain_db` ±24), `low_shelf`/`high_shelf` (`hz`, `gain_db`), `reverb` (Freeverb: `room_size`, `damping`, `wet`, `dry`, `width` 0-1, `pre_delay_ms` 0-500), `delay` (`time_ms` 1-2000, `feedback` 0-0,95, `mix`, `tone_hz` tuỳ chọn), `chorus` (`rate_hz` 0,05-10, `depth_ms` 0-20, `delay_ms` 1-50, `mix`), `ring_mod` (`hz` 1-5000, `mix`), `drive` (`amount`), `whisper` (`amount`, thay giọng bằng tiếng thở theo độ lớn), `stereo` (`width` 0 = mono đến 2), `gain` (`db` -48 đến 24).
+- Code: khối DSP và bảng hiệu ứng ở `crates/engine/src/voice_fx.rs`; bộ đọc gói chặt dùng chung cho editor và export ở `crates/d3d12-backend/src/voice_effect_pack.rs`; cài từ zip ở `crates/gpufx-editor/src/voice_effect_install.rs`, thư viện ở `voice_effect_library.rs`. Editor và `gpufx-render` cùng gọi `engine::set_voice_effects` với các gói đọc được, như bảng preset animation.
+- Clip lưu `voice.effect` là chuỗi: `robot` (dựng sẵn, ring modulation 50 Hz, giờ cũng là một chuỗi khối) hoặc `"<id gói>/<id item>"`. Hiệu ứng của gói chưa cài thì clip phát không hiệu ứng, project vẫn mở và xuất được; id không có `/` mà không phải hiệu ứng dựng sẵn là lỗi validate. Chưa phát hành nên không giữ tương thích file project cũ.
+- Thứ tự âm của clip: khử nhiễu, tốc độ + cao độ (của clip cộng của hiệu ứng), chuỗi khối, rồi gain và fade.
+- Tất định: khối không có trạng thái (ring mod, drive, stereo, gain) chạy từng mẫu, dao động theo mẫu timeline nên clip cắt đôi vẫn liền pha. Chuỗi có trạng thái chia khối 1 giây theo lưới mẫu timeline; mỗi khối chạy chuỗi mới từ "preroll" trước nó (ước theo thời gian tắt 60 dB của lọc, reverb, echo; tối đa 3 giây), rồi crossfade 10 ms với khối trước, giống khử nhiễu giọng. Preview và xuất cho cùng mẫu dù tua từ đâu.
+- Đuôi reverb/echo (tạm): cắt ở cuối phần âm của clip (kể cả crossfade sang clip sau), chịu fade out của clip. Reverb `room_size` gần 1 vang lâu hơn 3 giây preroll thì phần còn lại sau 3 giây bị bỏ ở ranh khối.
+- Giao diện: inspector, mục Đổi giọng có combo "Hiệu ứng giọng" (Không, Rô-bốt, rồi các hiệu ứng của gói gom theo bộ, tên theo ngôn ngữ đang chọn). MCP: `voice_effect_list`, và `clip_set_voice` nhận `effect` là `none`, `robot` hoặc id của gói.
+- Gói của GpufxVideoEditor-Assets: thư mục `voice/<bộ>/pack.json`, script `scripts/pack_voice.py`, tag release dự kiến `voice-v0.1.0` (đã có trong danh sách của `scripts/setup-debug-packages.ps1`).
+
 ## Rủi ro giấy phép và pháp lý
 
 Đây là hiểu biết chung, không phải tư vấn pháp lý.
