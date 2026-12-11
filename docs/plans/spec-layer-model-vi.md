@@ -88,7 +88,7 @@ Khung chính là layer: hình chữ nhật cắt mọi thứ bên trong. Chỉ c
   - `anchor_x`, `anchor_y` (mới): **tâm xoay theo phương trình riêng**, toạ độ tâm xoay trong hệ 0..1 của khung layer, **thay** `anchor` tĩnh khi có (rỗng = dùng `anchor` tĩnh); tâm xoay đổi theo thời gian mà khung không bị kéo dời (chỉ điểm quay đổi). Tâm xoay cũng áp cho scale và skew. (user chốt 2026-12-12)
   - `scale_x`, `scale_y` (mới): **kéo giãn theo phương trình**, hệ số nhân riêng cho chiều ngang/dọc của cả khung (rỗng = 1), nhân lên `scale` tĩnh/keyframe; hai hệ số khác nhau thì khung và nội dung méo theo (stretch ở cấp layer, khác `fit: stretch` của nội dung vốn chỉ ép nguồn vào khung). (user chốt 2026-12-12)
   - `skew_x`, `skew_y` (mới): **kéo xiên theo phương trình**, độ, cộng lên `skew_x`/`skew_y` tĩnh/keyframe. (user chốt 2026-12-12)
-  - Biểu thức sai thì `validate` báo lỗi có layer id và tên trường (`PathField` thêm `AnchorX`/`AnchorY`/`ScaleX`/`ScaleY`/`SkewX`/`SkewY`); giá trị không hữu hạn tại một thời điểm thì render báo lỗi, không coi như 0 (quyết định 9).
+  - Biểu thức sai thì `validate` báo lỗi có layer id và tên trường (`PathField` thêm `AnchorX`/`AnchorY`/`ScaleX`/`ScaleY`/`SkewX`/`SkewY`); giá trị không hữu hạn tại một thời điểm thì render báo lỗi có layer id, trường và thời điểm, không coi như 0 như code hiện nay (quyết định 9; user chốt 2026-12-12).
 - `follow: Option<Follow>`, `lock: Option<TrackLock>` ([tracking.rs:137](../../crates/engine/src/tracking.rs#L137), [tracking.rs:171](../../crates/engine/src/tracking.rs#L171)): cả khung bám vật thể. Vật thể được tracking trên nguồn của một clip (`TrackLink` [tracking.rs:109](../../crates/engine/src/tracking.rs#L109)), nên ánh xạ nguồn→thời gian project lấy qua clip đó.
 
 ### Nội dung clip (ClipContent)
@@ -220,7 +220,8 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 - Thao tác thời gian trên layer: `move_layer_time(id, start, track)` dời cả khối (clip, keyframe, path đi theo vì tính từ đầu layer); `trim_layer(id, edge, t)` cắt khối và **cắt luôn clip bên trong** theo, keyframe giữ nguyên thời điểm trên project (cắt mép trái thì trừ bù vào thời gian keyframe và clip); `split_layer(id, t)` tách thành hai layer, mỗi bên chép khung/chuyển động/effect và nhận phần clip, keyframe của mình (bên phải dời mốc). Trim/split clip bên trong layer không đổi `start`/`duration` của layer, trừ khi clip vượt ra ngoài thì layer nới theo.
 - Thả media lên timeline: tạo layer mới bọc một clip, `duration` bằng clip. Thả nối vào sau layer có sẵn trên cùng track: tạo layer mới (không nhét vào layer cũ); muốn nhiều clip chung một khung thì thả vào trong khối layer (vùng giữa khối).
 - Mỗi thao tác vẫn trả `Project` mới, một bước undo; lỗi qua `EditError` có layer id (quyết định 9). Gom nhóm phải giữ nguyên hình đang thấy (chuyển động của các con không đổi, nhóm mới bằng khung cha, không chuyển động).
-- Chèn/kéo clip: clip chỉ vào layer có `kind` nhận nguồn (`accepts_source` [project.rs:191](../../crates/engine/src/project.rs#L191) giữ lại, bỏ nhánh Audio/compound). Thả media lên vùng trống tạo layer mới.
+- Chèn/kéo clip: clip chỉ vào layer có `kind` nhận nguồn (`accepts_source` [project.rs:191](../../crates/engine/src/project.rs#L191) giữ lại, bỏ nhánh Audio/compound). Thả media lên vùng trống tạo layer mới. Kéo clip sang layer khác **không bù vị trí**: clip giữ `ClipContent`, hình nằm theo khung layer mới (user chốt 2026-12-12).
+- Nhóm nhận **mọi loại** layer con, không lọc theo `kind` (user chốt 2026-12-12). Layer phụ đề trong nhóm rộng bằng khung nhóm; khuyến nghị để phụ đề ở cấp ngoài cùng, không chặn.
 
 ### Keyframe
 
@@ -287,5 +288,4 @@ Giai đoạn 2 và 3 chạy song song trên hai nhánh từ giai đoạn 1; 4, 5
 
 ## Câu hỏi còn mở
 
-- Kéo một clip từ layer này sang layer khác: nội dung giữ `ClipContent`, nhưng hình sẽ nhảy vì khung khác; có cần bù để giữ vị trí trên màn hình không?
-- Nhóm có `kind` lọc nguồn không, hay nhóm nhận mọi loại con?
+Chưa có.
