@@ -35,8 +35,12 @@ Mọi toạ độ trong project dùng **hệ chuẩn hoá -1..1, gốc ở tâm*
 
 - `(0, 0)` là tâm của hình chiếu tới (khung cha với vị trí layer, khung layer với tâm xoay và pan, nguồn với crop/censor/tracking). `x = -1` là cạnh trái, `x = 1` cạnh phải; `y = -1` cạnh trên, `y = 1` cạnh dưới (y hướng xuống, cùng chiều màn hình và chiều xoay kim đồng hồ).
 - Mỗi trục chuẩn hoá theo cạnh của chính nó, nên trên khung không vuông một đơn vị x và một đơn vị y dài khác nhau tính bằng pixel (như UV); phép xoay đổi sang pixel trước khi quay để hình không méo.
-- Áp cho: vị trí và độ dời layer (`x`, `y`, path `x`/`y`), tâm xoay (`anchor`, `anchor_x`/`anchor_y`), `pan` nội dung, `crop` nguồn, điểm censor, hộp/điểm tracking, toạ độ trong tham số effect (tâm, điểm), toạ độ của MCP và template. Code cũ dùng 0..1 từ góc trên trái thì đổi hết (không tương thích ngược, quyết định 8).
+- Áp cho: vị trí và độ dời layer (`x`, `y`, path `x`/`y`), tâm xoay (`anchor`, `anchor_x`/`anchor_y`), `pan` nội dung, `crop` nguồn, điểm censor, hộp/điểm tracking, toạ độ trong tham số effect kiểu `point` (xem dưới: lưu trong project theo -1..1, đổi sang UV khi vào shader), toạ độ của MCP và template. Code cũ dùng 0..1 từ góc trên trái thì đổi hết (không tương thích ngược, quyết định 8).
 - **Không áp** (giữ đơn vị riêng): những gì tính theo pixel (cỡ canvas, cỡ xuất, cỡ chữ, độ dày nét, bán kính blur tính bằng pixel), góc (độ), thời gian (giây/tick, `p` 0..1), hệ số (`scale`, `zoom`, `opacity`).
+- **Shader theo quy ước GPU** (user chốt 2026-12-12): WGSL giữ UV 0..1 (gốc góc trên trái) khi lấy mẫu texture, NDC -1..1 cho đỉnh; không viết lại shader nào. `gpufx-core` dùng chung với filter FFmpeg nên tham số gõ trên dòng lệnh FFmpeg cũng giữ 0..1.
+  - Đổi ở ranh giới: editor/engine đổi toạ độ project sang UV `uv = (u + 1) / 2` ngay trước khi đưa vào uniform; đọc ngược (overlay kéo điểm, MCP trả về) dùng `u = 2·uv - 1`.
+  - Manifest phân biệt tham số **điểm** với vectơ: thêm kiểu `"type": "point"` (giá trị lưu trong gói vẫn là UV 0..1 theo quy ước GPU, mặc định `[0.5, 0.5]`); chỉ `point` được đổi hệ và được kéo trực tiếp trên khung hình. `vec2` (`direction`, `size`…) giữ nguyên, không đổi hệ.
+  - Việc kèm theo: schema manifest trong `gpufx-core` nhận `point`; đổi `vec2` → `point` ở các tham số điểm (`center`, `anchor`, `pivot`, `p0`/`p1`… khoảng 31+ gói trong `FFmpegGpuFilter/packages`, và gói repo CapCut). Sửa repo FFmpegGpuFilter thì báo session bên đó trước.
 - **Độ dài** (kích thước, không phải toạ độ) như `frame.width`, `padding` vẫn là tỉ lệ so với khung cha: `width: 1` = bằng khung cha (tức trải từ -1 tới 1).
 
 ## Mô hình dữ liệu
