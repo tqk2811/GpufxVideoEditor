@@ -6,7 +6,7 @@ Tài liệu viết trên nhánh `feat/layer-model`, tách từ `feat/templates` 
 
 ## Tóm tắt quyết định (đã chốt 2026-12-12)
 
-1. Project dựa trên **layer**. Một layer (= track, chỉ phần hình) có một **khung** (frame) cắt mọi thứ vẽ trong nó, và giữ **toàn bộ chuyển động**: vị trí, xoay, zoom/scale, keyframe của các thuộc tính đó, motion path, bám/khoá theo vật thể tracking (cả khung đi theo vật thể). (user chốt 2026-12-12)
+1. Project dựa trên **layer**. Layer là **một khối có thời gian riêng** (điểm bắt đầu, độ dài) nằm trên một **track**; track chỉ là hàng xếp layer và quyết định thứ tự chồng, một track chứa nhiều layer nối nhau. Thường mỗi layer chứa một clip: thêm clip thì editor tự tạo layer bọc nó. Tên gọi: `Track` (hàng) và `Layer` (khối); nhóm là `Layer` kiểu `group`. (user chốt 2026-12-12) Một layer (chỉ phần hình) có một **khung** (frame) cắt mọi thứ vẽ trong nó, và giữ **toàn bộ chuyển động**: vị trí, xoay, zoom/scale, keyframe của các thuộc tính đó, motion path, bám/khoá theo vật thể tracking (cả khung đi theo vật thể). (user chốt 2026-12-12)
 2. **Clip** trong layer là nội dung: mỗi clip có xoay/zoom/pan riêng (và crop trong, kiểu fit), tất cả bị khung layer cắt. Animation vào/ra ở lại **clip** và chạy trong khung. Opacity, effect, tách nền/matte, speed, reverse… ở lại clip. (user chốt 2026-12-12)
    - **Layer (kể cả nhóm) cũng có opacity và effect riêng**, áp lên ảnh đã ghép của cả layer, sau opacity/effect của clip; nhóm là layer nên dùng chung cơ chế này. Opacity layer keyframe được. (user chốt 2026-12-12)
 3. Chữ: mỗi chữ là một layer riêng; khung **không** phủ cả màn hình mà ôm sát chữ (tự co giãn theo chữ); chuyển động/xoay ở mức layer. Khung chính là layer; kích thước gốc chỉ có 2 cách: đặt tay (mặc định bằng khung cha) hoặc tự co theo chữ; zoom layer áp sau kích thước gốc (xem [LayerFrame](#layerframe)). (user chốt 2026-12-12)
@@ -34,7 +34,7 @@ Tài liệu viết trên nhánh `feat/layer-model`, tách từ `feat/templates` 
 ### Project
 
 - `version` tăng lên 2; bộ đọc chỉ nhận 2, gặp 1 thì báo lỗi rõ "project cũ, không hỗ trợ" (quyết định 8, 9). Không có đường chuyển đổi.
-- `layers: Vec<Layer>` thay `tracks` phần hình; thứ tự: phần tử đầu là layer dưới cùng (giữ quy ước hiện tại của `tracks`).
+- `tracks: Vec<Track>` phần hình; thứ tự: phần tử đầu là track dưới cùng (giữ quy ước hiện tại). `Track` gồm `layers: Vec<Layer>` (sắp theo `start`, không chồng nhau), `transitions` giữa hai layer kề nhau, `locked`, `hidden`, `name`. Track không có `kind`: mọi loại layer đặt chung được.
 - `audio_tracks: Vec<AudioTrack>` cho vùng âm thanh (quyết định 7). Clip video trên layer vẫn phát tiếng của nó.
 - `compounds` bị xoá (quyết định 4), cùng `COMPOUND_SOURCE_PREFIX` ([project.rs:72](../../crates/engine/src/project.rs#L72)).
 
@@ -44,13 +44,13 @@ Tài liệu viết trên nhánh `feat/layer-model`, tách từ `feat/templates` 
 |---|---|
 | `id` | Số định danh bền của layer trong project (dùng cho chọn, undo, MCP, template), không đổi khi sắp xếp lại. |
 | `kind` | `video` / `sticker` / `text` / `subtitle` / `group` (quyết định 6). |
-| `name` | Tên tuỳ chọn hiện trên header. |
-| `locked`, `hidden` | Như `Track` hiện nay. |
+| `name` | Tên tuỳ chọn hiện trên khối. |
+| `start`, `duration` | Vị trí và độ dài khối trên track (thời gian project). Mọi thời gian bên trong layer (clip, keyframe, path, con của nhóm) tính **từ đầu layer**, nên kéo layer thì nội dung và chuyển động đi theo (user chốt 2026-12-12). |
 | `frame` | `LayerFrame`: khung cắt. |
 | `motion` | `LayerMotion`: vị trí, xoay, scale, opacity, keyframe (X/Y/Scale/Rotation/Opacity), path, follow/lock. |
 | `effects` | Effect áp lên ảnh đã ghép của layer (như `Clip::effects`, nhưng cho cả layer/nhóm). |
-| `clips`, `transitions` | Với layer thường. Layer `group` không có clip. |
-| `children` | Chỉ với `group`: các layer con, cùng quy ước thứ tự. |
+| `clips`, `transitions` | Với layer thường: các clip nối nhau trong layer (`start` của clip tính từ đầu layer) và transition giữa chúng; thường chỉ một clip. Layer `group` không có clip. |
+| `tracks` | Chỉ với `group`: các track con (mỗi track chứa layer con), như một timeline lồng; thời gian con tính từ đầu nhóm. |
 | `collapsed` | Chỉ với `group`: trạng thái thu gọn trên timeline (lưu trong project để F5/mở lại giữ nguyên). |
 | `subtitle` | Như `SubtitleTrack` hiện nay, với `kind: subtitle`. |
 | `slot` | Ô chờ template (quyết định 10), chuyển từ `Clip::slot` lên layer. |
@@ -68,8 +68,8 @@ Khung chính là layer: hình chữ nhật cắt mọi thứ bên trong. Chỉ c
 ### LayerMotion
 
 - Tĩnh: `x`, `y` (tâm khung, phần khung xuất), `scale`, `rotation` (độ, chiều kim đồng hồ), `anchor` (điểm xoay trong khung, mặc định tâm).
-- `keyframes: BTreeMap<LayerProperty, Vec<Keyframe>>` với `LayerProperty = X | Y | Scale | Rotation`; dùng lại `Keyframe`, `sample_keyframes`, `upsert_keyframe` ([keyframe.rs:66](../../crates/engine/src/keyframe.rs#L66), [keyframe.rs:76](../../crates/engine/src/keyframe.rs#L76), [keyframe.rs:126](../../crates/engine/src/keyframe.rs#L126)). Thời gian keyframe tính từ đầu project (layer không có điểm bắt đầu riêng), không còn tính từ đầu clip.
-- `path: Option<MotionPath>` ([motion_path.rs:35](../../crates/engine/src/motion_path.rs#L35)): biến `t` là giây từ đầu project, `d` là độ dài layer (từ clip đầu tới clip cuối). Xem câu hỏi mở về mốc thời gian.
+- `keyframes: BTreeMap<LayerProperty, Vec<Keyframe>>` với `LayerProperty = X | Y | Scale | Rotation`; dùng lại `Keyframe`, `sample_keyframes`, `upsert_keyframe` ([keyframe.rs:66](../../crates/engine/src/keyframe.rs#L66), [keyframe.rs:76](../../crates/engine/src/keyframe.rs#L76), [keyframe.rs:126](../../crates/engine/src/keyframe.rs#L126)). Thời gian keyframe tính từ đầu layer (user chốt 2026-12-12).
+- `path: Option<MotionPath>` ([motion_path.rs:35](../../crates/engine/src/motion_path.rs#L35)): biến `t` là giây từ đầu layer, `d` là `duration` của layer.
 - `follow: Option<Follow>`, `lock: Option<TrackLock>` ([tracking.rs:137](../../crates/engine/src/tracking.rs#L137), [tracking.rs:171](../../crates/engine/src/tracking.rs#L171)): cả khung bám vật thể. Vật thể được tracking trên nguồn của một clip (`TrackLink` [tracking.rs:109](../../crates/engine/src/tracking.rs#L109)), nên ánh xạ nguồn→thời gian project lấy qua clip đó.
 
 ### Nội dung clip (ClipContent)
@@ -93,30 +93,42 @@ Các trường còn lại của `Clip` giữ nguyên: `effects`, `speed`, `ramp`
 {
   "version": 2,
   "output": { "width": 1080, "height": 1920, "frame_rate": "30/1" },
-  "layers": [
-    {
-      "id": 1, "kind": "video",
-      "frame": { "width": 1 },
-      "motion": {},
-      "clips": [ { "source": "a.mp4", "start": 0, "source_in": 0, "duration": 90000,
-                   "content": { "fit": "cover", "zoom": 1.2, "pan": [0.05, 0] } } ],
-      "transitions": []
-    },
-    {
-      "id": 2, "kind": "group", "name": "Che mặt", "collapsed": true,
-      "frame": { "width": 0.6, "aspect": 1.0 },
-      "motion": { "x": 0.5, "y": 0.4, "keyframes": { "rotation": [ { "at": 0, "value": 0 }, { "at": 30000, "value": 15 } ] } },
-      "children": [
-        { "id": 3, "kind": "video", "frame": { "width": 1 }, "clips": [ { "source": "b.mp4", "start": 0, "source_in": 0, "duration": 60000 } ] },
-        { "id": 4, "kind": "sticker", "frame": { "width": 1 }, "clips": [ { "source": "censor", "start": 0, "duration": 60000, "censor": { "shape": "rect", "points": [] } } ] }
-      ]
-    },
-    {
-      "id": 5, "kind": "text",
-      "frame": { "auto_size": true, "padding": 0.02 },
-      "motion": { "x": 0.5, "y": 0.85, "follow": null },
-      "clips": [ { "source": "text", "start": 0, "duration": 30000, "text": { "content": "Xin chào" }, "animation": { "in": "fade" } } ]
-    }
+  "tracks": [
+    { "layers": [
+      {
+        "id": 1, "kind": "video", "start": 0, "duration": 90000,
+        "frame": { "width": 1 },
+        "motion": {},
+        "clips": [ { "source": "a.mp4", "start": 0, "source_in": 0, "duration": 90000,
+                     "content": { "fit": "cover", "zoom": 1.2, "pan": [0.05, 0] } } ],
+        "transitions": []
+      }
+    ] },
+    { "layers": [
+      {
+        "id": 2, "kind": "group", "name": "Che mặt", "collapsed": true, "start": 30000, "duration": 60000,
+        "frame": { "width": 0.6, "aspect": 1.0 },
+        "motion": { "x": 0.5, "y": 0.4, "keyframes": { "rotation": [ { "at": 0, "value": 0 }, { "at": 30000, "value": 15 } ] } },
+        "tracks": [
+          { "layers": [ { "id": 3, "kind": "video", "start": 0, "duration": 60000, "frame": { "width": 1 }, "clips": [ { "source": "b.mp4", "start": 0, "source_in": 0, "duration": 60000 } ] } ] },
+          { "layers": [ { "id": 4, "kind": "sticker", "start": 0, "duration": 60000, "frame": { "width": 1 }, "clips": [ { "source": "censor", "start": 0, "duration": 60000, "censor": { "shape": "rect", "points": [] } } ] } ] }
+        ]
+      }
+    ] },
+    { "layers": [
+      {
+        "id": 5, "kind": "text", "start": 0, "duration": 30000,
+        "frame": { "auto_size": true, "padding": 0.02 },
+        "motion": { "x": 0.5, "y": 0.85, "follow": null },
+        "clips": [ { "source": "text", "start": 0, "duration": 30000, "text": { "content": "Xin chào" }, "animation": { "in": "fade" } } ]
+      },
+      {
+        "id": 6, "kind": "text", "start": 30000, "duration": 30000,
+        "frame": { "auto_size": true, "padding": 0.02 },
+        "motion": { "x": 0.5, "y": 0.15 },
+        "clips": [ { "source": "text", "start": 0, "duration": 30000, "text": { "content": "Câu thứ hai" } } ]
+      }
+    ] }
   ],
   "audio_tracks": [ { "clips": [ { "source": "music.mp3", "start": 0, "source_in": 0, "duration": 150000 } ] } ]
 }
@@ -124,14 +136,14 @@ Các trường còn lại của `Clip` giữ nguyên: `effects`, `speed`, `ramp`
 
 ## Render và thứ tự ghép
 
-Với mỗi khung hình, duyệt cây layer từ dưới lên; mỗi layer cho ra một ảnh đã đặt lên khung xuất rồi ghép lên `canvas`:
+Với mỗi khung hình, duyệt track từ dưới lên; trên mỗi track lấy layer đang phủ thời điểm đó (hoặc cặp layer đang chạy transition); mỗi layer cho ra một ảnh đã đặt lên khung xuất rồi ghép lên `canvas`:
 
 1. **Nội dung → canvas khung.** Tạo ảnh trong suốt cỡ khung (pixel = kích thước khung khi `scale = 1` nhân độ phân giải xuất; layer chữ `auto_size` lấy từ hộp lớn nhất của chữ). Vẽ từng clip đang hiện vào đó theo `ClipContent`: `crop` trên nguồn → `fit` vào khung → `zoom`, `pan`, `rotation` quanh tâm khung → effect, matte, opacity, animation vào/ra của clip. Phần ra ngoài khung bị cắt vì canvas chỉ có cỡ khung.
-2. **Transition** giữa hai clip trên cùng layer chạy trong canvas khung (cả hai bên đã fit vào khung), không chạy trên khung xuất (quyết định 2). `LayerContent::Transition` ([schedule.rs:110](../../crates/engine/src/schedule.rs#L110)) giữ nguyên ý, đổi đích vẽ.
+2. **Transition** giữa hai clip trên cùng layer chạy trong canvas khung (cả hai bên đã fit vào khung), không chạy trên khung xuất (quyết định 2). `LayerContent::Transition` ([schedule.rs:110](../../crates/engine/src/schedule.rs#L110)) giữ nguyên ý, đổi đích vẽ. Transition giữa **hai layer kề nhau trên cùng track** chạy trên khung xuất, giữa hai ảnh đã đặt theo chuyển động của từng layer (bước 5).
 3. **Censor / adjustment** của layer: clip censor hoặc adjustment trên một layer sửa canvas khung **của chính layer đó** (nội dung clip dưới nó trong cùng layer thì không có, vì một layer chỉ hiện một clip một lúc; nên ý nghĩa thực tế nằm ở nhóm, xem mục dưới). Trong layer nhóm: layer con kiểu censor/adjustment sửa canvas nhóm đã ghép từ các con nằm dưới nó.
 4. **Effect và opacity cấp layer**: chạy `layer.effects` theo thứ tự lên canvas khung đã ghép (sau censor/adjustment), rồi nhân `layer.opacity` (keyframe được) khi đặt canvas ở bước 5. Clip opacity × layer opacity × opacity các nhóm cha. Effect cấp layer làm mất đường nhanh (cần canvas trung gian). Nhóm dùng y hệt (user chốt 2026-12-12).
 5. **Đặt canvas lên khung xuất** theo `LayerMotion` tại thời điểm: tâm `(x, y)`, `scale`, `rotation` quanh `anchor`, cộng path và follow/lock. Dùng lại đường xoay/đặt của `place_rotated` ([compositor.rs:1968](../../crates/d3d12-backend/src/compositor.rs#L1968)) và `place_canvas` ([compositor.rs:2320](../../crates/d3d12-backend/src/compositor.rs#L2320)).
-6. **Nhóm**: canvas nhóm cỡ khung nhóm; mỗi con vẽ như bước 1–5 nhưng "khung xuất" của con là khung nhóm; xong đặt canvas nhóm theo `LayerMotion` của nhóm. Đệ quy; giới hạn độ sâu (vd 8), vượt thì `validate` báo lỗi có đường dẫn layer.
+6. **Nhóm**: canvas nhóm cỡ khung nhóm; duyệt track con như ở cấp project với thời gian tính từ đầu nhóm; mỗi con vẽ như bước 1–5 nhưng "khung xuất" của con là khung nhóm; xong đặt canvas nhóm theo `LayerMotion` của nhóm. Đệ quy; giới hạn độ sâu (vd 8), vượt thì `validate` báo lỗi có đường dẫn layer.
 
 Toán (một chiều, không xoay): khung có cỡ `Fw × Fh` pixel; nguồn `Sw × Sh` sau crop; `cover` cho hệ số `k = max(Fw/Sw, Fh/Sh) × zoom`; tâm nội dung ở `(Fw/2 + pan.x·Fw, Fh/2 + pan.y·Fh)`. Đặt layer: pixel `p` của canvas sang khung xuất bằng `T(x,y) · R(rotation) · S(scale) · T(-anchor)`. Có xoay thì ma trận đầy đủ như `place_rotated`.
 
@@ -185,13 +197,15 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 
 - `ClipKey { track, clip }` thành `ClipKey { layer: LayerId, clip }`; layer đánh địa chỉ bằng `id` bền, không bằng chỉ số (cây nhóm làm chỉ số không ổn định). Âm thanh: `AudioClipKey { track, clip }`.
 - Thao tác mới: `add_layer(kind, parent)`, `move_layer(id, parent, index)`, `group_layers(ids)` / `ungroup(id)` (thay `make_compound` [edit.rs:1699](../../crates/engine/src/edit.rs#L1699) / `break_compound` [edit.rs:1767](../../crates/engine/src/edit.rs#L1767)), `set_layer_frame`, `set_layer_motion`, `set_layer_keyframe`, `set_layer_path`, `set_layer_follow`, `set_clip_content`, `set_content_keyframe`.
-- `add_track` ([edit.rs:363](../../crates/engine/src/edit.rs#L363)) tách thành `add_layer` và `add_audio_track`.
+- `add_track` ([edit.rs:363](../../crates/engine/src/edit.rs#L363)) giữ cho track hình, thêm `add_audio_track`.
+- Thao tác thời gian trên layer: `move_layer_time(id, start, track)` dời cả khối (clip, keyframe, path đi theo vì tính từ đầu layer); `trim_layer(id, edge, t)` cắt khối và **cắt luôn clip bên trong** theo, keyframe giữ nguyên thời điểm trên project (cắt mép trái thì trừ bù vào thời gian keyframe và clip); `split_layer(id, t)` tách thành hai layer, mỗi bên chép khung/chuyển động/effect và nhận phần clip, keyframe của mình (bên phải dời mốc). Trim/split clip bên trong layer không đổi `start`/`duration` của layer, trừ khi clip vượt ra ngoài thì layer nới theo.
+- Thả media lên timeline: tạo layer mới bọc một clip, `duration` bằng clip. Thả nối vào sau layer có sẵn trên cùng track: tạo layer mới (không nhét vào layer cũ); muốn nhiều clip chung một khung thì thả vào trong khối layer (vùng giữa khối).
 - Mỗi thao tác vẫn trả `Project` mới, một bước undo; lỗi qua `EditError` có layer id (quyết định 9). Gom nhóm phải giữ nguyên hình đang thấy (chuyển động của các con không đổi, nhóm mới bằng khung cha, không chuyển động).
 - Chèn/kéo clip: clip chỉ vào layer có `kind` nhận nguồn (`accepts_source` [project.rs:191](../../crates/engine/src/project.rs#L191) giữ lại, bỏ nhánh Audio/compound). Thả media lên vùng trống tạo layer mới.
 
 ### Keyframe
 
-- Hai họ: `LayerProperty` (thời gian theo project) và `ContentProperty` (theo đầu clip). Cắt/trim clip không chạm keyframe layer; dời clip không dời keyframe layer.
+- Hai họ: `LayerProperty` (thời gian từ đầu layer) và `ContentProperty` (từ đầu clip). Cắt/trim clip không chạm keyframe layer; dời clip trong layer không dời keyframe layer; dời layer thì mọi thứ đi theo.
 - Bake follow thành keyframe (`track_bake_keyframes`) ghi vào keyframe layer.
 
 ### Inspector
@@ -201,8 +215,10 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 
 ### Timeline
 
-- Header layer chọn được ([timeline_panel.rs:1098](../../crates/gpufx-editor/src/ui/timeline_panel.rs#L1098)); nhóm có nút thu gọn, con thụt lề; nhóm thu gọn hiện một dải tóm tắt khoảng có nội dung.
-- Kéo header để đổi thứ tự / đưa vào nhóm.
+- Mỗi hàng là một track; layer hiện thành **khối** trên hàng, clip là các đoạn bên trong khối (layer một clip thì khối và clip trùng nhau, chỉ vẽ một viền). Bấm viền/thanh trên của khối chọn layer, bấm thân chọn clip.
+- Header track ([timeline_panel.rs:1098](../../crates/gpufx-editor/src/ui/timeline_panel.rs#L1098)) giữ khoá/ẩn và kéo đổi thứ tự track.
+- Khối nhóm có nút mở rộng: mở thì hiện các track con thụt lề ngay dưới hàng của nhóm; thu gọn thì hiện một dải tóm tắt.
+- Kéo khối sang track khác hoặc vào trong nhóm đang mở.
 - Vùng âm thanh riêng phía dưới, có đường chia; clip video hiện dải sóng âm trong chính clip (tiếng theo clip).
 - Chọn, cuộn, mục mở giữ trong trạng thái phiên như hiện nay.
 
@@ -252,7 +268,6 @@ Giai đoạn 2 và 3 chạy song song trên hai nhánh từ giai đoạn 1; 4, 5
 
 ## Câu hỏi còn mở
 
-- Mốc thời gian keyframe và motion path của layer: đầu project (đề xuất) hay đầu clip đầu tiên của layer?
 - `fit: stretch` có cần không (hiện nay hình không bao giờ bị méo)?
 - Kéo một clip từ layer này sang layer khác: nội dung giữ `ClipContent`, nhưng hình sẽ nhảy vì khung khác; có cần bù để giữ vị trí trên màn hình không?
 - Nhóm có `kind` lọc nguồn không, hay nhóm nhận mọi loại con?
