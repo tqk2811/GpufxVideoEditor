@@ -163,7 +163,32 @@ pub fn layers_at_frame(project: &Project, frame: i64) -> Vec<Layer<'_>> {
         .iter()
         .enumerate()
         .filter(|(_, track)| !track.is_audio() && !track.hidden)
-        .filter_map(|(i, track)| content_at(track, t, output_aspect).map(|content| Layer { track: i, content: with_follow(project, i, content, t) }))
+        .filter_map(|(i, track)| content_at(track, t, output_aspect).and_then(without_empty_slots).map(|content| Layer { track: i, content: with_follow(project, i, content, t) }))
+        .collect()
+}
+
+/// `content` without the template slots that have no media yet, which draw nothing: a transition
+/// with one side empty shows the other side alone, a clip that is an empty slot shows nothing.
+/// The editor draws their placeholders over the preview itself.
+fn without_empty_slots(content: LayerContent<'_>) -> Option<LayerContent<'_>> {
+    match content {
+        LayerContent::Clip(sample) if sample.model.is_empty_slot() => None,
+        LayerContent::Transition { from, to, .. } if from.model.is_empty_slot() && to.model.is_empty_slot() => None,
+        LayerContent::Transition { from, to, .. } if from.model.is_empty_slot() => Some(LayerContent::Clip(to)),
+        LayerContent::Transition { from, to, .. } if to.model.is_empty_slot() => Some(LayerContent::Clip(from)),
+        content => Some(content),
+    }
+}
+
+/// The clips of `project` (not those inside compounds) that are template slots with no media,
+/// on tracks that are not hidden: what an export leaves out.
+pub fn empty_slots(project: &Project) -> Vec<crate::ClipKey> {
+    project
+        .tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, track)| !track.hidden)
+        .flat_map(|(track, lane)| lane.clips.iter().enumerate().filter(|(_, clip)| clip.is_empty_slot()).map(move |(clip, _)| crate::ClipKey { track, clip }))
         .collect()
 }
 

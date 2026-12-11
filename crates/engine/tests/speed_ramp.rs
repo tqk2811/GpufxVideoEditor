@@ -18,7 +18,7 @@ fn project_of(clips: Vec<engine::Clip>) -> Project {
         version: SUPPORTED_VERSION,
         output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::from_frame_duration(t(FRAME)).unwrap(), audio: None },
         tracks: vec![Track { kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
-        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(),
+        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None,
     }
 }
 

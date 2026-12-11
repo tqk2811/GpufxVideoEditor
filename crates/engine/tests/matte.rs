@@ -14,7 +14,7 @@ fn project_of(clips: Vec<engine::Clip>) -> Project {
         markers: Vec::new(),
         beats: Default::default(),
         motion_tracks: Vec::new(),
-        compounds: Vec::new(),
+        compounds: Vec::new(), template: None,
     }
 }
 

@@ -27,7 +27,13 @@ Gói hiệu ứng gpufx (manifest có `used_for` chứa `gpufx`, xem `external/F
 ## Bật/tắt
 
 - Danh sách gói tắt nằm ở `packages/disabled.json` của gốc user (mảng khoá). Đọc từ mọi gốc, chỉ ghi vào gốc user.
-- Gói tắt không được nạp ở đâu cả: mọi hàm quét thư viện bỏ qua nó, `ProjectPaths` không phân giải gói shader tắt (`package_path` trả `None`) và trả `AssetProblem::PackDisabled` cho asset của gói tắt. Editor, MCP và export đều đi qua các đường đó.
+- Gói tắt không được nạp ở đâu cả: mọi hàm quét thư viện bỏ qua nó, `ProjectPaths` không phân giải gói shader tắt (`package_path` trả `None`) và trả `AssetProblem::PackDisabled` cho asset của gói tắt. Editor, MCP và export đều đi qua các đường đó. Khoá tắt áp cả cho bản đi kèm project (bundle, template), TẠM (2026-12-11, chờ user chốt).
+
+## Thứ tự gốc gói của một project
+
+- Gói đi kèm luôn được ưu tiên (user chốt 2026-12-11): `ProjectPaths` tìm một khoá gói lần lượt ở `<tên project>.bundle/packages` cạnh project (nếu có), rồi `packages/` của template project được làm ra (`Project::template`, xem [spec-template-vi.md](spec-template-vi.md)), rồi gói kèm app, rồi gói user. Mã: `ProjectPaths::new`, `with_template`, `bundled_roots`, `installed_roots` trong `crates/d3d12-backend/src/paths.rs`.
+- Thư viện của editor (effect, sticker, âm thanh, font, animation, audio filter, kiểu chữ) đọc cùng thứ tự đó cho project đang mở, đọc lại khi các gốc đi kèm đổi (`library_roots`, `sync_project_paths` trong `crates/gpufx-editor/src/window.rs`). Tiến trình xuất nhận các gốc đó qua `--packages` (`export/child.rs`), vì nó chỉ thấy tệp project tạm.
+- Agent (`roots_only`) không tìm bundle cạnh project, chỉ tìm template đã cài.
 - Gỡ một gói thì xoá khoá của nó khỏi danh sách, để cài lại thì gói bật sẵn.
 
 ## Gỡ
@@ -47,13 +53,14 @@ Gói hiệu ứng gpufx (manifest có `used_for` chứa `gpufx`, xem `external/F
 - Lưu kèm (ô thứ nhất hoặc ô zip, hoặc mọi lần lưu khi đã có thư mục `<tên project>.bundle` cạnh project, kể cả lệnh "Lưu" không mở hộp thoại) thì mỗi lần lưu project chép các gói project dùng vào `<thư mục project>/<tên project>.bundle/packages/<khoá>`, tức thư mục `packages` có dạng một gốc gói. Mọi tệp project đọc (video, âm thanh, ảnh, font, texture chữ, media của motion track) cũng được đưa vào `<tên project>.bundle/media/{video,audio,images,fonts,subtitles,other}/`, giữ tên gốc (trùng tên với tệp khác thì thêm ` (2)`, ` (3)`…), cùng ổ thì tạo hard link, khác ổ thì chép giữ thời gian sửa; bản đã khớp kích thước và thời gian sửa thì bỏ qua. Sau đó project trỏ vào các bản trong bundle (lưu dạng tương đối). Tệp thiếu được báo, không chặn việc lưu. Mã ở `crates/gpufx-editor/src/project_bundle.rs`. Chép vào thư mục tạm rồi đổi tên, thay bản cũ chỉ khi bản mới đã chép xong. Lỗi chép không làm hỏng việc lưu project, chỉ báo lỗi.
 - Đóng gói zip: sau khi lưu JSON và bundle, ghi `<tên project>.zip.gpufxproj` cạnh project (bên trong là zip thường) chứa file project và cả cây `<tên project>.bundle/`, đường dẫn tương đối dùng `/`, bỏ qua thư mục tạm `.copying`. Ghi ra file `.partial` rồi đổi tên. Media đã nén (mp4, mov, mkv, webm, mp3, aac, m4a, jpg, png, webp, zip…) lưu dạng Stored, còn lại deflate. Lỗi tạo zip không làm hỏng việc lưu, chỉ báo lỗi.
 - Mở: hộp thoại Mở nhận `*.gpufxproj`, `*.json` và `*.zip`. File bắt đầu bằng header zip được giải nén, bất kể đuôi (`.json.gpufxproj` mà nội dung là zip vẫn giải nén; `.zip.gpufxproj` mà nội dung là JSON thì đọc như JSON) (trên luồng đọc project) vào thư mục `<tên project>` cạnh nó; thư mục đó đã có và không rỗng thì dùng `<tên project> (2)`, `(3)`… Mục zip có đường dẫn tuyệt đối, ổ đĩa hoặc `..` làm hỏng cả lần giải nén. Sau đó mở file project duy nhất ở gốc thư mục (không có hoặc có nhiều hơn một thì báo lỗi).
-- Khi đường dẫn project đổi (mở, lưu thành), editor tìm các gói project dùng mà không gốc nào có (kể cả gói đang tắt) nhưng bản sao có; nếu có thì mở cửa sổ quản lý gói với dòng đề nghị "Cài từ bản sao". Cài là chép từ bản sao vào cùng khoá dưới gốc user, giữ nguyên gói user đã có.
+- Khi đường dẫn project đổi (mở, lưu thành), editor tìm các gói project dùng mà không gốc đã cài nào có (kể cả gói đang tắt) nhưng bản sao có; nếu có thì mở cửa sổ quản lý gói với dòng đề nghị "Cài từ bản sao". Project đã dùng bản sao rồi (mục trên); cài chỉ để gói có trong thư viện cho project khác. Cài là chép từ bản sao vào cùng khoá dưới gốc user, giữ nguyên gói user đã có.
+- Lưu kèm chép bản project đang dùng: gói lấy từ template thì chép bản của template; gói đã nằm trong bundle thì giữ, không chép đè bằng bản đã cài (`backup_used_packs`).
 - Khoá lấy từ project được kiểm từng phần (không `..`, không ổ đĩa, tên hợp lệ trên Windows) trước khi ghép đường dẫn.
 
 ## Giao diện
 
 - Nút mở: menu File > "Quản lý gói...". Cửa sổ egui `Window` không modal, giữ theme hiện tại.
-- Tab: Hiệu ứng, Chuyển cảnh, Kiểu chữ, Kiểu phụ đề, Animation, Sticker, Hiệu ứng âm thanh, Nhạc, Font. Cột: bật, tên, phiên bản, nguồn, số mục, dung lượng, nút Mở thư mục và Gỡ. Ô lọc theo tên, id, phiên bản.
+- Tab: Hiệu ứng, Chuyển cảnh, Kiểu chữ, Kiểu phụ đề, Animation, Sticker, Hiệu ứng âm thanh, Nhạc, Font, Template. Cột: bật, tên, phiên bản, nguồn, số mục, dung lượng, nút Mở thư mục và Gỡ. Ô lọc theo tên, id, phiên bản.
 - Danh sách được đọc trên luồng riêng vì đọc gói shader phải mở gói.
 
 ## MCP

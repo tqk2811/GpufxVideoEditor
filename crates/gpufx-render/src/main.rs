@@ -182,11 +182,12 @@ fn run() -> Result<(), Failure> {
         watch_stdin(cancel.clone(), arguments.cancel_on_stdin_eof);
     }
 
+    // The packs the project brings (its bundle, its template) come before the installed ones.
+    let paths = Arc::new(ProjectPaths::new(&arguments.project, arguments.package_roots.clone()).with_template(project.template.as_deref()));
     // The presets of the clip animation packs, which the editor that started this export reads too.
-    engine::set_pack_presets(d3d12_backend::read_pack_presets(&arguments.package_roots));
+    engine::set_pack_presets(d3d12_backend::read_pack_presets(paths.package_roots()));
     // The same for the audio filter packs, so the sound of the export is the sound of the preview.
-    engine::set_audio_filters(d3d12_backend::read_audio_filters(&arguments.package_roots));
-    let paths = Arc::new(ProjectPaths::new(&arguments.project, arguments.package_roots.clone()));
+    engine::set_audio_filters(d3d12_backend::read_audio_filters(paths.package_roots()));
     let has_audio = project.output.audio.is_some();
     let total = frame_count(&project);
     let job = ExportJob { project, project_file: Some(arguments.project.clone()), paths, out: arguments.out.clone(), encoder: arguments.encoder, hashes: arguments.hashes, keyframe_interval: arguments.keyframe_interval, overwrite: arguments.overwrite };

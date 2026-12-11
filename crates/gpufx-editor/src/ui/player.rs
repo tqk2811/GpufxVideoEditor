@@ -34,6 +34,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
     draw_picture(ui, area, preview, split_of(state));
     let output = &state.project().output;
     let frame = picture_rect(area, (output.width, output.height));
+    // The slots of a template with no media yet: the picture has nothing there.
+    super::slot_overlay::show(ui, state, frame);
     // While a box is drawn for a new motion track, the placement frame steps aside.
     // While a censor region is drawn, the drawing takes the picture.
     if super::censor_overlay::drawing(state) {

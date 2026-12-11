@@ -29,6 +29,7 @@ use crate::packages::{classify, PackageKind};
 use crate::sticker_install::STICKER_TYPE;
 use crate::subtitle_style_install::SUBTITLE_STYLE_TYPE;
 use crate::audio_filter_install::AUDIO_FILTER_TYPE;
+use crate::template_install::TEMPLATE_TYPE;
 use crate::text_style_install::TEXT_STYLE_TYPE;
 
 /// The folder under `packages` that a removed pack is moved to before it is deleted.
@@ -36,7 +37,7 @@ const REMOVING_FOLDER: &str = ".remove-tmp";
 /// The folder under `packages` that a restored pack is copied to before it is renamed into place.
 const RESTORING_FOLDER: &str = ".restore-tmp";
 /// What is added to the stem of a project file to name the folder of its pack copies.
-pub const BACKUP_SUFFIX: &str = ".bundle";
+pub const BACKUP_SUFFIX: &str = d3d12_backend::BUNDLE_SUFFIX;
 /// The folder of shader packages under `packages`.
 const GPUFX_FOLDER: &str = "gpufx";
 
@@ -54,10 +55,11 @@ pub enum PackTab {
     Sfx,
     Music,
     Font,
+    Template,
 }
 
 impl PackTab {
-    pub const ALL: [PackTab; 10] = [Self::Effect, Self::Transition, Self::TextStyle, Self::SubtitleStyle, Self::ClipAnimation, Self::AudioFilter, Self::Sticker, Self::Sfx, Self::Music, Self::Font];
+    pub const ALL: [PackTab; 11] = [Self::Effect, Self::Transition, Self::TextStyle, Self::SubtitleStyle, Self::ClipAnimation, Self::AudioFilter, Self::Sticker, Self::Sfx, Self::Music, Self::Font, Self::Template];
 
     /// The name the agent uses for the tab.
     pub fn code(self) -> &'static str {
@@ -72,6 +74,7 @@ impl PackTab {
             Self::Sfx => AudioPackKind::Sfx.name(),
             Self::Music => AudioPackKind::Music.name(),
             Self::Font => FONT_TYPE,
+            Self::Template => TEMPLATE_TYPE,
         }
     }
 
@@ -112,7 +115,8 @@ pub struct InstalledPack {
     pub problem: Option<String>,
     /// A root searched earlier holds a pack of the same key, which is the one used.
     pub shadowed: bool,
-    /// The English search tags of a wrapped shader package's `manifest.json`; empty for other packs.
+    /// The English search tags of a wrapped shader package's or a template's `manifest.json`; empty
+    /// for other packs.
     pub tags: Vec<String>,
     /// The pack's name, description and tags in the languages it brings (`i18n/<code>.json`).
     pub i18n: Localized,
@@ -161,7 +165,7 @@ pub fn list_installed_with(roots: &[PathBuf], user_root: Option<&Path>, read: im
             };
             found.push(pack);
         }
-        let folder_types: [(PackTab, &str, Vec<ListedPack>); 8] = [
+        let folder_types: [(PackTab, &str, Vec<ListedPack>); 9] = [
             (PackTab::TextStyle, TEXT_STYLE_TYPE, crate::text_style_install::list_installed(root)),
             (PackTab::SubtitleStyle, SUBTITLE_STYLE_TYPE, crate::subtitle_style_install::list_installed(root)),
             (PackTab::ClipAnimation, CLIP_ANIMATION_TYPE, crate::clip_animation_install::list_installed(root)),
@@ -170,6 +174,7 @@ pub fn list_installed_with(roots: &[PathBuf], user_root: Option<&Path>, read: im
             (PackTab::Sfx, AudioPackKind::Sfx.name(), crate::asset_install::list_installed(root, AudioPackKind::Sfx)),
             (PackTab::Music, AudioPackKind::Music.name(), crate::asset_install::list_installed(root, AudioPackKind::Music)),
             (PackTab::Font, FONT_TYPE, crate::font_install::list_installed(root)),
+            (PackTab::Template, TEMPLATE_TYPE, crate::template_install::list_installed(root)),
         ];
         for (tab, type_folder, listed) in folder_types {
             for pack in listed {
@@ -185,6 +190,8 @@ pub fn list_installed_with(roots: &[PathBuf], user_root: Option<&Path>, read: im
             pack.i18n = translations.pack();
             if is_shader_key(&pack.key) {
                 pack.tags = d3d12_backend::read_wrapper(&pack.path).and_then(Result::ok).map(|wrapper| wrapper.tags).unwrap_or_default();
+            } else if pack.tab == PackTab::Template {
+                pack.tags = crate::template_install::tags_of(&pack.path);
             }
             // A content pack holds one item; its manifest names the set it was cut from.
             pack.collection = if pack.path.is_dir() && !is_shader_key(&pack.key) {
@@ -375,8 +382,7 @@ fn is_pack(path: &Path) -> bool {
 
 /// `<folder>/<project stem>.bundle`: the copies of the packs and the media a project uses.
 pub fn backup_folder(project_file: &Path) -> PathBuf {
-    let stem = crate::project_zip::project_stem(project_file);
-    project_file.with_file_name(format!("{stem}{BACKUP_SUFFIX}"))
+    d3d12_backend::bundle_folder(project_file)
 }
 
 /// Hard links the file `from` at `to`, which must not exist, when both are on one volume; else
@@ -456,8 +462,10 @@ fn copy_into_place_with(from: &Path, to: &Path, working: &Path, rename: impl Fn(
     result
 }
 
-/// Copies every installed pack `project` uses next to `project_file` (see [`backup_folder`]),
-/// replacing older copies. Returns how many were copied.
+/// Copies every pack `project` uses next to `project_file` (see [`backup_folder`]), replacing older
+/// copies: the copy the project resolves to, so a pack its template brings is saved rather than an
+/// installed one of the same key. A pack the bundle already holds is the copy used and stays.
+/// Returns how many were copied.
 pub fn backup_used_packs(project: &Project, paths: &ProjectPaths, project_file: &Path) -> Result<usize, String> {
     let folder = backup_folder(project_file);
     let packages = folder.join("packages");
@@ -466,6 +474,9 @@ pub fn backup_used_packs(project: &Project, paths: &ProjectPaths, project_file: 
     for key in used_keys(project, paths) {
         let Some(from) = installed_path(paths.package_roots(), &key) else { continue };
         let to = packages.join(&key);
+        if from.starts_with(&packages) {
+            continue;
+        }
         if !safe_key(&key) || !to.starts_with(&packages) || to.components().any(|part| !matches!(part, Component::Normal(_) | Component::Prefix(_) | Component::RootDir)) {
             continue;
         }
@@ -475,14 +486,15 @@ pub fn backup_used_packs(project: &Project, paths: &ProjectPaths, project_file: 
     Ok(copied)
 }
 
-/// The packs `project` uses that no root holds, turned off or not, but its copy next to
-/// `project_file` does.
+/// The packs `project` uses that no installed root holds, turned off or not, but its copy next to
+/// `project_file` does. The project already uses that copy (see [`ProjectPaths`]); installing it
+/// only puts the pack in the user's library.
 pub fn packs_to_restore(project: &Project, paths: &ProjectPaths, project_file: &Path) -> Vec<String> {
     let packages = backup_folder(project_file).join("packages");
     if !packages.is_dir() {
         return Vec::new();
     }
-    used_keys(project, paths).into_iter().filter(|key| safe_key(key) && installed_path(paths.package_roots(), key).is_none() && is_pack(&packages.join(key))).collect()
+    used_keys(project, paths).into_iter().filter(|key| safe_key(key) && installed_path(paths.installed_roots(), key).is_none() && is_pack(&packages.join(key))).collect()
 }
 
 /// Installs the copies of `keys` next to `project_file` into the user's root; a pack the user's
@@ -638,14 +650,14 @@ mod tests {
     }
 
     fn clip(source: &str) -> Clip {
-        Clip { source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
+        Clip { source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, ramp: None, freeze: false }
     }
 
     fn project_using(effect: &str) -> Project {
         let mut sticker = clip("asset:sticker/mine/images/a.png");
         sticker.effects.push(Effect { package: effect.to_owned(), params: Default::default(), keyframes: Default::default(), region: None });
         let track = Track { kind: TrackKind::Video, clips: vec![clip("video.mp4"), sticker], transitions: Vec::new(), locked: false, hidden: false, subtitle: None };
-        Project { version: engine::SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![track], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new() }
+        Project { version: engine::SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![track], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None }
     }
 
     #[test]

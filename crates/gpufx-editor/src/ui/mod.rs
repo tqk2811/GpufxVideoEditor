@@ -19,6 +19,8 @@ mod text_inspector;
 mod text_layers;
 mod player;
 mod recovery_dialog;
+mod slot_overlay;
+pub mod template_apply;
 pub mod theme;
 mod timeline_panel;
 mod top_bar;
@@ -95,6 +97,13 @@ pub enum UiRequest {
     OpenPackFolder { index: usize },
     /// Installs the packs the open project needs from the copy saved beside it.
     RestorePacks,
+    /// Opens the list of installed templates (File > New from template).
+    OpenTemplatePicker,
+    /// Opens the template dialog on pack `index` of the package manager's list.
+    UseTemplate { index: usize },
+    /// Puts the project the template dialog made in place of the open one, asking first when that
+    /// one has unsaved changes.
+    NewFromTemplate,
     /// Moves, resizes, minimises, maximises or closes the main window (`None`) or floating window
     /// `window`, as the title bar it does not have would.
     Window { window: Option<u64>, command: WindowCommand },
@@ -130,6 +139,8 @@ pub fn show_pass(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
     if pass.first {
         begin_frame(root.ctx(), state);
     }
+    // The template dialog takes the files dropped while it is up.
+    template_apply::take_drops(state);
     handle_shortcuts(root.ctx(), state, requests);
     match pass.window {
         None if state.ui.fullscreen => {
@@ -146,6 +157,7 @@ pub fn show_pass(root: &mut egui::Ui, state: &mut EditorState, requests: &mut Ve
         if state.ui.mcp.open {
             mcp_settings::show(root.ctx(), state, requests);
         }
+        template_apply::show(root.ctx(), state, requests, preview);
         if !state.ui.recovery_offers.is_empty() {
             recovery_dialog::show(root.ctx(), state, requests);
         }

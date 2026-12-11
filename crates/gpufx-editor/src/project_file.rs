@@ -54,9 +54,23 @@ pub fn package_roots() -> Vec<PathBuf> {
     shipped.into_iter().chain(user_package_root()).collect()
 }
 
-/// The paths of the project stored in `file`, or of an unsaved one.
-pub fn project_paths(file: Option<&Path>, package_roots: &[PathBuf]) -> ProjectPaths {
-    ProjectPaths::new(file.unwrap_or_else(|| Path::new(UNSAVED_PROJECT_FILE)), package_roots.to_vec())
+/// The paths of the project stored in `file`, or of an unsaved one, made from the installed
+/// template `template` when it names one: the packs of its bundle and of that template are looked
+/// for before the installed ones (see [`ProjectPaths::with_template`]).
+pub fn project_paths(file: Option<&Path>, template: Option<&str>, package_roots: &[PathBuf]) -> ProjectPaths {
+    ProjectPaths::new(file.unwrap_or_else(|| Path::new(UNSAVED_PROJECT_FILE)), package_roots.to_vec()).with_template(template)
+}
+
+/// The template the project text `text` was made from, read before the project is checked
+/// against the packs: its packs are found only once it is known. `None` when the text names none
+/// or does not read.
+pub fn template_of(text: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Peek {
+        #[serde(default)]
+        template: Option<String>,
+    }
+    serde_json::from_slice::<Peek>(d3d12_backend::strip_bom(text.as_bytes())).ok().and_then(|peek| peek.template)
 }
 
 /// The normal parts of `path`, lower-cased as Windows compares them.
@@ -238,13 +252,13 @@ pub fn parse_project(text: &str, file: &Path, resolver: &dyn Resolver) -> Result
 /// Reads and validates the project in `file`. Nothing else changes on failure.
 pub fn load_project_file(file: &Path, package_roots: &[PathBuf]) -> Result<Project, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("reading {}: {e}", file.display()))?;
-    parse_project(&text, file, &project_paths(Some(file), package_roots))
+    parse_project(&text, file, &project_paths(Some(file), template_of(&text).as_deref(), package_roots))
 }
 
 /// [`load_project_file`] for what an agent opens: packages come only from `package_roots`.
 pub fn load_project_file_for_agent(file: &Path, package_roots: &[PathBuf]) -> Result<Project, String> {
     let text = std::fs::read_to_string(file).map_err(|e| format!("reading {}: {e}", file.display()))?;
-    parse_project(&text, file, &ProjectPaths::roots_only(file, package_roots.to_vec()))
+    parse_project(&text, file, &ProjectPaths::roots_only(file, package_roots.to_vec()).with_template(template_of(&text).as_deref()))
 }
 
 #[cfg(test)]
@@ -260,12 +274,12 @@ mod tests {
     }
 
     fn clip(source: String, start: i64) -> Clip {
-        Clip { source, start: Time::from_ticks(start), source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
+        Clip { source, start: Time::from_ticks(start), source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, ramp: None, freeze: false }
     }
 
     fn project(sources: Vec<String>) -> Project {
         let clips = sources.into_iter().enumerate().map(|(i, source)| clip(source, i as i64 * 900)).collect();
-        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new() }
+        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None }
     }
 
     #[test]
@@ -547,7 +561,7 @@ mod tests {
 
     #[test]
     fn paths_follow_the_project_file() {
-        let paths = project_paths(Some(Path::new(r"D:\work\a.json")), &[]);
+        let paths = project_paths(Some(Path::new(r"D:\work\a.json")), None, &[]);
         assert_eq!(paths.source_path("b.mp4"), PathBuf::from(r"D:\work\b.mp4"));
     }
 }

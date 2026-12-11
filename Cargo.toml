@@ -10,3 +10,29 @@ edition = "2021"
 
 [profile.release]
 debug = "line-tables-only"
+
+# These crates are built optimized in debug builds too. At opt-level 0 or 1 rustc exports every
+# generic instantiation of a crate from the dylib holding it ("share generics"), and with them
+# gpufx_shared.dll came within a few symbols of the 65535 an MSVC DLL can have (LNK1189). Moving
+# them into another dylib does not help: the instantiations gpufx-text makes still land in the DLL
+# holding gpufx-text. Optimized, a crate keeps its instantiations to itself.
+[profile.dev.package.gpufx-text]
+opt-level = 2
+[profile.dev.package.cosmic-text]
+opt-level = 2
+[profile.dev.package.read-fonts]
+opt-level = 2
+[profile.dev.package.skrifa]
+opt-level = 2
+[profile.dev.package.swash]
+opt-level = 2
+[profile.dev.package.ttf-parser]
+opt-level = 2
+[profile.dev.package.harfrust]
+opt-level = 2
+[profile.dev.package.font-types]
+opt-level = 2
+[profile.dev.package.zeno]
+opt-level = 2
+[profile.dev.package.rustfft]
+opt-level = 2

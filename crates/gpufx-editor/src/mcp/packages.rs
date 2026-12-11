@@ -66,6 +66,7 @@ fn install(host: &mut dyn PackageHost, file: &Path) -> AgentResult {
         ImportOutcome::SubtitleStyleInstalled(pack) => ("subtitle_style", pack.id, pack.name),
         ImportOutcome::AudioFilterInstalled(pack) => ("audio_filter", pack.id, pack.name),
         ImportOutcome::FontInstalled(pack) => ("font", pack.id, pack.name),
+        ImportOutcome::TemplateInstalled(pack) => ("template", pack.id, pack.name),
     };
     host.reload();
     Ok(json!({ "installed": true, "type": kind, "id": id, "name": name }))

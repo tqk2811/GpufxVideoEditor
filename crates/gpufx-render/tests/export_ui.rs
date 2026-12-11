@@ -38,7 +38,7 @@ fn hardware_gpu() -> Option<Arc<Gpu>> {
 }
 
 fn clip(path: &Path, start: i64, duration: i64) -> Clip {
-    Clip { source: path.to_string_lossy().into_owned(), start: Time::from_ticks(start), source_in: Time::ZERO, duration: Time::from_ticks(duration), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
+    Clip { source: path.to_string_lossy().into_owned(), start: Time::from_ticks(start), source_in: Time::ZERO, duration: Time::from_ticks(duration), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, ramp: None, freeze: false }
 }
 
 fn project_with_transition_and_sound() -> Project {
@@ -49,14 +49,14 @@ fn project_with_transition_and_sound() -> Project {
         version: SUPPORTED_VERSION,
         output: Output { width: CLIP_WIDTH, height: CLIP_HEIGHT, frame_rate: engine::FrameRate::from_frame_duration(Time::from_ticks(FRAME)).unwrap(), audio: Some(AudioOutput { sample_rate: 48_000, channels: 2, bitrate: 192_000 }) },
         tracks: vec![Track { kind: TrackKind::Video, clips, transitions, locked: false, hidden: false, subtitle: None }],
-        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(),
+        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None,
     }
 }
 
 fn export_job(file: &Path, out: &Path, hashes: Option<&Path>) -> ExportJob {
     let roots = package_roots();
     let project = load_project_file(file, &roots).expect("the saved project opens");
-    ExportJob { project, project_file: Some(file.to_path_buf()), paths: Arc::new(project_paths(Some(file), &roots)), out: out.to_path_buf(), encoder: EncoderChoice::default(), hashes: hashes.map(Path::to_path_buf), keyframe_interval: None, overwrite: true }
+    ExportJob { project, project_file: Some(file.to_path_buf()), paths: Arc::new(project_paths(Some(file), None, &roots)), out: out.to_path_buf(), encoder: EncoderChoice::default(), hashes: hashes.map(Path::to_path_buf), keyframe_interval: None, overwrite: true }
 }
 
 /// Starts the UI's worker on `file`, already past the wait for the preview.

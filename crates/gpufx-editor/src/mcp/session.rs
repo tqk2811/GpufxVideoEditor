@@ -63,6 +63,7 @@ struct FileHost {
 struct CaptureRig {
     file: Option<PathBuf>,
     size: (u32, u32),
+    template: Option<String>,
     compositor: D3d12Compositor,
     renderer: FrameRenderer<D3d12Compositor>,
 }
@@ -97,12 +98,12 @@ impl FileHost {
         let gpu = self.gpu()?;
         let file = self.state.project_file().map(PathBuf::from);
         let size = (project.output.width, project.output.height);
-        if !self.rig.as_ref().is_some_and(|rig| rig.file == file && rig.size == size) {
+        if !self.rig.as_ref().is_some_and(|rig| rig.file == file && rig.size == size && rig.template == project.template) {
             self.rig = None;
             let anchor = file.clone().unwrap_or_else(|| PathBuf::from("unsaved.json"));
-            let paths = Arc::new(ProjectPaths::roots_only(&anchor, self.roots.clone()));
+            let paths = Arc::new(ProjectPaths::roots_only(&anchor, self.roots.clone()).with_template(project.template.as_deref()));
             let compositor = D3d12Compositor::new(gpu.clone(), paths, size.0, size.1).map_err(gpu_error)?;
-            self.rig = Some(CaptureRig { file, size, compositor, renderer: FrameRenderer::default() });
+            self.rig = Some(CaptureRig { file, size, template: project.template.clone(), compositor, renderer: FrameRenderer::default() });
         }
         let rig = self.rig.as_mut().expect("just built");
         let mut rgba = Vec::new();
@@ -131,7 +132,7 @@ impl AgentHost for FileHost {
 
     fn paths(&self) -> Arc<ProjectPaths> {
         let anchor = self.state.project_file().map_or_else(|| PathBuf::from("unsaved.json"), PathBuf::from);
-        Arc::new(ProjectPaths::roots_only(&anchor, self.roots.clone()))
+        Arc::new(ProjectPaths::roots_only(&anchor, self.roots.clone()).with_template(self.state.project().template.as_deref()))
     }
 
     fn export_out(&self) -> Option<PathBuf> {

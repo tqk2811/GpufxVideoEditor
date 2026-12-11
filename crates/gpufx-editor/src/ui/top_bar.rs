@@ -95,6 +95,10 @@ fn file_menu(ui: &mut egui::Ui, language: Language, theme_choice: theme::ThemeCh
                     ui.close();
                 }
             }
+            if ui.button(language.t(Message::MenuNewFromTemplate)).clicked() {
+                requests.push(UiRequest::OpenTemplatePicker);
+                ui.close();
+            }
             recent_menu(ui, language, recent, requests);
             ui.add_enabled_ui(!in_launcher, |ui| {
                 for (label, request) in [(Message::MenuSave, UiRequest::SaveProject), (Message::MenuSaveAs, UiRequest::SaveProjectAs), (Message::MenuCloseProject, UiRequest::CloseProject)] {

@@ -56,8 +56,8 @@ const MIN_FRAME_GAP: Duration = Duration::from_millis(8);
 /// How often the export bar moves.
 const EXPORT_REPAINT: Duration = Duration::from_millis(100);
 
-const MEDIA_EXTENSIONS: [&str; 15] = ["mp4", "mov", "mkv", "webm", "avi", "m4v", "mp3", "wav", "m4a", "flac", "png", "jpg", "jpeg", "webp", "gif"];
-const AUDIO_EXTENSIONS: [&str; 6] = ["mp3", "wav", "m4a", "flac", "aac", "ogg"];
+pub(crate) const MEDIA_EXTENSIONS: [&str; 15] = ["mp4", "mov", "mkv", "webm", "avi", "m4v", "mp3", "wav", "m4a", "flac", "png", "jpg", "jpeg", "webp", "gif"];
+pub(crate) const AUDIO_EXTENSIONS: [&str; 6] = ["mp3", "wav", "m4a", "flac", "aac", "ogg"];
 
 /// Hidden check of the frame path: names a media file to open at one second, and the app reports
 /// the first frame it shows on stdout and exits a few seconds later. Debug builds only.
@@ -166,6 +166,10 @@ struct Session {
     paths_file: Option<PathBuf>,
     /// `recent.json`, the history of projects opened (see [`crate::recent`]).
     recent_file: Option<PathBuf>,
+    /// The template the project the paths were built for was made from.
+    paths_template: Option<String>,
+    /// The paths of the template dialog's preview, by the template they were made for.
+    template_paths: Option<(Option<String>, Arc<ProjectPaths>)>,
     /// The title now on the window.
     title: String,
     catalog: Option<Receiver<Catalog>>,
@@ -280,7 +284,7 @@ impl Session {
         state.ui.proxy_mode = proxy_mode;
         let proxies_window = session_window.clone();
         let proxies = ProxyManager::start(ChildProxyMaker { tool: sibling_render_exe(), package_roots: package_roots.clone() }, proxy_folder(), proxy_mode, Some(Arc::new(move || proxies_window.request_redraw())));
-        let paths = Arc::new(project_paths(None, &package_roots));
+        let paths = Arc::new(project_paths(None, None, &package_roots));
         state.visuals.get_mut().set_paths(paths.clone());
         state.font_paths = ProjectPaths::roots_only(Path::new(crate::editor::FONT_PATHS_FILE), package_roots.clone());
         let visuals_window = session_window.clone();
@@ -337,6 +341,8 @@ impl Session {
             paths,
             paths_file: None,
             recent_file: crate::recent::default_file(),
+            paths_template: None,
+            template_paths: None,
             title: String::new(),
             catalog: Some(catalog),
             audio_library: Some(audio_library),
@@ -789,7 +795,7 @@ impl Session {
         self.state.finish_agent_export(&outcome);
         let out = self.export_out.take().unwrap_or_default();
         let status = match outcome {
-            ExportOutcome::Finished(report) => Status::Info(finished_message(&report, &out, self.state.project().output.audio.is_some())),
+            ExportOutcome::Finished(report) => crate::export::finished_status(finished_message(&report, &out, self.state.project().output.audio.is_some()), &out, self.state.project()),
             ExportOutcome::Cancelled => Status::Info(Message::ExportCancelled),
             ExportOutcome::Failed(message) => Status::Error(message),
         };
@@ -810,11 +816,20 @@ impl Session {
         if self.state.is_exporting() {
             return;
         }
-        let compare = self.state.ui.compare;
+        // While the template dialog is up, the preview shows the template as filled, at the
+        // dialog's time; it has revisions of its own (see `TemplateSession::preview_revision`).
+        let template = self.state.ui.template_apply.session.as_ref().map(|session| (session.preview_revision(), session.project().clone(), session.time));
+        let compare = if template.is_some() { crate::preview::CompareMode::Off } else { self.state.ui.compare };
         // Each comparison mode is a project state of its own for the requests.
-        let revision = crate::preview::compare_revision(self.state.revision(), compare);
-        let due = frame_index(self.state.project(), self.state.playhead());
-        let run = self.playback.as_ref().filter(|_| self.state.is_playing()).map(|playback| PlaybackRun { started: playback.thread().shared().run(), revision });
+        let revision = match &template {
+            Some((revision, _, _)) => *revision,
+            None => crate::preview::compare_revision(self.state.revision(), compare),
+        };
+        let due = match &template {
+            Some((_, project, time)) => frame_index(project, *time),
+            None => frame_index(self.state.project(), self.state.playhead()),
+        };
+        let run = self.playback.as_ref().filter(|_| self.state.is_playing() && template.is_none()).map(|playback| PlaybackRun { started: playback.thread().shared().run(), revision });
         let frame = self.playback_frames.pick(run, due);
         // While playing, a fast clip may show only keyframes; when playback stops the frame under
         // the playhead is asked for again, so the exact frame replaces the approximate one.
@@ -824,8 +839,15 @@ impl Session {
         if !self.tracker.should_send(revision, frame) {
             return;
         }
+        // The template's own packs come before the installed ones, as in the project it makes.
+        let paths = match &template {
+            Some((_, project, _)) => self.template_preview_paths(project.template.as_deref()),
+            None => self.preview_paths.clone(),
+        };
         let stale = self.snapshot.as_ref().is_none_or(|(known, _, _)| *known != revision);
-        if stale {
+        if let (true, Some((_, project, _))) = (stale, &template) {
+            self.snapshot = Some((revision, project.clone(), None));
+        } else if stale {
             let project = self.state.project();
             // Preview only: the export takes the project from the state, never from here.
             let (shown, original) = match compare {
@@ -836,8 +858,21 @@ impl Session {
             self.snapshot = Some((revision, Arc::new(shown), original));
         }
         if let Some((_, project, original)) = &self.snapshot {
-            self.preview.request(PreviewRequest { revision, project: project.clone(), paths: self.preview_paths.clone(), frame, playing: run.is_some(), original: original.clone() });
+            self.preview.request(PreviewRequest { revision, project: project.clone(), paths, frame, playing: run.is_some(), original: original.clone() });
         }
+    }
+
+    /// The paths the template dialog previews with: an unsaved project made from `template`, kept
+    /// while the template stays the same.
+    fn template_preview_paths(&mut self, template: Option<&str>) -> Arc<ProjectPaths> {
+        if let Some((known, paths)) = &self.template_paths {
+            if known.as_deref() == template {
+                return paths.clone();
+            }
+        }
+        let paths = Arc::new(project_paths(None, template, &self.package_roots));
+        self.template_paths = Some((template.map(str::to_owned), paths.clone()));
+        paths
     }
 
     /// Records the outcome of a resize. A failure is shown; once it is gone, so is its message.
@@ -1006,19 +1041,29 @@ impl Session {
     /// Keeps the shared paths with the file the project now belongs to. Audio threads hold the old
     /// paths, so playback is closed here and, if it was running, reopened from the playhead.
     fn sync_project_paths(&mut self) {
-        if self.paths_file.as_deref() == self.state.project_file() {
+        let same_file = self.paths_file.as_deref() == self.state.project_file();
+        if same_file && self.paths_template.as_deref() == self.state.project().template.as_deref() {
             return;
         }
-        match self.state.project_file().map(Path::to_path_buf) {
-            Some(file) => {
-                if !self.state.claim_project_lock(&file) {
-                    self.state.report_refused(Message::ProjectInUse(file.display().to_string()));
+        if !same_file {
+            match self.state.project_file().map(Path::to_path_buf) {
+                Some(file) => {
+                    if !self.state.claim_project_lock(&file) {
+                        self.state.report_refused(Message::ProjectInUse(file.display().to_string()));
+                    }
                 }
+                None => self.state.release_project_lock(),
             }
-            None => self.state.release_project_lock(),
         }
         self.paths_file = self.state.project_file().map(Path::to_path_buf);
+        self.paths_template = self.state.project().template.clone();
+        let bundled_before = self.paths.bundled_roots().to_vec();
         self.build_paths();
+        if self.paths.bundled_roots() != bundled_before {
+            // The packs the project brings join the libraries, so its animations and audio
+            // filters play from them as well.
+            self.packs_changed();
+        }
         self.state.visuals.get_mut().set_paths(self.paths.clone());
         self.offer_pack_restore();
         // The audio played on since this frame polled it, so catch up first.
@@ -1365,7 +1410,7 @@ impl Session {
         // The copy holds absolute sources; missing ones are refused as when opening a project.
         let loaded = store.project_text(&claimed).and_then(|text| {
             let file = offer.original.clone().unwrap_or_else(|| store.project_file(&claimed));
-            parse_project(&text, &file, &project_paths(offer.original.as_deref(), &self.package_roots))
+            parse_project(&text, &file, &project_paths(offer.original.as_deref(), crate::project_file::template_of(&text).as_deref(), &self.package_roots))
         });
         let project = match loaded {
             Ok(project) => project,
@@ -1407,7 +1452,7 @@ impl Session {
             let _ = self.write_project(file, choice, Vec::new());
             return;
         }
-        let paths = project_paths(Some(&file), &self.package_roots);
+        let paths = project_paths(Some(&file), self.state.project().template.as_deref(), &self.package_roots);
         let window = self.window.clone();
         match crate::project_bundle::BundleJob::start(self.state.project().clone(), paths, file.clone(), move || window.request_redraw()) {
             Ok(job) => {
@@ -1653,16 +1698,17 @@ impl Session {
                 self.font_pack_installed();
                 self.refresh_pack_list_if_open();
             }
+            Action::TemplateInstalled => self.packs_changed(),
             Action::ClipAnimationPackInstalled => {
-                self.clip_animation_library = Some(spawn_clip_animation_scan(self.package_roots.clone(), self.window.clone()));
+                self.clip_animation_library = Some(spawn_clip_animation_scan(self.library_roots(), self.window.clone()));
                 self.refresh_pack_list_if_open();
             }
             Action::TextStylePackInstalled => {
-                self.text_style_library = Some(spawn_text_style_scan(self.package_roots.clone(), self.window.clone()));
+                self.text_style_library = Some(spawn_text_style_scan(self.library_roots(), self.window.clone()));
                 self.refresh_pack_list_if_open();
             }
             Action::AudioFilterPackInstalled => {
-                self.state.audio_filter_library = crate::audio_filter_library::load_audio_filters(&self.package_roots);
+                self.state.audio_filter_library = crate::audio_filter_library::load_audio_filters(&self.library_roots());
                 self.refresh_pack_list_if_open();
             }
             Action::SaveTo(path, choice) => self.save_project(path, choice),
@@ -1724,7 +1770,13 @@ impl Session {
     /// Builds the paths of the open project again: the originals for everyone, and the preview's
     /// copy with the proxies ready now.
     fn build_paths(&mut self) {
-        (self.paths, self.preview_paths) = session_paths(project_paths(self.paths_file.as_deref(), &self.package_roots), self.proxies.proxies());
+        (self.paths, self.preview_paths) = session_paths(project_paths(self.paths_file.as_deref(), self.paths_template.as_deref(), &self.package_roots), self.proxies.proxies());
+    }
+
+    /// The roots the libraries read: the packs the open project brings (its bundle, its template)
+    /// first, then the installed ones.
+    fn library_roots(&self) -> Vec<PathBuf> {
+        self.paths.package_roots().to_vec()
     }
 
     /// Asks for the proxies of the project's videos, shows where they stand, and once the set of
@@ -1765,9 +1817,9 @@ impl Session {
     /// Reads the package list again and lets go of everything built from the old files. New paths
     /// make the preview worker drop its compositor, whose graphs are cached by package name.
     fn package_installed(&mut self, package: &str) {
-        self.catalog = Some(spawn_catalog_scan(self.package_roots.clone(), self.window.clone()));
+        self.catalog = Some(spawn_catalog_scan(self.library_roots(), self.window.clone()));
         // The effects of clip animation items are found among the gpufx packages.
-        self.clip_animation_library = Some(spawn_clip_animation_scan(self.package_roots.clone(), self.window.clone()));
+        self.clip_animation_library = Some(spawn_clip_animation_scan(self.library_roots(), self.window.clone()));
         self.state.previews.get_mut().forget(package);
         self.build_paths();
         self.state.visuals.get_mut().set_paths(self.paths.clone());
@@ -1777,7 +1829,7 @@ impl Session {
 
     /// Reads the installed packs again and drops what still points at files of the old one.
     fn audio_pack_installed(&mut self) {
-        self.audio_library = Some(spawn_audio_scan(self.package_roots.clone(), self.window.clone()));
+        self.audio_library = Some(spawn_audio_scan(self.library_roots(), self.window.clone()));
         self.build_paths();
         self.state.visuals.get_mut().set_paths(self.paths.clone());
         self.tracker = RequestTracker::default();
@@ -1786,7 +1838,7 @@ impl Session {
 
     /// Reads the installed font packs again, and draws again the texts that waited for one.
     fn font_pack_installed(&mut self) {
-        self.font_library = Some(spawn_font_scan(self.package_roots.clone(), self.window.clone()));
+        self.font_library = Some(spawn_font_scan(self.library_roots(), self.window.clone()));
         self.build_paths();
         self.tracker = RequestTracker::default();
         self.shown = None;
@@ -1794,7 +1846,7 @@ impl Session {
 
     /// Reads the installed sticker packs again, for the new pack and any replaced files.
     fn sticker_pack_installed(&mut self) {
-        self.sticker_library = Some(spawn_sticker_scan(self.package_roots.clone(), self.window.clone()));
+        self.sticker_library = Some(spawn_sticker_scan(self.library_roots(), self.window.clone()));
         self.build_paths();
         self.state.visuals.get_mut().set_paths(self.paths.clone());
         self.tracker = RequestTracker::default();
@@ -1864,7 +1916,8 @@ impl Session {
     /// Reads every library again after packs were turned on or off, removed or restored, and lets
     /// go of what was built from the old files, then reads the pack list again.
     fn packs_changed(&mut self) {
-        let roots = self.package_roots.clone();
+        self.build_paths();
+        let roots = self.library_roots();
         self.catalog = Some(spawn_catalog_scan(roots.clone(), self.window.clone()));
         self.audio_library = Some(spawn_audio_scan(roots.clone(), self.window.clone()));
         self.sticker_library = Some(spawn_sticker_scan(roots.clone(), self.window.clone()));
@@ -2148,6 +2201,16 @@ impl Session {
                 self.refresh_pack_list();
             }
             UiRequest::RefreshPacks => self.refresh_pack_list(),
+            UiRequest::OpenTemplatePicker => {
+                self.state.ui.template_apply.picker_open = true;
+                self.refresh_pack_list();
+            }
+            UiRequest::UseTemplate { index } => {
+                if let Some(folder) = self.state.ui.packages.packs.get(index).map(|pack| pack.path.clone()) {
+                    self.state.open_template(&folder);
+                }
+            }
+            UiRequest::NewFromTemplate => self.begin_task(Request::NewFromTemplate),
             UiRequest::SetPackEnabled { index, enabled, collection } => self.set_pack_enabled(&self.listed_packs(index, collection), enabled),
             UiRequest::RemovePack { index, collection } => {
                 let packs: Vec<InstalledPack> = self.listed_packs(index, collection).into_iter().filter(|pack| !collection || pack.removable()).collect();
@@ -2827,7 +2890,7 @@ mod tests {
             markers: Vec::new(),
             beats: Default::default(),
             motion_tracks: Vec::new(),
-            compounds: Vec::new(),
+            compounds: Vec::new(), template: None,
         };
         let paths = ProjectPaths::new(std::path::Path::new(r"D:\work\p.json"), Vec::new());
         let found = proxy_sources(&project, &paths);

@@ -254,6 +254,9 @@ pub struct AgentExport {
     pub job: u64,
     pub out: PathBuf,
     pub outcome: Option<ExportOutcome>,
+    /// The template slots with no media the export leaves out, read from the project it started
+    /// with.
+    pub empty_slots: Vec<crate::export::EmptySlot>,
 }
 
 /// One held control: the project shows `shown` while `history` stays where it was, and the release
@@ -496,6 +499,8 @@ pub struct UiState {
     pub bundle_progress: Option<(usize, usize)>,
     /// The package manager window.
     pub packages: crate::ui::package_manager::PackageManagerUi,
+    /// The template picker and the dialog that fills a template.
+    pub template_apply: crate::ui::template_apply::TemplateApplyUi,
     /// The MCP server window, and how the server stands.
     pub mcp: crate::ui::mcp_settings::McpPanel,
     /// The launcher, while it shows instead of the editor (see `ui::launcher`).
@@ -685,7 +690,7 @@ pub fn new_clip(source: &str, start: Time, duration: Time) -> Clip {
         matte: Default::default(),
         follow: None,
         lock: None,
-        censor: None,
+        censor: None, slot: None,
         ramp: None,
         freeze: false,
     }
@@ -706,7 +711,7 @@ pub(crate) fn default_project() -> Project {
             audio: Some(AudioOutput { sample_rate: 48_000, channels: 2, bitrate: 192_000 }),
         },
         tracks: Vec::new(),
-        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(),
+        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None,
     }
 }
 
@@ -953,6 +958,33 @@ impl EditorState {
         // Revisions only grow, so this one is never reached again.
         self.saved_revision = self.revision.wrapping_sub(1);
         self.status = Status::Info(Message::RecoveryRestored(shown));
+    }
+
+    /// Opens the template dialog on the template installed in `folder`, stopping playback: the
+    /// preview shows the template while the dialog is up.
+    pub fn open_template(&mut self, folder: &Path) {
+        match crate::template_apply::TemplateSession::open(folder) {
+            Ok(session) => {
+                if self.playing {
+                    self.toggle_playback();
+                }
+                self.ui.template_apply.picker_open = false;
+                self.ui.template_apply.session = Some(session);
+            }
+            Err(message) => self.status = Status::Error(Message::TemplateOpenFailed(message)),
+        }
+    }
+
+    /// Puts the project the template dialog made in place of the open one and closes the dialog.
+    /// The new project is not saved yet. Returns whether there was one.
+    pub fn open_template_project(&mut self) -> bool {
+        let Some((project, name)) = self.ui.template_apply.made.take() else { return false };
+        self.ui.template_apply.session = None;
+        self.replace_project(project, None);
+        // Revisions only grow, so this one is never reached again.
+        self.saved_revision = self.revision.wrapping_sub(1);
+        self.status = Status::Info(Message::TemplateCreated(name));
+        true
     }
 
     /// An empty project, replacing the current one.
@@ -1352,7 +1384,8 @@ impl EditorState {
     /// Records an export an agent has just started and returns its job number.
     pub fn begin_agent_export(&mut self, out: PathBuf) -> u64 {
         self.agent_job_count += 1;
-        self.agent_export = Some(AgentExport { job: self.agent_job_count, out, outcome: None });
+        let empty_slots = crate::export::empty_slot_list(self.project());
+        self.agent_export = Some(AgentExport { job: self.agent_job_count, out, outcome: None, empty_slots });
         self.agent_job_count
     }
 

@@ -128,6 +128,12 @@ pub enum ImportProblem {
     WrapperMissingPackage(String),
     /// The inner package's id is not the one the wrapper names.
     WrapperIdMismatch { wrapper: String, inner: String },
+    /// A template holds a file that has no place in one (see [`crate::template_install`]).
+    TemplateStrayFile(String),
+    /// A template has no `project.json`.
+    TemplateMissingProject,
+    /// The `project.json` of a template is not a sound project.
+    TemplateBadProject(String),
 }
 
 /// What installing a zip came to.
@@ -141,6 +147,7 @@ pub enum ImportOutcome {
     SubtitleStyleInstalled(InstalledSubtitleStylePack),
     AudioFilterInstalled(InstalledAudioFilterPack),
     FontInstalled(InstalledFontPack),
+    TemplateInstalled(crate::template_install::InstalledTemplatePack),
     /// A package with this name is there, and overwriting was not allowed.
     AlreadyInstalled { name: String },
 }
@@ -236,6 +243,8 @@ enum Declared {
     Font,
     /// The editor's wrapper around a gpufx package.
     Wrapper,
+    /// A template pack.
+    Template,
 }
 
 /// What the manifest declares. A `type` the editor cannot use is an error here, so that it is
@@ -243,8 +252,10 @@ enum Declared {
 fn declared_package(manifest: &[u8]) -> Result<Declared, ImportProblem> {
     let value: Value = serde_json::from_slice(d3d12_backend::strip_bom(manifest)).map_err(|e| ImportProblem::BadManifest(e.to_string()))?;
     let Some(object) = value.as_object() else { return Err(ImportProblem::BadManifest("it is not a JSON object".to_owned())) };
-    if matches!(d3d12_backend::classify_manifest(manifest), d3d12_backend::ManifestKind::Wrapper(_)) {
-        return Ok(Declared::Wrapper);
+    match d3d12_backend::classify_manifest(manifest) {
+        d3d12_backend::ManifestKind::Wrapper(_) => return Ok(Declared::Wrapper),
+        d3d12_backend::ManifestKind::Template(_) => return Ok(Declared::Template),
+        _ => {}
     }
     match object.get("type") {
         None => Ok(Declared::Shader(object.get("id").and_then(Value::as_str).map(str::to_owned))),
@@ -359,9 +370,13 @@ fn write_replacing(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
 ///
 /// What a file is comes from its content, never from its extension: it must start with a zip
 /// header, and its root manifest says which kind of pack it is, so a wrapper named `.zip` still
-/// installs as a wrapper. Only a [`WRAPPER_EXTENSION`] file must be a wrapper.
+/// installs as a wrapper. Only a [`WRAPPER_EXTENSION`] file must be a wrapper or a template; a
+/// template folder installs as a template.
 pub fn install_package(source: &Path, user_root: &Path, overwrite: bool) -> Result<ImportOutcome, ImportProblem> {
     if source.is_dir() {
+        if crate::template_install::is_template_folder(source) {
+            return crate::template_install::install_template_folder(source, user_root, overwrite);
+        }
         return crate::gpufx_wrapper_install::install_wrapper_folder(source, user_root, overwrite);
     }
     if !starts_like_a_zip(source) {
@@ -370,7 +385,7 @@ pub fn install_package(source: &Path, user_root: &Path, overwrite: bool) -> Resu
     let wrapper_named = source.file_name().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with(WRAPPER_EXTENSION));
     if wrapper_named {
         let file = File::open(source).map_err(|e| ImportProblem::Unreadable(e.to_string()))?;
-        if inspect(BufReader::new(file), ARCHIVE_LIMITS)? != Declared::Wrapper {
+        if !matches!(inspect(BufReader::new(file), ARCHIVE_LIMITS)?, Declared::Wrapper | Declared::Template) {
             return Err(ImportProblem::NotAWrapper);
         }
     }
@@ -378,7 +393,7 @@ pub fn install_package(source: &Path, user_root: &Path, overwrite: bool) -> Resu
 }
 
 /// The extension of the editor's wrapper pack around a gpufx package (see
-/// [`d3d12_backend::gpufx_wrapper`]): `<name>.zip.gpufxpack`.
+/// [`d3d12_backend::gpufx_wrapper`]) and of a template pack: `<name>.zip.gpufxpack`.
 pub const WRAPPER_EXTENSION: &str = ".gpufxpack";
 
 /// Whether the file at `path` starts with a zip local header, or is an empty zip.
@@ -404,6 +419,8 @@ pub fn install_zip(source: &Path, user_root: &Path, overwrite: bool) -> Result<I
         Declared::SubtitleStyle => return install_subtitle_style_pack(source, user_root, overwrite),
         Declared::AudioFilter => return install_audio_filter_pack(source, user_root, overwrite),
         Declared::Font => return install_font_pack(source, user_root, overwrite),
+        // The packs a template brings are kept out when a root holds them, the app's included.
+        Declared::Template => return crate::template_install::install_template_pack(source, user_root, overwrite),
         Declared::Wrapper => return crate::gpufx_wrapper_install::install_wrapper_zip(&read_bounded(source, crate::gpufx_wrapper_install::MAX_WRAPPER_ARCHIVE_BYTES)?, user_root, overwrite),
         Declared::Shader(_) => {}
     }

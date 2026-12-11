@@ -76,7 +76,7 @@ pub(crate) fn install_wrapper_zip(bytes: &[u8], user_root: &Path, overwrite: boo
 }
 
 /// Lists `folder` as entries of a zip would be, links included so they are refused.
-fn walk(folder: &Path, prefix: &str, found: &mut Vec<(ZipEntry, PathBuf)>, limit: usize) -> Result<(), ImportProblem> {
+pub(crate) fn walk(folder: &Path, prefix: &str, found: &mut Vec<(ZipEntry, PathBuf)>, limit: usize) -> Result<(), ImportProblem> {
     let unreadable = |e: std::io::Error| ImportProblem::Unreadable(e.to_string());
     let mut entries: Vec<_> = fs::read_dir(folder).map_err(unreadable)?.flatten().collect();
     entries.sort_by_key(|entry| entry.file_name());
@@ -152,7 +152,7 @@ fn user_package_id(path: &Path) -> Option<String> {
         return match classify_folder(path) {
             ManifestKind::Wrapper(manifest) => manifest.ok().map(|manifest| manifest.id.to_ascii_lowercase()),
             ManifestKind::BareGpufx => id_of(&fs::read(path.join(MANIFEST)).ok()?),
-            ManifestKind::Other => None,
+            ManifestKind::Template(_) | ManifestKind::Other => None,
         };
     }
     if !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zip")) {

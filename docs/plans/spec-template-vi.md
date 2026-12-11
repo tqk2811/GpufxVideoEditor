@@ -13,20 +13,25 @@ Video mẫu dùng để kiểm thiết kế: "Em tập làm bác sĩ" (dọc 108
 ## Gói template
 
 - Phát hành dạng `<name>.zip.gpufxpack`, cùng đuôi với gói bọc gpufx; `classify_manifest` phân loại theo `type`.
-- Cài ở `packages/template/<id>/` (gói user) hoặc thư mục kèm app, giải nén một tầng như gói bọc gpufx.
+- Cài ở `packages/template/<id viết thường>/` (gói user) hoặc thư mục kèm app, giải nén một tầng như gói bọc gpufx. Cài từ zip hoặc từ thư mục (nút "Cài từ thư mục..."), qua thư mục tạm và khoá cài như gói khác. Code: manifest ở `crates/d3d12-backend/src/template_pack.rs`, cài/liệt kê ở `crates/gpufx-editor/src/template_install.rs`; cửa sổ quản lý gói có tab Template.
 - Nội dung:
-  - `manifest.json`: `{"format":1,"type":"template","id":"...","version":"...","aspect":"9:16","duration_ms":15000,"tags":[...],"requires":["gpufx/capcut/tilt-slide", ...]}`. Trường lạ là lỗi.
-  - `i18n/<mã>.json`: tên, mô tả, nhãn từng ô chờ.
+  - `manifest.json`: `{"format":1,"type":"template","id":"...","name":"...","description":"...","version":"...","aspect":"9:16","duration_ms":15000,"tags":[...],"requires":["gpufx/capcut/tilt-slide", ...],"labels":{"<label_key>":"<nhãn tiếng Anh>"}}`. Trường lạ là lỗi. `name`, `description` (tuỳ chọn) và `labels` (tuỳ chọn) là chữ tiếng Anh, như manifest các gói khác (bộ đọc bản dịch bỏ qua `i18n/en.json`). `aspect` là `<rộng>:<cao>` số nguyên dương; `duration_ms` từ 1 tới 1 giờ; mỗi mục `requires` là khoá gói (từ hai phần, không `..`).
+  - `i18n/<mã>.json`: tên, mô tả; nhãn ô chờ là `items.<label_key>.name`.
+  - Ngoài các mục dưới đây, gói chỉ được có tệp văn bản (`.txt`, `.md`) ở gốc; `media/` chỉ nhận tệp media (video, âm thanh, ảnh, font, phụ đề); `packages/` chỉ nhận `<loại>/<id>/...` với loại là gói editor dùng được (`gpufx`, `sticker`, `sfx`, `music`, `text-style`, `subtitle-style`, `clip-animation`, `audio-filter`, `font`, không có `template`), riêng gpufx là `gpufx/<nhóm>/<tên>/...` hoặc zip trần `gpufx/<nhóm>/<tên>.zip`. Cài kiểm `project.json` đọc được và đúng cấu trúc (không tìm tệp).
   - `project.json`: project gốc, mọi đường dẫn tương đối trong gói.
   - `preview.webp` hoặc `preview.mp4`: ảnh/clip xem trước, editor render lúc lưu template.
   - `media/`: media cố định của template (nhạc, ảnh nền, sticker riêng).
   - `packages/<khoá>`: bản sao các gói hiệu ứng, sticker, animation, font mà template dùng, lấy lại cách chép của lưu kèm gói (`project_bundle.rs`).
-- Cài template: cài luôn các gói trong `packages/` chưa có (cùng id mà bản đã cài cũ hơn thì hỏi). Gỡ template không gỡ các gói đó.
-- Gói kèm theo đã có id trùng gói kèm app thì dùng bản kèm app, không chép.
+- Gói đi kèm luôn được ưu tiên (user chốt 2026-12-11): project làm từ template ghi `template: "<id>"` (`engine::Project::template`), và khi phân giải mọi khoá gói (shader gpufx, sticker, animation, font, audio filter, kiểu chữ…) thì `packages/` của template đã cài là gốc gói đứng đầu thứ tự tìm, trước gói kèm app và gói user cùng khoá (`ProjectPaths::with_template` trong `crates/d3d12-backend/src/paths.rs`). Project có cả bundle thì bundle đứng trước template.
+- Cài template không chép gói nào ra gốc user: các gói nằm lại trong thư mục template và chỉ project của template dùng (`template_install::finish`). Lý do: đơn giản, chỉ có một bản được dùng, template không phụ thuộc bản đã cài, gỡ template không để lại gì. Gói đi kèm không hiện trong danh sách gói đã cài và thư viện của project khác.
+- Gói người dùng đã tắt (`disabled.json`) vẫn tắt cả bản trong template hay bundle: công tắc là của người dùng, và preview báo "gói đang tắt" nên biết lý do. TẠM (2026-12-11, agent tự chọn, chờ user chốt).
+- MCP (`roots_only`) vẫn dùng gói của template (đã cài trong gốc user) nhưng không dùng bundle cạnh project, theo luật cũ không nạp shader từ cạnh project cho agent. TẠM (2026-12-11, agent tự chọn, chờ user chốt). Xuất từ MCP thì tiến trình con nhận đúng các gốc của MCP.
+- Chưa làm: preview animation/audio filter của gói template trong phiên MCP (thư viện của phiên đọc từ gốc đã cài).
 
 ## Ô chờ (placeholder)
 
-- Clip trong project được đánh dấu `slot: {index, kind: "video"|"image"|"media"|"audio"|"text", label_key}`. `media` nhận cả video lẫn ảnh.
+- Clip trong project được đánh dấu `slot: {index, kind: "video"|"image"|"media"|"audio"|"text", label_key, aspect}` (`engine::ClipSlot` trong `crates/engine/src/project.rs`). `media` nhận cả video lẫn ảnh. `index` từ 1 tới 999, là số hiện trên khung chờ. `label_key` và `aspect` (rộng/cao của media lúc tạo, khung chờ giữ tỉ lệ này; không có thì theo khung xuất) tuỳ chọn. Trường lạ là lỗi.
+- Ô chưa có media: `source` rỗng (`Clip::is_empty_slot`, ô chữ không bao giờ rỗng). Ô video/ảnh/media nằm trên track video hoặc sticker, ô âm thanh trên track âm thanh, ô chữ trên clip chữ; sai thì `validate` báo `InvalidSlot`. Ô rỗng không cần tệp, không vẽ, không phát tiếng (`layers_at_frame`, `audio_segments`); chuyển cảnh có một bên rỗng thì chỉ hiện bên kia. Preview vẽ khung đen có số ô ở vị trí nghỉ của clip (`placement`, chưa tính keyframe) (`crates/gpufx-editor/src/ui/slot_overlay.rs`). Xuất xong mà còn ô rỗng thì dòng trạng thái báo cảnh báo thay cho thông báo xuất xong (`export::finished_status`). Xuất qua MCP (cửa sổ và `--mcp-headless`) thì `export_start` và `export_status` trả thêm `warning` và `empty_slots` (`export::empty_slot_list`, user chốt 2026-12-11).
 - Ô `audio` (nhạc nền) giữ media mặc định đóng trong `media/` của gói; người dùng thay được. Các ô khác không giữ media.
 - Thời lượng ô = thời lượng clip trên timeline. Effect, keyframe, animation vào/ra, transition, transform, mask của clip đều thuộc ô và được giữ.
 - Ô chữ: chỉ thay nội dung, giữ kiểu chữ, animation chữ.
@@ -71,3 +76,18 @@ Video mẫu dùng để kiểm thiết kế: "Em tập làm bác sĩ" (dọc 108
 ## Câu hỏi còn mở
 
 Chưa có.
+
+## Đã làm (bước 3)
+
+Dùng template, nhánh `feat/template-apply` (2026-12-11). Phần lõi không có cửa sổ ở [template_apply.rs](../../crates/gpufx-editor/src/template_apply.rs), hộp thoại ở [ui/template_apply.rs](../../crates/gpufx-editor/src/ui/template_apply.rs).
+
+- Lối vào: nút "Dùng" trên dòng template ở tab Template của cửa sổ quản lý gói, và File > Mới từ template… (một cửa sổ nhỏ liệt kê template đã cài, đang bật, không lỗi). Cả hai gọi `EditorState::open_template(folder)`; launcher sau này gọi lại hàm này. Phần lõi (`TemplateSession`) tách khỏi cửa sổ nên launcher dùng lại được.
+- Hộp thoại (cửa sổ modal): bên trái danh sách ô theo số (ảnh thu nhỏ của media đã gán hoặc số ô, nhãn đã dịch, loại, thời lượng ô = clip dài nhất của ô, tên file đã gán hoặc "Trống", nút "Chọn..." và "Xoá"; ô chữ là ô sửa nội dung). Nút "Điền các ô trống..." chọn nhiều file, điền lần lượt các ô trống hợp loại theo số ô. Thả một file lên một ô thì gán ô đó; thả nhiều file, hoặc thả ra chỗ khác trong hộp thoại, thì điền lần lượt. File không hợp ô nào hoặc không đọc được thì báo dưới đáy. Bên phải là preview của template đang điền (ô trống hiện khung chờ có số), dưới là thanh thời gian kéo/bấm để tua; bấm một ô thì preview tua tới lần đầu ô xuất hiện và thanh tô mọi khoảng ô đó xuất hiện. Nút Tạo, Huỷ (hoặc Esc).
+- Preview: lúc hộp thoại mở, preview chính vẽ project của hộp thoại tại thời điểm của hộp thoại (revision riêng, bit cao nhất bật, không trùng revision project đang mở), tắt so sánh trước/sau và không phát; đóng hộp thoại thì quay lại project đang mở. Mở hộp thoại thì dừng phát.
+- Kiểm loại: `video` nhận file có hình động không phải ảnh, `image` nhận ảnh, `media` cả hai, `audio` nhận file có tiếng (kể cả video có tiếng). File được dò trên một thread (ảnh theo đuôi file, còn lại dò luồng như thumbnail).
+- Tạo: dựng project từ `project.json`, đường dẫn tương đối thành tuyệt đối trong thư mục template đã cài. Ô có media: `source` là file, `source_in` = 0, giữ `start`, `duration` và mọi thứ khác của clip (effect, keyframe, animation, transition, tốc độ). Video ngắn hơn ô không đổi gì thêm: bộ giải mã giữ khung cuối khi quá cuối file. Ô hình được đặt `placement` phủ kín hộp của ô (fill), căn giữa hộp; hộp là vị trí nghỉ của clip theo tỉ lệ `slot.aspect` (không có thì tỉ lệ khung xuất). Ô bỏ trống giữ ô trống; ô `audio` mà người dùng xoá nhạc đóng gói thì thành ô trống. Ô chữ thay `text.content`, để trống thì giữ chữ của template. Project đang mở có thay đổi chưa lưu thì hỏi như "Dự án mới". Project mới chưa có file, tính là chưa lưu; dấu `slot` của clip vẫn giữ.
+- TẠM (2026-12-11, chờ user chốt):
+  - Engine chưa có cắt theo khung (mask), nên ô không phủ cả khung (vd collage) thì hình fill tràn ra ngoài hộp của ô, chỉ khung xuất cắt; ô phủ cả khung thì đúng là fill cắt.
+  - Thanh thời gian chỉ tua, chưa có nút phát.
+  - Dò file chạy đồng bộ trên thread riêng mỗi lần chọn; nút Tạo tắt khi còn file đang dò.
+  - Thời lượng ô hiện là clip dài nhất cùng số.
