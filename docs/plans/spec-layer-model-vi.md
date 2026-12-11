@@ -154,7 +154,7 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 | Xoay tĩnh | [keyframe.rs:192](../../crates/engine/src/keyframe.rs#L192) | Layer; clip có thêm xoay nội dung riêng. |
 | Motion path | [motion_path.rs:35](../../crates/engine/src/motion_path.rs#L35), [edit.rs:1272](../../crates/engine/src/edit.rs#L1272) | Layer. |
 | Follow vật thể | [tracking.rs:137](../../crates/engine/src/tracking.rs#L137), [edit.rs:1871](../../crates/engine/src/edit.rs#L1871), [schedule.rs:218](../../crates/engine/src/schedule.rs#L218) | Layer. |
-| Lock khung theo vật thể (ổn định) | [tracking.rs:171](../../crates/engine/src/tracking.rs#L171), [schedule.rs:234](../../crates/engine/src/schedule.rs#L234) | Clip (pan/zoom/rotation nội dung bám vật thể để vật đứng yên trong khung). Xem câu hỏi mở. |
+| Lock khung theo vật thể (ổn định) | [tracking.rs:171](../../crates/engine/src/tracking.rs#L171), [schedule.rs:234](../../crates/engine/src/schedule.rs#L234) | Layer: cả khung bám vật thể, như follow (user chốt 2026-12-12). |
 | Ken Burns | [ken_burns.rs:65](../../crates/engine/src/ken_burns.rs#L65), [edit.rs:1284](../../crates/engine/src/edit.rs#L1284), [inspector.rs:926](../../crates/gpufx-editor/src/ui/inspector.rs#L926) | Clip: keyframe Zoom/Pan nội dung. |
 | Auto reframe | [reframe.rs:126](../../crates/engine/src/reframe.rs#L126), [reframe.rs:153](../../crates/engine/src/reframe.rs#L153) | Clip: keyframe Pan nội dung (khung = cả màn hình). |
 | Crop (`ClipCrop`, `ce6dc24`) | [project.rs:1338](../../crates/engine/src/project.rs#L1338), [edit.rs:1053](../../crates/engine/src/edit.rs#L1053), [compositor.rs:1628](../../crates/d3d12-backend/src/compositor.rs#L1628) | Hai nghĩa tách ra: crop nguồn → `content.crop`; "khung cắt di chuyển" → `LayerFrame`. |
@@ -252,7 +252,6 @@ Giai đoạn 2 và 3 chạy song song trên hai nhánh từ giai đoạn 1; 4, 5
 - Khung mặc định của layer phụ đề: cả màn hình, hay ôm chữ như layer chữ (mỗi câu một kích thước, khung nhảy theo câu)?
 - Khung mặc định của layer video mới: `full` (cả màn hình), hay theo tỉ lệ media đầu tiên thả vào?
 - Khung `auto` của chữ khi animation chữ làm chữ phình ra/bay ra ngoài hộp tĩnh: khung tính theo hộp tĩnh (animation bị cắt) hay theo hộp lớn nhất của cả animation?
-- Lock (ổn định theo vật thể) ở clip (pan/zoom nội dung) như đề xuất, hay ở layer?
 - Mốc thời gian keyframe và motion path của layer: đầu project (đề xuất) hay đầu clip đầu tiên của layer?
 - `fit: stretch` có cần không (hiện nay hình không bao giờ bị méo)?
 - Kéo một clip từ layer này sang layer khác: nội dung giữ `ClipContent`, nhưng hình sẽ nhảy vì khung khác; có cần bù để giữ vị trí trên màn hình không?
