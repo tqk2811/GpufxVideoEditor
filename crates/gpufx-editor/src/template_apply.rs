@@ -24,7 +24,8 @@ use crate::template_install::{check_project, PROJECT_FILE};
 pub struct LoadedTemplate {
     pub folder: PathBuf,
     pub manifest: TemplateManifest,
-    /// The project, every source absolute in `folder`.
+    /// The project, every source absolute in `folder`, made from this template: its
+    /// [`Project::template`] is the template's id, so the packs it brings are looked for first.
     pub project: Project,
     pub translations: PackTranslations,
 }
@@ -44,12 +45,14 @@ impl LoadedTemplate {
 }
 
 /// Reads the template installed in `folder`: its manifest and its project, the sources of the
-/// project made absolute in `folder`.
+/// project made absolute in `folder` and its [`Project::template`] set to the template's id. Package
+/// names stay as written: they resolve through [`d3d12_backend::ProjectPaths::with_template`].
 pub fn load_template(folder: &Path) -> Result<LoadedTemplate, String> {
     let read = |name: &str| std::fs::read(folder.join(name)).map_err(|e| format!("{}: {e}", folder.join(name).display()));
     let manifest = parse_template_manifest(&read(MANIFEST)?)?;
     let project = check_project(&read(PROJECT_FILE)?).map_err(|e| format!("{e:?}"))?;
-    let project = crate::project_file::with_absolute_sources(project, &folder.join(PROJECT_FILE));
+    let mut project = crate::project_file::with_absolute_sources(project, &folder.join(PROJECT_FILE));
+    project.template = Some(manifest.id.clone());
     Ok(LoadedTemplate { folder: folder.to_path_buf(), manifest, project, translations: PackTranslations::read_folder(folder) })
 }
 

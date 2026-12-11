@@ -164,6 +164,8 @@ struct Session {
     paths_file: Option<PathBuf>,
     /// The template the project the paths were built for was made from.
     paths_template: Option<String>,
+    /// The paths of the template dialog's preview, by the template they were made for.
+    template_paths: Option<(Option<String>, Arc<ProjectPaths>)>,
     /// The title now on the window.
     title: String,
     catalog: Option<Receiver<Catalog>>,
@@ -335,6 +337,7 @@ impl Session {
             paths,
             paths_file: None,
             paths_template: None,
+            template_paths: None,
             title: String::new(),
             catalog: Some(catalog),
             audio_library: Some(audio_library),
@@ -789,6 +792,11 @@ impl Session {
         if !self.tracker.should_send(revision, frame) {
             return;
         }
+        // The template's own packs come before the installed ones, as in the project it makes.
+        let paths = match &template {
+            Some((_, project, _)) => self.template_preview_paths(project.template.as_deref()),
+            None => self.preview_paths.clone(),
+        };
         let stale = self.snapshot.as_ref().is_none_or(|(known, _, _)| *known != revision);
         if let (true, Some((_, project, _))) = (stale, &template) {
             self.snapshot = Some((revision, project.clone(), None));
@@ -803,8 +811,21 @@ impl Session {
             self.snapshot = Some((revision, Arc::new(shown), original));
         }
         if let Some((_, project, original)) = &self.snapshot {
-            self.preview.request(PreviewRequest { revision, project: project.clone(), paths: self.preview_paths.clone(), frame, playing: run.is_some(), original: original.clone() });
+            self.preview.request(PreviewRequest { revision, project: project.clone(), paths, frame, playing: run.is_some(), original: original.clone() });
         }
+    }
+
+    /// The paths the template dialog previews with: an unsaved project made from `template`, kept
+    /// while the template stays the same.
+    fn template_preview_paths(&mut self, template: Option<&str>) -> Arc<ProjectPaths> {
+        if let Some((known, paths)) = &self.template_paths {
+            if known.as_deref() == template {
+                return paths.clone();
+            }
+        }
+        let paths = Arc::new(project_paths(None, template, &self.package_roots));
+        self.template_paths = Some((template.map(str::to_owned), paths.clone()));
+        paths
     }
 
     /// Records the outcome of a resize. A failure is shown; once it is gone, so is its message.

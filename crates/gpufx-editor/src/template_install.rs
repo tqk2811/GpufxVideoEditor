@@ -393,6 +393,25 @@ mod tests {
     }
 
     #[test]
+    fn a_project_made_from_the_template_names_it_and_uses_its_packs_first() {
+        let dir = scratch("made");
+        let root = dir.join("root");
+        install(&dir, &files(&[]), false, false).unwrap();
+        fs::create_dir_all(root.join("packages/sticker/t-tpl-rec")).unwrap();
+        fs::write(root.join("packages/sticker/t-tpl-rec/manifest.json"), STICKER_MANIFEST).unwrap();
+        fs::write(root.join("packages/sticker/t-tpl-rec/rec.webp"), b"installed").unwrap();
+        let template = crate::template_apply::load_template(&root.join("packages/template/vlog-camera")).unwrap();
+        let fills = crate::template_apply::preset_fills(&crate::template_apply::slots_of(&template.project));
+        let made = crate::template_apply::apply(&template.project, &fills);
+        assert_eq!(made.template.as_deref(), Some("Vlog-Camera"), "the project names (the manifest id, matched without case) the template it came from");
+        let made = engine::Project::from_json(&serde_json::to_string(&made).unwrap()).unwrap();
+        assert_eq!(made.template.as_deref(), Some("Vlog-Camera"), "and keeps it once saved");
+        let paths = crate::project_file::project_paths(None, made.template.as_deref(), std::slice::from_ref(&root));
+        assert_eq!(fs::read(paths.asset_path("asset:sticker/t-tpl-rec/rec.webp").unwrap()).unwrap(), b"webp", "the template's copy wins over the installed one");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_stray_file_a_missing_project_or_a_bad_one_installs_nothing() {
         for from_folder in [false, true] {
             let dir = scratch(if from_folder { "bad-folder" } else { "bad-zip" });
