@@ -44,6 +44,8 @@ pub struct Prepared {
     animation: Option<AnimationTiming>,
     packages_problem: Option<AgentError>,
     package_list: Option<Value>,
+    /// What a template tool read from disk.
+    template: Option<super::template::Read>,
 }
 
 /// What [`execute`] gives: the answer.
@@ -107,11 +109,12 @@ pub trait AgentHost {
 
 /// Reads what `request` needs from disk.
 pub fn prepare(request: AgentRequest, package_roots: &[PathBuf]) -> Prepared {
-    let mut prepared = Prepared { request, loaded: None, probe: None, animation: None, packages_problem: None, package_list: None };
+    let mut prepared = Prepared { request, loaded: None, probe: None, animation: None, packages_problem: None, package_list: None, template: None };
     match &prepared.request {
         AgentRequest::ProjectOpen { path, .. } => prepared.loaded = Some(load(path, package_roots)),
         AgentRequest::PackagesList { filter, limit } => prepared.package_list = Some(package_list(package_roots, filter.as_deref(), *limit)),
         AgentRequest::InstalledPacks { kind } => prepared.package_list = Some(installed_packs(package_roots, kind.as_deref())),
+        AgentRequest::TemplateList | AgentRequest::TemplateApply { .. } => prepared.template = Some(super::template::read(&prepared.request, package_roots)),
         AgentRequest::Edit { edit: AgentEdit::ClipAdd { source, .. }, .. } => {
             prepared.probe = Some(probe(source, package_roots));
             prepared.animation = animation(source, package_roots);
@@ -1209,7 +1212,7 @@ fn track_status(state: &mut EditorState, job: Option<u64>) -> Result<Value, Agen
     Ok(answer)
 }
 
-fn replaceable<H: AgentHost>(host: &mut H, discard_changes: bool) -> Result<(), AgentError> {
+pub(super) fn replaceable<H: AgentHost>(host: &mut H, discard_changes: bool) -> Result<(), AgentError> {
     if host.tasks_busy() {
         return Err(busy(TASKS_BUSY));
     }
@@ -1460,7 +1463,7 @@ fn frame_capture<H: AgentHost>(host: &mut H, target: CaptureTarget, max_width: u
 
 /// Runs a prepared request against the host's state. `revision` is added to every object it answers.
 pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
-    let Prepared { request, loaded, probe, animation, packages_problem, package_list } = prepared;
+    let Prepared { request, loaded, probe, animation, packages_problem, package_list, template } = prepared;
     let result = match request {
         AgentRequest::SessionStatus => Ok(session_status(host)),
         AgentRequest::ProjectNew { discard_changes } => replaceable(host, discard_changes).map(|()| {
@@ -1531,6 +1534,7 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
             let state = host.state();
             export_record(state, job).map(|record| export_json(state, &record))
         }
+        AgentRequest::TemplateList | AgentRequest::TemplateApply { .. } => super::template::execute(host, &request, template),
         AgentRequest::ExportCancel { job } => match export_record(host.state(), job) {
             Ok(record) => {
                 if record.outcome.is_none() {

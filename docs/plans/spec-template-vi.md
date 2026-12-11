@@ -53,9 +53,12 @@ Video mẫu dùng để kiểm thiết kế: "Em tập làm bác sĩ" (dọc 108
 
 ## MCP
 
-- `template_list`: id, tên, tỉ lệ, thời lượng, các ô (index, kind, thời lượng).
-- `template_apply {id, slots: [{index, path | text}]}`: tạo project mới như mục trên.
-- `template_save {name, slot_clip_ids, ...}`: lưu project đang mở thành template.
+Chi tiết tool ở mục "Tool template" của [spec-mcp-server-vi.md](spec-mcp-server-vi.md). Code: [agent/template.rs](../../crates/gpufx-editor/src/agent/template.rs), nhánh `feat/template-mcp` (2026-12-11).
+
+- `template_list`: template đã cài (bản đang dùng của mỗi khoá): id, tên và mô tả đã dịch, tag, tỉ lệ, thời lượng, bật/tắt, các ô (index, kind, nhãn đã dịch, thời lượng = clip dài nhất, các khoảng xuất hiện, `default_media` của ô audio có nhạc đóng gói). Template đọc lỗi thì có `problem` thay cho các ô.
+- `template_apply {id, slots: [{index, path} | {index, text}], expected_revision?, discard_changes?}`: tạo project mới như hộp thoại (cùng hàm `template_apply::apply`), thay project của phiên. Project mới không có file, tính là chưa lưu; `project_save` mới ghi. Cửa sổ có thay đổi chưa lưu thì luôn từ chối như `project_new`.
+  - TẠM (2026-12-11, agent tự chọn, chờ user chốt): ô nhận sai thứ (`wrong_kind`, `no_slot`, `source_not_found`, `invalid_source`) được báo trong `errors` và giữ thứ template có sẵn, project vẫn được tạo (không huỷ cả lệnh). Ô không gửi giữ nhạc/chữ của template. Template đang tắt trả `template_disabled`.
+- `template_save {name, slot_clip_ids, ...}`: lưu project đang mở thành template. CHƯA LÀM: đợi hàm lõi của "Lưu làm template" (nhánh `feat/templates`).
 - Template cài/gỡ qua `package_install`/`package_remove` sẵn có.
 
 ## Việc kèm theo để dựng được video mẫu

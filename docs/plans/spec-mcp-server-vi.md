@@ -268,6 +268,14 @@ Kết quả lỗi có `code`, `message` và dữ liệu kèm theo. `EditError` �
 - `package_install`: đúng một trong `upload_id`, `url` (editor tải bằng `curl.exe`), `path` (file trên máy chạy editor) hoặc `data_base64` (tối đa 32 MiB). Cùng luồng kiểm như nút Import package (.zip); gói hỏng trả `package_invalid` kèm lý do, trùng id trả `package_exists` (không ghi đè).
 - `package_remove`, `package_set_enabled`: chỉ gói user cài; gói đi kèm app trả `read_only`. `package_list` liệt kê key để dùng cho hai tool này. Sau mỗi thay đổi editor đọc lại mọi thư viện như cửa sổ quản lý gói.
 
+### Tool template
+
+Luật dùng template ở [spec-template-vi.md](spec-template-vi.md). Code: [agent/template.rs](../../crates/gpufx-editor/src/agent/template.rs).
+
+- `template_list`: các template đã cài trong gốc gói của phiên (bản đang dùng của mỗi khoá, cả bản đang tắt): `id`, `name`, `description`, `tags`, `aspect`, `duration_ms`, `enabled`, `slots: [{index, kind, label, duration, spans: [{start, end}], default_media?}]`, thời gian theo tick. Template đọc lỗi có `problem` thay cho `slots`.
+- `template_apply {id, slots?: [{index, path} | {index, text}], expected_revision?, discard_changes?}`: dựng project mới như File > Mới từ template rồi thay project của phiên (lịch sử undo mới, như `project_open`). Project không có file và tính là chưa lưu: headless không ghi gì cho tới `project_save {path}`. Có thay đổi chưa lưu thì `unsaved_changes` trừ khi `discard_changes`; cửa sổ (live) luôn từ chối. `expected_revision` có thì sai trả `stale_revision`. Trả `template`, `slots` (như `template_list` kèm `path`/`text` đang gán), `empty_slots` (ô media còn trống, bị bỏ khi xuất) và `errors: [{index, code, message}]`. Lỗi cả lệnh: `not_found`, `template_disabled`, `invalid_template`.
+- `template_save`: chưa làm, đợi hàm lõi "Lưu làm template".
+
 ## Thứ tự làm
 
 Mỗi bước một commit, build và test xong mới sang bước sau.

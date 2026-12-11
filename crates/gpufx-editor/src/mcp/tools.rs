@@ -1306,7 +1306,7 @@ fn asset_preview(p: AssetPreviewParams) -> Result<AgentRequest, AgentError> {
 
 /// Every tool. Times are integer ticks of 1/90000 s.
 pub fn all_tools() -> Vec<ToolDef> {
-    vec![
+    let mut tools = vec![
         tool!("session_status", "The mode, project file, revision, and whether an export or a drag is going on.", NoParams, |_| Ok(AgentRequest::SessionStatus)),
         tool!("project_new", "Replaces the project with an empty one. Refused with unsaved_changes unless discard_changes is true; in the open window (live mode) unsaved work is always kept, whatever discard_changes says.", ProjectNewParams, |p| Ok(AgentRequest::ProjectNew { discard_changes: p.discard_changes })),
         tool!("project_open", "Opens a project file. Refused with unsaved_changes unless discard_changes is true; in the open window (live mode) unsaved work is always kept, whatever discard_changes says.", ProjectOpenParams, |p| Ok(AgentRequest::ProjectOpen { path: p.path, discard_changes: p.discard_changes })),
@@ -1399,6 +1399,18 @@ pub fn all_tools() -> Vec<ToolDef> {
         tool!("export_start", "Exports the project to an MP4 in the background; returns a job. Refused with file_exists unless overwrite is true. One export at a time; edits wait for it. codec: h264 (default) or hevc. encoder: auto (default; the first that opens, hardware first: *_nvenc, *_qsv, *_amf, *_mf, then libx264/libx265 in the GPL build, then libopenh264/libkvazaar) or an encoder name such as hevc_nvenc; a named encoder of another codec is refused with invalid_encoder. When template slots with no media are left out of the export, the answer also has empty_slots ([{index, label_key, track, clip, start, duration}], times in ticks) and a warning saying so.", ExportStartParams, |p| Ok(AgentRequest::ExportStart { out: p.out, overwrite: p.overwrite, codec: p.codec, encoder: p.encoder })),
         tool!("export_status", "The state of an export (the last one when job is absent): running with done and total, finished with its report, cancelled, or failed with a message. empty_slots and warning, as export_start gives them, when it leaves template slots with no media out.", ExportJobParams, |p| Ok(AgentRequest::ExportStatus { job: p.job })),
         tool!("export_cancel", "Asks the running export to stop; export_status tells when it has.", ExportJobParams, |p| Ok(AgentRequest::ExportCancel { job: p.job })),
+    ];
+    tools.extend(template_tools());
+    tools
+}
+
+params!(TemplateApplyParams { #[doc = "The template's id, as template_list gives it."] id: String, #[doc = "What to put in the slots: {index, path} for a video, image, media or audio slot, {index, text} for a text slot. A slot left out keeps what the template holds (its music, its text) or stays empty."] #[serde(default)] slots: Vec<crate::agent::template::SlotGiven>, #[doc = "When given, refused with stale_revision unless the project is at this revision."] expected_revision: Option<u64>, #[serde(default)] discard_changes: bool });
+
+/// The template tools, apart so they merge easily with the other tables.
+fn template_tools() -> Vec<ToolDef> {
+    vec![
+        tool!("template_list", "The installed templates: id, name, description, tags, aspect, duration_ms, enabled, and their slots: index, kind (video, image, media, audio or text), label, duration (the longest clip of the slot, ticks), spans [{start, end}] where it shows on the timeline (ticks), and default_media for an audio slot holding the template's music. A template that cannot be read has problem instead of its slots.", NoParams, |_| Ok(AgentRequest::TemplateList)),
+        tool!("template_apply", "Makes a new project from an installed template, as File > New from template does, in place of the open project: each file plays from its start for the length of the slot (a shorter video holds its last frame), a picture or video fills the slot's box, a text replaces the slot's text. The new project has no file and counts as unsaved: project_save writes it. Refused with unsaved_changes unless discard_changes is true; in the open window (live mode) unsaved work is always kept. A slot given what it cannot take (wrong_kind, no_slot, source_not_found, invalid_source) is listed in errors and keeps the template's fill; the project is made anyway. Returns slots (as template_list, plus the path or text now in each), empty_slots (media slots with nothing, left out of an export) and errors [{index, code, message}].", TemplateApplyParams, |p| Ok(AgentRequest::TemplateApply { id: p.id, slots: p.slots, expected_revision: p.expected_revision, discard_changes: p.discard_changes })),
     ]
 }
 

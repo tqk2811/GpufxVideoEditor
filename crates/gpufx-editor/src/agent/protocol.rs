@@ -391,6 +391,10 @@ pub enum AgentRequest {
     ExportStart { out: PathBuf, overwrite: bool, codec: Option<String>, encoder: Option<String> },
     ExportStatus { job: Option<u64> },
     ExportCancel { job: Option<u64> },
+    /// The installed templates and their slots; see [`super::template`].
+    TemplateList,
+    /// A new project made from the installed template `id`, in place of the open one.
+    TemplateApply { id: String, slots: Vec<super::template::SlotGiven>, expected_revision: Option<u64>, discard_changes: bool },
 }
 
 /// A refused or failed request. `code` is stable, `message` is for reading.
