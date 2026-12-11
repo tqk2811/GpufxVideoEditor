@@ -615,3 +615,15 @@ fn material_on_both_sides_keeps_the_whole_window() {
     let mid = WINDOW_START + WINDOW_LEN / 2;
     close(segments[0].gain.gain_at(mid), std::f32::consts::FRAC_1_SQRT_2);
 }
+
+#[test]
+fn a_clip_whose_audio_filter_cannot_play_is_silent_not_dry_and_counted() {
+    let mut c = clip("a", 0, 0, 30_000);
+    c.audio_filter = Some("no-such-pack/item".to_owned());
+    let p = single(c);
+    let (out, report) = mix(&p, &mut levels(&[("a", 0.5)]), 0, 8);
+    assert!(out.iter().all(|sample| *sample == 0.0), "silence, not the dry sound");
+    assert_eq!(report.silenced_segments, 1);
+    let error = engine::render::audio_filter_check(&p, false).unwrap_err();
+    assert!(error.0.contains("track 0, clip 0, audio filter no-such-pack/item"), "{}", error.0);
+}

@@ -213,6 +213,10 @@ pub enum AgentEdit {
     /// audio filter is a built-in id (`robot`), `"<pack id>/<item id>"` of an audio filter pack, or
     /// `none` to remove it.
     ClipSetVoice { clip: ClipRef, semitones: Option<f64>, audio_filter: Option<String> },
+    /// Sets the values of the plugin parameters of a clip's audio filter (`id -> value`), replacing
+    /// those set before; empty gives every parameter the preset's value. An id no plugin of the
+    /// filter has, or a value out of its range, is refused.
+    ClipSetAudioFilterParams { clip: ClipRef, params: std::collections::BTreeMap<String, f64> },
     /// Sets the static place, opacity and rotation of a clip; `None` leaves that one alone.
     ClipSetTransform { clip: ClipRef, placement: Option<ClipPlacement>, opacity: Option<f64>, rotation: Option<f64> },
     /// `at` is in ticks from the start of the clip. `easing` of `None` keeps the one replaced.
@@ -468,6 +472,7 @@ pub fn edit_error_code(error: &EditError) -> &'static str {
         EditError::CompoundRefused { .. } => "compound_refused",
         EditError::NotImage { .. } => "not_image",
         EditError::KenBurnsStrength { .. } => "out_of_range",
+        EditError::AudioFilterParams { .. } => "invalid_params",
         EditError::MarkerNotFound { .. } => "marker_not_found",
         EditError::Invalid(_) => "invalid_project",
     }

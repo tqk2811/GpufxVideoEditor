@@ -199,6 +199,13 @@ pub fn list_installed_with(roots: &[PathBuf], user_root: Option<&Path>, read: im
             } else {
                 PackCollection { id: pack.id.to_ascii_lowercase(), name: pack.name.clone(), i18n: pack.i18n.clone() }
             };
+            // A pack whose plugin failed while playing is broken too: the user must remove it.
+            if pack.tab == PackTab::AudioFilter && pack.problem.is_none() {
+                let prefix = format!("{}/", pack.id);
+                if let Some((name, why)) = engine::failed_audio_plugins().into_iter().find(|(name, _)| name.starts_with(&prefix)) {
+                    pack.problem = Some(format!("the plugin {name} failed: {why}"));
+                }
+            }
             pack.enabled = !disabled.contains(&pack.key);
             pack.shadowed = !seen.insert(pack.key.clone());
             packs.push(pack);
@@ -650,7 +657,7 @@ mod tests {
     }
 
     fn clip(source: &str) -> Clip {
-        Clip { source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
+        Clip { source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
     }
 
     fn project_using(effect: &str) -> Project {

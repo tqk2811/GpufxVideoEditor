@@ -531,12 +531,15 @@ fn a_pack_reverb_rings_on_after_the_source_falls_silent_within_the_clip() {
 }
 
 #[test]
-fn a_pack_effect_that_is_not_installed_leaves_the_sound_as_it_is() {
+fn a_pack_effect_that_is_not_installed_silences_the_clip_and_blocks_the_export() {
+    // User decision 2026-12-11: a filter that cannot play is never replaced by the dry sound.
     let _table = install_test_effects();
     let missing = project_of(vec![clip_with(2, 0, ClipDenoise::default(), voice(0.0, Some("missing/inner-voice")), 1.0)]);
-    let plain = project_of(vec![clip_with(2, 0, ClipDenoise::default(), Sound::default(), 1.0)]);
     assert!(validate(&missing, &AcceptAll).is_empty());
-    assert!(mix(&missing, &mut source(Clean::Voiced, 0.0), 0, RATE) == mix(&plain, &mut source(Clean::Voiced, 0.0), 0, RATE));
+    let mixed = mix(&missing, &mut source(Clean::Voiced, 0.0), 0, RATE);
+    assert!(mixed.iter().all(|sample| *sample == 0.0));
+    let error = engine::render::audio_filter_check(&missing, false).unwrap_err();
+    assert!(error.0.contains("missing/inner-voice"), "{}", error.0);
 }
 
 #[test]

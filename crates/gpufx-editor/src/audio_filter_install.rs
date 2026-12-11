@@ -3,7 +3,8 @@
 //! A zip with `"type": "audio-filter"` is unpacked once to
 //! `<user root>/packages/audio-filter/<id lower-cased>/`. It holds no media: only the manifest,
 //! whose items are the chains (see [`d3d12_backend::read_audio_filter_pack`] for the format), its
-//! licence files and its language files. A clip names an item as `"<pack id>/<item id>"` (see
+//! licence files, its language files and the WASM plugins its `wasm` stages name
+//! (`wasm/<name>.wasm`, each checked and compiled before the pack is put in place). A clip names an item as `"<pack id>/<item id>"` (see
 //! [`crate::audio_filter_library`]).
 //!
 //! As for the other pack types, this is one install module per type, sharing only the helpers of
@@ -21,8 +22,9 @@ use crate::package_import::{entries_of, read_manifest, validate_entries, ImportO
 
 /// What the `type` of an audio filter pack says, and the folder it goes to.
 pub const AUDIO_FILTER_TYPE: &str = AUDIO_FILTER_FOLDER;
-/// A pack is a manifest, a few licence files and language files.
-pub const AUDIO_FILTER_LIMITS: Limits = Limits { files: 256, total_bytes: 16 * MIB, file_bytes: 4 * MIB };
+/// A pack is a manifest, a few licence files, language files and WASM plugins of up to
+/// [`engine::MAX_WASM_MODULE_BYTES`] each.
+pub const AUDIO_FILTER_LIMITS: Limits = Limits { files: 256, total_bytes: 32 * MIB, file_bytes: engine::MAX_WASM_MODULE_BYTES as u64 };
 const AUDIO_FILTER_EXTRACT: ExtractLimits = ExtractLimits { limits: AUDIO_FILTER_LIMITS, max_ratio: MAX_COMPRESSION_RATIO };
 
 /// An audio filter pack that was installed.
@@ -49,9 +51,22 @@ pub fn checked_audio_filter_manifest(bytes: &[u8]) -> Result<AudioFilterManifest
     Ok(manifest)
 }
 
-/// An audio filter pack holds no media file.
-fn no_media(_: &str) -> bool {
-    false
+/// The only files of an audio filter pack besides its documents: `wasm/<name>.wasm`.
+fn is_wasm_file(name: &str) -> bool {
+    name.strip_prefix("wasm/").is_some_and(engine::is_wasm_module_name)
+}
+
+/// The module files the `wasm` stages of `manifest` name.
+fn wasm_files(manifest: &AudioFilterManifest) -> Vec<String> {
+    manifest
+        .items
+        .iter()
+        .flat_map(|item| item.chain.iter())
+        .filter_map(|stage| match stage {
+            engine::FilterStage::Wasm { module, .. } => Some(d3d12_backend::wasm_module_path(module)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The audio filter packs installed under `root`, as the package manager lists them.
@@ -84,14 +99,16 @@ pub fn install_audio_filter_pack(source: &Path, user_root: &Path, overwrite: boo
     let mut zip = ZipArchive::new(BufReader::new(file)).map_err(|e| ImportProblem::NotAZip(e.to_string()))?;
     let entries = entries_of(&mut zip, AUDIO_FILTER_LIMITS)?;
     validate_entries(&entries, AUDIO_FILTER_LIMITS)?;
-    check_entry_extensions(&entries, no_media)?;
+    check_entry_extensions(&entries, is_wasm_file)?;
     let manifest = checked_audio_filter_manifest(&read_manifest(&mut zip)?)?;
-    check_named_files(&manifest.license.files, std::iter::empty(), &entries, no_media, "a file")?;
+    let modules = wasm_files(&manifest);
+    check_named_files(&manifest.license.files, modules.iter().map(String::as_str), &entries, is_wasm_file, "a WASM module (wasm/<name>.wasm)")?;
 
     let id = manifest.id.to_ascii_lowercase();
     let check_unpacked = |temporary: &Path| {
+        // Reading it loads and checks its plugins, so a module that breaks the ABI installs nothing.
         let unpacked = d3d12_backend::read_audio_filter_pack(temporary).map_err(ImportProblem::BadManifest)?;
-        if unpacked == manifest {
+        if unpacked.without_plugins() == manifest {
             Ok(())
         } else {
             Err(ImportProblem::BadManifest("it changed while the zip was being read".to_owned()))
@@ -105,7 +122,7 @@ pub fn install_audio_filter_pack(source: &Path, user_root: &Path, overwrite: boo
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::package_import::install_zip;
     use crate::audio_filter_library::tests::{manifest_json, ITEM};
@@ -157,6 +174,65 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A module that multiplies by its parameter `gain` (0 to 4, 1 by default).
+    pub(crate) fn gain_module() -> Vec<u8> {
+        let mut info = b"gain".to_vec();
+        info.resize(32, 0);
+        for value in [0.0f32, 4.0, 1.0] {
+            info.extend(value.to_le_bytes());
+        }
+        let data: String = info.iter().map(|b| format!("\\{b:02x}")).collect();
+        wat::parse_str(format!(
+            r#"(module
+  (memory (export "memory") 2)
+  (global $heap (mut i32) (i32.const 1024))
+  (global $gain (mut f32) (f32.const 1))
+  (data (i32.const 0) "{data}")
+  (func (export "gpufx_abi_version") (result i32) i32.const 1)
+  (func (export "gpufx_param_count") (result i32) i32.const 1)
+  (func (export "gpufx_param_info") (param i32 i32) (result i32) (memory.copy (local.get 1) (i32.const 0) (i32.const 44)) i32.const 0)
+  (func (export "gpufx_alloc") (param $n i32) (result i32) (local $p i32)
+    (local.set $p (global.get $heap))
+    (global.set $heap (i32.and (i32.add (i32.add (global.get $heap) (local.get $n)) (i32.const 15)) (i32.const -16)))
+    local.get $p)
+  (func (export "gpufx_init") (param i32 i32 i32 i32) (result i32) (global.set $gain (f32.load (local.get 3))) i32.const 0)
+  (func (export "gpufx_reset"))
+  (func (export "gpufx_process") (param $in i32) (param $out i32) (param $n i32) (param i64) (result i32) (local $k i32)
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $k) (i32.mul (local.get $n) (i32.const 2))))
+      (f32.store (i32.add (local.get $out) (i32.shl (local.get $k) (i32.const 2))) (f32.mul (global.get $gain) (f32.load (i32.add (local.get $in) (i32.shl (local.get $k) (i32.const 2))))))
+      (local.set $k (i32.add (local.get $k) (i32.const 1)))
+      (br $next)))
+    i32.const 0))"#
+        ))
+        .unwrap()
+    }
+
+    pub(crate) fn wasm_manifest(id: &str) -> String {
+        manifest_json(id).replace(r#"{"kind":"stereo","width":0}"#, r#"{"kind":"wasm","module":"gain.wasm","params":{"gain":2},"controls":[{"id":"gain","label":"gain","min":0,"max":4,"default":1,"step":0.1}]}"#)
+    }
+
+    fn wasm_pack(manifest: &str, module: &[u8]) -> Vec<u8> {
+        zip_of(&[("manifest.json", manifest.as_bytes()), ("LICENSE.txt", b"MIT"), ("wasm/gain.wasm", module)])
+    }
+
+    #[test]
+    fn a_pack_with_a_wasm_plugin_installs_and_runs_it() {
+        let dir = scratch("wasm");
+        let root = dir.join("root");
+        let outcome = install_zip(&written(&dir, &wasm_pack(&wasm_manifest("Shock"), &gain_module())), &root, false).unwrap();
+        assert!(matches!(outcome, ImportOutcome::AudioFilterInstalled(InstalledAudioFilterPack { replaced: false, .. })), "{outcome:?}");
+        assert!(root.join("packages/audio-filter/shock/wasm/gain.wasm").is_file());
+        let filters = d3d12_backend::read_audio_filters(&[root.clone()]);
+        let chain = filters.get("shock/inner-voice").expect("the item is read");
+        let engine::FilterStage::Wasm { plugin, .. } = chain.stages.last().unwrap() else { panic!("the last stage is the plugin") };
+        assert_eq!(plugin.0.as_ref().map(|plugin| plugin.values.clone()), Some(vec![2.0]));
+        let mut frames = vec![0.25f32, -0.25];
+        engine::VoiceProcessor::new(&engine::FilterChain { pitch: 0.0, stages: vec![chain.stages.last().unwrap().clone()] }).run_block(0, &mut frames);
+        assert_eq!(frames, vec![0.5, -0.5]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_pack_that_is_not_exactly_the_format_installs_nothing() {
         let good = manifest_json("p");
@@ -168,6 +244,16 @@ mod tests {
             ("a missing licence file", zip_of(&[("manifest.json", good.as_bytes())]), "BadManifest"),
             ("an unsafe id", pack(&manifest_json("..")), "BadId"),
             ("no items", pack(&good.replace(&format!("[{ITEM}]"), "[]")), "BadManifest"),
+            ("a wasm module outside wasm/", zip_of(&[("manifest.json", good.as_bytes()), ("LICENSE.txt", b"MIT"), ("plugin.wasm", b"\0asm")]), "Entry"),
+            ("a missing wasm module", pack(&wasm_manifest("p")), "BadManifest"),
+            ("a wasm module that breaks the ABI", wasm_pack(&wasm_manifest("p"), b"\0asm\x01\0\0\0"), "BadManifest"),
+            ("a wasm module with an unknown import", wasm_pack(&wasm_manifest("p"), &wat::parse_str(r#"(module (import "env" "sin" (func)))"#).unwrap()), "BadManifest"),
+            ("a parameter the module does not declare", wasm_pack(&wasm_manifest("p").replace(r#""gain":2"#, r#""volume":2"#), &gain_module()), "BadManifest"),
+            ("a parameter out of range", wasm_pack(&wasm_manifest("p").replace(r#""gain":2"#, r#""gain":9"#), &gain_module()), "BadManifest"),
+            ("controls with another range than the module", wasm_pack(&wasm_manifest("p").replace(r#""max":4"#, r#""max":5"#), &gain_module()), "BadManifest"),
+            ("controls with another default than the module", wasm_pack(&wasm_manifest("p").replace(r#""default":1"#, r#""default":2"#), &gain_module()), "BadManifest"),
+            ("no controls for the module's parameter", wasm_pack(&wasm_manifest("p").replace(r#","controls":[{"id":"gain","label":"gain","min":0,"max":4,"default":1,"step":0.1}]"#, "").replace(r#""params":{"gain":2}"#, r#""params":{}"#), &gain_module()), "BadManifest"),
+            ("a control the module does not have", wasm_pack(&wasm_manifest("p").replace(r#""step":0.1}]"#, r#""step":0.1},{"id":"mix","label":"mix","min":0,"max":1,"default":1}]"#), &gain_module()), "BadManifest"),
         ] {
             let dir = scratch("bad");
             let error = install_zip(&written(&dir, &bytes), &dir.join("root"), false).unwrap_err();

@@ -141,6 +141,9 @@ pub enum EditError {
     NotImage { key: ClipKey },
     /// The Ken Burns strength is not from 0 to [`MAX_KEN_BURNS_STRENGTH`].
     KenBurnsStrength { strength: f64 },
+    /// The values set for the plugin parameters of the clip's audio filter are refused: an id no
+    /// plugin of the filter has, a value outside its range, or a clip without an audio filter.
+    AudioFilterParams { key: ClipKey, problem: String },
     /// The result would not pass validation.
     Invalid(Vec<ValidationError>),
 }
@@ -214,6 +217,7 @@ impl fmt::Display for EditError {
             BakePerspective { key } => write!(f, "track {}, clip {}: a follow or lock in perspective (corner pin) cannot be baked into keyframes", key.track, key.clip),
             NotLocked { key } => write!(f, "track {}, clip {}: the clip is not locked to a motion track", key.track, key.clip),
             NotImage { key } => write!(f, "track {}, clip {}: the clip is no still image", key.track, key.clip),
+            AudioFilterParams { key, problem } => write!(f, "track {}, clip {}: audio filter parameters: {problem}", key.track, key.clip),
             KenBurnsStrength { strength } => write!(f, "the Ken Burns strength {strength} is outside 0 to {MAX_KEN_BURNS_STRENGTH}"),
             Invalid(errors) => {
                 write!(f, "the result is not valid:")?;
@@ -502,7 +506,7 @@ pub fn text_clip(start: Time, duration: Time, text: TextContent) -> Clip {
         text: Some(text),
         animation: ClipAnimation::default(),
         denoise: Default::default(),
-        voice: Default::default(), audio_filter: None,
+        voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(),
         reverse: false,
         matte: Default::default(),
         follow: None,
@@ -1023,7 +1027,30 @@ pub fn set_voice(project: &Project, key: ClipKey, voice: ClipVoice) -> Result<Pr
 pub fn set_audio_filter(project: &Project, key: ClipKey, audio_filter: Option<String>) -> Result<Project, EditError> {
     unlocked(project, key.track)?;
     let mut next = project.clone();
-    clip_mut(&mut next, key)?.audio_filter = audio_filter;
+    let clip = clip_mut(&mut next, key)?;
+    // The values set belong to the plugins of the filter they were set for.
+    if clip.audio_filter != audio_filter {
+        clip.audio_filter_params.clear();
+    }
+    clip.audio_filter = audio_filter;
+    finish(project, next)
+}
+
+/// Sets the values of the plugin parameters of a clip's audio filter (`id -> value`, replacing the
+/// ones set before; empty goes back to the preset's). Every id must be a parameter of a plugin of
+/// the clip's audio filter, in `table` (the installed packs, as [`crate::audio_filters`]), and
+/// every value a finite number in its range; nothing is clamped or dropped (user chốt 2026-12-11).
+pub fn set_audio_filter_params(project: &Project, key: ClipKey, params: std::collections::BTreeMap<String, f64>, table: &crate::audio_filter::AudioFilters) -> Result<Project, EditError> {
+    unlocked(project, key.track)?;
+    let clip = clip_of(project, key)?;
+    if !params.is_empty() {
+        let problem = |problem: String| EditError::AudioFilterParams { key, problem };
+        let id = clip.audio_filter.as_deref().ok_or_else(|| problem("the clip has no audio filter".to_owned()))?;
+        let chain = crate::audio_filter::resolve_audio_filter_in(table, id).ok_or_else(|| problem(format!("the audio filter \"{id}\" is not installed, or its pack could not be read")))?;
+        chain.check_clip_params(&params).map_err(problem)?;
+    }
+    let mut next = project.clone();
+    clip_mut(&mut next, key)?.audio_filter_params = params;
     finish(project, next)
 }
 

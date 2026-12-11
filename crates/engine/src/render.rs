@@ -699,6 +699,17 @@ impl<C: Compositor> FrameRenderer<C> {
     }
 }
 
+/// Refuses `project` while a clip's audio filter cannot play: an export never writes the silence
+/// (or dry sound) of a failed plugin (user chốt 2026-12-11). The error names every such clip.
+pub fn audio_filter_check(project: &Project, probe: bool) -> Result<(), RenderError> {
+    let problems = crate::audio_filter::audio_filter_problems(project, &crate::audio_filter::audio_filters(), probe);
+    if problems.is_empty() {
+        return Ok(());
+    }
+    let list: Vec<String> = problems.iter().map(ToString::to_string).collect();
+    Err(RenderError(format!("remove or fix the audio filter of these clips first: {}", list.join("; "))))
+}
+
 /// Renders every frame of `project` (which must have passed [`crate::validate`]) into `sink`,
 /// without audio. A project with an audio output is refused, because the sink would get an audio
 /// stream with nothing in it; use [`render_with_audio`] for those.
@@ -725,6 +736,9 @@ pub fn render_with_audio<C: Compositor, S: FrameSink>(
     audio: Option<&mut dyn AudioSource>,
 ) -> Result<RenderSummary, RenderError> {
     let mut audio = audio.filter(|_| project.output.audio.is_some());
+    if audio.is_some() {
+        audio_filter_check(project, true)?;
+    }
     let mut mixed = 0i64;
     let mut clamped_samples = 0u64;
     let mut samples: Vec<f32> = Vec::new();
@@ -740,9 +754,13 @@ pub fn render_with_audio<C: Compositor, S: FrameSink>(
             let end = project.output.frame_rate.frame_sample(index + 1, MIX_SAMPLE_RATE)
                 .ok_or_else(|| RenderError(format!("frame {index}: time overflows")))?;
             samples.resize((end - mixed) as usize * MIX_CHANNELS, 0.0);
-            let MixReport { clamped_samples: clamped } =
+            let MixReport { clamped_samples: clamped, silenced_segments } =
                 mix_audio_with(project, &mut **source, &mut stretch, mixed, &mut samples)
                     .map_err(|e| RenderError(format!("frame {index}, audio: {e}")))?;
+            if silenced_segments > 0 {
+                audio_filter_check(project, false).map_err(|e| RenderError(format!("frame {index}, audio: {}", e.0)))?;
+                return Err(RenderError(format!("frame {index}, audio: an audio filter failed")));
+            }
             clamped_samples += clamped;
             sink.write_audio(&samples)
                 .map_err(|e| RenderError(format!("frame {index}, audio: {e}")))?;

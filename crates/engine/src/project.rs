@@ -312,6 +312,11 @@ pub struct Clip {
     /// the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_filter: Option<String>,
+    /// The values the user set for parameters of the audio filter's WASM plugins, by parameter id,
+    /// over the preset's (see [`crate::audio_filter::FilterChain::with_clip_params`]). Left out of
+    /// the file when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub audio_filter_params: BTreeMap<String, f64>,
     /// Whether the moving part plays backwards: the same source range, `source_in` to
     /// [`Clip::source_end`], from its last frame to its first. The start hold then shows the last
     /// source frame and the end hold the first. Ignored on a still. Left out of the file when off.
@@ -1824,7 +1829,30 @@ impl Clip {
 
     /// Like [`Clip::audio_filter_chain`], in `table`, one snapshot of [`crate::audio_filters`].
     pub fn audio_filter_chain_in(&self, table: &crate::audio_filter::AudioFilters) -> Option<std::sync::Arc<crate::audio_filter::FilterChain>> {
-        self.audio_filter.as_deref().and_then(|id| crate::audio_filter::resolve_audio_filter_in(table, id))
+        let chain = self.audio_filter.as_deref().and_then(|id| crate::audio_filter::resolve_audio_filter_in(table, id))?;
+        if self.audio_filter_params.is_empty() {
+            Some(chain)
+        } else {
+            Some(Arc::new(chain.with_clip_params(&self.audio_filter_params)))
+        }
+    }
+
+    /// Why the audio filter of the clip cannot play, if so: a pack filter that is not installed (or
+    /// whose pack was refused), plugin values the chain does not take
+    /// ([`crate::audio_filter::FilterChain::check_clip_params`]), or a plugin that failed in this
+    /// process. Such a clip plays silence and an export refuses it (user chốt 2026-12-11).
+    pub fn audio_filter_problem_in(&self, table: &crate::audio_filter::AudioFilters) -> Option<String> {
+        let Some(id) = self.audio_filter.as_deref() else {
+            return (!self.audio_filter_params.is_empty()).then(|| "plugin parameters are set but the clip has no audio filter".to_owned());
+        };
+        let Some(chain) = crate::audio_filter::resolve_audio_filter_in(table, id) else {
+            return Some(format!("the audio filter \"{id}\" is not installed, or its pack could not be read"));
+        };
+        if let Err(problem) = chain.check_clip_params(&self.audio_filter_params) {
+            return Some(problem);
+        }
+        let chain = if self.audio_filter_params.is_empty() { chain } else { Arc::new(chain.with_clip_params(&self.audio_filter_params)) };
+        chain.plugin_failure().map(|(plugin, why)| format!("the plugin {plugin} failed: {why}"))
     }
 
     /// The pitch shift in whole cents with that of the audio filter, at most an octave either way.
@@ -2076,7 +2104,7 @@ pub(crate) mod tests_support {
 
     /// A plain clip of one second at the start of the timeline.
     pub(crate) fn clip() -> Clip {
-        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
+        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
     }
 }
 

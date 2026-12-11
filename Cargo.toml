@@ -36,3 +36,51 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.rustfft]
 opt-level = 2
+
+# wasmtime and the crates under it (the engine's WASM audio filter plugins) are built optimized in debug
+# builds too, for the same reason: at opt-level 0 wasmtime alone exported more than 65535 symbols, even
+# in a dylib of its own; optimized it adds about 14k to gpufx_shared.dll.
+[profile.dev.package.wasmtime]
+opt-level = 2
+[profile.dev.package.wasmtime-environ]
+opt-level = 2
+[profile.dev.package.wasmtime-internal-core]
+opt-level = 2
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 2
+[profile.dev.package.wasmtime-internal-unwinder]
+opt-level = 2
+[profile.dev.package.wasmtime-internal-jit-icache-coherence]
+opt-level = 2
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+[profile.dev.package.cranelift-assembler-x64]
+opt-level = 2
+[profile.dev.package.cranelift-bforest]
+opt-level = 2
+[profile.dev.package.cranelift-entity]
+opt-level = 2
+[profile.dev.package.cranelift-control]
+opt-level = 2
+[profile.dev.package.cranelift-native]
+opt-level = 2
+[profile.dev.package.cranelift-bitset]
+opt-level = 2
+[profile.dev.package.regalloc2]
+opt-level = 2
+[profile.dev.package.wasmparser]
+opt-level = 2
+[profile.dev.package.wasmprinter]
+opt-level = 2
+[profile.dev.package.wasm-encoder]
+opt-level = 2
+[profile.dev.package.pulley-interpreter]
+opt-level = 2
+[profile.dev.package.gimli]
+opt-level = 2
+[profile.dev.package.object]
+opt-level = 2
+[profile.dev.package.postcard]
+opt-level = 2

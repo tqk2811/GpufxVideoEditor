@@ -44,9 +44,16 @@ impl ExportProgress {
     }
 }
 
-/// Why the project cannot be exported as it is, if so.
+/// Why the project cannot be exported as it is, if so: nothing to export, or a clip whose audio
+/// filter cannot play (a missing pack, plugin values the plugin does not take, or a plugin that
+/// failed; each plugin is started once here so a failing init shows before the export). The user
+/// must remove or fix those filters first (user chốt 2026-12-11).
 pub fn export_blocker(project: &Project) -> Option<Message> {
-    (frame_count(project) <= 0).then_some(Message::NothingToExport)
+    if frame_count(project) <= 0 {
+        return Some(Message::NothingToExport);
+    }
+    let problems = engine::audio_filter_problems(project, &engine::audio_filters(), true);
+    (!problems.is_empty()).then(|| Message::ExportAudioFilterBlocked(problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,7 +248,7 @@ pub(crate) mod tests {
     }
 
     fn project(video: bool) -> Project {
-        let clip = Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(9000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false };
+        let clip = Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(9000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false };
         let kind = if video { TrackKind::Video } else { TrackKind::Audio };
         Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { kind, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None }
     }
@@ -273,6 +280,17 @@ pub(crate) mod tests {
         assert_eq!(finished_status(finished, Path::new("o.mp4"), &with_slot), crate::editor::Status::Warning(Message::ExportLeftEmptySlots { count: 1, path: "o.mp4".to_owned() }));
         let listed = empty_slot_list(&project_with_empty_slot());
         assert_eq!(listed, vec![EmptySlot { index: 3, label_key: Some("intro".to_owned()), track: 0, clip: 1, start: Time::from_ticks(9000), duration: Time::from_ticks(9000) }], "a filled slot is not listed");
+    }
+
+    #[test]
+    fn a_clip_whose_audio_filter_cannot_play_blocks_the_export_naming_it() {
+        let mut broken = project(true);
+        broken.tracks[0].clips[0].audio_filter = Some("gone-pack/item".to_owned());
+        let Some(Message::ExportAudioFilterBlocked(detail)) = export_blocker(&broken) else { panic!("blocked") };
+        assert!(detail.contains("track 0, clip 0, audio filter gone-pack/item") && detail.contains("not installed"), "{detail}");
+        broken.tracks[0].clips[0].audio_filter = None;
+        broken.tracks[0].clips[0].audio_filter_params.insert("gain".to_owned(), 1.0);
+        assert!(matches!(export_blocker(&broken), Some(Message::ExportAudioFilterBlocked(_))), "values without a filter");
     }
 
     #[test]

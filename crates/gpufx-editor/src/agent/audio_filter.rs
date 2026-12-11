@@ -23,7 +23,16 @@ pub fn audio_filter_list(library: &AudioFilterLibrary, filter: &str, limit: Opti
             let stages: Vec<Value> = effect.chain.stages.iter().map(|stage| serde_json::to_value(stage).ok().and_then(|value| value.get("kind").cloned()).unwrap_or(Value::Null)).collect();
             let fields = pack.i18n.search(effect.i18n.search(SearchFields::new(&effect.name).tags(effect.tags.iter().map(String::as_str)).other([effect.reference.as_str(), effect.category.as_str(), effect.description.as_str(), pack.id.as_str(), pack.name.as_str(), pack.collection.name.as_str()])));
             let pack_json = with_translation(json!({"id": pack.id, "name": pack.name, "collection": pack.collection.id}), &pack.i18n, code);
-            let entry = json!({"id": effect.reference, "name": effect.name, "built_in": false, "description": effect.description, "category": effect.category, "tags": effect.tags, "pitch": effect.chain.pitch, "stages": stages, "pack": pack_json});
+            let controls: Vec<Value> = effect
+                .controls()
+                .map(|control| {
+                    json!({"id": control.id, "label": effect.control_label(code, control), "min": control.min, "max": control.max, "default": control.default, "preset": effect.preset_value(&control.id), "step": control.step, "unit": control.unit})
+                })
+                .collect();
+            let mut entry = json!({"id": effect.reference, "name": effect.name, "built_in": false, "description": effect.description, "category": effect.category, "tags": effect.tags, "pitch": effect.chain.pitch, "stages": stages, "pack": pack_json});
+            if !controls.is_empty() {
+                entry["controls"] = Value::Array(controls);
+            }
             (with_translation(entry, &effect.i18n, code), fields)
         })
     });
