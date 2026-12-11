@@ -221,14 +221,17 @@ fn denoise_and_voice_tools_check_their_ranges_and_keep_what_is_absent() {
     assert_eq!(clip["voice"], json!({"semitones": 9.0}));
     assert!(value["project"]["tracks"][0]["clips"][1].get("voice").is_none());
     // A value left out keeps the clip's current one; a preset gives its values before the others.
-    now = revision(&call_ok(&mut session, "clip_set_voice", json!({"expected_revision": now, "clip": clip0, "effect": "robot"})));
+    now = revision(&call_ok(&mut session, "clip_set_audio_filter", json!({"expected_revision": now, "clip": clip0, "filter": "robot"})));
+    assert_eq!(call_err(&mut session, "clip_set_audio_filter", json!({"expected_revision": now, "clip": clip0, "filter": "helium"})).code, "invalid_params");
     now = revision(&call_ok(&mut session, "clip_set_denoise", json!({"expected_revision": now, "clip": clip0, "strength": 0.4})));
     let clip = call_ok(&mut session, "project_get", json!({}))["project"]["tracks"][0]["clips"][0].clone();
-    assert_eq!(clip["voice"], json!({"semitones": 9.0, "effect": "robot"}));
+    assert_eq!(clip["voice"], json!({"semitones": 9.0}));
+    assert_eq!(clip["audio_filter"], json!("robot"));
     assert_eq!(clip["denoise"], json!({"mode": "general", "strength": 0.4}));
-    call_ok(&mut session, "clip_set_voice", json!({"expected_revision": now, "clip": clip0, "preset": "deep", "effect": "none"}));
+    call_ok(&mut session, "clip_set_voice", json!({"expected_revision": now, "clip": clip0, "preset": "deep"}));
     let clip = call_ok(&mut session, "project_get", json!({}))["project"]["tracks"][0]["clips"][0].clone();
     assert_eq!(clip["voice"], json!({"semitones": -6.0}));
+    assert!(clip.get("audio_filter").is_none(), "a preset other than robot clears the filter");
 }
 
 #[test]

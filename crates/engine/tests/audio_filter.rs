@@ -341,7 +341,7 @@ fn a_file_ending_before_the_first_window_of_its_last_second_mixes() {
 fn defaults_are_left_out_of_the_file_and_settings_survive_a_round_trip() {
     let plain = project_of(vec![clip_with(1, 0, ClipDenoise::default(), Sound::default(), 1.0)]);
     let json = serde_json::to_string(&plain).unwrap();
-    assert!(!json.contains("denoise") && !json.contains("voice"), "{json}");
+    assert!(!json.contains("denoise") && !json.contains("voice") && !json.contains("audio_filter"), "{json}");
     // A strength with the mode off is not worth keeping either.
     let off = project_of(vec![clip_with(1, 0, denoise(DenoiseMode::Off, 0.3), Sound::default(), 1.0)]);
     assert!(!serde_json::to_string(&off).unwrap().contains("denoise"));
@@ -349,7 +349,7 @@ fn defaults_are_left_out_of_the_file_and_settings_survive_a_round_trip() {
     let set = project_of(vec![clip_with(1, 0, denoise(DenoiseMode::General, 0.4), voice(-3.5, Some("robot")), 1.0)]);
     let json = serde_json::to_string(&set).unwrap();
     assert!(json.contains(r#""denoise":{"mode":"general","strength":0.4}"#), "{json}");
-    assert!(json.contains(r#""voice":{"semitones":-3.5,"effect":"robot"}"#), "{json}");
+    assert!(json.contains(r#""voice":{"semitones":-3.5}"#) && json.contains(r#""audio_filter":"robot""#), "{json}");
     assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), set);
     // Full strength and no effect are the defaults inside.
     let full = project_of(vec![clip_with(1, 0, denoise(DenoiseMode::Voice, 1.0), voice(2.0, None), 1.0)]);
