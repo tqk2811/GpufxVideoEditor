@@ -507,6 +507,8 @@ pub struct UiState {
     pub launcher: Option<crate::ui::launcher::LauncherUi>,
     /// The projects opened lately, newest first, as last read from `recent.json`.
     pub recent: Vec<crate::recent::RecentEntry>,
+    /// The launcher lists its projects in rows instead of a grid (kept in the settings).
+    pub launcher_list: bool,
     /// The video clip whose preview takes a box drawn for a new motion track, with its source
     /// file; read it through [`EditorState::track_pick`], which drops a stale one.
     pub tracking_pick: Option<(ClipKey, String)>,

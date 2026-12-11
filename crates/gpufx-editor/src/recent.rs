@@ -16,9 +16,33 @@ pub struct RecentEntry {
     pub path: PathBuf,
     /// Seconds since the Unix epoch.
     pub last_opened: u64,
-    /// The thumbnail picture, once there is one (not made yet).
+    /// The thumbnail picture, once there is one (see [`crate::thumbnails`]).
     #[serde(default)]
     pub thumbnail: Option<PathBuf>,
+    /// What the card shows of the project, read when it was last opened or saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<ProjectInfo>,
+}
+
+/// The frame, length and size on disk of a project, kept in the history so the launcher never
+/// reads the project files to show them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    pub width: u32,
+    pub height: u32,
+    /// The end of the last clip, in milliseconds.
+    pub duration_ms: u64,
+    /// The project file with its bundle and packed copy (see [`crate::project_files::disk_size`]).
+    pub size_bytes: u64,
+}
+
+impl ProjectInfo {
+    /// What `project`, saved in `file`, shows on its card.
+    pub fn of(project: &engine::Project, file: &Path) -> Self {
+        let end = project.tracks.iter().flat_map(|track| &track.clips).map(|clip| clip.start.saturating_add(clip.duration).ticks()).max().unwrap_or(0).max(0);
+        let duration_ms = (end as u128 * 1000 / engine::TICKS_PER_SECOND as u128) as u64;
+        Self { width: project.output.width, height: project.output.height, duration_ms, size_bytes: crate::project_files::disk_size(file) }
+    }
 }
 
 impl RecentEntry {
@@ -59,7 +83,7 @@ pub fn normalize(path: &Path) -> PathBuf {
 }
 
 /// The key two paths of one file share: Windows file names do not tell case apart.
-fn key(path: &Path) -> String {
+pub(crate) fn key(path: &Path) -> String {
     normalize(path).to_string_lossy().to_lowercase()
 }
 
@@ -101,8 +125,45 @@ impl RecentList {
     /// Puts `path` first, opened at `now`: a path already listed (in any case or spelling) moves up,
     /// and the oldest beyond [`MAX_ENTRIES`] drop out.
     pub fn touch(&mut self, path: &Path, now: u64) {
-        let thumbnail = self.position(path).and_then(|index| self.entries[index].thumbnail.clone());
-        self.insert(RecentEntry { path: normalize(path), last_opened: now, thumbnail });
+        self.touch_with(path, now, None);
+    }
+
+    /// [`Self::touch`], storing `info` when given; else what was known stays.
+    pub fn touch_with(&mut self, path: &Path, now: u64, info: Option<ProjectInfo>) {
+        let known = self.position(path).map(|index| self.entries[index].clone());
+        let thumbnail = known.as_ref().and_then(|entry| entry.thumbnail.clone());
+        let info = info.or_else(|| known.and_then(|entry| entry.info));
+        self.insert(RecentEntry { path: normalize(path), last_opened: now, thumbnail, info });
+    }
+
+    /// Points the entry of `old` at `new`, where it stays in the list (Find again, Rename). An
+    /// entry already listed for `new` goes. Returns whether `old` was listed.
+    pub fn relocate(&mut self, old: &Path, new: &Path, thumbnail: Option<PathBuf>) -> bool {
+        let Some(index) = self.position(old) else { return false };
+        if let Some(other) = self.position(new).filter(|&other| other != index) {
+            self.entries.remove(other);
+        }
+        let index = self.position(old).unwrap_or(0);
+        let entry = &mut self.entries[index];
+        entry.path = normalize(new);
+        entry.thumbnail = thumbnail;
+        true
+    }
+
+    /// Sets the thumbnail of `path`, when listed.
+    pub fn set_thumbnail(&mut self, path: &Path, thumbnail: Option<PathBuf>) -> bool {
+        match self.position(path) {
+            Some(index) => {
+                self.entries[index].thumbnail = thumbnail;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The entry of `path`, when listed.
+    pub fn get(&self, path: &Path) -> Option<&RecentEntry> {
+        self.position(path).map(|index| &self.entries[index])
     }
 
     fn insert(&mut self, entry: RecentEntry) {
@@ -131,21 +192,27 @@ impl RecentList {
     }
 }
 
-/// Reads the history in `file`, records `path` as opened now and writes it back.
-pub fn record(file: &Path, path: &Path, now: u64) -> Result<RecentList, String> {
+/// Reads the history in `file`, records `path` as opened now (with `info` when given) and writes
+/// it back.
+pub fn record(file: &Path, path: &Path, now: u64, info: Option<ProjectInfo>) -> Result<RecentList, String> {
+    update(file, |list| {
+        list.touch_with(path, now, info);
+        true
+    })
+}
+
+/// Reads the history in `file`, lets `change` edit it and writes it back when it says it changed.
+pub fn update(file: &Path, change: impl FnOnce(&mut RecentList) -> bool) -> Result<RecentList, String> {
     let mut list = RecentList::load(file);
-    list.touch(path, now);
-    list.save(file)?;
+    if change(&mut list) {
+        list.save(file)?;
+    }
     Ok(list)
 }
 
 /// Reads the history in `file`, takes `path` off it and writes it back.
 pub fn forget(file: &Path, path: &Path) -> Result<RecentList, String> {
-    let mut list = RecentList::load(file);
-    if list.remove(path) {
-        list.save(file)?;
-    }
-    Ok(list)
+    update(file, |list| list.remove(path))
 }
 
 #[cfg(test)]
@@ -186,7 +253,7 @@ mod tests {
         let folder = folder("roundtrip");
         let file = folder.join(FILE);
         assert!(RecentList::load(&file).entries().is_empty(), "no file: empty history");
-        let list = record(&file, Path::new(r"D:\a.json.gpufxproj"), 10).unwrap();
+        let list = record(&file, Path::new(r"D:\a.json.gpufxproj"), 10, None).unwrap();
         assert_eq!(RecentList::load(&file), list);
         std::fs::write(&file, r#"[{"path":"D:\\a.json.gpufxproj","last_opened":1},{"path":"d:\\A.json.gpufxproj","last_opened":5},{"path":"D:\\b.json.gpufxproj","last_opened":3}]"#).unwrap();
         let loaded = RecentList::load(&file);
@@ -203,7 +270,7 @@ mod tests {
         let file = folder.join(FILE);
         let project = folder.join("gone.json.gpufxproj");
         std::fs::write(&project, "{}").unwrap();
-        let list = record(&file, &project, 1).unwrap();
+        let list = record(&file, &project, 1, None).unwrap();
         assert!(list.entries()[0].exists());
         std::fs::remove_file(&project).unwrap();
         let list = RecentList::load(&file);
@@ -211,6 +278,36 @@ mod tests {
         assert!(!list.entries()[0].exists());
         assert!(forget(&file, &project).unwrap().entries().is_empty());
         assert!(RecentList::load(&file).entries().is_empty());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_card_details_are_kept_until_new_ones_come_and_follow_a_relocation() {
+        let folder = folder("info");
+        let file = folder.join(FILE);
+        let info = ProjectInfo { width: 1080, height: 1920, duration_ms: 12_500, size_bytes: 4096 };
+        record(&file, Path::new(r"D:\a.json.gpufxproj"), 1, Some(info)).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"duration_ms\": 12500") && text.contains("\"size_bytes\": 4096"), "{text}");
+        let list = record(&file, Path::new(r"D:\a.json.gpufxproj"), 2, None).unwrap();
+        assert_eq!(list.entries()[0].info, Some(info), "an open that read nothing keeps what was known");
+        let list = update(&file, |list| list.relocate(Path::new(r"d:\A.json.gpufxproj"), Path::new(r"E:\moved\a.json.gpufxproj"), None)).unwrap();
+        assert_eq!((list.entries()[0].path.clone(), list.entries()[0].last_opened, list.entries()[0].info), (PathBuf::from(r"E:\moved\a.json.gpufxproj"), 2, Some(info)));
+        std::fs::write(&file, r#"[{"path":"D:\\old.json.gpufxproj","last_opened":1,"thumbnail":null}]"#).unwrap();
+        assert_eq!(RecentList::load(&file).entries()[0].info, None, "a history from before the details still reads");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_details_of_a_project_are_its_frame_its_end_and_its_files() {
+        let folder = folder("details");
+        let file = folder.join("p.json.gpufxproj");
+        std::fs::write(&file, vec![0u8; 100]).unwrap();
+        std::fs::create_dir_all(folder.join("p.bundle/media")).unwrap();
+        std::fs::write(folder.join("p.bundle/media/a.mp4"), vec![0u8; 50]).unwrap();
+        let project = crate::editor::default_project();
+        let info = ProjectInfo::of(&project, &file);
+        assert_eq!(info, ProjectInfo { width: 1920, height: 1080, duration_ms: 0, size_bytes: 150 });
         let _ = std::fs::remove_dir_all(&folder);
     }
 

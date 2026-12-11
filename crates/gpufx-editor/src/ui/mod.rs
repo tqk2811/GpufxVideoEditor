@@ -58,6 +58,19 @@ pub enum UiRequest {
     OpenRecent(usize),
     /// Takes project `index` of [`crate::editor::UiState::recent`] off the history.
     ForgetRecent(usize),
+    /// Takes the projects picked in the launcher off the history.
+    ForgetSelected,
+    /// Sends the projects the launcher's Delete confirmed (`LauncherUi::trash`) to the Recycle Bin.
+    TrashConfirmed,
+    /// Renames project `index` of the history to the name typed in the launcher's Rename.
+    RenameRecent(usize),
+    DuplicateRecent(usize),
+    /// Opens Explorer on the folder of project `index` of the history.
+    RevealRecent(usize),
+    /// Find again: picks where project `index` of the history went.
+    LocateRecent(usize),
+    /// The launcher lists its projects in rows (`true`) or as a grid.
+    SetLauncherList(bool),
     /// File > Close project: back to the launcher.
     CloseProject,
     SaveProject,

@@ -18,6 +18,7 @@ const MCP_KEY: &str = "mcp_server";
 const AUTOSAVE_KEY: &str = "autosave_seconds";
 const PROXY_KEY: &str = "proxy_preview";
 const TRACK_HEIGHT_KEY: &str = "track_height";
+const LAUNCHER_LIST_KEY: &str = "launcher_list_view";
 
 /// `%APPDATA%\gpufx-editor\settings.json`, when the variable is set.
 pub fn settings_file() -> Option<PathBuf> {
@@ -253,9 +254,33 @@ pub fn save_track_height(height: f64) -> Result<(), String> {
     write_setting(&file, TRACK_HEIGHT_KEY, json!(height))
 }
 
+/// Whether the launcher lists its projects in rows rather than a grid of cards; a grid until chosen.
+fn saved_launcher_list(file: &Path) -> bool {
+    read_settings(file).get(LAUNCHER_LIST_KEY).and_then(Value::as_bool).unwrap_or(false)
+}
+
+pub fn startup_launcher_list() -> bool {
+    settings_file().is_some_and(|file| saved_launcher_list(&file))
+}
+
+pub fn save_launcher_list(list: bool) -> Result<(), String> {
+    let file = settings_file().ok_or("APPDATA is not set")?;
+    write_setting(&file, LAUNCHER_LIST_KEY, json!(list))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_launcher_shows_a_grid_until_the_list_is_chosen() {
+        let file = temp_file("launcher-list");
+        assert!(!saved_launcher_list(&file));
+        write_setting(&file, LAUNCHER_LIST_KEY, json!(true)).unwrap();
+        assert!(saved_launcher_list(&file));
+        write_setting(&file, LAUNCHER_LIST_KEY, json!("rows")).unwrap();
+        assert!(!saved_launcher_list(&file), "unusable counts as not chosen");
+    }
 
     #[test]
     fn autosave_runs_every_minute_until_chosen_and_zero_turns_it_off() {

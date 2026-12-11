@@ -58,6 +58,8 @@ pub enum FileDialog {
     ImportMatteModel { model: engine::MatteModel },
     /// A zip of the robust tracker's model to install.
     ImportTrackingModel,
+    /// Where project `index` of the history went, for the launcher's Find again.
+    LocateRecent { index: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +126,8 @@ pub enum Request {
     ImportMatteModel { model: engine::MatteModel },
     /// The zip of the robust tracker's model, through the file dialog.
     ImportTrackingModel,
+    /// Where project `index` of the history went, through the file dialog.
+    LocateRecent { index: usize },
 }
 
 /// Which task a failure belongs to. A load carries the id it was started with, so the result of
@@ -206,6 +210,8 @@ pub enum Action {
     ProjectReplaced,
     /// The project was closed for an empty one: playback goes and the launcher shows.
     ProjectClosed,
+    /// Project `index` of the history is now at `path` (Find again).
+    RelocateRecent { index: usize, path: PathBuf },
     Exit,
 }
 
@@ -349,6 +355,7 @@ impl Tasks {
             Request::ImportSubtitles => self.start_dialog(FileDialog::ImportSubtitles),
             Request::ExportSubtitles { track } => self.start_dialog(FileDialog::ExportSubtitles { track, revision: state.revision() }),
             Request::ImportMatteModel { model } => self.start_dialog(FileDialog::ImportMatteModel { model }),
+            Request::LocateRecent { index } => self.start_dialog(FileDialog::LocateRecent { index }),
             Request::ImportTrackingModel => self.start_dialog(FileDialog::ImportTrackingModel),
         }
     }
@@ -521,6 +528,7 @@ impl Tasks {
                         let load = self.start_load(state, &path, None);
                         Action::InstallTrackingModel { load, path }
                     }
+                    FileDialog::LocateRecent { index } => Action::RelocateRecent { index, path },
                     FileDialog::OpenProject => {
                         let base = self.open_base.take();
                         let load = self.start_load(state, &path, base);
@@ -1226,6 +1234,18 @@ mod tests {
         assert_eq!(tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt, accepted: true }), Action::ProjectClosed);
         assert!(state.project().tracks.is_empty() && state.project_file().is_none() && !state.is_dirty());
         assert_eq!(tasks.close_project(&mut state), Action::ProjectClosed, "a clean project closes at once");
+    }
+
+    #[test]
+    fn find_again_asks_for_the_file_and_hands_it_back_for_the_history() {
+        let (mut tasks, mut state) = (Tasks::default(), with_tracks());
+        state.add_track(TrackKind::Video);
+        let dialog = FileDialog::LocateRecent { index: 2 };
+        assert_eq!(tasks.begin(&mut state, Request::LocateRecent { index: 2 }), Action::ShowFileDialog(dialog), "unsaved changes do not matter: nothing is opened");
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::FilePicked { dialog, path: Some(PathBuf::from("moved.json.gpufxproj")) }), Action::RelocateRecent { index: 2, path: PathBuf::from("moved.json.gpufxproj") });
+        assert!(tasks.is_idle());
+        tasks.begin(&mut state, Request::LocateRecent { index: 0 });
+        assert_eq!(tasks.on_arrival(&mut state, Arrival::FilePicked { dialog: FileDialog::LocateRecent { index: 0 }, path: None }), Action::Nothing);
     }
 
     #[test]
