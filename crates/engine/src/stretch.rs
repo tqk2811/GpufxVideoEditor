@@ -157,6 +157,12 @@ impl StretchStates {
         self.voice.insert(key, cache);
     }
 
+    /// Forgets the audio filter runs of every clip (a plugin failed: none of what they hold may
+    /// be heard again).
+    pub(crate) fn clear_voices(&mut self) {
+        self.voice.clear();
+    }
+
     /// Writes the `segment.len` frames of `segment` to `out`, interleaved and zeroed: its source
     /// audio, reversed, denoised and then stretched when the segment asks for it.
     pub(crate) fn read<S: AudioSource + ?Sized>(&mut self, source: &mut S, segment: &AudioSegment<'_>, out: &mut [f32]) -> Result<(), RenderError> {

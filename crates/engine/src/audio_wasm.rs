@@ -541,7 +541,18 @@ fn report(plugin: &WasmPlugin, message: String) {
         eprintln!("{text}");
         failures.failed.insert(plugin.key(), (plugin.name.clone(), message));
         failures.pending.push(text);
+        FAILURE_COUNT.fetch_add(1, Ordering::Release);
     }
+}
+
+/// How many plugins have failed in this process.
+static FAILURE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// How many plugins have failed in this process so far. A playback that sees it change drops the
+/// audio it mixed ahead and its filter caches at once, so audio a plugin gave before it failed is
+/// never heard again (user chốt 2026-12-12).
+pub fn audio_plugin_failure_count() -> u64 {
+    FAILURE_COUNT.load(Ordering::Acquire)
 }
 
 /// Why `plugin` failed in this process, if it did: its stage gives silence and an export refuses it.

@@ -109,6 +109,8 @@ pub fn mix_audio_with<S: AudioSource + ?Sized>(
         let clip = project.tracks.get(segment.key.track).and_then(|track| track.clips.get(segment.key.clip));
         // A clip whose audio filter cannot play is silent, never dry (user chốt 2026-12-11).
         if clip.is_some_and(|clip| (clip.audio_filter.is_some() || !clip.audio_filter_params.is_empty()) && clip.audio_filter_problem_in(&table).is_some()) {
+            // What its filter computed before is dropped too (user chốt 2026-12-12).
+            drop(stretch.take_voice(segment.key));
             silenced += 1;
             continue;
         }
@@ -131,6 +133,7 @@ pub fn mix_audio_with<S: AudioSource + ?Sized>(
         }
         // A plugin that failed during this block: the whole segment goes silent.
         if plugins && clip.is_some_and(|clip| clip.audio_filter_problem_in(&table).is_some()) {
+            drop(stretch.take_voice(segment.key));
             silenced += 1;
             continue;
         }

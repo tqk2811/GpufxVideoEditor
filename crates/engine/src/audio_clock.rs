@@ -195,6 +195,7 @@ pub fn audio_channel(
         tail: 0,
         scratch: Vec::new(),
         stretch: StretchStates::default(),
+        plugin_failures: crate::audio_wasm::audio_plugin_failure_count(),
     };
     let consumer = AudioConsumer {
         shared: Arc::clone(&shared),
@@ -251,9 +252,26 @@ pub struct AudioProducer {
     tail: usize,
     scratch: Vec<f32>,
     stretch: StretchStates,
+    /// [`crate::audio_wasm::audio_plugin_failure_count`] when this producer last looked.
+    plugin_failures: u64,
 }
 
 impl AudioProducer {
+    /// A WASM plugin failed since the last look: everything mixed ahead and every filter cache is
+    /// dropped at once and mixing starts again where the device is, so audio a plugin gave before
+    /// it failed is never heard again (user chốt 2026-12-12). Returns whether it dropped them.
+    fn drop_after_plugin_failure(&mut self) -> bool {
+        let failures = crate::audio_wasm::audio_plugin_failure_count();
+        if failures == self.plugin_failures {
+            return false;
+        }
+        self.plugin_failures = failures;
+        self.stretch.clear_voices();
+        self.shared.publish_seek(None);
+        self.sync();
+        true
+    }
+
     fn sync(&mut self) {
         let (generation, position) = unpack(self.shared.seek.load(Ordering::Acquire));
         if generation != self.generation {
@@ -281,6 +299,7 @@ impl AudioProducer {
     ) -> Result<PrepareReport, RenderError> {
         let mut report = PrepareReport::default();
         while report.frames < frames {
+            self.drop_after_plugin_failure();
             self.sync();
             let shared = &self.shared;
             let capacity = shared.blocks.len();
@@ -297,6 +316,12 @@ impl AudioProducer {
             self.scratch.resize(count * MIX_CHANNELS, 0.0);
             let mix = mix_audio_with(&self.project, source, &mut self.stretch, self.next, &mut self.scratch)?;
             report.mix.clamped_samples += mix.clamped_samples;
+            // A plugin failed during this mix: the block may hold what it gave before, so it is
+            // not kept, and the mix starts again where the device is.
+            if self.drop_after_plugin_failure() {
+                continue;
+            }
+            let shared = &self.shared;
 
             // A seek that arrives during the mix makes this block stale, and the consumer drops it.
             let block = &shared.blocks[self.tail % capacity];
