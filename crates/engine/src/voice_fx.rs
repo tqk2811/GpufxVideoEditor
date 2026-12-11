@@ -1,0 +1,953 @@
+//! Voice effects of clips: a pitch shift and a chain of sound processing stages run over the
+//! audio of a clip after its time stretch and before its gain.
+//!
+//! # Where a chain comes from
+//!
+//! A clip names its effect in [`crate::ClipVoice::effect`]: a built-in id ([`BUILTIN_VOICE_EFFECTS`],
+//! only `robot` for now) or `"<pack id>/<item id>"`, an item of a `voice-effect` pack. The engine
+//! never reads a pack: the editor (and an export) reads the installed packs and hands their chains
+//! over with [`set_voice_effects`], one table for the whole process, as for the clip animation
+//! packs. A pack effect that is not in the table is left out (the clip plays without it), so a
+//! project opens and renders where its pack is missing.
+//!
+//! The `pitch` of a chain is added to the clip's own pitch shift and done by the time stretcher
+//! (the sum is limited to an octave either way); the stages run in their order on the stretched
+//! stereo audio.
+//!
+//! # Determinism
+//!
+//! A sample of the output depends only on the project and the source audio, never on where
+//! playback or an export began, so preview and export agree from any seek point.
+//!
+//! * Stages without memory (ring modulation, drive, stereo width, gain) run sample by sample. The
+//!   oscillators of ring modulation and chorus follow the timeline sample, not the start of the
+//!   clip, so the two halves of a split clip go on in phase.
+//! * A chain with memory (filters, reverb, delay, chorus, whisper) is cut into chunks of
+//!   [`VOICE_CHUNK`] samples on a grid of timeline samples, like the voice noise reduction of
+//!   [`crate::denoise`]. Chunk `j` comes from a fresh chain that starts the preroll of the chain
+//!   ([`VoiceChain::preroll`], at most [`MAX_VOICE_PREROLL`]) before it, or at the start of the
+//!   clip's audio when that is later, and runs [`VOICE_CROSSFADE`] samples past it; the first
+//!   samples of a chunk blend the end of the run before into it. Echoes and reverb tails older
+//!   than the preroll are dropped; the preroll is sized so that they have died down by then, but
+//!   a reverb with a room size near 1 rings longer than [`MAX_VOICE_PREROLL`], and what is left of
+//!   it after 3 s is cut at the chunk edges.
+//!
+//! # Tail
+//!
+//! The chain runs over the clip's audio only, and its output stops where the clip's audio stops
+//! (its last sample, or the end of a crossfade into the next clip): a reverb or echo tail is cut
+//! at the end of the clip, faded by the clip's fade out like the rest. A tail that rings past the
+//! clip would need the clip to sound where the timeline has no clip; that is left for later.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::f64::consts::{PI, TAU};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::audio_schedule::{MIX_CHANNELS, MIX_SAMPLE_RATE};
+use crate::project::{MAX_PITCH_SEMITONES, ROBOT_HZ};
+use crate::render::RenderError;
+
+/// What parts a pack voice effect: `"<pack id>/<item id>"`. A built-in id never holds it.
+pub const VOICE_EFFECT_SEPARATOR: char = '/';
+/// The id of the built-in ring modulation at [`ROBOT_HZ`].
+pub const ROBOT_VOICE_EFFECT: &str = "robot";
+/// Every built-in voice effect id.
+pub const BUILTIN_VOICE_EFFECTS: [&str; 1] = [ROBOT_VOICE_EFFECT];
+/// The most stages a chain may have.
+pub const MAX_VOICE_STAGES: usize = 16;
+/// The samples of a chunk of a chain with memory: one second.
+pub const VOICE_CHUNK: i64 = 48_000;
+/// The samples over which a chunk blends in from the run before it.
+pub const VOICE_CROSSFADE: i64 = 480;
+/// The longest preroll of a chain: three seconds.
+pub const MAX_VOICE_PREROLL: i64 = 3 * 48_000;
+
+const SAMPLE_RATE: f64 = MIX_SAMPLE_RATE as f64;
+const NYQUIST_LIMIT: f64 = SAMPLE_RATE * 0.45;
+
+fn default_q() -> f64 {
+    std::f64::consts::FRAC_1_SQRT_2
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn default_chorus_delay() -> f64 {
+    15.0
+}
+
+/// One stage of a chain. Frequencies are in Hz, times in milliseconds, levels from 0 to 1.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum VoiceStage {
+    /// Low-pass filter (12 dB per octave): `hz` 20 to 20000, `q` 0.1 to 18 (0.707 when absent).
+    LowPass { hz: f64, #[serde(default = "default_q")] q: f64 },
+    /// High-pass filter, as the low-pass.
+    HighPass { hz: f64, #[serde(default = "default_q")] q: f64 },
+    /// Band-pass filter with 0 dB at `hz`; the band narrows as `q` grows.
+    BandPass { hz: f64, #[serde(default = "default_q")] q: f64 },
+    /// Peaking equaliser: `gain_db` -24 to 24 around `hz`.
+    Peaking { hz: f64, #[serde(default = "default_q")] q: f64, gain_db: f64 },
+    /// Low shelf: `gain_db` -24 to 24 below `hz`.
+    LowShelf { hz: f64, gain_db: f64 },
+    /// High shelf: `gain_db` -24 to 24 above `hz`.
+    HighShelf { hz: f64, gain_db: f64 },
+    /// Reverb (Freeverb): `room_size` and `damping` 0 to 1, `wet` and `dry` levels 0 to 1 (`dry` 1
+    /// when absent), `pre_delay_ms` 0 to 500, `width` of the wet sound 0 (mono) to 1 (1 when absent).
+    Reverb {
+        room_size: f64,
+        damping: f64,
+        wet: f64,
+        #[serde(default = "one")]
+        dry: f64,
+        #[serde(default)]
+        pre_delay_ms: f64,
+        #[serde(default = "one")]
+        width: f64,
+    },
+    /// Echo: the sound again after `time_ms` (1 to 2000) at level `mix` (0 to 1), each echo
+    /// `feedback` (0 to 0.95) times the one before, darkened by a low-pass at `tone_hz` (200 to
+    /// 20000) when given.
+    Delay {
+        time_ms: f64,
+        feedback: f64,
+        mix: f64,
+        #[serde(default)]
+        tone_hz: Option<f64>,
+    },
+    /// Chorus: a copy delayed by `delay_ms` (1 to 50, 15 when absent) swinging `depth_ms` (0 to 20)
+    /// at `rate_hz` (0.05 to 10), added at level `mix` (0 to 1); the right channel swings a quarter
+    /// cycle later.
+    Chorus {
+        rate_hz: f64,
+        depth_ms: f64,
+        #[serde(default = "default_chorus_delay")]
+        delay_ms: f64,
+        mix: f64,
+    },
+    /// Ring modulation by a sine of `hz` (1 to 5000), `mix` of it 0 to 1 (1 when absent).
+    RingMod { hz: f64, #[serde(default = "one")] mix: f64 },
+    /// Soft saturation, `amount` 0 (light) to 1 (hard): the sound is raised by `1 + 19 * amount`
+    /// into a tanh curve scaled so that full scale stays full scale. Quiet parts get louder, so a
+    /// `gain` stage usually follows it.
+    Drive { amount: f64 },
+    /// Breath: the sound turned into noise that follows its loudness, `amount` 0 to 1.
+    Whisper { amount: f64 },
+    /// Stereo width: 0 is mono, 1 leaves it, up to 2 widens.
+    Stereo { width: f64 },
+    /// Gain, `db` -48 to 24.
+    Gain { db: f64 },
+}
+
+/// A voice effect: a pitch shift and the stages run after it.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceChain {
+    /// Semitones added to the clip's own pitch shift, -12 to 12.
+    #[serde(default)]
+    pub pitch: f64,
+    /// The stages, in the order they run; at most [`MAX_VOICE_STAGES`].
+    #[serde(default)]
+    pub stages: Vec<VoiceStage>,
+}
+
+fn check_range(what: &str, value: f64, low: f64, high: f64) -> Result<(), String> {
+    if value.is_finite() && (low..=high).contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{what} must be from {low} to {high}, not {value}"))
+    }
+}
+
+/// Checks one stage: every value finite and in its range.
+pub fn check_voice_stage(stage: &VoiceStage) -> Result<(), String> {
+    let hz = |name: &str, value: f64| check_range(&format!("{name}.hz"), value, 20.0, 20_000.0);
+    let q = |name: &str, value: f64| check_range(&format!("{name}.q"), value, 0.1, 18.0);
+    let eq_gain = |name: &str, value: f64| check_range(&format!("{name}.gain_db"), value, -24.0, 24.0);
+    match *stage {
+        VoiceStage::LowPass { hz: f, q: k } => hz("low_pass", f).and(q("low_pass", k)),
+        VoiceStage::HighPass { hz: f, q: k } => hz("high_pass", f).and(q("high_pass", k)),
+        VoiceStage::BandPass { hz: f, q: k } => hz("band_pass", f).and(q("band_pass", k)),
+        VoiceStage::Peaking { hz: f, q: k, gain_db } => hz("peaking", f).and(q("peaking", k)).and(eq_gain("peaking", gain_db)),
+        VoiceStage::LowShelf { hz: f, gain_db } => hz("low_shelf", f).and(eq_gain("low_shelf", gain_db)),
+        VoiceStage::HighShelf { hz: f, gain_db } => hz("high_shelf", f).and(eq_gain("high_shelf", gain_db)),
+        VoiceStage::Reverb { room_size, damping, wet, dry, pre_delay_ms, width } => check_range("reverb.room_size", room_size, 0.0, 1.0)
+            .and(check_range("reverb.damping", damping, 0.0, 1.0))
+            .and(check_range("reverb.wet", wet, 0.0, 1.0))
+            .and(check_range("reverb.dry", dry, 0.0, 1.0))
+            .and(check_range("reverb.pre_delay_ms", pre_delay_ms, 0.0, 500.0))
+            .and(check_range("reverb.width", width, 0.0, 1.0)),
+        VoiceStage::Delay { time_ms, feedback, mix, tone_hz } => check_range("delay.time_ms", time_ms, 1.0, 2000.0)
+            .and(check_range("delay.feedback", feedback, 0.0, 0.95))
+            .and(check_range("delay.mix", mix, 0.0, 1.0))
+            .and(tone_hz.map_or(Ok(()), |tone| check_range("delay.tone_hz", tone, 200.0, 20_000.0))),
+        VoiceStage::Chorus { rate_hz, depth_ms, delay_ms, mix } => check_range("chorus.rate_hz", rate_hz, 0.05, 10.0)
+            .and(check_range("chorus.depth_ms", depth_ms, 0.0, 20.0))
+            .and(check_range("chorus.delay_ms", delay_ms, 1.0, 50.0))
+            .and(check_range("chorus.mix", mix, 0.0, 1.0)),
+        VoiceStage::RingMod { hz, mix } => check_range("ring_mod.hz", hz, 1.0, 5000.0).and(check_range("ring_mod.mix", mix, 0.0, 1.0)),
+        VoiceStage::Drive { amount } => check_range("drive.amount", amount, 0.0, 1.0),
+        VoiceStage::Whisper { amount } => check_range("whisper.amount", amount, 0.0, 1.0),
+        VoiceStage::Stereo { width } => check_range("stereo.width", width, 0.0, 2.0),
+        VoiceStage::Gain { db } => check_range("gain.db", db, -48.0, 24.0),
+    }
+}
+
+/// Checks a whole chain: its pitch, the number of stages and each stage.
+pub fn check_voice_chain(chain: &VoiceChain) -> Result<(), String> {
+    check_range("pitch", chain.pitch, -MAX_PITCH_SEMITONES, MAX_PITCH_SEMITONES)?;
+    if chain.stages.len() > MAX_VOICE_STAGES {
+        return Err(format!("the chain has {} stages, more than the {MAX_VOICE_STAGES} allowed", chain.stages.len()));
+    }
+    chain.stages.iter().enumerate().try_for_each(|(index, stage)| check_voice_stage(stage).map_err(|message| format!("stage {}: {message}", index + 1)))
+}
+
+fn ms(value: f64) -> f64 {
+    value * SAMPLE_RATE / 1000.0
+}
+
+/// The comb delays of Freeverb at 44.1 kHz, scaled to the mix rate when used.
+const COMB_TUNING: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
+const ALLPASS_TUNING: [usize; 4] = [556, 441, 341, 225];
+const STEREO_SPREAD: usize = 23;
+
+fn scaled(samples: usize) -> usize {
+    (samples as f64 * SAMPLE_RATE / 44_100.0).round() as usize
+}
+
+fn reverb_feedback(room_size: f64) -> f64 {
+    0.7 + 0.28 * room_size
+}
+
+impl VoiceChain {
+    /// Whether no stage keeps anything from one sample to the next.
+    pub fn is_stateless(&self) -> bool {
+        self.stages.iter().all(|stage| matches!(stage, VoiceStage::RingMod { .. } | VoiceStage::Drive { .. } | VoiceStage::Stereo { .. } | VoiceStage::Gain { .. }))
+    }
+
+    /// The pitch shift in whole cents.
+    pub fn pitch_cents(&self) -> i32 {
+        if self.pitch.is_finite() {
+            (self.pitch.clamp(-MAX_PITCH_SEMITONES, MAX_PITCH_SEMITONES) * 100.0).round() as i32
+        } else {
+            0
+        }
+    }
+
+    /// How many samples a chain runs before a chunk for its memory to fill: about how long its
+    /// echoes and tails take to fall by 60 dB, at most [`MAX_VOICE_PREROLL`]; 0 without memory.
+    pub fn preroll(&self) -> i64 {
+        let decay = |per_pass: f64| (0.001f64.ln() / per_pass.clamp(1e-6, 0.999_999).ln()).ceil();
+        let mut total = 0.0f64;
+        for stage in &self.stages {
+            total += match *stage {
+                VoiceStage::LowPass { hz, q } | VoiceStage::HighPass { hz, q } | VoiceStage::BandPass { hz, q } | VoiceStage::Peaking { hz, q, .. } => 6.91 * q.max(0.5) / (PI * hz.max(1.0)) * SAMPLE_RATE,
+                VoiceStage::LowShelf { hz, .. } | VoiceStage::HighShelf { hz, .. } => 6.91 / (PI * hz.max(1.0)) * SAMPLE_RATE,
+                VoiceStage::Reverb { room_size, pre_delay_ms, .. } => {
+                    let comb = scaled(COMB_TUNING.iter().sum::<usize>() / COMB_TUNING.len()) as f64;
+                    ms(pre_delay_ms) + decay(reverb_feedback(room_size)) * comb + scaled(ALLPASS_TUNING.iter().sum()) as f64
+                }
+                VoiceStage::Delay { time_ms, feedback, .. } => (decay(feedback) + 1.0) * ms(time_ms),
+                VoiceStage::Chorus { depth_ms, delay_ms, .. } => ms(depth_ms + delay_ms) + 1.0,
+                VoiceStage::Whisper { .. } => 0.3 * SAMPLE_RATE,
+                VoiceStage::RingMod { .. } | VoiceStage::Drive { .. } | VoiceStage::Stereo { .. } | VoiceStage::Gain { .. } => 0.0,
+            };
+        }
+        (total.ceil() as i64).clamp(0, MAX_VOICE_PREROLL)
+    }
+}
+
+/// The built-in robot: ring modulation at [`ROBOT_HZ`].
+pub fn robot_chain() -> Arc<VoiceChain> {
+    static ROBOT: OnceLock<Arc<VoiceChain>> = OnceLock::new();
+    ROBOT.get_or_init(|| Arc::new(VoiceChain { pitch: 0.0, stages: vec![VoiceStage::RingMod { hz: ROBOT_HZ, mix: 1.0 }] })).clone()
+}
+
+/// The voice effects of the installed packs, by `"<pack id>/<item id>"`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VoiceEffects {
+    chains: BTreeMap<String, Arc<VoiceChain>>,
+}
+
+impl VoiceEffects {
+    pub fn new(chains: impl IntoIterator<Item = (String, VoiceChain)>) -> Self {
+        VoiceEffects { chains: chains.into_iter().map(|(reference, chain)| (reference, Arc::new(chain))).collect() }
+    }
+
+    pub fn get(&self, reference: &str) -> Option<&Arc<VoiceChain>> {
+        self.chains.get(reference)
+    }
+
+    pub fn len(&self) -> usize {
+        self.chains.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chains.is_empty()
+    }
+}
+
+fn voice_table() -> &'static RwLock<Arc<VoiceEffects>> {
+    static TABLE: OnceLock<RwLock<Arc<VoiceEffects>>> = OnceLock::new();
+    TABLE.get_or_init(Default::default)
+}
+
+/// Replaces the voice effects of packs every clip of the process can name.
+pub fn set_voice_effects(effects: VoiceEffects) {
+    *voice_table().write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(effects);
+}
+
+/// The voice effects of packs now set.
+pub fn voice_effects() -> Arc<VoiceEffects> {
+    voice_table().read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// Whether `id` names a voice effect of a pack rather than a built-in one.
+pub fn is_pack_voice_effect(id: &str) -> bool {
+    id.contains(VOICE_EFFECT_SEPARATOR)
+}
+
+/// Whether `id` is a valid voice effect id for a clip: a built-in id or a pack reference.
+pub fn is_known_voice_effect_id(id: &str) -> bool {
+    BUILTIN_VOICE_EFFECTS.contains(&id) || id.split_once(VOICE_EFFECT_SEPARATOR).is_some_and(|(pack, item)| !pack.is_empty() && !item.is_empty())
+}
+
+/// The chain of effect `id`, if it is built in or in the table of packs.
+pub fn resolve_voice_effect(id: &str) -> Option<Arc<VoiceChain>> {
+    if id == ROBOT_VOICE_EFFECT {
+        return Some(robot_chain());
+    }
+    voice_effects().get(id).cloned()
+}
+
+/// A second-order filter (direct form I), one per channel.
+#[derive(Debug, Clone, Default)]
+struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+    x: [[f64; 2]; 2],
+    y: [[f64; 2]; 2],
+}
+
+impl Biquad {
+    fn new(b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) -> Self {
+        Biquad { b: [b0 / a0, b1 / a0, b2 / a0], a: [a1 / a0, a2 / a0], ..Default::default() }
+    }
+
+    fn of(stage: &VoiceStage) -> Self {
+        let omega = |hz: f64| TAU * hz.min(NYQUIST_LIMIT) / SAMPLE_RATE;
+        match *stage {
+            VoiceStage::LowPass { hz, q } => {
+                let w = omega(hz);
+                let (cos, alpha) = (w.cos(), w.sin() / (2.0 * q));
+                Self::new((1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha)
+            }
+            VoiceStage::HighPass { hz, q } => {
+                let w = omega(hz);
+                let (cos, alpha) = (w.cos(), w.sin() / (2.0 * q));
+                Self::new((1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha)
+            }
+            VoiceStage::BandPass { hz, q } => {
+                let w = omega(hz);
+                let (cos, alpha) = (w.cos(), w.sin() / (2.0 * q));
+                Self::new(alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha)
+            }
+            VoiceStage::Peaking { hz, q, gain_db } => {
+                let w = omega(hz);
+                let (cos, alpha, a) = (w.cos(), w.sin() / (2.0 * q), 10f64.powf(gain_db / 40.0));
+                Self::new(1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a)
+            }
+            VoiceStage::LowShelf { hz, gain_db } => {
+                let w = omega(hz);
+                let (cos, a) = (w.cos(), 10f64.powf(gain_db / 40.0));
+                let beta = 2.0 * a.sqrt() * w.sin() / 2.0 * std::f64::consts::SQRT_2;
+                Self::new(
+                    a * ((a + 1.0) - (a - 1.0) * cos + beta),
+                    2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+                    a * ((a + 1.0) - (a - 1.0) * cos - beta),
+                    (a + 1.0) + (a - 1.0) * cos + beta,
+                    -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+                    (a + 1.0) + (a - 1.0) * cos - beta,
+                )
+            }
+            VoiceStage::HighShelf { hz, gain_db } => {
+                let w = omega(hz);
+                let (cos, a) = (w.cos(), 10f64.powf(gain_db / 40.0));
+                let beta = 2.0 * a.sqrt() * w.sin() / 2.0 * std::f64::consts::SQRT_2;
+                Self::new(
+                    a * ((a + 1.0) + (a - 1.0) * cos + beta),
+                    -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+                    a * ((a + 1.0) + (a - 1.0) * cos - beta),
+                    (a + 1.0) - (a - 1.0) * cos + beta,
+                    2.0 * ((a - 1.0) - (a + 1.0) * cos),
+                    (a + 1.0) - (a - 1.0) * cos - beta,
+                )
+            }
+            _ => Self::new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+        }
+    }
+
+    fn run(&mut self, channel: usize, input: f64) -> f64 {
+        let [x1, x2] = self.x[channel];
+        let [y1, y2] = self.y[channel];
+        let out = self.b[0] * input + self.b[1] * x1 + self.b[2] * x2 - self.a[0] * y1 - self.a[1] * y2;
+        // Flush values too small to hear, so a tail decaying into denormals stays fast.
+        let out = if out.abs() < 1e-30 { 0.0 } else { out };
+        self.x[channel] = [input, x1];
+        self.y[channel] = [out, y1];
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Comb {
+    buffer: Vec<f64>,
+    index: usize,
+    store: f64,
+}
+
+impl Comb {
+    fn new(len: usize) -> Self {
+        Comb { buffer: vec![0.0; len.max(1)], index: 0, store: 0.0 }
+    }
+
+    fn run(&mut self, input: f64, feedback: f64, damp: f64) -> f64 {
+        let out = self.buffer[self.index];
+        self.store = out * (1.0 - damp) + self.store * damp;
+        if self.store.abs() < 1e-30 {
+            self.store = 0.0;
+        }
+        self.buffer[self.index] = input + self.store * feedback;
+        self.index = (self.index + 1) % self.buffer.len();
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Allpass {
+    buffer: Vec<f64>,
+    index: usize,
+}
+
+impl Allpass {
+    fn new(len: usize) -> Self {
+        Allpass { buffer: vec![0.0; len.max(1)], index: 0 }
+    }
+
+    fn run(&mut self, input: f64) -> f64 {
+        let delayed = self.buffer[self.index];
+        let out = delayed - input;
+        self.buffer[self.index] = input + delayed * 0.5;
+        self.index = (self.index + 1) % self.buffer.len();
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Reverb {
+    combs: [Vec<Comb>; 2],
+    allpasses: [Vec<Allpass>; 2],
+    pre_delay: VecDeque<f64>,
+    feedback: f64,
+    damp: f64,
+    wet_same: f64,
+    wet_cross: f64,
+    dry: f64,
+}
+
+impl Reverb {
+    fn new(room_size: f64, damping: f64, wet: f64, dry: f64, pre_delay_ms: f64, width: f64) -> Self {
+        let channel = |spread: usize| {
+            (
+                COMB_TUNING.iter().map(|len| Comb::new(scaled(len + spread))).collect::<Vec<_>>(),
+                ALLPASS_TUNING.iter().map(|len| Allpass::new(scaled(len + spread))).collect::<Vec<_>>(),
+            )
+        };
+        let (left_combs, left_allpasses) = channel(0);
+        let (right_combs, right_allpasses) = channel(STEREO_SPREAD);
+        let delay = ms(pre_delay_ms).round() as usize;
+        Reverb {
+            combs: [left_combs, right_combs],
+            allpasses: [left_allpasses, right_allpasses],
+            pre_delay: std::iter::repeat(0.0).take(delay).collect(),
+            feedback: reverb_feedback(room_size),
+            damp: damping * 0.4,
+            wet_same: wet * (width / 2.0 + 0.5),
+            wet_cross: wet * ((1.0 - width) / 2.0),
+            dry,
+        }
+    }
+
+    fn run(&mut self, frame: [f64; 2]) -> [f64; 2] {
+        let mut input = (frame[0] + frame[1]) * 0.015;
+        if !self.pre_delay.is_empty() {
+            self.pre_delay.push_back(input);
+            input = self.pre_delay.pop_front().unwrap_or(0.0);
+        }
+        let mut wet = [0.0; 2];
+        for (channel, out) in wet.iter_mut().enumerate() {
+            let mut sum = 0.0;
+            for comb in &mut self.combs[channel] {
+                sum += comb.run(input, self.feedback, self.damp);
+            }
+            for allpass in &mut self.allpasses[channel] {
+                sum = allpass.run(sum);
+            }
+            *out = sum;
+        }
+        [
+            frame[0] * self.dry + wet[0] * self.wet_same + wet[1] * self.wet_cross,
+            frame[1] * self.dry + wet[1] * self.wet_same + wet[0] * self.wet_cross,
+        ]
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Delay {
+    buffers: [Vec<f64>; 2],
+    index: usize,
+    feedback: f64,
+    mix: f64,
+    tone: Option<f64>,
+    tone_state: [f64; 2],
+}
+
+impl Delay {
+    fn new(time_ms: f64, feedback: f64, mix: f64, tone_hz: Option<f64>) -> Self {
+        let len = (ms(time_ms).round() as usize).max(1);
+        Delay {
+            buffers: [vec![0.0; len], vec![0.0; len]],
+            index: 0,
+            feedback,
+            mix,
+            tone: tone_hz.map(|hz| 1.0 - (-TAU * hz.min(NYQUIST_LIMIT) / SAMPLE_RATE).exp()),
+            tone_state: [0.0; 2],
+        }
+    }
+
+    fn run(&mut self, frame: [f64; 2]) -> [f64; 2] {
+        let mut out = [0.0; 2];
+        for channel in 0..2 {
+            let mut delayed = self.buffers[channel][self.index];
+            if let Some(coefficient) = self.tone {
+                self.tone_state[channel] += coefficient * (delayed - self.tone_state[channel]);
+                delayed = self.tone_state[channel];
+            }
+            let write = frame[channel] + delayed * self.feedback;
+            self.buffers[channel][self.index] = if write.abs() < 1e-30 { 0.0 } else { write };
+            out[channel] = frame[channel] + delayed * self.mix;
+        }
+        self.index = (self.index + 1) % self.buffers[0].len();
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Chorus {
+    buffers: [Vec<f64>; 2],
+    index: usize,
+    rate: f64,
+    depth: f64,
+    delay: f64,
+    mix: f64,
+}
+
+impl Chorus {
+    fn new(rate_hz: f64, depth_ms: f64, delay_ms: f64, mix: f64) -> Self {
+        let len = (ms(delay_ms + depth_ms).ceil() as usize) + 4;
+        Chorus { buffers: [vec![0.0; len], vec![0.0; len]], index: 0, rate: rate_hz, depth: ms(depth_ms), delay: ms(delay_ms), mix }
+    }
+
+    fn run(&mut self, sample: i64, frame: [f64; 2]) -> [f64; 2] {
+        let len = self.buffers[0].len();
+        let phase = (sample as f64 * self.rate / SAMPLE_RATE).fract();
+        let mut out = [0.0; 2];
+        for channel in 0..2 {
+            self.buffers[channel][self.index] = frame[channel];
+            let swing = ((phase + channel as f64 * 0.25) * TAU).sin();
+            let back = (self.delay + self.depth * swing).clamp(1.0, (len - 2) as f64);
+            let whole = back.floor();
+            let fraction = back - whole;
+            let at = |offset: usize| self.buffers[channel][(self.index + len - offset) % len];
+            let delayed = at(whole as usize) * (1.0 - fraction) + at(whole as usize + 1) * fraction;
+            out[channel] = frame[channel] + delayed * self.mix;
+        }
+        self.index = (self.index + 1) % len;
+        out
+    }
+}
+
+/// White noise from the timeline sample and channel alone, from -1 to 1.
+fn noise(sample: i64, channel: usize) -> f64 {
+    let mut x = (sample as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (channel as u64 + 1).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    x ^= x >> 33;
+    (x >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+}
+
+#[derive(Debug, Clone)]
+struct Whisper {
+    amount: f64,
+    envelope: f64,
+    attack: f64,
+    release: f64,
+}
+
+impl Whisper {
+    fn new(amount: f64) -> Self {
+        Whisper { amount, envelope: 0.0, attack: 1.0 - (-1.0 / ms(5.0)).exp(), release: 1.0 - (-1.0 / ms(60.0)).exp() }
+    }
+
+    fn run(&mut self, sample: i64, frame: [f64; 2]) -> [f64; 2] {
+        let level = (frame[0].abs() + frame[1].abs()) * 0.5;
+        let coefficient = if level > self.envelope { self.attack } else { self.release };
+        self.envelope += coefficient * (level - self.envelope);
+        if self.envelope < 1e-30 {
+            self.envelope = 0.0;
+        }
+        let mut out = [0.0; 2];
+        for channel in 0..2 {
+            out[channel] = frame[channel] * (1.0 - self.amount) + noise(sample, channel) * self.envelope * 2.0 * self.amount;
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Stage {
+    Filter(Biquad),
+    Reverb(Box<Reverb>),
+    Delay(Delay),
+    Chorus(Chorus),
+    RingMod { hz: f64, mix: f64 },
+    Drive { k: f64, norm: f64 },
+    Whisper(Whisper),
+    Stereo(f64),
+    Gain(f64),
+}
+
+/// A chain ready to run, with its memory.
+#[derive(Debug, Clone)]
+pub struct VoiceProcessor {
+    stages: Vec<Stage>,
+}
+
+impl VoiceProcessor {
+    /// A fresh processor of `chain`, all its memory silent.
+    pub fn new(chain: &VoiceChain) -> Self {
+        let stages = chain
+            .stages
+            .iter()
+            .map(|stage| match *stage {
+                VoiceStage::LowPass { .. } | VoiceStage::HighPass { .. } | VoiceStage::BandPass { .. } | VoiceStage::Peaking { .. } | VoiceStage::LowShelf { .. } | VoiceStage::HighShelf { .. } => Stage::Filter(Biquad::of(stage)),
+                VoiceStage::Reverb { room_size, damping, wet, dry, pre_delay_ms, width } => Stage::Reverb(Box::new(Reverb::new(room_size, damping, wet, dry, pre_delay_ms, width))),
+                VoiceStage::Delay { time_ms, feedback, mix, tone_hz } => Stage::Delay(Delay::new(time_ms, feedback, mix, tone_hz)),
+                VoiceStage::Chorus { rate_hz, depth_ms, delay_ms, mix } => Stage::Chorus(Chorus::new(rate_hz, depth_ms, delay_ms, mix)),
+                VoiceStage::RingMod { hz, mix } => Stage::RingMod { hz, mix },
+                VoiceStage::Drive { amount } => {
+                    let k = 1.0 + amount * 19.0;
+                    Stage::Drive { k, norm: 1.0 / k.tanh() }
+                }
+                VoiceStage::Whisper { amount } => Stage::Whisper(Whisper::new(amount)),
+                VoiceStage::Stereo { width } => Stage::Stereo(width),
+                VoiceStage::Gain { db } => Stage::Gain(10f64.powf(db / 20.0)),
+            })
+            .collect();
+        VoiceProcessor { stages }
+    }
+
+    /// Runs one stereo frame, timeline sample `sample`, through every stage.
+    pub fn run(&mut self, sample: i64, frame: [f32; 2]) -> [f32; 2] {
+        let mut x = [f64::from(frame[0]), f64::from(frame[1])];
+        for stage in &mut self.stages {
+            x = match stage {
+                Stage::Filter(filter) => [filter.run(0, x[0]), filter.run(1, x[1])],
+                Stage::Reverb(reverb) => reverb.run(x),
+                Stage::Delay(delay) => delay.run(x),
+                Stage::Chorus(chorus) => chorus.run(sample, x),
+                Stage::RingMod { hz, mix } => {
+                    let carrier = ((sample as f64 * *hz / SAMPLE_RATE).fract() * TAU).sin();
+                    let factor = 1.0 - *mix + *mix * carrier;
+                    [x[0] * factor, x[1] * factor]
+                }
+                Stage::Drive { k, norm } => [(x[0] * *k).tanh() * *norm, (x[1] * *k).tanh() * *norm],
+                Stage::Whisper(whisper) => whisper.run(sample, x),
+                Stage::Stereo(width) => {
+                    let mid = (x[0] + x[1]) * 0.5;
+                    let side = (x[0] - x[1]) * 0.5 * *width;
+                    [mid + side, mid - side]
+                }
+                Stage::Gain(gain) => [x[0] * *gain, x[1] * *gain],
+            };
+        }
+        [x[0] as f32, x[1] as f32]
+    }
+
+    /// Runs the interleaved stereo `frames`, whose first frame is timeline sample `start`.
+    pub fn run_block(&mut self, start: i64, frames: &mut [f32]) {
+        for (i, frame) in frames.chunks_exact_mut(MIX_CHANNELS).enumerate() {
+            let out = self.run(start + i as i64, [frame[0], frame[1]]);
+            frame[0] = out[0];
+            frame[1] = out[1];
+        }
+    }
+}
+
+/// Input chunks kept beyond those the preroll needs.
+const KEPT_EXTRA_INPUTS: usize = 3;
+/// Runs kept: the one being read, the one before it and one more.
+const KEPT_RUNS: usize = 3;
+
+/// The runs of a chain with memory over one clip, by chunk (see the module documentation). It is
+/// only memoisation: what [`VoiceCache::read`] gives depends on the chain, the clip's audio and
+/// `span` alone. The owner makes a new one when any of them changes; `source` is whatever the owner
+/// compares to tell that the clip's audio is the same.
+pub struct VoiceCache {
+    chain: Arc<VoiceChain>,
+    span: (i64, i64),
+    source: Option<crate::project::Clip>,
+    preroll: i64,
+    /// The clip's audio before the chain, by chunk: `(chunk, frames)`.
+    inputs: VecDeque<(i64, Vec<f32>)>,
+    /// The output of run `j` over `[j * VOICE_CHUNK, (j + 1) * VOICE_CHUNK + VOICE_CROSSFADE)`.
+    runs: VecDeque<(i64, Vec<f32>)>,
+}
+
+impl VoiceCache {
+    /// A cache for `chain` over a clip whose audio sounds in timeline samples `span.0..span.1`.
+    pub fn new(chain: Arc<VoiceChain>, span: (i64, i64)) -> Self {
+        let preroll = chain.preroll().max(1);
+        VoiceCache { chain, span, source: None, inputs: VecDeque::new(), runs: VecDeque::new(), preroll }
+    }
+
+    /// The same, remembering `source`, what the clip's audio comes from.
+    pub fn with_source(mut self, source: crate::project::Clip) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// Whether it was made for `chain` over `span`, from `source`.
+    pub fn matches(&self, chain: &VoiceChain, span: (i64, i64), source: &crate::project::Clip) -> bool {
+        *self.chain == *chain && self.span == span && self.source.as_ref() == Some(source)
+    }
+
+    /// Fills `out` (interleaved stereo) with the chain's output from timeline sample `start`.
+    /// `read_input(at, frames)` fills `frames` with the clip's audio before the chain from
+    /// timeline sample `at`, zeros where the clip has none.
+    pub fn read(&mut self, start: i64, out: &mut [f32], read_input: &mut dyn FnMut(i64, &mut [f32]) -> Result<(), RenderError>) -> Result<(), RenderError> {
+        let frames = (out.len() / MIX_CHANNELS) as i64;
+        let mut at = start;
+        while at < start + frames {
+            let chunk = at.div_euclid(VOICE_CHUNK);
+            let chunk_start = chunk * VOICE_CHUNK;
+            let until = ((chunk + 1) * VOICE_CHUNK).min(start + frames);
+            self.ensure_run(chunk - 1, read_input)?;
+            self.ensure_run(chunk, read_input)?;
+            let previous = self.run_samples(chunk - 1);
+            let current = self.run_samples(chunk);
+            for t in at..until {
+                let offset = (t - chunk_start) as usize;
+                let to = (t - start) as usize * MIX_CHANNELS;
+                for channel in 0..MIX_CHANNELS {
+                    let now = current[offset * MIX_CHANNELS + channel];
+                    out[to + channel] = if (offset as i64) < VOICE_CROSSFADE {
+                        let weight = (offset as f32 + 0.5) / VOICE_CROSSFADE as f32;
+                        let before = previous[(VOICE_CHUNK as usize + offset) * MIX_CHANNELS + channel];
+                        before * (1.0 - weight) + now * weight
+                    } else {
+                        now
+                    };
+                }
+            }
+            at = until;
+        }
+        Ok(())
+    }
+
+    fn run_samples(&self, chunk: i64) -> &[f32] {
+        self.runs.iter().find(|(at, _)| *at == chunk).map(|(_, samples)| samples.as_slice()).expect("the run was just made")
+    }
+
+    fn ensure_run(&mut self, chunk: i64, read_input: &mut dyn FnMut(i64, &mut [f32]) -> Result<(), RenderError>) -> Result<(), RenderError> {
+        if let Some(index) = self.runs.iter().position(|(at, _)| *at == chunk) {
+            let run = self.runs.remove(index).expect("the index was just found");
+            self.runs.push_front(run);
+            return Ok(());
+        }
+        let len = (VOICE_CHUNK + VOICE_CROSSFADE) as usize;
+        let mut samples = vec![0.0f32; len * MIX_CHANNELS];
+        let first = chunk * VOICE_CHUNK;
+        // Before the clip's audio the input is silent, and a silent chain stays silent, so starting
+        // there gives what starting earlier would.
+        let begin = (first - self.preroll).max(self.span.0);
+        let end = (first + len as i64).min(self.span.1);
+        if begin < end {
+            let mut processor = VoiceProcessor::new(&self.chain);
+            let mut t = begin;
+            while t < end {
+                let input_chunk = t.div_euclid(VOICE_CHUNK);
+                let until = ((input_chunk + 1) * VOICE_CHUNK).min(end);
+                let input = self.input(input_chunk, read_input)?;
+                let base = input_chunk * VOICE_CHUNK;
+                for s in t..until {
+                    let i = (s - base) as usize * MIX_CHANNELS;
+                    let frame = processor.run(s, [input[i], input[i + 1]]);
+                    if s >= first {
+                        let o = (s - first) as usize * MIX_CHANNELS;
+                        samples[o] = frame[0];
+                        samples[o + 1] = frame[1];
+                    }
+                }
+                t = until;
+            }
+        }
+        self.runs.push_front((chunk, samples));
+        self.runs.truncate(KEPT_RUNS);
+        Ok(())
+    }
+
+    fn input(&mut self, chunk: i64, read_input: &mut dyn FnMut(i64, &mut [f32]) -> Result<(), RenderError>) -> Result<Vec<f32>, RenderError> {
+        if let Some((_, frames)) = self.inputs.iter().find(|(at, _)| *at == chunk) {
+            return Ok(frames.clone());
+        }
+        let mut frames = vec![0.0f32; VOICE_CHUNK as usize * MIX_CHANNELS];
+        read_input(chunk * VOICE_CHUNK, &mut frames)?;
+        self.inputs.push_front((chunk, frames.clone()));
+        let kept = (self.preroll / VOICE_CHUNK) as usize + 1 + KEPT_EXTRA_INPUTS;
+        self.inputs.truncate(kept);
+        Ok(frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(hz: f64, frames: usize) -> Vec<f32> {
+        (0..frames).flat_map(|i| {
+            let v = ((i as f64 * hz / SAMPLE_RATE) * TAU).sin() as f32 * 0.5;
+            [v, v]
+        }).collect()
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|v| v * v).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    fn run(chain: &VoiceChain, input: &[f32]) -> Vec<f32> {
+        let mut out = input.to_vec();
+        VoiceProcessor::new(chain).run_block(0, &mut out);
+        out
+    }
+
+    #[test]
+    fn an_empty_chain_leaves_the_sound_as_it_is() {
+        let input = sine(440.0, 4800);
+        assert_eq!(run(&VoiceChain::default(), &input), input);
+    }
+
+    #[test]
+    fn a_low_pass_takes_away_high_frequencies_and_keeps_low_ones() {
+        let chain = VoiceChain { pitch: 0.0, stages: vec![VoiceStage::LowPass { hz: 500.0, q: default_q() }] };
+        let high = run(&chain, &sine(8000.0, 48_000));
+        let low = run(&chain, &sine(100.0, 48_000));
+        assert!(rms(&high[48_000..]) < 0.01, "8 kHz left: {}", rms(&high[48_000..]));
+        assert!((rms(&low[48_000..]) - rms(&sine(100.0, 24_000))).abs() < 0.02);
+    }
+
+    #[test]
+    fn a_reverb_and_a_delay_leave_a_tail_after_the_sound_stops() {
+        for stage in [
+            VoiceStage::Reverb { room_size: 0.6, damping: 0.4, wet: 0.5, dry: 1.0, pre_delay_ms: 10.0, width: 1.0 },
+            VoiceStage::Delay { time_ms: 120.0, feedback: 0.5, mix: 0.6, tone_hz: Some(3000.0) },
+        ] {
+            let chain = VoiceChain { pitch: 0.0, stages: vec![stage.clone()] };
+            let mut input = sine(440.0, 9600);
+            input.resize(48_000 * 2, 0.0);
+            let out = run(&chain, &input);
+            assert!(rms(&out[2 * 14_400..2 * 24_000]) > 0.005, "{stage:?}: no tail");
+        }
+    }
+
+    #[test]
+    fn the_same_input_gives_the_same_output() {
+        let chain = VoiceChain {
+            pitch: 0.0,
+            stages: vec![
+                VoiceStage::Chorus { rate_hz: 0.7, depth_ms: 3.0, delay_ms: 15.0, mix: 0.5 },
+                VoiceStage::Whisper { amount: 0.4 },
+                VoiceStage::Reverb { room_size: 0.5, damping: 0.5, wet: 0.3, dry: 1.0, pre_delay_ms: 0.0, width: 0.5 },
+            ],
+        };
+        let input = sine(300.0, 9600);
+        assert_eq!(run(&chain, &input), run(&chain, &input));
+    }
+
+    #[test]
+    fn the_chunks_agree_with_one_long_run_wherever_reading_starts() {
+        let chain = Arc::new(VoiceChain { pitch: 0.0, stages: vec![VoiceStage::HighPass { hz: 200.0, q: 0.7 }, VoiceStage::Delay { time_ms: 50.0, feedback: 0.3, mix: 0.5, tone_hz: None }] });
+        let span = (1000, 150_000);
+        let source = |at: i64, frames: &mut [f32]| -> Result<(), RenderError> {
+            for (i, frame) in frames.chunks_exact_mut(2).enumerate() {
+                let t = at + i as i64;
+                let v = if (span.0..span.1).contains(&t) { ((t as f64 * 330.0 / SAMPLE_RATE) * TAU).sin() as f32 * 0.4 } else { 0.0 };
+                frame[0] = v;
+                frame[1] = -v;
+            }
+            Ok(())
+        };
+        let mut whole = vec![0.0; 2 * 150_000];
+        VoiceCache::new(chain.clone(), span).read(0, &mut whole, &mut { source }).unwrap();
+        // A seek reads a block bit for bit as the sequential read gave it.
+        for start in [47_000, 96_100, 1000] {
+            let mut block = vec![0.0; 2 * 3000];
+            VoiceCache::new(chain.clone(), span).read(start, &mut block, &mut { source }).unwrap();
+            assert!(block == whole[2 * start as usize..2 * (start as usize + 3000)], "seek to {start}");
+        }
+        // And close to one long run: the restart of each chunk does not show.
+        let mut reference = vec![0.0; 2 * 150_000];
+        source(0, &mut reference).unwrap();
+        VoiceProcessor::new(&chain).run_block(0, &mut reference);
+        let worst = whole.iter().zip(&reference).fold(0.0f32, |worst, (a, b)| worst.max((a - b).abs()));
+        assert!(worst < 1e-3, "the chunks differ from one run by {worst}");
+    }
+
+    #[test]
+    fn chains_are_read_strictly() {
+        let good: VoiceChain = serde_json::from_str(r#"{"pitch":-1,"stages":[{"kind":"low_pass","hz":3000},{"kind":"reverb","room_size":0.3,"damping":0.5,"wet":0.3}]}"#).unwrap();
+        assert!(check_voice_chain(&good).is_ok());
+        assert_eq!(good.stages[0], VoiceStage::LowPass { hz: 3000.0, q: default_q() });
+        for bad in [
+            r#"{"stages":[{"kind":"low_pass","hz":3000,"gain":1}]}"#,
+            r#"{"stages":[{"kind":"flanger","rate":1}]}"#,
+            r#"{"stages":[],"speed":1}"#,
+        ] {
+            assert!(serde_json::from_str::<VoiceChain>(bad).is_err(), "{bad}");
+        }
+        for bad in [
+            r#"{"pitch":13}"#,
+            r#"{"stages":[{"kind":"low_pass","hz":10}]}"#,
+            r#"{"stages":[{"kind":"delay","time_ms":100,"feedback":0.99,"mix":0.5}]}"#,
+            r#"{"stages":[{"kind":"reverb","room_size":1.5,"damping":0.5,"wet":0.3}]}"#,
+            r#"{"stages":[{"kind":"gain","db":30}]}"#,
+        ] {
+            let chain: VoiceChain = serde_json::from_str(bad).unwrap();
+            assert!(check_voice_chain(&chain).is_err(), "{bad}");
+        }
+        let long = VoiceChain { pitch: 0.0, stages: vec![VoiceStage::Gain { db: 0.0 }; MAX_VOICE_STAGES + 1] };
+        assert!(check_voice_chain(&long).is_err());
+    }
+
+    #[test]
+    fn the_robot_is_built_in_and_pack_effects_come_from_the_table() {
+        assert!(resolve_voice_effect(ROBOT_VOICE_EFFECT).is_some_and(|chain| chain.is_stateless()));
+        assert!(is_known_voice_effect_id("robot") && is_known_voice_effect_id("pack/item"));
+        assert!(!is_known_voice_effect_id("helium") && !is_known_voice_effect_id("/item") && !is_known_voice_effect_id("pack/"));
+    }
+}

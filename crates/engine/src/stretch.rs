@@ -135,6 +135,7 @@ pub struct StretchStates {
     clips: HashMap<ClipKey, ClipStretch>,
     denoise: HashMap<ClipKey, DenoiseCache>,
     reversed: HashMap<ClipKey, ReverseReader>,
+    voice: HashMap<ClipKey, crate::voice_fx::VoiceCache>,
 }
 
 impl StretchStates {
@@ -143,6 +144,17 @@ impl StretchStates {
         self.clips.retain(|key, _| segments.iter().any(|segment| segment.key == *key && segment.stretch.is_some()));
         self.denoise.retain(|key, _| segments.iter().any(|segment| segment.key == *key && segment.denoise.is_some()));
         self.reversed.retain(|key, _| segments.iter().any(|segment| segment.key == *key && segment.reverse.is_some()));
+        self.voice.retain(|key, _| segments.iter().any(|segment| segment.key == *key && segment.voice_effect.is_some()));
+    }
+
+    /// Takes out the runs of the voice effect of clip `key`, to be put back with
+    /// [`StretchStates::put_voice`].
+    pub(crate) fn take_voice(&mut self, key: ClipKey) -> Option<crate::voice_fx::VoiceCache> {
+        self.voice.remove(&key)
+    }
+
+    pub(crate) fn put_voice(&mut self, key: ClipKey, cache: crate::voice_fx::VoiceCache) {
+        self.voice.insert(key, cache);
     }
 
     /// Writes the `segment.len` frames of `segment` to `out`, interleaved and zeroed: its source

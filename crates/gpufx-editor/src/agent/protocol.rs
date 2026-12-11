@@ -209,8 +209,10 @@ pub enum AgentEdit {
     ClipSetPath { clip: ClipRef, path: Option<engine::MotionPath> },
     /// Gives a still image a slow zoom or pan; `seed` of `None` is the clip's own.
     ClipKenBurns { clip: ClipRef, preset: engine::KenBurnsPreset, strength: f64, seed: Option<u64> },
-    /// Sets the pitch shift and voice effect of a clip; `None` keeps the clip's current value.
-    ClipSetVoice { clip: ClipRef, semitones: Option<f64>, effect: Option<engine::VoiceEffect> },
+    /// Sets the pitch shift and voice effect of a clip; `None` keeps the clip's current value. The
+    /// effect is a built-in id (`robot`), `"<pack id>/<item id>"` of a voice effect pack, or
+    /// `none` to remove it.
+    ClipSetVoice { clip: ClipRef, semitones: Option<f64>, effect: Option<String> },
     /// Sets the static place, opacity and rotation of a clip; `None` leaves that one alone.
     ClipSetTransform { clip: ClipRef, placement: Option<ClipPlacement>, opacity: Option<f64>, rotation: Option<f64> },
     /// `at` is in ticks from the start of the clip. `easing` of `None` keeps the one replaced.
@@ -305,6 +307,9 @@ pub enum AgentRequest {
     /// The preset animations a clip with a picture can name: id, group and default duration, only
     /// those matching `filter`.
     ClipAnimationList { filter: Option<String>, limit: Option<usize> },
+    /// The voice effects a clip can name: the built-in ones and those of the installed voice effect
+    /// packs, only those matching `filter`.
+    VoiceEffectList { filter: Option<String>, limit: Option<usize> },
     /// The styles of the installed text (`text`) or subtitle (`subtitle`) style packs; both when
     /// `kind` is `None`, only those matching `filter`.
     TextStyleList { kind: Option<String>, filter: Option<String>, limit: Option<usize> },

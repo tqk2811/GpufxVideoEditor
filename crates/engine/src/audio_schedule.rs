@@ -44,12 +44,12 @@
 //!   the file begins) is the end of the source. Everything below sees only the mirrored audio, so
 //!   noise reduction, stretch, pitch and voice apply to the reversed sound.
 //! * **Voice.** Per clip, in this order: noise reduction of the source audio ([`crate::denoise`]),
-//!   the stretch with the pitch shift ([`crate::stretch`]), the voice effect ([`VoiceFx`]), and
+//!   the stretch with the pitch shift ([`crate::stretch`]), the voice effect ([`crate::voice_fx`]), and
 //!   last the gain and fades.
 //! * **Total length.** Audio stops with the last video frame, see [`audio_sample_count`].
 
 use crate::denoise::DenoiseSpec;
-use crate::project::{Clip, Project, Track, Transition, VoiceEffect, ROBOT_HZ};
+use crate::project::{Clip, Project, Track, Transition};
 use crate::render::ClipKey;
 use crate::schedule::{frame_count, transition_window};
 use crate::stretch::Stretch;
@@ -168,28 +168,13 @@ pub struct AudioSegment<'a> {
     pub voice_effect: Option<VoiceFx>,
 }
 
-/// A voice effect over the timeline samples of one clip. Each value depends only on the sample.
+/// The voice effect of one clip (see [`crate::voice_fx`]): its chain is that of the clip's
+/// [`crate::ClipVoice::effect`], which the mixer looks up.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VoiceFx {
-    /// Which effect; never [`VoiceEffect::None`].
-    pub effect: VoiceEffect,
-}
-
-impl VoiceFx {
-    /// The factor the effect multiplies timeline sample `sample` by.
-    pub fn factor_at(&self, sample: i64) -> f32 {
-        match self.effect {
-            VoiceEffect::None => 1.0,
-            // Ring modulation; the phase is taken modulo a whole period so that it stays exact far
-            // into a long project. It follows the timeline sample, not the start of the clip, so
-            // the two halves of a split clip go on in phase and the cut does not click.
-            VoiceEffect::Robot => {
-                let period = (f64::from(MIX_SAMPLE_RATE) / ROBOT_HZ).round() as i64;
-                let phase = sample.rem_euclid(period) as f64 / period as f64;
-                (phase * std::f64::consts::TAU).sin() as f32
-            }
-        }
-    }
+    /// The timeline samples where the clip's audio sounds, crossfades included; the chain runs
+    /// over them only.
+    pub span: (i64, i64),
 }
 
 /// The segments sounding in the `len` samples from `start`, in track then clip order. Muted clips,
@@ -239,11 +224,12 @@ pub fn audio_segments_with<'a>(
             let crossfade_in = crossfade_in.map(|w| fitted(w, t, track, c - 1, source_len).1);
             let crossfade_out = crossfade_out.map(|w| fitted(w, t, track, c, source_len).0);
             let source_base = sample_position(clip.source_in);
-            let stretch = (clip.has_speed() || clip.voice.pitch_cents() != 0).then_some(Stretch {
+            let pitch_cents = clip.voice.total_pitch_cents();
+            let stretch = (clip.has_speed() || pitch_cents != 0).then_some(Stretch {
                 clip_start,
                 source_base,
                 speed_milli: clip.speed_milli(),
-                pitch_cents: clip.voice.pitch_cents(),
+                pitch_cents,
             });
             segments.push(AudioSegment {
                 key: ClipKey { track: t, clip: c },
@@ -258,7 +244,7 @@ pub fn audio_segments_with<'a>(
                 stretch,
                 denoise: DenoiseSpec::of(&clip.denoise),
                 reverse: clip.plays_reversed().then(|| sample_position(clip.source_in).saturating_add(sample_position(clip.source_end())).saturating_sub(1)),
-                voice_effect: (clip.voice.effect != VoiceEffect::None).then_some(VoiceFx { effect: clip.voice.effect }),
+                voice_effect: clip.voice.chain().map(|_| VoiceFx { span: (span_start, span_end) }),
             });
         }
     }
@@ -271,8 +257,9 @@ fn file_position(clip: &Clip, sample: i64) -> i64 {
     let clip_start = sample_position(clip.media_span().0);
     let source_base = sample_position(clip.source_in);
     let elapsed = sample.saturating_sub(clip_start);
-    let v = if clip.has_speed() || clip.voice.pitch_cents() != 0 {
-        Stretch { clip_start, source_base, speed_milli: clip.speed_milli(), pitch_cents: clip.voice.pitch_cents() }.nominal(elapsed)
+    let pitch_cents = clip.voice.total_pitch_cents();
+    let v = if clip.has_speed() || pitch_cents != 0 {
+        Stretch { clip_start, source_base, speed_milli: clip.speed_milli(), pitch_cents }.nominal(elapsed)
     } else {
         source_base.saturating_add(elapsed)
     };

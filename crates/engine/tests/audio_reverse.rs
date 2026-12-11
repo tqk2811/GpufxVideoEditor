@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use engine::render::{ClipKey, RenderError};
-use engine::{mix_audio, mix_audio_with, sample_position, AudioOutput, AudioSource, ClipDenoise, ClipVoice, DenoiseMode, Output, Project, StretchStates, Track, TrackKind, VoiceEffect, SUPPORTED_VERSION};
+use engine::{mix_audio, mix_audio_with, sample_position, AudioOutput, AudioSource, ClipDenoise, ClipVoice, DenoiseMode, Output, Project, StretchStates, Track, TrackKind, SUPPORTED_VERSION};
 
 const FRAME: i64 = 3000;
 const SECOND: i64 = 90_000;
@@ -78,7 +78,7 @@ fn a_reversed_clip_mixed_after_a_seek_matches_a_sequential_mix_with_every_effect
     let mut c = reversed_clip();
     c.speed = 1.5;
     c.denoise = ClipDenoise { mode: DenoiseMode::General, strength: 0.6 };
-    c.voice = ClipVoice { semitones: 3.0, effect: VoiceEffect::Robot };
+    c.voice = ClipVoice { semitones: 3.0, effect: Some("robot".to_owned()) };
     c.duration = t(SECOND);
     let p = project_of(vec![c]);
     let total = sample_position(t(2 * SECOND)) as usize;

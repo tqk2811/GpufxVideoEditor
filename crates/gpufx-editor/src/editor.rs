@@ -113,6 +113,8 @@ pub struct EditorState {
     pub clip_animation_library: ClipAnimationLibrary,
     /// The text and subtitle style packs installed on this machine.
     pub text_style_library: TextStyleLibrary,
+    /// The voice effect packs installed on this machine.
+    pub voice_effect_library: crate::voice_effect_library::VoiceEffectLibrary,
     /// The transition list of the left panel.
     pub picker: PickerState,
     /// The effect list of the clip inspector's Effects tab.
@@ -740,6 +742,7 @@ impl EditorState {
             font_paths: ProjectPaths::roots_only(Path::new(FONT_PATHS_FILE), Vec::new()),
             clip_animation_library: ClipAnimationLibrary::default(),
             text_style_library: TextStyleLibrary::default(),
+            voice_effect_library: Default::default(),
             picker: PickerState { kind: PackageKind::Transition, ..PickerState::default() },
             effect_picker: PickerState::default(),
             encoders: Vec::new(),
@@ -2461,16 +2464,17 @@ impl EditorState {
     pub fn live_pitch(&mut self, semitones: f64) {
         let Some(key) = self.selection else { return };
         self.live_edit(|project| {
-            let voice = engine::ClipVoice { semitones, ..clip_in(project, key)?.voice };
+            let voice = engine::ClipVoice { semitones, ..clip_in(project, key)?.voice.clone() };
             engine::set_voice(project, key, voice)
         });
     }
 
-    /// Turns the robot effect of the selected clip on or off, keeping its pitch: one undo step.
-    pub fn set_voice_effect(&mut self, effect: engine::VoiceEffect) {
+    /// Sets the voice effect of the selected clip (a built-in id or `"<pack id>/<item id>"`), or
+    /// removes it with `None`, keeping its pitch: one undo step.
+    pub fn set_voice_effect(&mut self, effect: Option<String>) {
         let Some(key) = self.selection else { return };
         self.run(|project| {
-            let voice = engine::ClipVoice { effect, ..clip_in(project, key)?.voice };
+            let voice = engine::ClipVoice { effect: effect.clone(), ..clip_in(project, key)?.voice.clone() };
             engine::set_voice(project, key, voice)
         });
     }
@@ -5112,8 +5116,8 @@ mod tests {
         state.live_pitch(3.0);
         state.live_pitch(-4.5);
         state.commit_live();
-        state.set_voice_effect(engine::VoiceEffect::Robot);
-        assert_eq!(clip(&state).voice, engine::ClipVoice { semitones: -4.5, effect: engine::VoiceEffect::Robot });
+        state.set_voice_effect(Some("avs-voice-fx-robot/robot".to_owned()));
+        assert_eq!(clip(&state).voice, engine::ClipVoice { semitones: -4.5, effect: Some("avs-voice-fx-robot/robot".to_owned()) });
         assert_eq!(engine::VoicePreset::of(&clip(&state).voice), None);
         state.undo();
         assert_eq!(clip(&state).voice.semitones, -4.5, "the effect was its own step");

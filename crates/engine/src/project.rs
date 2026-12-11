@@ -1357,37 +1357,38 @@ impl ClipDenoise {
     }
 }
 
-/// An effect laid over the voice of a clip after its pitch shift.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum VoiceEffect {
-    /// No effect.
-    #[default]
-    None,
-    /// Ring modulation at [`ROBOT_HZ`]: the metallic voice of an old film robot.
-    Robot,
-}
-
-/// The frequency of the ring modulation of [`VoiceEffect::Robot`].
+/// The frequency of the ring modulation of the built-in `robot` voice effect.
 pub const ROBOT_HZ: f64 = 50.0;
 /// The largest pitch shift either way, in semitones: one octave.
 pub const MAX_PITCH_SEMITONES: f64 = 12.0;
 
 /// Voice change of a clip: a pitch shift that keeps the speed, then an effect.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ClipVoice {
     /// Pitch shift in semitones, from -12 to 12; 0 keeps the pitch.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub semitones: f64,
-    /// Effect after the shift.
-    #[serde(default, skip_serializing_if = "is_no_voice_effect")]
-    pub effect: VoiceEffect,
+    /// Effect after the shift: a built-in id (`robot`) or `"<pack id>/<item id>"` of a
+    /// `voice-effect` pack (see [`crate::voice_fx`]); none when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<String>,
 }
 
 impl ClipVoice {
     /// Whether it leaves the sound as it is, so the file leaves it out.
     pub fn is_neutral(&self) -> bool {
-        self.semitones == 0.0 && self.effect == VoiceEffect::None
+        self.semitones == 0.0 && self.effect.is_none()
+    }
+
+    /// The chain of the effect, when it has one that is built in or installed.
+    pub fn chain(&self) -> Option<std::sync::Arc<crate::voice_fx::VoiceChain>> {
+        self.effect.as_deref().and_then(crate::voice_fx::resolve_voice_effect)
+    }
+
+    /// The pitch shift in whole cents with that of the effect, at most an octave either way.
+    pub fn total_pitch_cents(&self) -> i32 {
+        let max = (MAX_PITCH_SEMITONES * 100.0) as i32;
+        (self.pitch_cents() + self.chain().map_or(0, |chain| chain.pitch_cents())).clamp(-max, max)
     }
 
     /// The pitch shift in whole cents, the unit the mixer works in.
@@ -1484,7 +1485,7 @@ pub enum VoicePreset {
     Chipmunk,
     /// Six semitones down: large and slow.
     Deep,
-    /// The clip's pitch with [`VoiceEffect::Robot`].
+    /// The clip's pitch with the built-in `robot` effect.
     Robot,
 }
 
@@ -1496,9 +1497,9 @@ impl VoicePreset {
     pub fn voice(self) -> ClipVoice {
         match self {
             VoicePreset::Normal => ClipVoice::default(),
-            VoicePreset::Chipmunk => ClipVoice { semitones: 9.0, effect: VoiceEffect::None },
-            VoicePreset::Deep => ClipVoice { semitones: -6.0, effect: VoiceEffect::None },
-            VoicePreset::Robot => ClipVoice { semitones: 0.0, effect: VoiceEffect::Robot },
+            VoicePreset::Chipmunk => ClipVoice { semitones: 9.0, effect: None },
+            VoicePreset::Deep => ClipVoice { semitones: -6.0, effect: None },
+            VoicePreset::Robot => ClipVoice { semitones: 0.0, effect: Some(crate::voice_fx::ROBOT_VOICE_EFFECT.to_owned()) },
         }
     }
 
@@ -1506,10 +1507,6 @@ impl VoicePreset {
     pub fn of(voice: &ClipVoice) -> Option<VoicePreset> {
         Self::ALL.into_iter().find(|preset| preset.voice() == *voice)
     }
-}
-
-fn is_no_voice_effect(effect: &VoiceEffect) -> bool {
-    *effect == VoiceEffect::None
 }
 
 fn unit_f64() -> f64 {

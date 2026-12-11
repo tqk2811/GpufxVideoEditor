@@ -41,6 +41,7 @@ pub mod time;
 pub mod tracker;
 pub mod tracking;
 pub mod validate;
+pub mod voice_fx;
 
 pub use audio_clock::{
     audio_channel, sample_time, AudioClock, AudioConsumer, AudioProducer, PrepareReport, PullReport,
@@ -64,7 +65,7 @@ pub use keyframe::{
 };
 pub use project::{
     ClipPlacement, PlacedRect, CensorContent, CensorMode, EffectRegion, RegionShape, CENSOR_SOURCE, ADJUSTMENT_SOURCE, Compound, COMPOUND_SOURCE_PREFIX, MAX_COMPOUND_DEPTH, CENSOR_ASPECT_RANGE, MAX_CENSOR_BLOCK, MAX_CENSOR_BLUR, REGION_EFFECTS, MAX_PLACEMENT_OFFSET, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH,
-    Beat, ClipBeats, Marker, MAX_BEATS, MAX_MARKER_LABEL, MAX_TEMPO, ClipDenoise, ClipMatte, MatteModel, MAX_MATTE_PIXELS, MAX_MATTE_TEMPORAL, ClipVoice, DenoiseMode, VoiceEffect, VoicePreset, MAX_PITCH_SEMITONES, ROBOT_HZ,
+    Beat, ClipBeats, Marker, MAX_BEATS, MAX_MARKER_LABEL, MAX_TEMPO, ClipDenoise, ClipMatte, MatteModel, MAX_MATTE_PIXELS, MAX_MATTE_TEMPORAL, ClipVoice, DenoiseMode, VoicePreset, MAX_PITCH_SEMITONES, ROBOT_HZ,
     AudioOutput, Clip, Effect, LoadError, Output, Project, SubtitleTrack, Track, TrackKind, Transition,
     FontRef, Rgba, TextAlign, ClipAnimation, AnimationRef, TextBackground, TextContent, TextOutline, TextShadow, TextInnerShadow, TextPaint, GradientStop, TextTexture, TextureFit, TextImageRef, TexturePackType, polar_to_offset, offset_to_polar, MAX_TEXT_OUTLINES, MAX_TEXT_SHADOWS, MAX_GRADIENT_STOPS, MAX_TEXT_OUTLINE_WIDTH, MAX_TEXT_SHADOW_DISTANCE, MAX_TEXT_SHADOW_BLUR, TEXT_TEXTURE_SCALE_RANGE, MAX_TEXTURE_CELLS, TextGlow
 , TextBloom, MAX_BLOOM_RADIUS, MAX_BLOOM_DIR, MAX_GLOW_INTENSITY, GLOW_FALLOFF_RANGE, TextTransform, NORMAL_WEIGHT, TEXT_WEIGHT_RANGE, MAX_LETTER_SPACING, MAX_GLOW_RADIUS, TEXT_SOURCE, text_raster_scale, text_step_up, MAX_TEXT_SCALE, MIN_TEXT_SCALE,
@@ -84,4 +85,5 @@ pub use time::{Time, TICKS_PER_SECOND};
 pub use motion_path::{MotionPath, PathField, PathPreset};
 pub use reframe::{auto_reframe, ReframeOptions};
 pub use tracking::{box_corners, follow_region, follow_region_quad, Follow, FollowPose, FrameMapping, MotionTrack, Quad, RegionBox, TrackLink, TrackLock, TrackPoint, TrackSample, MAX_FOLLOW_OFFSET, MAX_FOLLOW_SMOOTH, MAX_LOCK_ZOOM, MIN_LOCK_ZOOM, MAX_QUAD_COORDINATE, MAX_TRACK_SAMPLES};
+pub use voice_fx::{check_voice_chain, check_voice_stage, is_known_voice_effect_id, is_pack_voice_effect, resolve_voice_effect, set_voice_effects, voice_effects, VoiceCache, VoiceChain, VoiceEffects, VoiceProcessor, VoiceStage, BUILTIN_VOICE_EFFECTS, MAX_VOICE_PREROLL, MAX_VOICE_STAGES, ROBOT_VOICE_EFFECT, VOICE_CHUNK, VOICE_CROSSFADE, VOICE_EFFECT_SEPARATOR};
 pub use validate::{text_style_problems, validate, AcceptAll, Resolver, TextStyleProblem, ValidationError};

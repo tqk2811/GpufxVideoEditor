@@ -27,6 +27,7 @@ mod gpu;
 pub mod gpufx_wrapper;
 mod matte;
 mod pack_presets;
+mod voice_effect_pack;
 mod packages;
 mod orientation;
 mod paths;
@@ -50,6 +51,7 @@ pub use gpufx_wrapper::{classify_folder, classify_manifest, effect_package_path,
 pub use matte::{check_matting_package, find_matting_model, matte_radii, model_folders, model_in, user_models_dir, MatteCache, MATTE_CACHE_BYTES, MATTING_FOLDER, MATTING_MODELS_ENV};
 pub use clip_animation_pack::{assemble_clip_animation_pack, check_clip_animation_fields, check_clip_animation_manifest_file, is_clip_animation_type, parse_clip_animation_item, parse_clip_animation_manifest, read_clip_animation_pack, scan_clip_animation_folders, split_clip_animation_pack, write_clip_animation_pack, ClipAnimationManifest, ClipAnimationManifestFile, CLIP_ANIMATION_ITEMS_FOLDER, ClipAnimationManifestItem, ClipAnimationScan, ItemEffect, ManifestProblem, PackLicense, PackReadProblem, CLIP_ANIMATION_FOLDER, CLIP_KINDS, DEFAULT_PROGRESS_PARAM, MAX_DEFAULT_DURATION, MAX_MANIFEST_ITEMS as MAX_CLIP_ANIMATION_ITEMS};
 pub use pack_presets::read_pack_presets;
+pub use voice_effect_pack::{check_voice_effect_fields, is_voice_effect_type, parse_voice_effect_manifest, read_voice_effect_pack, read_voice_effects, scan_voice_effect_folders, voice_effect_reference, voice_effects_of, VoiceEffectItem, VoiceEffectManifest, VoiceEffectScan, MAX_VOICE_EFFECT_ITEMS, VOICE_EFFECT_FOLDER, VOICE_EFFECT_FORMAT};
 pub use preset_effects::{effect_mismatch, resolve_item_effects, ItemEffects};
 pub use packages::{expression_error, read_package_info, read_zip_package_info, PackageInfo, ParamInfo, ParamKind, CLIP_DURATION, CLIP_TIME};
 pub use paths::{asset_source, check_path_part, pack_key, pack_key_of, read_disabled_packs, DISABLED_PACKS_FILE, is_asset_source, is_safe_id, is_safe_pack_file, parse_asset_source, AssetProblem, AssetRef, PathPartProblem, ProjectPaths, ProxyFile, ProxyTiming, ASSET_AUDIO_EXTENSIONS, ASSET_FONT_EXTENSIONS, ASSET_IMAGE_EXTENSIONS, ASSET_PREFIX, ASSET_TEXTURE_EXTENSIONS, ASSET_TYPES, FONT_ASSET_TYPE, MAX_ASSET_ID_LENGTH, SUBTITLE_STYLE_ASSET_TYPE, TEXT_STYLE_ASSET_TYPE};
