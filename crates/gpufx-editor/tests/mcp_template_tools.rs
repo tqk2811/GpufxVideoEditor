@@ -77,6 +77,63 @@ fn template_apply_fills_every_slot_and_leaves_an_unsaved_project() {
     assert_eq!(call_err(&mut session, "project_new", json!({})).code, "unsaved_changes");
 }
 
+#[test]
+fn template_save_installs_a_template_that_lists_and_applies() {
+    let root = root_with_template("template-save");
+    with_song(&root);
+    let user = scratch("template-save-user");
+    let (video, _) = clip_paths();
+    let picture = write_png(&root.join("still.png"));
+    let mut session = FileSession::with_roots_and_user(vec![root.clone(), user.clone()], Some(user.clone()));
+    call_ok(&mut session, "template_apply", json!({"id": "t-mcp", "slots": [{"index": 1, "path": video}, {"index": 2, "path": picture}]}));
+    let revision = call_ok(&mut session, "session_status", json!({}))["revision"].as_u64().unwrap();
+    let out = root.join("saved/made");
+    assert_eq!(call_err(&mut session, "template_save", json!({"name": "Made", "expected_revision": revision + 1})).code, "stale_revision");
+    assert_eq!(call_err(&mut session, "template_save", json!({"name": "Made", "slots": []})).code, "no_slots");
+    let saved = call_ok(&mut session, "template_save", json!({"name": "Made Here", "description": "From MCP", "tags": ["mcp", "test"], "out": out, "expected_revision": revision, "slots": [{"track": 0, "clip": 0, "label": "First"}, {"track": 0, "clip": 1}, {"track": 0, "clip": 2}, {"track": 7, "clip": 0}]}));
+    assert_eq!((saved["id"].as_str(), saved["slots"].as_u64(), saved["installed"].as_bool()), (Some("made-here"), Some(2), Some(true)), "{saved}");
+    assert!(saved["path"].as_str().unwrap().ends_with("made.zip.gpufxpack") && Path::new(saved["path"].as_str().unwrap()).is_file(), "{saved}");
+    let codes: Vec<&str> = saved["errors"].as_array().unwrap().iter().map(|error| error["code"].as_str().unwrap()).collect();
+    assert!(codes.contains(&"not_slottable") && codes.iter().all(|code| ["not_slottable", "no_preview"].contains(code)), "{saved}");
+    assert!(user.join("packages/template/made-here/manifest.json").is_file(), "installed in the user's root");
+
+    let list = call_ok(&mut session, "template_list", json!({}));
+    let made = list["templates"].as_array().unwrap().iter().find(|template| template["id"] == "made-here").unwrap_or_else(|| panic!("{list}"));
+    assert_eq!((made["name"].as_str(), made["description"].as_str()), (Some("Made Here"), Some("From MCP")));
+    assert_eq!(made["tags"], json!(["mcp", "test"]));
+    let slots = made["slots"].as_array().unwrap();
+    assert_eq!(slots.iter().map(|slot| slot["index"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2], "{made}");
+    assert_eq!(slots[0]["label"].as_str(), Some("First"));
+
+    let applied = call_ok(&mut session, "template_apply", json!({"id": "made-here", "discard_changes": true, "slots": [{"index": 1, "path": video}, {"index": 2, "path": picture}]}));
+    assert_eq!(applied["errors"], json!([]), "{applied}");
+    assert_eq!(applied["empty_slots"], json!([]));
+    let project = project_of(&mut session);
+    assert_eq!(project.template.as_deref(), Some("made-here"));
+    let clips = &project.tracks[0].clips;
+    assert_eq!((Path::new(&clips[0].source), Path::new(&clips[1].source), Path::new(&clips[2].source)), (Path::new(&video), picture.as_path(), Path::new(&video)));
+}
+
+#[test]
+fn template_save_without_install_only_writes_the_pack() {
+    let root = root_with_template("template-save-no-install");
+    with_song(&root);
+    let (video, _) = clip_paths();
+    let mut session = FileSession::with_roots_and_user(vec![root.clone()], None);
+    call_ok(&mut session, "template_apply", json!({"id": "t-mcp", "slots": [{"index": 1, "path": video}]}));
+    assert_eq!(call_err(&mut session, "template_save", json!({"name": "Kept"})).code, "no_user_folder");
+    let saved = call_ok(&mut session, "template_save", json!({"name": "Kept", "install": false, "out": root.join("kept.zip.gpufxpack")}));
+    assert_eq!((saved["id"].as_str(), saved["installed"].as_bool()), (Some("kept"), Some(false)), "{saved}");
+    assert!(root.join("kept.zip.gpufxpack").is_file());
+    let list = call_ok(&mut session, "template_list", json!({}));
+    assert!(list["templates"].as_array().unwrap().iter().all(|template| template["id"] != "kept"), "{list}");
+}
+
+/// The music file of `t-mcp`, which a save copies into the new pack: any file will do.
+fn with_song(root: &Path) {
+    std::fs::copy(clip_paths().1, root.join("packages/template/t-mcp/media/song.mp3")).unwrap();
+}
+
 /// A 16 by 9 grey picture at `path`.
 fn write_png(path: &Path) -> PathBuf {
     let file = std::fs::File::create(path).unwrap();

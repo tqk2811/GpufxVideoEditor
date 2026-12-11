@@ -57,6 +57,8 @@ struct FileHost {
     gpu: Option<Arc<Gpu>>,
     rig: Option<CaptureRig>,
     export: Option<ExportWorker>,
+    /// Where `template_save` installs; the session's own.
+    user_root: Option<PathBuf>,
 }
 
 /// What captures reuse while the project file and output size stay the same.
@@ -162,6 +164,10 @@ impl AgentHost for FileHost {
             export.cancel();
         }
     }
+
+    fn user_root(&self) -> Option<PathBuf> {
+        self.user_root.clone()
+    }
 }
 
 impl FileSession {
@@ -179,7 +185,7 @@ impl FileSession {
     pub fn with_roots_and_user(roots: Vec<PathBuf>, user_root: Option<PathBuf>) -> Self {
         let mut state = EditorState::default();
         scan_libraries(&mut state, &roots);
-        Self { host: FileHost { state, roots: roots.clone(), gpu: None, rig: None, export: None }, previews: PreviewService::new(roots.clone()), roots, user_root }
+        Self { host: FileHost { state, roots: roots.clone(), gpu: None, rig: None, export: None, user_root: user_root.clone() }, previews: PreviewService::new(roots.clone()), roots, user_root }
     }
 }
 

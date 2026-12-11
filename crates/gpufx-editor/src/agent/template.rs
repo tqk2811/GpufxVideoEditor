@@ -29,6 +29,23 @@ pub struct SlotGiven {
     pub text: Option<String>,
 }
 
+/// A clip `template_save` makes a slot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlotMark {
+    /// The track of the clip, from 0.
+    pub track: usize,
+    /// The clip on that track, from 0.
+    pub clip: usize,
+    /// The slot's number; clips of one number share one media. By default the number the Save as
+    /// template dialog offers (one per file).
+    #[serde(default)]
+    pub index: Option<u32>,
+    /// The slot's English label.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
 /// What a template tool read from disk, before the editor's state is at hand.
 #[derive(Debug)]
 pub enum Read {
@@ -150,6 +167,76 @@ pub fn execute<H: AgentHost>(host: &mut H, request: &AgentRequest, read: Option<
         }
         _ => Err(AgentError::new("internal", "the template was not read")),
     }
+}
+
+/// `template_save`: the open project made a template pack as File > Save as template does
+/// ([`crate::template_save`]), written to `out` and installed in the user's root unless `install`
+/// is false. Runs to the end before it answers.
+pub fn save<H: AgentHost>(host: &mut H, request: &AgentRequest) -> Result<Value, AgentError> {
+    let AgentRequest::TemplateSave { name, description, tags, slots, out, install, expected_revision } = request else {
+        return Err(AgentError::new("internal", "not a template_save"));
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AgentError::new("invalid_params", "name must not be empty"));
+    }
+    let user_root = if *install { Some(host.user_root().ok_or_else(|| AgentError::new("no_user_folder", "the user's package folder is unknown (LOCALAPPDATA is not set)"))?) } else { None };
+    let paths = host.paths();
+    let state = host.state();
+    if let Some(expected) = *expected_revision {
+        if state.revision() != expected {
+            return Err(AgentError::stale(state.revision(), expected));
+        }
+    }
+    let project = state.project().clone();
+    let mut choices = crate::template_save::slot_choices(&project, |slot| slot.label_key.clone());
+    let mut errors = Vec::new();
+    if let Some(marks) = slots {
+        choices.iter_mut().for_each(|choice| choice.marked = false);
+        for mark in marks {
+            let Some(choice) = choices.iter_mut().find(|choice| choice.key.track == mark.track && choice.key.clip == mark.clip) else {
+                errors.push(json!({"track": mark.track, "clip": mark.clip, "code": "not_slottable", "message": format!("clip {} of track {} cannot be a slot: it is not a media, audio or text clip of the project's own tracks", mark.clip, mark.track)}));
+                continue;
+            };
+            choice.marked = true;
+            if let Some(index) = mark.index {
+                if index == 0 || index > engine::MAX_SLOT_INDEX {
+                    return Err(AgentError::new("invalid_params", format!("a slot index is from 1 to {}", engine::MAX_SLOT_INDEX)));
+                }
+                choice.index = index;
+            }
+            if let Some(label) = &mark.label {
+                choice.label = label.trim().to_owned();
+            }
+        }
+    }
+    // Clips of one number make one slot.
+    let marked = choices.iter().filter(|choice| choice.marked).map(|choice| choice.index).collect::<std::collections::BTreeSet<_>>().len();
+    if marked == 0 {
+        return Err(AgentError::new("no_slots", "no clip is marked as a slot; give slots"));
+    }
+    let mut aspects = BTreeMap::new();
+    for choice in choices.iter().filter(|choice| choice.marked) {
+        if let Some(clip) = project.tracks.get(choice.key.track).and_then(|track| track.clips.get(choice.key.clip)) {
+            aspects.insert((choice.key.track, choice.key.clip), state.clip_aspect(clip));
+        }
+    }
+    let info = crate::template_save::TemplateInfo { name: name.to_owned(), description: description.clone().unwrap_or_default(), tags: crate::template_save::parse_tags(&tags.join(",")) };
+    let id = crate::template_save::template_id(name);
+    let out = match out {
+        Some(out) => crate::template_save::with_template_extension(std::path::absolute(out).map_err(|e| AgentError::new("invalid_path", e.to_string()))?),
+        None => std::env::temp_dir().join("gpufx-template-mcp").join(format!("{id}{}", crate::template_save::TEMPLATE_EXTENSION)),
+    };
+    let request = crate::template_save::SaveRequest { project, paths, info, choices, aspects, out, user_root, work: std::env::temp_dir().join("gpufx-template-save"), preview: true };
+    let outcome = crate::template_save::save_template(&request).map_err(|message| AgentError::new("save_failed", message))?;
+    if let Some(problem) = &outcome.preview_problem {
+        errors.push(json!({"code": "no_preview", "message": format!("the template has no preview: {problem}")}));
+    }
+    let installed = outcome.installed.is_some();
+    if installed {
+        host.template_installed();
+    }
+    Ok(json!({"id": outcome.manifest.id, "path": path_text(&outcome.out), "slots": marked, "installed": installed, "errors": errors}))
 }
 
 fn path_text(path: &Path) -> String {

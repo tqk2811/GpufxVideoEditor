@@ -422,8 +422,8 @@ pub struct SaveRequest {
     pub aspects: BTreeMap<(usize, usize), f64>,
     /// Where the `.zip.gpufxpack` goes.
     pub out: PathBuf,
-    /// The user's root, where the template is installed.
-    pub user_root: PathBuf,
+    /// The user's root, where the template is installed; `None` leaves it uninstalled.
+    pub user_root: Option<PathBuf>,
     /// A folder for the work, removed afterwards.
     pub work: PathBuf,
     /// Renders the preview; off in tests without a GPU.
@@ -435,7 +435,8 @@ pub struct SaveRequest {
 pub struct SaveOutcome {
     pub out: PathBuf,
     pub manifest: TemplateManifest,
-    pub installed: ImportOutcome,
+    /// `None` when the request installs nothing.
+    pub installed: Option<ImportOutcome>,
     /// Why the preview is missing, when it is.
     pub preview_problem: Option<String>,
 }
@@ -460,7 +461,10 @@ pub fn save_template(request: &SaveRequest) -> Result<SaveOutcome, String> {
     let result = (|| {
         let manifest = build_folder(&project, &request.paths, &request.info, &request.choices, preview.as_deref(), &folder)?;
         zip_folder(&folder, &request.out)?;
-        let installed = crate::template_install::install_template_pack(&request.out, &request.user_root, true).map_err(|problem| format!("{problem:?}"))?;
+        let installed = match &request.user_root {
+            Some(user_root) => Some(crate::template_install::install_template_pack(&request.out, user_root, true).map_err(|problem| format!("{problem:?}"))?),
+            None => None,
+        };
         Ok(SaveOutcome { out: request.out.clone(), manifest, installed, preview_problem: preview_problem.clone() })
     })();
     let _ = fs::remove_dir_all(&folder);
@@ -573,7 +577,7 @@ mod tests {
             choices,
             aspects,
             out: dir.join("out/my-vlog.zip.gpufxpack"),
-            user_root: user_root.clone(),
+            user_root: Some(user_root.clone()),
             work: dir.join("work"),
             preview: false,
         };
@@ -583,7 +587,7 @@ mod tests {
         assert_eq!(outcome.manifest.duration_ms, 2000);
         assert_eq!(outcome.manifest.tags, vec!["vlog".to_owned(), "fun".to_owned()]);
         assert_eq!(outcome.manifest.labels.get("slot1").map(String::as_str), Some("Opening"));
-        assert!(matches!(outcome.installed, ImportOutcome::TemplateInstalled(_)), "{:?}", outcome.installed);
+        assert!(matches!(outcome.installed, Some(ImportOutcome::TemplateInstalled(_))), "{:?}", outcome.installed);
         assert!(request.out.is_file() && fs::read_dir(dir.join("work")).map_or(true, |mut entries| entries.next().is_none()), "the work folder is cleaned up");
 
         let folder = user_root.join("packages/template/my-vlog");

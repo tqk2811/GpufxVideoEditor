@@ -1474,7 +1474,7 @@ impl Session {
             aspects,
             out,
             work: std::env::temp_dir().join("gpufx-template-save"),
-            user_root,
+            user_root: Some(user_root),
             preview: true,
         };
         let window = self.window.clone();
@@ -2277,6 +2277,10 @@ impl AgentHost for Session {
 
     fn project_replaced(&mut self) {
         self.playback = None;
+    }
+
+    fn template_installed(&mut self) {
+        Session::packs_changed(self);
     }
 }
 

@@ -105,6 +105,12 @@ pub trait AgentHost {
     fn export_out(&self) -> Option<PathBuf>;
     /// The project was replaced: what was built from the old one goes.
     fn project_replaced(&mut self) {}
+    /// Where `template_save` installs a template; the user's root of `LOCALAPPDATA` by default.
+    fn user_root(&self) -> Option<PathBuf> {
+        crate::project_file::user_package_root()
+    }
+    /// A template was installed by `template_save`: the window reads its packs again.
+    fn template_installed(&mut self) {}
 }
 
 /// Reads what `request` needs from disk.
@@ -1535,6 +1541,7 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
             export_record(state, job).map(|record| export_json(state, &record))
         }
         AgentRequest::TemplateList | AgentRequest::TemplateApply { .. } => super::template::execute(host, &request, template),
+        AgentRequest::TemplateSave { .. } => super::template::save(host, &request),
         AgentRequest::ExportCancel { job } => match export_record(host.state(), job) {
             Ok(record) => {
                 if record.outcome.is_none() {

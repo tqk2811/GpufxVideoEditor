@@ -67,7 +67,7 @@ Chi tiết tool ở mục "Tool template" của [spec-mcp-server-vi.md](spec-mcp
 - `template_list`: template đã cài (bản đang dùng của mỗi khoá): id, tên và mô tả đã dịch, tag, tỉ lệ, thời lượng, bật/tắt, các ô (index, kind, nhãn đã dịch, thời lượng = clip dài nhất, các khoảng xuất hiện, `default_media` của ô audio có nhạc đóng gói). Template đọc lỗi thì có `problem` thay cho các ô.
 - `template_apply {id, slots: [{index, path} | {index, text}], expected_revision?, discard_changes?}`: tạo project mới như hộp thoại (cùng hàm `template_apply::apply`), thay project của phiên. Project mới không có file, tính là chưa lưu; `project_save` mới ghi. Cửa sổ có thay đổi chưa lưu thì luôn từ chối như `project_new`.
   - TẠM (2026-12-11, agent tự chọn, chờ user chốt): ô nhận sai thứ (`wrong_kind`, `no_slot`, `source_not_found`, `invalid_source`) được báo trong `errors` và giữ thứ template có sẵn, project vẫn được tạo (không huỷ cả lệnh). Ô không gửi giữ nhạc/chữ của template. Template đang tắt trả `template_disabled`.
-- `template_save {name, slot_clip_ids, ...}`: lưu project đang mở thành template. CHƯA LÀM: đợi hàm lõi của "Lưu làm template" (nhánh `feat/templates`).
+- `template_save {name, description?, tags?, slots?: [{track, clip, index?, label?}], out?, install?, expected_revision?}`: lưu project đang mở thành template bằng cùng hàm lõi của "Lưu làm template" (`template_save::save_template`), mặc định cài luôn vào thư mục người dùng; `install: false` chỉ ghi file `.zip.gpufxpack`. Trả `{id, path, slots, installed, errors}`. Chi tiết ở [spec-mcp-server-vi.md](spec-mcp-server-vi.md).
 - Template cài/gỡ qua `package_install`/`package_remove` sẵn có.
 
 ## Việc kèm theo để dựng được video mẫu
