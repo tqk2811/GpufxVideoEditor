@@ -29,7 +29,7 @@ use engine::{check_voice_chain, VoiceChain, VoiceEffects, VoiceStage, VOICE_EFFE
 use serde::Deserialize;
 
 use crate::clip_animation_pack::{ManifestProblem, PackLicense, PackReadProblem};
-use crate::paths::is_safe_id;
+use crate::paths::{is_safe_id, is_safe_pack_file};
 
 /// What the `type` of a voice effect pack says, and the folder under `packages` it goes to.
 pub const VOICE_EFFECT_FOLDER: &str = "voice-effect";
@@ -148,6 +148,9 @@ pub fn read_voice_effect_pack(folder: &Path) -> Result<VoiceEffectManifest, Stri
     let manifest = parse_voice_effect_manifest(&bytes).map_err(|e| e.to_string())?;
     check_voice_effect_fields(&manifest).map_err(|e| e.to_string())?;
     for file in &manifest.license.files {
+        if !is_safe_pack_file(&manifest.id, file) {
+            return Err(format!("the licence file name \"{file}\" is not a plain path inside the pack"));
+        }
         if !folder.join(file).is_file() {
             return Err(format!("the licence file \"{file}\" is missing"));
         }
@@ -275,6 +278,25 @@ pub(crate) mod tests {
             assert!(check(&text).is_err(), "{name} was accepted");
         }
         assert!(check(&good).is_ok());
+    }
+
+    #[test]
+    fn a_licence_file_name_that_leaves_the_pack_is_refused() {
+        let dir = std::env::temp_dir().join(format!("gpufx-voice-effect-licence-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("x"), "outside").unwrap();
+        let pack = dir.join("mind");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("LICENSE.txt"), "MIT").unwrap();
+        for name in ["../x", "/x", "C:/x", "a\\..\\x", "./x", "a//x", "bad|name"] {
+            let text = manifest_json("mind", ITEM).replace(r#""files":["LICENSE.txt"]"#, &format!(r#""files":["{}"]"#, name.replace('\\', "\\\\")));
+            std::fs::write(pack.join("manifest.json"), text).unwrap();
+            assert!(read_voice_effect_pack(&pack).is_err(), "{name} was accepted");
+        }
+        std::fs::write(pack.join("manifest.json"), manifest_json("mind", ITEM)).unwrap();
+        assert!(read_voice_effect_pack(&pack).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

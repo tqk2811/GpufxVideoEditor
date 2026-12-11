@@ -1382,13 +1382,23 @@ impl ClipVoice {
 
     /// The chain of the effect, when it has one that is built in or installed.
     pub fn chain(&self) -> Option<std::sync::Arc<crate::voice_fx::VoiceChain>> {
-        self.effect.as_deref().and_then(crate::voice_fx::resolve_voice_effect)
+        self.chain_in(&crate::voice_fx::voice_effects())
+    }
+
+    /// Like [`ClipVoice::chain`], in `table`, one snapshot of [`crate::voice_effects`].
+    pub fn chain_in(&self, table: &crate::voice_fx::VoiceEffects) -> Option<std::sync::Arc<crate::voice_fx::VoiceChain>> {
+        self.effect.as_deref().and_then(|id| crate::voice_fx::resolve_voice_effect_in(table, id))
     }
 
     /// The pitch shift in whole cents with that of the effect, at most an octave either way.
     pub fn total_pitch_cents(&self) -> i32 {
+        self.total_pitch_cents_in(&crate::voice_fx::voice_effects())
+    }
+
+    /// Like [`ClipVoice::total_pitch_cents`], in `table`, one snapshot of [`crate::voice_effects`].
+    pub fn total_pitch_cents_in(&self, table: &crate::voice_fx::VoiceEffects) -> i32 {
         let max = (MAX_PITCH_SEMITONES * 100.0) as i32;
-        (self.pitch_cents() + self.chain().map_or(0, |chain| chain.pitch_cents())).clamp(-max, max)
+        (self.pitch_cents() + self.chain_in(table).map_or(0, |chain| chain.pitch_cents())).clamp(-max, max)
     }
 
     /// The pitch shift in whole cents, the unit the mixer works in.

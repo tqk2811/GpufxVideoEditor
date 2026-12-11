@@ -191,6 +191,18 @@ pub fn audio_segments_with<'a>(
     len: i64,
     source_len: &mut dyn FnMut(ClipKey, &str) -> Option<i64>,
 ) -> Vec<AudioSegment<'a>> {
+    audio_segments_in(project, &crate::voice_fx::voice_effects(), start, len, source_len)
+}
+
+/// Like [`audio_segments_with`], with the voice effects of `table`, one snapshot of
+/// [`crate::voice_effects`], so that a mix that also looks the chains up in it sees one table.
+pub fn audio_segments_in<'a>(
+    project: &'a Project,
+    table: &crate::voice_fx::VoiceEffects,
+    start: i64,
+    len: i64,
+    source_len: &mut dyn FnMut(ClipKey, &str) -> Option<i64>,
+) -> Vec<AudioSegment<'a>> {
     let end = start.saturating_add(len.max(0));
     let mut segments = Vec::new();
     for (t, track) in project.tracks.iter().enumerate().filter(|(_, track)| !track.hidden) {
@@ -221,10 +233,10 @@ pub fn audio_segments_with<'a>(
                 continue;
             }
             // The gains follow the part of each window where both clips have audio.
-            let crossfade_in = crossfade_in.map(|w| fitted(w, t, track, c - 1, source_len).1);
-            let crossfade_out = crossfade_out.map(|w| fitted(w, t, track, c, source_len).0);
+            let crossfade_in = crossfade_in.map(|w| fitted(w, table, t, track, c - 1, source_len).1);
+            let crossfade_out = crossfade_out.map(|w| fitted(w, table, t, track, c, source_len).0);
             let source_base = sample_position(clip.source_in);
-            let pitch_cents = clip.voice.total_pitch_cents();
+            let pitch_cents = clip.voice.total_pitch_cents_in(table);
             let stretch = (clip.has_speed() || pitch_cents != 0).then_some(Stretch {
                 clip_start,
                 source_base,
@@ -244,7 +256,7 @@ pub fn audio_segments_with<'a>(
                 stretch,
                 denoise: DenoiseSpec::of(&clip.denoise),
                 reverse: clip.plays_reversed().then(|| sample_position(clip.source_in).saturating_add(sample_position(clip.source_end())).saturating_sub(1)),
-                voice_effect: clip.voice.chain().map(|_| VoiceFx { span: (span_start, span_end) }),
+                voice_effect: clip.voice.chain_in(table).map(|_| VoiceFx { span: (span_start, span_end) }),
             });
         }
     }
@@ -253,11 +265,11 @@ pub fn audio_segments_with<'a>(
 
 /// The file sample clip `clip` reads at timeline sample `sample`, by the rules of the module (the
 /// nominal position for a clip at another speed). Outside `0..length of the file` there is none.
-fn file_position(clip: &Clip, sample: i64) -> i64 {
+fn file_position(clip: &Clip, table: &crate::voice_fx::VoiceEffects, sample: i64) -> i64 {
     let clip_start = sample_position(clip.media_span().0);
     let source_base = sample_position(clip.source_in);
     let elapsed = sample.saturating_sub(clip_start);
-    let pitch_cents = clip.voice.total_pitch_cents();
+    let pitch_cents = clip.voice.total_pitch_cents_in(table);
     let v = if clip.has_speed() || pitch_cents != 0 {
         Stretch { clip_start, source_base, speed_milli: clip.speed_milli(), pitch_cents }.nominal(elapsed)
     } else {
@@ -291,12 +303,12 @@ pub const ANTI_CLICK_SAMPLES: i64 = 128;
 /// `earlier` of track `t` and the next, fade out and in over: the part where both clips have
 /// audio (see the module rules). When that part is shorter than [`ANTI_CLICK_SAMPLES`], the
 /// earlier clip ramps down over the last of its audio and the later one up over the first of its.
-fn fitted(window: Window, t: usize, track: &Track, earlier: usize, source_len: &mut dyn FnMut(ClipKey, &str) -> Option<i64>) -> (Window, Window) {
+fn fitted(window: Window, table: &crate::voice_fx::VoiceEffects, t: usize, track: &Track, earlier: usize, source_len: &mut dyn FnMut(ClipKey, &str) -> Option<i64>) -> (Window, Window) {
     let (a, b) = (&track.clips[earlier], &track.clips[earlier + 1]);
     let a_len = source_len(ClipKey { track: t, clip: earlier }, &a.source);
     let b_len = source_len(ClipKey { track: t, clip: earlier + 1 }, &b.source);
     let has_audio = |clip: &Clip, len: Option<i64>, sample: i64| {
-        let position = file_position(clip, sample);
+        let position = file_position(clip, table, sample);
         position >= 0 && len.is_none_or(|len| position < len)
     };
     // The earlier clip has audio up to its own end at least; look for where it stops after that.

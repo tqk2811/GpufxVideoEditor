@@ -2,7 +2,7 @@
 //!
 //! This module holds no FFmpeg or device code. A backend implements [`AudioSource`].
 
-use crate::audio_schedule::{audio_segments_with, MIX_CHANNELS};
+use crate::audio_schedule::{audio_segments_in, MIX_CHANNELS};
 use crate::project::Project;
 use crate::render::{ClipKey, RenderError};
 use crate::stretch::StretchStates;
@@ -92,13 +92,16 @@ pub fn mix_audio_with<S: AudioSource + ?Sized>(
     out.fill(0.0);
     let frames = out.len() / MIX_CHANNELS;
     let mut scratch: Vec<f32> = Vec::new();
-    let segments = audio_segments_with(project, start, frames as i64, &mut |key, path| source.source_len(key, path));
+    // One snapshot of the voice effects for the whole mix: the schedule's pitch and the chains
+    // below must come from the same table even if `set_voice_effects` runs meanwhile.
+    let table = crate::voice_fx::voice_effects();
+    let segments = audio_segments_in(project, &table, start, frames as i64, &mut |key, path| source.source_len(key, path));
     stretch.retain(&segments);
     for segment in segments {
         let len = segment.len as usize;
         scratch.clear();
         scratch.resize(len * MIX_CHANNELS, 0.0);
-        let chain = segment.voice_effect.and_then(|fx| Some((fx, project.tracks.get(segment.key.track)?.clips.get(segment.key.clip)?.voice.chain()?)));
+        let chain = segment.voice_effect.and_then(|fx| Some((fx, project.tracks.get(segment.key.track)?.clips.get(segment.key.clip)?.voice.chain_in(&table)?)));
         match chain {
             None => stretch.read(source, &segment, &mut scratch)?,
             Some((_, chain)) if chain.is_stateless() => {
@@ -109,7 +112,7 @@ pub fn mix_audio_with<S: AudioSource + ?Sized>(
                 let key = segment.key;
                 let audio = audio_identity(&project.tracks[key.track].clips[key.clip]);
                 let mut cache = stretch.take_voice(key).filter(|cache| cache.matches(&chain, fx.span, &audio)).unwrap_or_else(|| VoiceCache::new(chain, fx.span).with_source(audio));
-                let result = cache.read(segment.start, &mut scratch, &mut |at, frames| read_clip_audio(project, source, stretch, key, at, frames));
+                let result = cache.read(segment.start, &mut scratch, &mut |at, frames| read_clip_audio(project, &table, source, stretch, key, at, frames));
                 stretch.put_voice(key, cache);
                 result?;
             }
@@ -151,10 +154,10 @@ fn audio_identity(clip: &crate::project::Clip) -> crate::project::Clip {
 
 /// The audio of clip `key` before its voice effect from timeline sample `at` into `frames`
 /// (interleaved stereo): what the scheduler gives the clip there, zeros where it is silent.
-fn read_clip_audio<S: AudioSource + ?Sized>(project: &Project, source: &mut S, stretch: &mut StretchStates, key: crate::render::ClipKey, at: i64, frames: &mut [f32]) -> Result<(), RenderError> {
+fn read_clip_audio<S: AudioSource + ?Sized>(project: &Project, table: &crate::voice_fx::VoiceEffects, source: &mut S, stretch: &mut StretchStates, key: crate::render::ClipKey, at: i64, frames: &mut [f32]) -> Result<(), RenderError> {
     frames.fill(0.0);
     let len = (frames.len() / MIX_CHANNELS) as i64;
-    let segments = audio_segments_with(project, at, len, &mut |key, path| source.source_len(key, path));
+    let segments = audio_segments_in(project, table, at, len, &mut |key, path| source.source_len(key, path));
     for segment in segments.into_iter().filter(|segment| segment.key == key) {
         let offset = (segment.start - at) as usize * MIX_CHANNELS;
         stretch.read(source, &segment, &mut frames[offset..offset + segment.len as usize * MIX_CHANNELS])?;

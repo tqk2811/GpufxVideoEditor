@@ -49,7 +49,7 @@ pub use audio_clock::{
 pub use audio_mix::{mix_audio, mix_audio_with, AudioSource, MixReport};
 pub use stretch::StretchStates;
 pub use audio_schedule::{
-    audio_sample_count, audio_segments, audio_segments_with, sample_position, AudioSegment, GainEnvelope, VoiceFx, MIX_CHANNELS,
+    audio_sample_count, audio_segments, audio_segments_in, audio_segments_with, sample_position, AudioSegment, GainEnvelope, VoiceFx, MIX_CHANNELS,
     MIX_SAMPLE_RATE,
 };
 pub use edit::{
@@ -85,5 +85,5 @@ pub use time::{Time, TICKS_PER_SECOND};
 pub use motion_path::{MotionPath, PathField, PathPreset};
 pub use reframe::{auto_reframe, ReframeOptions};
 pub use tracking::{box_corners, follow_region, follow_region_quad, Follow, FollowPose, FrameMapping, MotionTrack, Quad, RegionBox, TrackLink, TrackLock, TrackPoint, TrackSample, MAX_FOLLOW_OFFSET, MAX_FOLLOW_SMOOTH, MAX_LOCK_ZOOM, MIN_LOCK_ZOOM, MAX_QUAD_COORDINATE, MAX_TRACK_SAMPLES};
-pub use voice_fx::{check_voice_chain, check_voice_stage, is_known_voice_effect_id, is_pack_voice_effect, resolve_voice_effect, set_voice_effects, voice_effects, VoiceCache, VoiceChain, VoiceEffects, VoiceProcessor, VoiceStage, BUILTIN_VOICE_EFFECTS, MAX_VOICE_PREROLL, MAX_VOICE_STAGES, ROBOT_VOICE_EFFECT, VOICE_CHUNK, VOICE_CROSSFADE, VOICE_EFFECT_SEPARATOR};
+pub use voice_fx::{check_voice_chain, check_voice_stage, is_known_voice_effect_id, is_pack_voice_effect, resolve_voice_effect, resolve_voice_effect_in, set_voice_effects, voice_effects, VoiceCache, VoiceChain, VoiceEffects, VoiceProcessor, VoiceStage, BUILTIN_VOICE_EFFECTS, MAX_VOICE_PREROLL, MAX_VOICE_STAGES, ROBOT_VOICE_EFFECT, VOICE_CHUNK, VOICE_CROSSFADE, VOICE_EFFECT_SEPARATOR};
 pub use validate::{text_style_problems, validate, AcceptAll, Resolver, TextStyleProblem, ValidationError};

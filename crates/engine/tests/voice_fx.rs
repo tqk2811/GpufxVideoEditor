@@ -242,7 +242,7 @@ fn the_robot_effect_modulates_the_level_at_its_rate() {
 
 /// Every effect and their combinations, to check against seeks.
 fn variants() -> Vec<(&'static str, ClipDenoise, ClipVoice, f64)> {
-    install_test_effects();
+    let _table = install_test_effects();
     vec![
         ("pack inner voice", ClipDenoise::default(), voice(0.0, Some("test/mind")), 1.0),
         ("pack echo with pitch and denoise", denoise(DenoiseMode::General, 0.6), voice(2.0, Some("test/echo")), 1.25),
@@ -491,18 +491,25 @@ fn steady_noise_stays_level_after_general_denoise() {
     }
 }
 
-/// The voice effects of packs the tests name, set in the table of the process (the same every
-/// time, so tests running at once agree).
-fn install_test_effects() {
+/// Taken by every test that sets the table of voice effects and holds it until the test ends: the
+/// table is one per process and tests run in parallel, so without it one test could replace the
+/// table while another mixes with it.
+static TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The voice effects of packs the tests name, set in the table of the process. The guard it
+/// returns keeps other tests from setting the table until the caller drops it.
+fn install_test_effects() -> std::sync::MutexGuard<'static, ()> {
+    let guard = TABLE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mind: engine::VoiceChain = serde_json::from_str(r#"{"pitch":-1,"stages":[{"kind":"high_pass","hz":150},{"kind":"low_pass","hz":5000},{"kind":"reverb","room_size":0.35,"damping":0.6,"wet":0.35,"dry":0.9,"pre_delay_ms":8,"width":0.3},{"kind":"stereo","width":0}]}"#).unwrap();
     let echo: engine::VoiceChain = serde_json::from_str(r#"{"stages":[{"kind":"delay","time_ms":180,"feedback":0.45,"mix":0.5,"tone_hz":2500},{"kind":"chorus","rate_hz":0.8,"depth_ms":2,"mix":0.4},{"kind":"whisper","amount":0.2}]}"#).unwrap();
     let shift: engine::VoiceChain = serde_json::from_str(r#"{"pitch":5}"#).unwrap();
     engine::set_voice_effects(engine::VoiceEffects::new([("test/mind".to_owned(), mind), ("test/echo".to_owned(), echo), ("test/shift".to_owned(), shift)]));
+    guard
 }
 
 #[test]
 fn a_pack_reverb_rings_on_after_the_source_falls_silent_within_the_clip() {
-    install_test_effects();
+    let _table = install_test_effects();
     // The source has one second of audio; the clip lasts three.
     let mut short = Noisy { clean: Clean::Tone(440.0), noise: 0.0, length: RATE as i64 };
     let wet = mix(&project_of(vec![clip_with(3, 0, ClipDenoise::default(), voice(0.0, Some("test/mind")), 1.0)]), &mut short, 0, 3 * RATE);
@@ -517,7 +524,7 @@ fn a_pack_reverb_rings_on_after_the_source_falls_silent_within_the_clip() {
 
 #[test]
 fn a_pack_effect_that_is_not_installed_leaves_the_sound_as_it_is() {
-    install_test_effects();
+    let _table = install_test_effects();
     let missing = project_of(vec![clip_with(2, 0, ClipDenoise::default(), voice(0.0, Some("missing/inner-voice")), 1.0)]);
     let plain = project_of(vec![clip_with(2, 0, ClipDenoise::default(), ClipVoice::default(), 1.0)]);
     assert!(validate(&missing, &AcceptAll).is_empty());
@@ -526,7 +533,7 @@ fn a_pack_effect_that_is_not_installed_leaves_the_sound_as_it_is() {
 
 #[test]
 fn the_pitch_of_a_pack_effect_adds_to_the_clip_pitch() {
-    install_test_effects();
+    let _table = install_test_effects();
     let by_pack = project_of(vec![clip_with(2, 0, ClipDenoise::default(), voice(-2.0, Some("test/shift")), 1.0)]);
     let by_clip = project_of(vec![clip_with(2, 0, ClipDenoise::default(), voice(3.0, None), 1.0)]);
     assert!(mix(&by_pack, &mut source(Clean::Voiced, 0.0), 0, RATE) == mix(&by_clip, &mut source(Clean::Voiced, 0.0), 0, RATE));
@@ -543,7 +550,7 @@ fn a_voice_effect_that_is_neither_built_in_nor_of_a_pack_is_invalid() {
 /// edit is heard at once, and kept when only its gain changes.
 #[test]
 fn an_edit_of_the_clip_is_heard_through_the_runs_kept_by_the_effect() {
-    install_test_effects();
+    let _table = install_test_effects();
     let before = project_of(vec![clip_with(4, 0, ClipDenoise::default(), voice(0.0, Some("test/mind")), 1.0)]);
     let after = project_of(vec![clip_with(4, 0, ClipDenoise::default(), voice(3.0, Some("test/mind")), 1.0)]);
     let mut states = StretchStates::default();

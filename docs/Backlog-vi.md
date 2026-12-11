@@ -10,6 +10,10 @@ Clip gộp (`compound:<id>`, `Project::compounds`, `engine::make_compound`/`brea
 - Matte (xoá nền) trên clip gộp bị bỏ qua. Project bên trong được dựng lại (clone) mỗi khi project đổi, so sánh tracks mỗi khung.
 Ghi ngày 2026-12-09.
 
+### [Vừa] Hiệu ứng giọng có trạng thái: xử lý theo khối 1 giây + preroll tới 3 giây tốn CPU
+
+`crates/engine/src/voice_fx.rs` (`VoiceCache`) chạy chuỗi có trạng thái (reverb, echo, chorus, whisper, lọc) theo khối 1 giây, mỗi khối chạy lại từ preroll tối đa 3 giây trước nó, nên mỗi giây âm thanh tốn tới 4 giây xử lý. Cần đo với project có 8 clip dùng "giọng trong đầu" cùng lúc. Hướng xử lý: giữ processor chạy liên tục khi đọc tuần tự (chỉ dựng lại preroll khi seek); `read_clip_audio` trong `crates/engine/src/audio_mix.rs` lập lịch cả project cho mỗi lần đọc, nên lọc segment theo clip thay vì cả project; `audio_identity` cùng file clone cả `Clip` mỗi khối để so khớp, nên đổi sang so khoá nhẹ (hash hoặc revision) thay vì clone. Ghi ngày 2026-12-11.
+
 ### [Thấp] Speed ramp: clip có ramp phát không tiếng, chưa tách được
 
 Clip có `ramp` (`crates/engine/src/speed_ramp.rs`) bị bỏ khỏi bộ trộn tiếng (`audio_schedule.rs`), vì bộ kéo giãn WSOLA (`stretch.rs`) chỉ nhận một tốc độ cố định mỗi clip. Muốn có tiếng cần kéo giãn tốc độ thay đổi theo từng khối. Tách (`split_clip`) và đóng băng (`freeze_frame`) clip có ramp đang bị từ chối (`RampedClip`); cần cắt đường cong thành hai phần (ease bị cắt giữa chừng không biểu diễn đúng bằng ease cùng loại). Ghi ngày 2026-12-09.
@@ -631,3 +635,7 @@ RNNoise trong `crates/engine/src/denoise.rs` (`DenoiseCache::run`) khởi độn
 ### [Thấp] Cài gói bọc đọc cả gói vào RAM hai lần
 
 `crates/gpufx-editor/src/gpufx_wrapper_install.rs` đọc toàn bộ zip bọc vào bộ nhớ rồi dựng thêm bản đọc của zip bên trong để kiểm, gói lớn (tới giới hạn vài trăm MiB) tốn RAM gấp đôi. Nên kiểm và giải nén theo stream thẳng vào thư mục staging. Ghi ngày 2026-11-20.
+
+### [Thấp] Đuôi reverb/echo của hiệu ứng giọng bị cắt ở cuối clip
+
+Chuỗi hiệu ứng giọng chỉ chạy trong phần âm của clip (`VoiceFx::span` trong `crates/engine/src/audio_schedule.rs`), nên đuôi reverb/echo vượt cuối clip bị cắt đột ngột và chịu fade out của clip. Nếu muốn đuôi tự nhiên cần cho clip phát thêm đuôi sau cuối (kéo dài span, trộn với clip kế tiếp). Ghi ngày 2026-12-11.

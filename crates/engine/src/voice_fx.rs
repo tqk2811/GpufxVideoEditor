@@ -95,7 +95,9 @@ pub enum VoiceStage {
     LowShelf { hz: f64, gain_db: f64 },
     /// High shelf: `gain_db` -24 to 24 above `hz`.
     HighShelf { hz: f64, gain_db: f64 },
-    /// Reverb (Freeverb): `room_size` and `damping` 0 to 1, `wet` and `dry` levels 0 to 1 (`dry` 1
+    /// Reverb (Freeverb, without the `scalewet` factor 3 of the original: `wet` is the level of the
+    /// reverb output itself, so a `wet` of 1 is one third as loud as in Freeverb with its wet at 1):
+    /// `room_size` and `damping` 0 to 1, `wet` and `dry` levels 0 to 1 (`dry` 1
     /// when absent), `pre_delay_ms` 0 to 500, `width` of the wet sound 0 (mono) to 1 (1 when absent).
     Reverb {
         room_size: f64,
@@ -130,9 +132,11 @@ pub enum VoiceStage {
     },
     /// Ring modulation by a sine of `hz` (1 to 5000), `mix` of it 0 to 1 (1 when absent).
     RingMod { hz: f64, #[serde(default = "one")] mix: f64 },
-    /// Soft saturation, `amount` 0 (light) to 1 (hard): the sound is raised by `1 + 19 * amount`
-    /// into a tanh curve scaled so that full scale stays full scale. Quiet parts get louder, so a
-    /// `gain` stage usually follows it.
+    /// Soft saturation, `amount` 0 (none) to 1 (hard): the sound is raised by `1 + 19 * amount`
+    /// into a tanh curve scaled so that full scale stays full scale. Below `amount` 0.2 the curve
+    /// is faded in against the sound as it is (`amount / 0.2` of it), so 0 leaves the sound
+    /// unchanged instead of raising quiet parts by 2.4 dB; from 0.2 up it is the curve alone.
+    /// Quiet parts get louder, so a `gain` stage usually follows it.
     Drive { amount: f64 },
     /// Breath: the sound turned into noise that follows its loudness, `amount` 0 to 1.
     Whisper { amount: f64 },
@@ -317,10 +321,16 @@ pub fn is_known_voice_effect_id(id: &str) -> bool {
 
 /// The chain of effect `id`, if it is built in or in the table of packs.
 pub fn resolve_voice_effect(id: &str) -> Option<Arc<VoiceChain>> {
+    resolve_voice_effect_in(&voice_effects(), id)
+}
+
+/// Like [`resolve_voice_effect`], in `table`, a snapshot from [`voice_effects`] that a caller
+/// keeps for one piece of work so that every lookup of it sees the same packs.
+pub fn resolve_voice_effect_in(table: &VoiceEffects, id: &str) -> Option<Arc<VoiceChain>> {
     if id == ROBOT_VOICE_EFFECT {
         return Some(robot_chain());
     }
-    voice_effects().get(id).cloned()
+    table.get(id).cloned()
 }
 
 /// A second-order filter (direct form I), one per channel.
@@ -446,6 +456,8 @@ impl Allpass {
     }
 }
 
+/// Freeverb with `wet` applied as given: the original multiplies it by `scalewet` (3), which this
+/// does not, so the same `wet` is quieter than in other Freeverb ports.
 #[derive(Debug, Clone)]
 struct Reverb {
     combs: [Vec<Comb>; 2],
@@ -626,7 +638,7 @@ enum Stage {
     Delay(Delay),
     Chorus(Chorus),
     RingMod { hz: f64, mix: f64 },
-    Drive { k: f64, norm: f64 },
+    Drive { fade: f64, k: f64, norm: f64 },
     Whisper(Whisper),
     Stereo(f64),
     Gain(f64),
@@ -652,7 +664,7 @@ impl VoiceProcessor {
                 VoiceStage::RingMod { hz, mix } => Stage::RingMod { hz, mix },
                 VoiceStage::Drive { amount } => {
                     let k = 1.0 + amount * 19.0;
-                    Stage::Drive { k, norm: 1.0 / k.tanh() }
+                    Stage::Drive { fade: (amount / DRIVE_FULL_FROM).min(1.0), k, norm: 1.0 / k.tanh() }
                 }
                 VoiceStage::Whisper { amount } => Stage::Whisper(Whisper::new(amount)),
                 VoiceStage::Stereo { width } => Stage::Stereo(width),
@@ -676,7 +688,10 @@ impl VoiceProcessor {
                     let factor = 1.0 - *mix + *mix * carrier;
                     [x[0] * factor, x[1] * factor]
                 }
-                Stage::Drive { k, norm } => [(x[0] * *k).tanh() * *norm, (x[1] * *k).tanh() * *norm],
+                Stage::Drive { fade, k, norm } => {
+                    let shaped = |v: f64| (v * *k).tanh() * *norm * *fade + v * (1.0 - *fade);
+                    [shaped(x[0]), shaped(x[1])]
+                }
                 Stage::Whisper(whisper) => whisper.run(sample, x),
                 Stage::Stereo(width) => {
                     let mid = (x[0] + x[1]) * 0.5;
@@ -698,6 +713,9 @@ impl VoiceProcessor {
         }
     }
 }
+
+/// The `amount` of a drive stage from which its curve is used alone; below it the curve fades in.
+const DRIVE_FULL_FROM: f64 = 0.2;
 
 /// Input chunks kept beyond those the preroll needs.
 const KEPT_EXTRA_INPUTS: usize = 3;
@@ -844,6 +862,15 @@ mod tests {
         let mut out = input.to_vec();
         VoiceProcessor::new(chain).run_block(0, &mut out);
         out
+    }
+
+    #[test]
+    fn a_drive_of_zero_leaves_the_sound_as_it_is_and_a_harder_one_raises_quiet_parts() {
+        let quiet: Vec<f32> = sine(300.0, 4800).iter().map(|v| v * 0.1).collect();
+        let drive = |amount: f64| VoiceChain { pitch: 0.0, stages: vec![VoiceStage::Drive { amount }] };
+        assert_eq!(run(&drive(0.0), &quiet), quiet);
+        let (soft, hard) = (rms(&run(&drive(0.1), &quiet)), rms(&run(&drive(0.5), &quiet)));
+        assert!(soft > rms(&quiet) && hard > soft, "{} {soft} {hard}", rms(&quiet));
     }
 
     #[test]
