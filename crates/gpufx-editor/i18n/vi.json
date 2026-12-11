@@ -381,6 +381,8 @@
   "fieldPositionX": "X",
   "fieldPositionY": "Y",
   "fieldWidth": "Chiều rộng",
+  "fieldHeight": "Chiều cao",
+  "cropFrame": "Cắt khung",
   "fieldEasing": "Kiểu chuyển",
   "keyframeAdd": "Thêm keyframe tại đầu phát",
   "keyframeRemove": "Xoá keyframe tại đầu phát",

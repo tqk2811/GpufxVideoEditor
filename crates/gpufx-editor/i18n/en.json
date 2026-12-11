@@ -382,6 +382,8 @@
   "fieldPositionX": "X",
   "fieldPositionY": "Y",
   "fieldWidth": "Width",
+  "fieldHeight": "Height",
+  "cropFrame": "Crop frame",
   "fieldEasing": "Easing",
   "keyframeAdd": "Add a keyframe at the playhead",
   "keyframeRemove": "Remove the keyframe at the playhead",

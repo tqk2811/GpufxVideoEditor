@@ -35,6 +35,7 @@ use crate::gpu::Gpu;
 use crate::matte::{find_matting_model, matte_texture, MatteCache, MatteKey, MatteShaper, MATTE_CACHE_BYTES};
 use crate::packages::{CLIP_DURATION, CLIP_TIME};
 use crate::paths::ProjectPaths;
+use crate::crop_rect::crop_rect_effect;
 use crate::pinned_place::{pin_params, pinned_place_effect};
 use crate::rotated_place::rotated_place_effect;
 use crate::censor_mix::censor_mix_effect;
@@ -850,6 +851,8 @@ pub struct D3d12Compositor {
     rotator: Option<EffectGraph>,
     /// The corner pin placer, loaded on first use (see [`crate::pinned_place`]).
     pinner: Option<EffectGraph>,
+    /// Cuts a placed clip to its crop rectangle, loaded on first use (see [`crate::crop_rect`]).
+    cropper: Option<EffectGraph>,
     /// The gaussian blur of a blurred clip, loaded the first time one is drawn.
     blurrer: Option<EffectGraph>,
     /// Set once the blur package failed to load, so clips draw unblurred and the warning shows once.
@@ -954,7 +957,7 @@ impl D3d12Compositor {
     pub fn new(gpu: Arc<Gpu>, paths: Arc<ProjectPaths>, width: u32, height: u32) -> Result<Self, String> {
         let overlay = load_overlay(&gpu.context, &paths)?;
         let placer = load_overlay(&gpu.context, &paths)?;
-        Ok(Self { gpu, paths, width, height, images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: None, stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), fast_preview: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
+        Ok(Self { gpu, paths, width, height, images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, cropper: None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: None, stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), fast_preview: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
     }
 
     /// Why matting models could not be used, once per model: missing or failing to load. A clip
@@ -1604,6 +1607,47 @@ impl D3d12Compositor {
     /// `margin` is the picture's room past its middle, which `transform` places (see
     /// [`StillImage::margin`]).
     fn place(&mut self, picture: ImageId, transform: ClipTransform, source_aspect: f64, margin: (f64, f64), through_alpha: bool, info: &FrameInfo) -> Result<ImageId, String> {
+        let placed = self.place_blurred(picture, transform, source_aspect, margin, through_alpha, info)?;
+        // The crop cuts what the clip finally draws, blur included, so nothing spills past it.
+        let Some(crop) = transform.crop.filter(|crop| !crop.covers_frame()) else {
+            return Ok(placed);
+        };
+        match self.crop(placed, crop.rect(), info) {
+            Ok(cropped) => Ok(cropped),
+            Err(message) => {
+                self.release_image(placed);
+                Err(message)
+            }
+        }
+    }
+
+    /// The part of `picture` inside `rect` (in parts of the frame), premultiplied on transparent;
+    /// `picture` is released once the result is made, and stays the caller's on an error.
+    fn crop(&mut self, picture: ImageId, rect: engine::PlacedRect, info: &FrameInfo) -> Result<ImageId, String> {
+        let (width, height) = (self.width, self.height);
+        let premultiplied = self.images[picture.0].premultiplied;
+        let cropper = match &mut self.cropper {
+            Some(cropper) => cropper,
+            empty => empty.insert(load_cropper(&self.gpu.context)?),
+        };
+        for (name, value) in [("x", rect.x), ("y", rect.y), ("width", rect.width), ("height", rect.height), ("premultiplied", if premultiplied { 1.0 } else { 0.0 })] {
+            cropper.set_param(name, &[value]).map_err(|e| format!("crop.{name}: {e}"))?;
+        }
+        let output = self.acquire()?;
+        let cropper = self.cropper.as_mut().expect("built above");
+        let mut inputs = [self.images[picture.0].frame(width, height)];
+        if let Err(message) = Self::run_graph(&self.gpu, cropper, &mut inputs, &mut self.images, output, width, height, info) {
+            self.release_image(output);
+            return Err(message);
+        }
+        self.images[picture.0].fence_value = inputs[0].fence_value;
+        self.images[output.0].premultiplied = true;
+        self.release_image(picture);
+        Ok(output)
+    }
+
+    /// [`Self::place`] without the crop.
+    fn place_blurred(&mut self, picture: ImageId, transform: ClipTransform, source_aspect: f64, margin: (f64, f64), through_alpha: bool, info: &FrameInfo) -> Result<ImageId, String> {
         let placed = self.place_sharp(picture, transform, source_aspect, margin, through_alpha, info)?;
         let radius = blur_pixels(transform.blur, self.height);
         if !(radius >= MIN_BLUR_PIXELS) || self.blur_unavailable {
@@ -2172,6 +2216,11 @@ fn load_censor_mixer(context: &Arc<GpuContext>) -> Result<EffectGraph, String> {
 fn load_pinner(context: &Arc<GpuContext>) -> Result<EffectGraph, String> {
     let mut holder = Some(pinned_place_effect(context)?);
     EffectGraph::parse("place", |_| Ok(("place".to_owned(), holder.take().expect("one effect")))).map_err(|e| format!("pinned place graph: {e}"))
+}
+
+fn load_cropper(context: &Arc<GpuContext>) -> Result<EffectGraph, String> {
+    let mut holder = Some(crop_rect_effect(context)?);
+    EffectGraph::parse("crop", |_| Ok(("crop".to_owned(), holder.take().expect("one effect")))).map_err(|e| format!("crop graph: {e}"))
 }
 
 fn load_rotator(context: &Arc<GpuContext>) -> Result<EffectGraph, String> {

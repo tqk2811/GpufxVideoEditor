@@ -17,6 +17,7 @@ mod audio;
 mod censor_mix;
 mod clip_animation_pack;
 mod compositor;
+mod crop_rect;
 mod decoder;
 mod effect_preview;
 mod effect_preview_protocol;

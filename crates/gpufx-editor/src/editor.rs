@@ -686,7 +686,7 @@ pub fn new_clip(source: &str, start: Time, duration: Time) -> Clip {
         matte: Default::default(),
         follow: None,
         lock: None,
-        censor: None, slot: None,
+        censor: None, slot: None, crop: None,
         ramp: None,
         freeze: false,
     }
@@ -2063,6 +2063,12 @@ impl EditorState {
     pub fn set_reverse(&mut self, reverse: bool) {
         let Some(key) = self.selected_for(ClipAction::Change) else { return };
         self.run(|project| engine::set_reverse(project, key, reverse));
+    }
+
+    /// Sets the crop rectangle of the selected clip while a field is dragged; `None` removes it.
+    pub fn live_crop(&mut self, crop: Option<engine::ClipCrop>) {
+        let Some(key) = self.selection else { return };
+        self.live_edit(|project| engine::set_crop(project, key, crop));
     }
 
     pub fn live_gain(&mut self, gain_db: f64) {

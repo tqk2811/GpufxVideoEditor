@@ -507,7 +507,7 @@ pub fn text_clip(start: Time, duration: Time, text: TextContent) -> Clip {
         matte: Default::default(),
         follow: None,
         lock: None,
-        censor: None, slot: None,
+        censor: None, slot: None, crop: None,
         ramp: None,
         freeze: false,
     }
@@ -1046,6 +1046,14 @@ pub fn set_reverse(project: &Project, key: ClipKey, reverse: bool) -> Result<Pro
     }
     let mut next = project.clone();
     clip_mut(&mut next, key)?.reverse = reverse;
+    finish(project, next)
+}
+
+/// Sets the crop rectangle of a clip (see [`crate::Clip::crop`]); `None` removes it.
+pub fn set_crop(project: &Project, key: ClipKey, crop: Option<crate::ClipCrop>) -> Result<Project, EditError> {
+    unlocked(project, key.track)?;
+    let mut next = project.clone();
+    clip_mut(&mut next, key)?.crop = crop;
     finish(project, next)
 }
 

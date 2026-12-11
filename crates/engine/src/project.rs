@@ -340,6 +340,12 @@ pub struct Clip {
     /// Absent on every other clip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot: Option<ClipSlot>,
+    /// Cuts the placed picture to a rectangle of the frame, after every move, turn and animation:
+    /// what falls outside is transparent. Used by a template slot to keep its media in the box of
+    /// the slot (see `docs/plans/spec-template-vi.md`), and by the user as "Crop frame". Static,
+    /// not keyframed. Absent: no cut. Ignored on audio tracks and censor clips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<ClipCrop>,
 }
 
 /// What a slot of a template takes.
@@ -1319,6 +1325,47 @@ pub struct ClipPlacement {
     pub width: f64,
 }
 
+/// A rectangle of the output frame a clip is cut to (see [`Clip::crop`]), in parts of the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipCrop {
+    /// Left edge, in parts of the frame width.
+    pub x: f64,
+    /// Top edge, in parts of the frame height.
+    pub y: f64,
+    /// Width, in parts of the frame width.
+    pub width: f64,
+    /// Height, in parts of the frame height.
+    pub height: f64,
+}
+
+impl ClipCrop {
+    /// The smallest side of a crop, in parts of the frame.
+    pub const MIN_SIZE: f64 = 0.001;
+
+    /// Whether every number is finite, the sides are at least [`Self::MIN_SIZE`] and the edges lie
+    /// within [`MAX_PLACEMENT_OFFSET`] of the frame.
+    pub fn is_valid(self) -> bool {
+        [self.x, self.y, self.width, self.height].iter().all(|v| v.is_finite())
+            && self.width >= Self::MIN_SIZE
+            && self.height >= Self::MIN_SIZE
+            && self.x.abs() <= MAX_PLACEMENT_OFFSET
+            && self.y.abs() <= MAX_PLACEMENT_OFFSET
+            && (self.x + self.width).abs() <= MAX_PLACEMENT_OFFSET
+            && (self.y + self.height).abs() <= MAX_PLACEMENT_OFFSET
+    }
+
+    /// Whether the crop leaves the whole frame, so cutting to it changes nothing.
+    pub fn covers_frame(self) -> bool {
+        self.x <= 0.0 && self.y <= 0.0 && self.x + self.width >= 1.0 && self.y + self.height >= 1.0
+    }
+
+    /// The crop as a placed rectangle.
+    pub fn rect(self) -> PlacedRect {
+        PlacedRect { x: self.x, y: self.y, width: self.width, height: self.height }
+    }
+}
+
 /// The narrowest a placed clip may be, in parts of the frame width.
 pub const MIN_PLACEMENT_WIDTH: f64 = 0.01;
 /// The widest a placed clip may be, in parts of the frame width.
@@ -2016,7 +2063,7 @@ pub(crate) mod tests_support {
 
     /// A plain clip of one second at the start of the timeline.
     pub(crate) fn clip() -> Clip {
-        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, ramp: None, freeze: false }
+        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
     }
 }
 

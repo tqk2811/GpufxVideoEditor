@@ -47,9 +47,18 @@ Video mẫu dùng để kiểm thiết kế: "Em tập làm bác sĩ" (dọc 108
 
 1. Tab Template của launcher ([spec-launcher-vi.md](spec-launcher-vi.md)), cũng mở được từ thanh icon dọc trong editor: lưới preview, lọc theo tỉ lệ khung và tag.
 2. Chọn template → mở hộp thoại chọn tài nguyên: mỗi ô một dòng (số, nhãn, loại, thời lượng, ảnh thu nhỏ), kéo thả hoặc chọn file cho từng ô, hoặc chọn nhiều file để điền theo thứ tự. Ô âm thanh hiện sẵn nhạc đóng gói, đổi được (user chốt 2026-12-11).
-3. Bấm Tạo → tạo project MỚI chưa lưu từ `project.json` (đường dẫn trỏ vào thư mục gói đã cài; lần lưu đầu với "Lưu kèm gói" thì chép như thường) và nạp hết tài nguyên vào ô. Media được cắt cứng theo thời lượng ô từ đầu file; video ngắn hơn ô thì giữ khung cuối (user chốt 2026-12-11). Căn khung mặc định fill (cắt).
+3. Bấm Tạo → tạo project MỚI chưa lưu từ `project.json` (đường dẫn trỏ vào thư mục gói đã cài; lần lưu đầu với "Lưu kèm gói" thì chép như thường) và nạp hết tài nguyên vào ô. Media được cắt cứng theo thời lượng ô từ đầu file; video ngắn hơn ô thì giữ khung cuối (user chốt 2026-12-11). Căn khung mặc định fill (cắt), và hình bị cắt đúng hộp của ô (xem "Cắt khung" dưới).
 4. Ô bỏ trống hiện khung chờ có số ở preview, không render ra khi xuất (xuất sẽ cảnh báo).
 5. Sau đó project là project bình thường, người dùng sửa tự do, kể cả đổi tỉ lệ khung. Template không tự xử lý đổi tỉ lệ (user chốt 2026-12-11).
+
+## Cắt khung (crop)
+
+Cắt hình fill đúng hộp của ô (user chốt 2026-12-11).
+
+- Clip có `crop: {x, y, width, height}` (`engine::ClipCrop`, `Clip::crop` trong `crates/engine/src/project.rs`): hình chữ nhật trong toạ độ khung xuất (phần của khung; trong compound là khung của compound), áp sau mọi transform, keyframe, animation, motion path, blur; ngoài hình chữ nhật là trong suốt, mép cắt mịn theo phần pixel nằm trong. Tĩnh, chưa keyframe. Không có là không cắt. Kiểm `validate` (`InvalidCrop`): số hữu hạn, cạnh ≥ 0.001, mép trong ±8.
+- Preview và xuất cùng đi qua compositor nên giống nhau: `D3d12Compositor::place` chạy thêm pass `crop_rect` (`crates/d3d12-backend/src/crop_rect.rs`) khi crop không phủ cả khung. Test: `a_cropped_clip_draws_nothing_outside_its_rectangle` (`crates/gpufx-render/tests/image_clip.rs`).
+- Gán media vào ô (`template_apply::apply`): ô hình được đặt `crop` = hộp của ô (`slot_crop`), trừ khi hộp phủ cả khung, clip có keyframe vị trí/rộng hoặc motion path (crop đứng yên, không đi theo clip), hoặc template đã tự đặt `crop`.
+- Inspector, tab Hình > Thuộc tính: ô đánh dấu "Cắt khung" (bật thì bắt đầu bằng cả khung) và X, Y, Chiều rộng, Chiều cao (`crop_rows` trong `crates/gpufx-editor/src/ui/inspector.rs`). Chưa có kéo khung cắt trên player.
 
 ## MCP
 
@@ -87,7 +96,6 @@ Dùng template, nhánh `feat/template-apply` (2026-12-11). Phần lõi không c�
 - Kiểm loại: `video` nhận file có hình động không phải ảnh, `image` nhận ảnh, `media` cả hai, `audio` nhận file có tiếng (kể cả video có tiếng). File được dò trên một thread (ảnh theo đuôi file, còn lại dò luồng như thumbnail).
 - Tạo: dựng project từ `project.json`, đường dẫn tương đối thành tuyệt đối trong thư mục template đã cài. Ô có media: `source` là file, `source_in` = 0, giữ `start`, `duration` và mọi thứ khác của clip (effect, keyframe, animation, transition, tốc độ). Video ngắn hơn ô không đổi gì thêm: bộ giải mã giữ khung cuối khi quá cuối file. Ô hình được đặt `placement` phủ kín hộp của ô (fill), căn giữa hộp; hộp là vị trí nghỉ của clip theo tỉ lệ `slot.aspect` (không có thì tỉ lệ khung xuất). Ô bỏ trống giữ ô trống; ô `audio` mà người dùng xoá nhạc đóng gói thì thành ô trống. Ô chữ thay `text.content`, để trống thì giữ chữ của template. Project đang mở có thay đổi chưa lưu thì hỏi như "Dự án mới". Project mới chưa có file, tính là chưa lưu; dấu `slot` của clip vẫn giữ.
 - TẠM (2026-12-11, chờ user chốt):
-  - Engine chưa có cắt theo khung (mask), nên ô không phủ cả khung (vd collage) thì hình fill tràn ra ngoài hộp của ô, chỉ khung xuất cắt; ô phủ cả khung thì đúng là fill cắt.
   - Thanh thời gian chỉ tua, chưa có nút phát.
   - Dò file chạy đồng bộ trên thread riêng mỗi lần chọn; nút Tạo tắt khi còn file đang dò.
   - Thời lượng ô hiện là clip dài nhất cùng số.

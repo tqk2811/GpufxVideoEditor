@@ -235,6 +235,8 @@ pub enum ValidationError {
     },
     /// A clip `placement` is not finite or is out of its limits.
     InvalidPlacement { track: usize, clip: usize },
+    /// A clip `crop` is not finite, has no size or is out of its limits.
+    InvalidCrop { track: usize, clip: usize },
     /// A clip `opacity` is not a number from 0 to 1.
     InvalidOpacity { track: usize, clip: usize, opacity: f64 },
     /// A clip `rotation` is not a number within [`MAX_ROTATION`] degrees.
@@ -457,6 +459,7 @@ impl fmt::Display for ValidationError {
             InvalidPlacement { track, clip } => {
                 write!(f, "track {track}, clip {clip}: placement is out of its limits")
             }
+            InvalidCrop { track, clip } => write!(f, "track {track}, clip {clip}: crop is out of its limits"),
             InvalidOpacity { track, clip, opacity } => {
                 write!(f, "track {track}, clip {clip}: opacity {opacity} must be from 0 to 1")
             }
@@ -907,6 +910,9 @@ fn validate_tracks(project: &Project, resolver: &dyn Resolver, nested: bool) -> 
             }
             if clip.placement.is_some_and(|placement| !placement.is_valid()) {
                 errors.push(InvalidPlacement { track: t, clip: c });
+            }
+            if clip.crop.is_some_and(|crop| !crop.is_valid()) {
+                errors.push(InvalidCrop { track: t, clip: c });
             }
             motion_errors(clip, t, c, track.is_audio(), &mut errors);
             if !speed_in_range(clip.speed) {
