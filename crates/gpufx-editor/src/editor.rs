@@ -498,6 +498,10 @@ pub struct UiState {
     pub packages: crate::ui::package_manager::PackageManagerUi,
     /// The MCP server window, and how the server stands.
     pub mcp: crate::ui::mcp_settings::McpPanel,
+    /// The launcher, while it shows instead of the editor (see `ui::launcher`).
+    pub launcher: Option<crate::ui::launcher::LauncherUi>,
+    /// The projects opened lately, newest first, as last read from `recent.json`.
+    pub recent: Vec<crate::recent::RecentEntry>,
     /// The video clip whose preview takes a box drawn for a new motion track, with its source
     /// file; read it through [`EditorState::track_pick`], which drops a stale one.
     pub tracking_pick: Option<(ClipKey, String)>,
@@ -954,6 +958,13 @@ impl EditorState {
     /// An empty project, replacing the current one.
     pub fn new_project(&mut self) {
         self.replace_project(default_project(), None);
+    }
+
+    /// An empty project with a frame of `width` by `height`, replacing the current one.
+    pub fn new_project_framed(&mut self, width: u32, height: u32) {
+        let mut project = default_project();
+        (project.output.width, project.output.height) = (width, height);
+        self.replace_project(project, None);
     }
 
     pub fn is_exporting(&self) -> bool {

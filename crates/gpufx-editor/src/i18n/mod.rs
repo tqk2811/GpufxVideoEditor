@@ -247,6 +247,32 @@ pub enum Message {
     MenuOpen,
     MenuSave,
     MenuSaveAs,
+    MenuOpenRecent,
+    MenuCloseProject,
+    RecentEmpty,
+    RecentSaveFailed(String),
+    PromptDiscardForCloseProject,
+    LauncherNewProject,
+    LauncherOpenProject,
+    LauncherTemplates,
+    LauncherPackages,
+    LauncherSettings,
+    LauncherComingSoon,
+    LauncherTabProjects,
+    LauncherTabTemplates,
+    LauncherSearch,
+    LauncherNoProjects,
+    LauncherNoMatch,
+    LauncherNotFound,
+    LauncherRemoveFromList,
+    NewProjectTitle,
+    NewProjectFrame,
+    NewProjectCustom,
+    NewProjectWidth,
+    NewProjectHeight,
+    NewProjectCreate,
+    /// How long ago a project of the launcher was opened.
+    LauncherOpenedAgo(u64),
     MenuLanguage,
     MenuTheme,
     ThemeSystem,
@@ -1030,6 +1056,31 @@ impl Message {
         Message::MenuOpen => Text::key("menuOpen"),
         Message::MenuSave => Text::key("menuSave"),
         Message::MenuSaveAs => Text::key("menuSaveAs"),
+        Message::MenuOpenRecent => Text::key("menuOpenRecent"),
+        Message::MenuCloseProject => Text::key("menuCloseProject"),
+        Message::RecentEmpty => Text::key("recentEmpty"),
+        Message::RecentSaveFailed(detail) => Text::key("recentSaveFailed").arg("detail", detail),
+        Message::PromptDiscardForCloseProject => Text::key("promptDiscardForCloseProject"),
+        Message::LauncherNewProject => Text::key("launcherNewProject"),
+        Message::LauncherOpenProject => Text::key("launcherOpenProject"),
+        Message::LauncherTemplates => Text::key("launcherTemplates"),
+        Message::LauncherPackages => Text::key("launcherPackages"),
+        Message::LauncherSettings => Text::key("launcherSettings"),
+        Message::LauncherComingSoon => Text::key("launcherComingSoon"),
+        Message::LauncherTabProjects => Text::key("launcherTabProjects"),
+        Message::LauncherTabTemplates => Text::key("launcherTabTemplates"),
+        Message::LauncherSearch => Text::key("launcherSearch"),
+        Message::LauncherNoProjects => Text::key("launcherNoProjects"),
+        Message::LauncherNoMatch => Text::key("launcherNoMatch"),
+        Message::LauncherNotFound => Text::key("launcherNotFound"),
+        Message::LauncherRemoveFromList => Text::key("launcherRemoveFromList"),
+        Message::NewProjectTitle => Text::key("newProjectTitle"),
+        Message::NewProjectFrame => Text::key("newProjectFrame"),
+        Message::NewProjectCustom => Text::key("newProjectCustom"),
+        Message::NewProjectWidth => Text::key("newProjectWidth"),
+        Message::NewProjectHeight => Text::key("newProjectHeight"),
+        Message::NewProjectCreate => Text::key("newProjectCreate"),
+        Message::LauncherOpenedAgo(seconds) => launcher_opened_ago(*seconds),
         Message::MenuMcpServer => Text::key("menuMcpServer"),
         Message::McpTitle => Text::key("mcpTitle"),
         Message::McpEnabled => Text::key("mcpEnabled"),
@@ -1762,6 +1813,16 @@ fn recovery_ago(seconds: u64) -> Text {
     }
 }
 
+/// How long ago a project of the launcher was opened, in the largest whole unit.
+fn launcher_opened_ago(seconds: u64) -> Text {
+    match seconds {
+        0..60 => Text::key("launcherOpenedAgo.lessThanMinute"),
+        60..3600 => Text::key("launcherOpenedAgo.minutes").count("count", (seconds / 60) as i64),
+        3600..86400 => Text::key("launcherOpenedAgo.hours").count("count", (seconds / 3600) as i64),
+        _ => Text::key("launcherOpenedAgo.days").count("count", (seconds / 86400) as i64),
+    }
+}
+
 fn entry_problem(problem: EntryProblem) -> Text {
     Text::key(match problem {
         EntryProblem::UnsafePath => "entryProblem.unsafePath",
@@ -1923,6 +1984,30 @@ mod tests {
         Message::MenuOpen,
         Message::MenuSave,
         Message::MenuSaveAs,
+        Message::MenuOpenRecent,
+        Message::MenuCloseProject,
+        Message::RecentEmpty,
+        Message::RecentSaveFailed(s()),
+        Message::PromptDiscardForCloseProject,
+        Message::LauncherNewProject,
+        Message::LauncherOpenProject,
+        Message::LauncherTemplates,
+        Message::LauncherPackages,
+        Message::LauncherSettings,
+        Message::LauncherComingSoon,
+        Message::LauncherTabProjects,
+        Message::LauncherTabTemplates,
+        Message::LauncherSearch,
+        Message::LauncherNoProjects,
+        Message::LauncherNoMatch,
+        Message::LauncherNotFound,
+        Message::LauncherRemoveFromList,
+        Message::NewProjectTitle,
+        Message::NewProjectFrame,
+        Message::NewProjectCustom,
+        Message::NewProjectWidth,
+        Message::NewProjectHeight,
+        Message::NewProjectCreate,
         Message::MenuLanguage,
         Message::MenuTheme,
         Message::ThemeSystem,
@@ -2624,6 +2709,7 @@ mod tests {
         ]);
         all.extend([1, 30, 59, 60, 61, 120, 300, 3600].map(Message::AutosaveEvery));
         all.extend([0, 59, 60, 119, 120, 3599, 3600, 7199, 7200, 86399, 86400, 172_799, 172_800, 900_000].map(Message::RecoveryAgo));
+        all.extend([0, 59, 60, 3600, 7200, 86400, 172_800].map(Message::LauncherOpenedAgo));
         all.extend(engine::ANIMATION_PRESETS.iter().map(|preset| Message::AnimationPreset(preset.id)));
         all
     }

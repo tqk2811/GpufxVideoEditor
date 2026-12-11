@@ -3,6 +3,7 @@
 
 mod icons;
 mod inspector;
+pub mod launcher;
 mod left_panel;
 pub mod mcp_settings;
 mod numeric;
@@ -48,7 +49,15 @@ pub enum UiRequest {
     ImportPackageFolder,
     ImportSubtitles,
     NewProject,
+    /// An empty project with a frame of (width, height), from the launcher.
+    NewProjectFramed { width: u32, height: u32 },
     OpenProject,
+    /// Opens project `index` of [`crate::editor::UiState::recent`].
+    OpenRecent(usize),
+    /// Takes project `index` of [`crate::editor::UiState::recent`] off the history.
+    ForgetRecent(usize),
+    /// File > Close project: back to the launcher.
+    CloseProject,
     SaveProject,
     SaveProjectAs,
     Export,
@@ -256,6 +265,11 @@ fn editing_panels(root: &mut egui::Ui, state: &mut EditorState, requests: &mut V
     let Bands { top_bar, body, status } = bands(screen.size());
     root.painter().rect_filled(screen, CornerRadius::ZERO, theme::background());
     in_rect(root, "top-bar", top_bar, |ui| top_bar::show(ui, state, requests, maximized));
+    if state.ui.launcher.is_some() {
+        in_rect(root, "launcher", body, |ui| launcher::show(ui, state, requests));
+        in_rect(root, "status-line", status, |ui| status_line(ui, state));
+        return;
+    }
     in_rect(root, "dock-area", body, |ui| dock_area::show(ui, state, requests, preview, None));
     in_rect(root, "status-line", status, |ui| status_line(ui, state));
 }

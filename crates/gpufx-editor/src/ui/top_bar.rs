@@ -21,7 +21,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
     ui.allocate_ui_with_layout(rect.size(), Layout::left_to_right(Align::Center), |ui| {
         ui.add_space(10.0);
         let language = state.language();
-        file_menu(ui, language, state.ui.theme, state.ui.autosave_seconds, state.is_exporting(), requests);
+        let in_launcher = state.ui.launcher.is_some();
+        file_menu(ui, language, state.ui.theme, state.ui.autosave_seconds, state.is_exporting(), in_launcher, &state.ui.recent, requests);
+        // The launcher has no project to show, export or lay out.
+        if in_launcher {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| window_frame::caption_buttons(ui, language, maximized, None, requests));
+            return;
+        }
         proxy_menu(ui, language, state.ui.proxy_mode, state.ui.proxy_pending, state.ui.proxy_retryable, requests);
         layout_menu(ui, state, requests);
         if let Some(url) = &state.ui.mcp.running {
@@ -79,15 +85,25 @@ fn project_name(ui: &egui::Ui, state: &EditorState, rect: Rect, free: Rect) {
 }
 
 /// During an export only the MCP server window stays usable, so the user can turn it off at any time.
-fn file_menu(ui: &mut egui::Ui, language: Language, theme_choice: theme::ThemeChoice, autosave_seconds: u64, exporting: bool, requests: &mut Vec<UiRequest>) {
+#[allow(clippy::too_many_arguments)]
+fn file_menu(ui: &mut egui::Ui, language: Language, theme_choice: theme::ThemeChoice, autosave_seconds: u64, exporting: bool, in_launcher: bool, recent: &[crate::recent::RecentEntry], requests: &mut Vec<UiRequest>) {
     ui.menu_button(language.t(Message::MenuFile), |ui| {
         ui.add_enabled_ui(!exporting, |ui| {
-            for (label, request) in [(Message::MenuNewProject, UiRequest::NewProject), (Message::MenuOpen, UiRequest::OpenProject), (Message::MenuSave, UiRequest::SaveProject), (Message::MenuSaveAs, UiRequest::SaveProjectAs)] {
+            for (label, request) in [(Message::MenuNewProject, UiRequest::NewProject), (Message::MenuOpen, UiRequest::OpenProject)] {
                 if ui.button(language.t(label)).clicked() {
                     requests.push(request);
                     ui.close();
                 }
             }
+            recent_menu(ui, language, recent, requests);
+            ui.add_enabled_ui(!in_launcher, |ui| {
+                for (label, request) in [(Message::MenuSave, UiRequest::SaveProject), (Message::MenuSaveAs, UiRequest::SaveProjectAs), (Message::MenuCloseProject, UiRequest::CloseProject)] {
+                    if ui.button(language.t(label)).clicked() {
+                        requests.push(request);
+                        ui.close();
+                    }
+                }
+            });
             ui.separator();
             if ui.button(language.t(Message::MenuPackageManager)).clicked() {
                 requests.push(UiRequest::OpenPackageManager);
@@ -133,6 +149,21 @@ fn file_menu(ui: &mut egui::Ui, language: Language, theme_choice: theme::ThemeCh
                 }
             });
         });
+    });
+}
+
+/// File > Open recent: the newest projects of the history, by name, with the path on hover.
+fn recent_menu(ui: &mut egui::Ui, language: Language, recent: &[crate::recent::RecentEntry], requests: &mut Vec<UiRequest>) {
+    ui.menu_button(language.t(Message::MenuOpenRecent), |ui| {
+        if recent.is_empty() {
+            ui.add_enabled(false, egui::Button::new(language.t(Message::RecentEmpty)));
+        }
+        for (index, entry) in recent.iter().take(crate::recent::MENU_ENTRIES).enumerate() {
+            if ui.button(entry.name()).on_hover_text(entry.path.display().to_string()).clicked() {
+                requests.push(UiRequest::OpenRecent(index));
+                ui.close();
+            }
+        }
     });
 }
 

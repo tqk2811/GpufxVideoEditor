@@ -36,6 +36,8 @@ use crate::preview::backend::{D3d12Producer, PreviewImage, PreviewRequest};
 use crate::preview::plan::{frame_index, is_current, PlaybackFrames, PlaybackRun, RequestId, RequestTracker};
 use crate::preview::worker::{Outcome, PreviewWorker};
 use crate::package_import::{install_package, ImportProblem};
+use crate::launcher::Startup;
+use crate::ui::launcher::LauncherUi;
 use crate::project_file::{load_project_file, package_roots, parse_project, project_paths, save_project_file, user_package_root};
 use crate::proxy::{proxy_folder, ChildProxyMaker, ProxyManager, ProxyMode};
 use crate::recovery::{current_process, ClaimError, unix_now, Autosave, RecoveryStore, SystemProbe};
@@ -162,6 +164,8 @@ struct Session {
     preview_paths: Arc<ProjectPaths>,
     /// The project file the paths were built for.
     paths_file: Option<PathBuf>,
+    /// `recent.json`, the history of projects opened (see [`crate::recent`]).
+    recent_file: Option<PathBuf>,
     /// The title now on the window.
     title: String,
     catalog: Option<Receiver<Catalog>>,
@@ -220,7 +224,7 @@ struct Session {
 }
 
 impl Session {
-    fn open(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<AgentWake>) -> Result<Self, String> {
+    fn open(event_loop: &ActiveEventLoop, proxy: EventLoopProxy<AgentWake>, startup: Startup) -> Result<Self, String> {
         let gpu = Arc::new(Gpu::create()?);
         let attributes = undecorated(Window::default_attributes()).with_title("gpufx editor").with_inner_size(winit::dpi::LogicalSize::new(1280, 720)).with_min_inner_size(winit::dpi::LogicalSize::new(800, 500));
         let window = Arc::new(event_loop.create_window(attributes).map_err(|e| format!("creating the window failed: {e}"))?);
@@ -332,6 +336,7 @@ impl Session {
             preview_paths: paths.clone(),
             paths,
             paths_file: None,
+            recent_file: crate::recent::default_file(),
             title: String::new(),
             catalog: Some(catalog),
             audio_library: Some(audio_library),
@@ -367,7 +372,49 @@ impl Session {
         let mcp = crate::settings::startup_mcp();
         session.state.ui.mcp.load(&mcp);
         session.apply_mcp(&mcp);
+        session.reload_recent();
+        // A smoke check goes straight to its project.
+        #[cfg(debug_assertions)]
+        let startup = if session.smoke.enabled { Startup::Launcher } else { startup };
+        #[cfg(debug_assertions)]
+        let launcher = !session.smoke.enabled;
+        #[cfg(not(debug_assertions))]
+        let launcher = true;
+        if launcher {
+            // A project given to open still loads behind the launcher, which stays if it fails.
+            session.state.ui.launcher = Some(LauncherUi::default());
+        }
+        match startup {
+            Startup::Open(file) => {
+                let action = session.tasks.open_file(&mut session.state, file);
+                session.perform(action);
+            }
+            Startup::Launcher => {}
+        }
         Ok(session)
+    }
+
+    /// Reads the history of projects again for the launcher and File > Open recent.
+    fn reload_recent(&mut self) {
+        self.state.ui.recent = self.recent_file.as_deref().map(crate::recent::RecentList::load).map(|list| list.entries().to_vec()).unwrap_or_default();
+    }
+
+    /// Puts the project file open now first in the history, when it has one.
+    fn record_recent(&mut self) {
+        let (Some(history), Some(project)) = (self.recent_file.clone(), self.state.project_file().map(Path::to_path_buf)) else { return };
+        match crate::recent::record(&history, &project, crate::recovery::unix_now()) {
+            Ok(list) => self.state.ui.recent = list.entries().to_vec(),
+            Err(message) => self.state.report_error(Message::RecentSaveFailed(message)),
+        }
+    }
+
+    /// Takes project `index` of the history shown off it; the file stays.
+    fn forget_recent(&mut self, index: usize) {
+        let (Some(history), Some(entry)) = (self.recent_file.clone(), self.state.ui.recent.get(index).cloned()) else { return };
+        match crate::recent::forget(&history, &entry.path) {
+            Ok(list) => self.state.ui.recent = list.entries().to_vec(),
+            Err(message) => self.state.report_error(Message::RecentSaveFailed(message)),
+        }
     }
 
     /// Stops the MCP server, then starts it again with `settings` when they turn it on. A server
@@ -1432,6 +1479,7 @@ impl Session {
                     }
                 }
                 self.state.mark_saved(file);
+                self.record_recent();
                 true
             }
             Err(message) => {
@@ -1622,6 +1670,14 @@ impl Session {
             Action::ProjectReplaced => {
                 self.playback = None;
                 self.audio_preview.stop();
+                self.state.ui.launcher = None;
+                self.record_recent();
+            }
+            Action::ProjectClosed => {
+                self.playback = None;
+                self.audio_preview.stop();
+                self.reload_recent();
+                self.state.ui.launcher = Some(LauncherUi::default());
             }
             Action::Exit => {
                 // A save with its bundle still copying was agreed to stop (see `Tasks::close_requested`).
@@ -2006,8 +2062,34 @@ impl Session {
                     export.cancel();
                 }
             }
+            // On the launcher a new project asks for its frame first.
+            UiRequest::NewProject if self.state.ui.launcher.is_some() => {
+                if let Some(launcher) = self.state.ui.launcher.as_mut() {
+                    launcher.new_project = Some(crate::ui::launcher::NewProjectDialog::default());
+                }
+            }
             UiRequest::NewProject => self.begin_task(Request::NewProject),
+            UiRequest::NewProjectFramed { width, height } => {
+                if self.state.is_dirty() || !self.tasks.is_idle() || self.state.is_exporting() {
+                    self.state.report_info(Message::DialogOpen);
+                } else {
+                    self.state.new_project_framed(width, height);
+                    self.state.ui.launcher = None;
+                    self.perform(Action::ProjectReplaced);
+                }
+            }
             UiRequest::OpenProject => self.begin_task(Request::OpenProject),
+            UiRequest::OpenRecent(index) => {
+                if let Some(file) = self.state.ui.recent.get(index).map(|entry| entry.path.clone()) {
+                    let action = self.tasks.open_file(&mut self.state, file);
+                    self.perform(action);
+                }
+            }
+            UiRequest::ForgetRecent(index) => self.forget_recent(index),
+            UiRequest::CloseProject => {
+                let action = self.tasks.close_project(&mut self.state);
+                self.perform(action);
+            }
             UiRequest::SaveProject => self.begin_task(Request::SaveProject),
             UiRequest::SaveProjectAs => self.begin_task(Request::SaveProjectAs),
             UiRequest::PickClipFile { track } => self.begin_task(Request::PickClip { track }),
@@ -2146,6 +2228,8 @@ impl AgentHost for Session {
 
     fn project_replaced(&mut self) {
         self.playback = None;
+        self.state.ui.launcher = None;
+        self.record_recent();
     }
 }
 
@@ -2281,6 +2365,8 @@ struct EditorApp {
     proxy: EventLoopProxy<AgentWake>,
     session: Option<Session>,
     error: Option<String>,
+    /// How the window starts, taken by the first [`Session::open`].
+    startup: Option<Startup>,
 }
 
 impl EditorApp {
@@ -2301,7 +2387,8 @@ impl ApplicationHandler<AgentWake> for EditorApp {
         if self.session.is_some() {
             return;
         }
-        match Session::open(event_loop, self.proxy.clone()) {
+        let startup = self.startup.take().unwrap_or(Startup::Launcher);
+        match Session::open(event_loop, self.proxy.clone(), startup) {
             Ok(session) => {
                 session.presenter.request_redraw_all();
                 self.session = Some(session);
@@ -2583,10 +2670,13 @@ fn should_request_redraw(event: &WindowEvent, repaint: bool) -> bool {
     repaint && !matches!(event, WindowEvent::RedrawRequested)
 }
 
-pub fn run() -> Result<(), String> {
+/// Runs the editor window; `arguments` (those after the program) may name a project to open,
+/// otherwise it starts on the launcher (see [`crate::launcher::startup`]).
+pub fn run(arguments: Vec<std::ffi::OsString>) -> Result<(), String> {
+    let startup = crate::launcher::startup(&arguments);
     let event_loop = EventLoop::<AgentWake>::with_user_event().build().map_err(|e| format!("creating the event loop failed: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = EditorApp { proxy: event_loop.create_proxy(), session: None, error: None };
+    let mut app = EditorApp { proxy: event_loop.create_proxy(), session: None, error: None, startup: Some(startup) };
     event_loop.run_app(&mut app).map_err(|e| format!("the event loop failed: {e}"))?;
     app.error.map_or(Ok(()), Err)
 }
