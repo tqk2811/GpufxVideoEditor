@@ -507,7 +507,7 @@ pub fn text_clip(start: Time, duration: Time, text: TextContent) -> Clip {
         matte: Default::default(),
         follow: None,
         lock: None,
-        censor: None,
+        censor: None, slot: None,
         ramp: None,
         freeze: false,
     }

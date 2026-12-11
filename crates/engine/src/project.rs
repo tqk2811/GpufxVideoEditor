@@ -196,7 +196,9 @@ impl TrackKind {
 
     /// Whether `clip` may go on a track of this kind; see [`TrackKind::accepts_source`].
     pub fn accepts_clip(self, clip: &Clip) -> bool {
-        if clip.is_text() {
+        if clip.is_empty_slot() {
+            clip.slot.as_ref().is_some_and(|slot| slot.kind.fits_track(self))
+        } else if clip.is_text() {
             self == TrackKind::Text
         } else {
             self.accepts_source(&clip.source)
@@ -327,6 +329,71 @@ pub struct Clip {
     /// [`CENSOR_SOURCE`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub censor: Option<CensorContent>,
+    /// Marks the clip as a slot of a template, which the user fills with media of their own (see
+    /// `docs/plans/spec-template-vi.md`). A slot with no media has an empty `source`
+    /// ([`Clip::is_empty_slot`]): the preview shows a placeholder and an export leaves it out.
+    /// Absent on every other clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<ClipSlot>,
+}
+
+/// What a slot of a template takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SlotKind {
+    Video,
+    Image,
+    /// A video or an image.
+    Media,
+    Audio,
+    /// The text of a text clip; its style and animation stay.
+    Text,
+}
+
+impl SlotKind {
+    /// Whether a slot of this kind may be on a track of `kind`.
+    pub fn fits_track(self, kind: TrackKind) -> bool {
+        match self {
+            SlotKind::Video | SlotKind::Image | SlotKind::Media => matches!(kind, TrackKind::Video | TrackKind::Sticker),
+            SlotKind::Audio => kind == TrackKind::Audio,
+            SlotKind::Text => kind == TrackKind::Text,
+        }
+    }
+}
+
+/// The most slots a template may number.
+pub const MAX_SLOT_INDEX: u32 = 999;
+
+/// A slot of a template on a clip. Clips of one `index` share one media.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipSlot {
+    /// The number of the slot, from 1, shown on its placeholder.
+    pub index: u32,
+    pub kind: SlotKind,
+    /// The key of its label in the template's manifest and language files. Left out when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_key: Option<String>,
+    /// Width over height of the media the slot was made with, which the placeholder keeps. Absent:
+    /// the shape of the output frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect: Option<f64>,
+}
+
+impl ClipSlot {
+    /// Why the slot cannot be used, if it cannot.
+    pub fn problem(&self) -> Option<String> {
+        if !(1..=MAX_SLOT_INDEX).contains(&self.index) {
+            return Some(format!("index {} not from 1 to {MAX_SLOT_INDEX}", self.index));
+        }
+        if self.label_key.as_deref().is_some_and(|key| key.trim().is_empty()) {
+            return Some("label_key is empty".to_owned());
+        }
+        if self.aspect.is_some_and(|aspect| !(aspect.is_finite() && CENSOR_ASPECT_RANGE.contains(&aspect))) {
+            return Some(format!("aspect {:?} not from {} to {}", self.aspect, CENSOR_ASPECT_RANGE.start(), CENSOR_ASPECT_RANGE.end()));
+        }
+        None
+    }
 }
 
 /// The `source` of every censor clip. Like [`TEXT_SOURCE`] it names no file.
@@ -1735,10 +1802,16 @@ impl Clip {
         self.source == ADJUSTMENT_SOURCE
     }
 
-    /// Whether `source` names a file (or an asset) to read: not text, a censor region or an
-    /// adjustment clip.
+    /// Whether `source` names a file (or an asset) to read: not text, a censor region, an
+    /// adjustment clip or a slot with no media.
     pub fn names_file(&self) -> bool {
-        !self.is_text() && !self.is_censor() && !self.is_adjustment() && !self.is_compound()
+        !self.is_text() && !self.is_censor() && !self.is_adjustment() && !self.is_compound() && !self.is_empty_slot()
+    }
+
+    /// Whether the clip is a slot of a template with no media yet: an empty `source` on a slot that
+    /// is not text. It draws no picture and plays no sound.
+    pub fn is_empty_slot(&self) -> bool {
+        self.slot.as_ref().is_some_and(|slot| slot.kind != SlotKind::Text) && self.source.is_empty() && self.text.is_none()
     }
 
     /// The id of the sub-timeline a compound clip shows, or `None` for another clip.
@@ -1938,7 +2011,7 @@ pub(crate) mod tests_support {
 
     /// A plain clip of one second at the start of the timeline.
     pub(crate) fn clip() -> Clip {
-        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, ramp: None, freeze: false }
+        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, ramp: None, freeze: false }
     }
 }
 

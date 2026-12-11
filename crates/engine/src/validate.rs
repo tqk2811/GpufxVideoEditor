@@ -378,6 +378,8 @@ pub enum ValidationError {
     InvalidMotionPath { track: usize, clip: usize, field: &'static str, problem: String },
     /// A censor clip is not usable; `problem` says why.
     InvalidCensor { track: usize, clip: usize, problem: String },
+    /// A template slot that cannot be used: its numbers, or a kind that does not fit its track or clip.
+    InvalidSlot { track: usize, clip: usize, problem: String },
     /// An adjustment clip is not usable; `problem` says why.
     InvalidAdjustment { track: usize, clip: usize, problem: String },
     /// A compound clip, or the sub-timeline `id` (empty for a clip naming none), is not usable;
@@ -507,6 +509,7 @@ impl fmt::Display for ValidationError {
             InvalidFollow { track, clip, problem } => write!(f, "track {track}, clip {clip}: follow: {problem}"),
             InvalidLock { track, clip, problem } => write!(f, "track {track}, clip {clip}: lock: {problem}"),
             InvalidCensor { track, clip, problem } => write!(f, "track {track}, clip {clip}: censor: {problem}"),
+            InvalidSlot { track, clip, problem } => write!(f, "track {track}, clip {clip}: slot: {problem}"),
             InvalidAdjustment { track, clip, problem } => write!(f, "track {track}, clip {clip}: adjustment: {problem}"),
             InvalidCompound { id, problem } => write!(f, "compound {id:?}: {problem}"),
             InvalidEffectRegion { track, clip, effect, problem } => write!(f, "track {track}, clip {clip}, effect {effect}: region: {problem}"),
@@ -766,6 +769,20 @@ fn validate_tracks(project: &Project, resolver: &dyn Resolver, nested: bool) -> 
             if track.kind.shows_picture() && !track.kind.accepts_clip(clip) {
                 errors.push(ClipNotAllowedOnTrack { track: t, clip: c, kind: track.kind, source: clip.source.clone() });
             }
+            if let Some(slot) = &clip.slot {
+                let problem = slot.problem().or_else(|| {
+                    if !slot.kind.fits_track(track.kind) {
+                        Some(format!("a {:?} slot cannot be on a {:?} track", slot.kind, track.kind))
+                    } else if (slot.kind == crate::SlotKind::Text) != clip.is_text() {
+                        Some("a text slot goes on a text clip, and only there".to_owned())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(problem) = problem {
+                    errors.push(InvalidSlot { track: t, clip: c, problem });
+                }
+            }
             let animation = &clip.animation;
             if track.is_audio() && !animation.is_empty() {
                 errors.push(AnimationOnAudioTrack { track: t, clip: c });
@@ -853,6 +870,8 @@ fn validate_tracks(project: &Project, resolver: &dyn Resolver, nested: bool) -> 
                 if project.compound(id).is_none() {
                     errors.push(InvalidCompound { id: id.to_owned(), problem: format!("track {t}, clip {c} shows a compound the project does not have") });
                 }
+            } else if clip.is_empty_slot() {
+                // A slot with no media names no file yet; an export leaves it out.
             } else if clip.is_adjustment() {
                 // An adjustment clip names no file; it changes the picture of the tracks below.
                 if track.is_audio() {

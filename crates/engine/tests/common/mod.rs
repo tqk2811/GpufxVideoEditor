@@ -29,7 +29,7 @@ pub fn clip(source: &str, start: i64, source_in: i64, duration: i64) -> Clip {
         matte: Default::default(),
         follow: None,
         lock: None,
-        censor: None,
+        censor: None, slot: None,
         ramp: None,
         freeze: false,
     }

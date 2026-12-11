@@ -681,7 +681,7 @@ pub fn new_clip(source: &str, start: Time, duration: Time) -> Clip {
         matte: Default::default(),
         follow: None,
         lock: None,
-        censor: None,
+        censor: None, slot: None,
         ramp: None,
         freeze: false,
     }
