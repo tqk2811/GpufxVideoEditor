@@ -8,6 +8,16 @@ Ghi thiết kế cửa sổ launcher: màn hình đầu tiên khi mở editor, d
 - Mở kèm project (đối số dòng lệnh, nhấp đúp file `.gpufxproj`, kéo file/thư mục project vào exe) thì bỏ qua launcher, mở thẳng project.
 - `--mcp-headless` không bao giờ hiện launcher.
 
+## Đã làm (bước 1–2, 2026-12-11)
+
+- Lịch sử: [recent.rs](../../crates/gpufx-editor/src/recent.rs). `last_opened` là số giây Unix. Đường dẫn chuẩn hoá bằng `std::path::absolute`, dấu `\`; so trùng không phân biệt hoa thường. File hỏng đọc như lịch sử rỗng; file sửa tay được sắp lại và bỏ trùng khi đọc.
+- Quyết định khởi động: [launcher.rs](../../crates/gpufx-editor/src/launcher.rs) `startup`. Đối số đầu tiên không bắt đầu bằng `--` là project: file thì mở; thư mục thì mở file `*.json.gpufxproj`/`*.zip.gpufxproj` sửa gần nhất trong thư mục đó (không tìm sâu); không có hoặc đường dẫn không tồn tại thì hiện launcher (tạm chọn).
+- Mở kèm project: project đọc nền phía sau launcher; đọc xong thì vào editor, lỗi thì ở lại launcher và báo lỗi ở dòng trạng thái (tạm chọn).
+- Thẻ project hiện tên, "mở … trước", đường dẫn; thẻ mất file mờ kèm "Không tìm thấy" và nút Xoá khỏi danh sách. Chưa có Tìm lại…, ảnh thu nhỏ, tỉ lệ khung, thời lượng, dung lượng, đổi kiểu lưới/danh sách.
+- Project mới: 9:16 (1080×1920), 16:9, 1:1, 4:5 (cạnh ngắn 1080) hoặc tuỳ chỉnh (làm chẵn, 16–8192). File > Dự án mới khi đang ở launcher cũng mở hộp thoại này.
+- Cài đặt và tab Template mới để chỗ ("Sắp có"); Quản lý gói mở cửa sổ có sẵn.
+- UI: [ui/launcher.rs](../../crates/gpufx-editor/src/ui/launcher.rs), thay vùng dock khi `UiState::launcher` có giá trị; thanh trên chỉ còn menu File và nút cửa sổ.
+
 ## Bố cục
 
 - Cột trái: Project mới, Mở project…, Template, Quản lý gói, Cài đặt.
