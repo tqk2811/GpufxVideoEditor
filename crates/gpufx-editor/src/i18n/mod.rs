@@ -760,6 +760,8 @@ pub enum Message {
     AudioFilterNoPacks,
     /// The clip names a pack effect that is not installed.
     AudioFilterMissing(String),
+    /// A WASM plugin of an audio filter failed and is left out; the engine's report.
+    AudioPluginFailed(String),
     FieldPitch,
     FieldBeats,
     DetectBeats,
@@ -1422,6 +1424,7 @@ impl Message {
         Message::AudioFilterNone => Text::key("audioFilterNone"),
         Message::AudioFilterNoPacks => Text::key("audioFilterNoPacks"),
         Message::AudioFilterMissing(reference) => Text::key("audioFilterMissing").arg("effect", reference),
+        Message::AudioPluginFailed(detail) => Text::key("audioPluginFailed").arg("detail", detail),
         Message::FieldPitch => Text::key("fieldPitch"),
         Message::FieldBeats => Text::key("fieldBeats"),
         Message::DetectBeats => Text::key("detectBeats"),
@@ -2346,6 +2349,7 @@ mod tests {
         Message::AudioFilterNone,
         Message::AudioFilterNoPacks,
         Message::AudioFilterMissing(s()),
+        Message::AudioPluginFailed(s()),
         Message::FieldPitch,
         Message::FieldBeats,
         Message::DetectBeats,

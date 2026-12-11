@@ -1282,12 +1282,12 @@ name = "engine"
 version = "0.1.0"
 dependencies = [
  "gpufx-expr",
- "gpufx-shared-wasm",
  "nnnoiseless",
  "rustfft",
  "serde",
  "serde_json",
  "unicode-segmentation",
+ "wasmtime",
  "wat",
 ]
 
@@ -1818,6 +1818,7 @@ dependencies = [
  "tokio-util",
  "tower-service",
  "unicode-normalization",
+ "wat",
  "wgpu",
  "windows",
  "windows-core",
@@ -1870,13 +1871,6 @@ name = "gpufx-shared-naga"
 version = "0.1.0"
 dependencies = [
  "naga",
-]
-
-[[package]]
-name = "gpufx-shared-wasm"
-version = "0.1.0"
-dependencies = [
- "wasmtime",
 ]
 
 [[package]]

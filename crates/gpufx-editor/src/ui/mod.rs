@@ -170,6 +170,10 @@ fn begin_frame(ctx: &egui::Context, state: &mut EditorState) {
     state.previews.borrow_mut().begin_frame(ctx);
     state.sticker_motion.borrow_mut().begin_frame(ctx);
     state.visuals.borrow_mut().sync_project(state.revision(), state.project());
+    // A WASM audio filter plugin that failed (the engine reports each module once).
+    if let Some(error) = engine::take_audio_plugin_errors().pop() {
+        state.report_error(Message::AudioPluginFailed(error));
+    }
     // Finished detections write their beats; running ones need the progress drawn.
     if state.poll_beats() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));

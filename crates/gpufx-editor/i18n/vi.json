@@ -456,6 +456,7 @@
   "audioFilterNone": "Không",
   "audioFilterNoPacks": "Cài gói bộ lọc âm thanh (Trình quản lý gói) để có thêm hiệu ứng.",
   "audioFilterMissing": "{effect} (chưa cài)",
+  "audioPluginFailed": "Plugin audio filter bị lỗi nên được bỏ qua: {detail}",
   "fieldPitch": "Cao độ (nửa cung)",
   "fieldBeats": "Nhịp",
   "detectBeats": "Dò nhịp",

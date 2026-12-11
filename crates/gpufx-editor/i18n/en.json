@@ -457,6 +457,7 @@
   "audioFilterNone": "None",
   "audioFilterNoPacks": "Install an audio filter pack (Package manager) for more effects.",
   "audioFilterMissing": "{effect} (not installed)",
+  "audioPluginFailed": "An audio filter plugin failed and is skipped: {detail}",
   "fieldPitch": "Pitch (semitones)",
   "fieldBeats": "Beats",
   "detectBeats": "Detect beats",

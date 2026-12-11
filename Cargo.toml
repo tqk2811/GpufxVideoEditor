@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/poc", "crates/engine", "crates/d3d12-backend", "crates/gpufx-render", "crates/gpufx-editor", "crates/gpufx-text", "crates/gpufx-shared", "crates/gpufx-shared-gpu", "crates/gpufx-shared-wgpu", "crates/gpufx-shared-naga", "crates/gpufx-shared-wasm"]
+members = ["crates/poc", "crates/engine", "crates/d3d12-backend", "crates/gpufx-render", "crates/gpufx-editor", "crates/gpufx-text", "crates/gpufx-shared", "crates/gpufx-shared-gpu", "crates/gpufx-shared-wgpu", "crates/gpufx-shared-naga"]
 # gpufx-core belongs to the workspace of its own repository (it inherits package fields from it).
 exclude = ["external/FFmpegGpuFilter"]
 
@@ -37,8 +37,9 @@ opt-level = 2
 [profile.dev.package.rustfft]
 opt-level = 2
 
-# wasmtime and the crates under it (crates/gpufx-shared-wasm) are built optimized in debug builds too,
-# for the same reason: at opt-level 0 gpufx_shared_wasm.dll alone exported more than 65535 symbols.
+# wasmtime and the crates under it (the engine's WASM audio filter plugins) are built optimized in debug
+# builds too, for the same reason: at opt-level 0 wasmtime alone exported more than 65535 symbols, even
+# in a dylib of its own; optimized it adds about 14k to gpufx_shared.dll.
 [profile.dev.package.wasmtime]
 opt-level = 2
 [profile.dev.package.wasmtime-environ]

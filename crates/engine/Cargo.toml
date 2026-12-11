@@ -10,8 +10,9 @@ serde_json = "1"
 unicode-segmentation = "1"
 nnnoiseless = { version = "0.5.2", default-features = false }
 rustfft = "6"
-# wasmtime for the WASM audio filter plugins, from its own dylib (see crates/gpufx-shared-wasm).
-gpufx-shared-wasm = { path = "../gpufx-shared-wasm" }
+# wasmtime for the WASM audio filter plugins: only what they need (no WASI, component model, threads,
+# async or cache). Built at opt-level 2 in debug builds (see Cargo.toml at the root, LNK1189).
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
 gpufx-expr = { path = "../../external/FFmpegGpuFilter/crates/gpufx-expr" }
 
 [dev-dependencies]

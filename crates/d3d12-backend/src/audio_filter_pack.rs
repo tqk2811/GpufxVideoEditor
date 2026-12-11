@@ -9,7 +9,12 @@
 //!                  "collection"?,"collection_name"?,"description"?,"category"?,"tags"?}
 //! LICENSE.txt     the files license.files names
 //! i18n/<code>.json  the translated names (see the editor's pack translations)
+//! wasm/<name>.wasm  the WASM plugins the `wasm` stages name (see [`engine::audio_wasm`])
 //! ```
+//!
+//! Reading a pack loads each module a `wasm` stage names (compiled once per process) and checks the
+//! stage's `params` against what the module declares; a module that is missing, too large or
+//! breaks the ABI refuses the pack.
 //!
 //! An item is a [`engine::FilterChain`]: `pitch` in semitones (-12 to 12, 0 when absent) and
 //! `chain`, the stages in their order (see [`engine::FilterStage`] for each kind and its ranges), at
@@ -24,8 +29,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use engine::{check_filter_chain, FilterChain, AudioFilters, FilterStage, AUDIO_FILTER_SEPARATOR};
+use engine::{check_filter_chain, load_wasm_module, FilterChain, AudioFilters, FilterStage, WasmPlugin, WasmSlot, AUDIO_FILTER_SEPARATOR, MAX_WASM_MODULE_BYTES};
 use serde::Deserialize;
 
 use crate::clip_animation_pack::{ManifestProblem, PackLicense, PackReadProblem};
@@ -88,6 +94,49 @@ pub struct AudioFilterItem {
     pub chain: Vec<FilterStage>,
 }
 
+impl AudioFilterManifest {
+    /// The same manifest without the plugins loaded into its `wasm` stages, as it is parsed.
+    pub fn without_plugins(&self) -> Self {
+        let mut manifest = self.clone();
+        for stage in manifest.items.iter_mut().flat_map(|item| item.chain.iter_mut()) {
+            if let FilterStage::Wasm { plugin, .. } = stage {
+                *plugin = WasmSlot::default();
+            }
+        }
+        manifest
+    }
+}
+
+/// The path of module `name` in a pack.
+pub fn wasm_module_path(name: &str) -> String {
+    format!("wasm/{name}")
+}
+
+/// Loads the module of every `wasm` stage of `manifest` from `folder`.
+fn load_plugins(folder: &Path, manifest: &mut AudioFilterManifest) -> Result<(), String> {
+    let pack_id = manifest.id.clone();
+    for item in &mut manifest.items {
+        for stage in &mut item.chain {
+            let FilterStage::Wasm { module, params, plugin } = stage else { continue };
+            let file = wasm_module_path(module);
+            let problem = |message: String| format!("the item \"{}\": the module \"{file}\": {message}", item.id);
+            if !is_safe_pack_file(&pack_id, &file) {
+                return Err(problem("not a plain path inside the pack".to_owned()));
+            }
+            let path = folder.join(&file);
+            let size = std::fs::metadata(&path).map_err(|e| problem(format!("cannot be read ({e})")))?.len();
+            if size > MAX_WASM_MODULE_BYTES as u64 {
+                return Err(problem(format!("{size} bytes, more than the {MAX_WASM_MODULE_BYTES} allowed")));
+            }
+            let bytes = std::fs::read(&path).map_err(|e| problem(format!("cannot be read ({e})")))?;
+            let loaded = load_wasm_module(&bytes).map_err(problem)?;
+            let values = loaded.resolve(params).map_err(problem)?;
+            *plugin = WasmSlot(Some(Arc::new(WasmPlugin { name: format!("{pack_id}/{file}"), module: loaded, values })));
+        }
+    }
+    Ok(())
+}
+
 impl AudioFilterItem {
     /// What the engine runs for the item.
     pub fn voice_chain(&self) -> FilterChain {
@@ -142,10 +191,11 @@ pub fn check_audio_filter_fields(manifest: &AudioFilterManifest) -> Result<(), M
     Ok(())
 }
 
-/// Reads and checks the pack in `folder`: its manifest and that its licence files are there.
+/// Reads and checks the pack in `folder`: its manifest, that its licence files are there, and its
+/// WASM plugins.
 pub fn read_audio_filter_pack(folder: &Path) -> Result<AudioFilterManifest, String> {
     let bytes = std::fs::read(folder.join("manifest.json")).map_err(|e| format!("its manifest cannot be read ({e})"))?;
-    let manifest = parse_audio_filter_manifest(&bytes).map_err(|e| e.to_string())?;
+    let mut manifest = parse_audio_filter_manifest(&bytes).map_err(|e| e.to_string())?;
     check_audio_filter_fields(&manifest).map_err(|e| e.to_string())?;
     for file in &manifest.license.files {
         if !is_safe_pack_file(&manifest.id, file) {
@@ -155,6 +205,7 @@ pub fn read_audio_filter_pack(folder: &Path) -> Result<AudioFilterManifest, Stri
             return Err(format!("the licence file \"{file}\" is missing"));
         }
     }
+    load_plugins(folder, &mut manifest)?;
     Ok(manifest)
 }
 
@@ -319,6 +370,21 @@ pub(crate) mod tests {
         assert!(effects.get("mind/inner-voice").is_some() && effects.get("fx/phone").is_some());
         assert!(effects.get("fx/radio").is_none() && effects.get("off/inner-voice").is_none());
         assert_eq!(effects.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pack_whose_wasm_module_is_missing_or_broken_is_refused() {
+        let dir = std::env::temp_dir().join(format!("gpufx-audio-filter-wasm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let item = r#"{"id":"shock","name":"Shock","chain":[{"kind":"wasm","module":"shock.wasm"}]}"#;
+        write(&dir, "shock", &manifest_json("shock", item));
+        let folder = dir.join("packages").join(AUDIO_FILTER_FOLDER).join("shock");
+        assert!(read_audio_filter_pack(&folder).unwrap_err().contains("wasm/shock.wasm"));
+        std::fs::create_dir_all(folder.join("wasm")).unwrap();
+        std::fs::write(folder.join("wasm/shock.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        assert!(read_audio_filter_pack(&folder).unwrap_err().contains("does not export"), "an empty module");
+        assert!(read_audio_filters(&[dir.clone()]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

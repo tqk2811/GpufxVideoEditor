@@ -36,7 +36,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use gpufx_shared_wasm::wasmtime::{self, Config, Engine, ExternType, Instance, Linker, Memory, Module, OptLevel, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, ValType};
+use wasmtime::{Config, Engine, ExternType, Instance, Linker, Memory, Module, OptLevel, Store, StoreLimits, StoreLimitsBuilder, TypedFunc, ValType};
 
 use crate::audio_schedule::{MIX_CHANNELS, MIX_SAMPLE_RATE};
 
