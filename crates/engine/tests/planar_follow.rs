@@ -25,7 +25,7 @@ fn planar_track() -> MotionTrack {
 }
 
 fn follow(perspective: bool) -> Follow {
-    Follow { link: TrackLink { track_id: 7, anchor_source_time: t(0), follow_scale: false, follow_rotation: false, smooth: 0.0 }, ref_track: 0, ref_clip: 0, offset: [0.0, 0.0], perspective }
+    Follow { link: TrackLink { track_id: 7, anchor_source_time: t(0), follow_scale: false, follow_rotation: false, smooth: 0.0 }, ref_track: 0, ref_clip: 0, offset: [0.0, 0.0], perspective, follow_distance_scale: false }
 }
 
 /// A full-frame video clip of `a.mp4` on track 0 and a square sticker following it on track 1,

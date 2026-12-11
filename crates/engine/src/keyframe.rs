@@ -331,8 +331,8 @@ impl ClipTransform {
         rect.y += self.shift[1];
         if let Some(pose) = self.follow {
             let [x, y] = pose.map([rect.x + rect.width / 2.0, rect.y + rect.height / 2.0], output_aspect);
-            rect.width *= pose.scale;
-            rect.height *= pose.scale;
+            rect.width *= pose.size;
+            rect.height *= pose.size;
             rect.x = x - rect.width / 2.0;
             rect.y = y - rect.height / 2.0;
         }

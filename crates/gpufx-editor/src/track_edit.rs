@@ -58,7 +58,7 @@ pub fn follow_at(project: &Project, track_id: u32, reference: ClipKey, at: Time,
     // A new follower takes the smoothing the others of the track share.
     let smooth = track_smooth(project, track_id);
     let link = TrackLink { track_id, anchor_source_time, follow_scale, follow_rotation, smooth };
-    Some(Follow { link, ref_track: reference.track, ref_clip: reference.clip, offset: [0.0, 0.0], perspective: false })
+    Some(Follow { link, ref_track: reference.track, ref_clip: reference.clip, offset: [0.0, 0.0], perspective: false, follow_distance_scale: false })
 }
 
 /// The smoothing the followers of motion track `track_id` share (the first one found), 0 without any.

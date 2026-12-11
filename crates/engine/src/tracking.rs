@@ -144,10 +144,15 @@ pub struct Follow {
     /// Extra shift of the overlay, in parts of the frame width and height.
     #[serde(default, skip_serializing_if = "is_zero_pair")]
     pub offset: [f64; 2],
+    /// Scale the distance from the object to the overlay, and `offset`, by how much the object
+    /// grew since the anchor, so the overlay keeps its place on the object as it nears or goes
+    /// away. Independent of `follow_scale` of the link, which scales the overlay's own size.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub follow_distance_scale: bool,
     /// Pin the overlay's four corners to the object's four corners in perspective (corner pin):
     /// the overlay is warped by the homography that takes the object's corners at the anchor to
-    /// its corners now. Scale and rotation then come with it, whatever `follow_scale` and
-    /// `follow_rotation` say. A track without quads gives the corners of its turned box.
+    /// its corners now. Scale and rotation then come with it, whatever `follow_scale`,
+    /// `follow_distance_scale` and `follow_rotation` say. A track without quads gives the corners of its turned box.
     #[serde(default, skip_serializing_if = "is_false")]
     pub perspective: bool,
 }
@@ -195,13 +200,15 @@ impl TrackLock {
 }
 
 /// How a following picture moves at one moment, applied by [`ClipTransform::rect`]: its middle
-/// keeps its place relative to the object, which went from `from` to `to` (parts of the frame),
-/// grew `scale` times and turned `rotation` clockwise degrees.
+/// keeps its place relative to the object, which went from `from` to `to` (parts of the frame) and
+/// turned `rotation` clockwise degrees; the vector from the object to the picture grows `distance`
+/// times and the picture itself `size` times.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FollowPose {
     pub from: [f64; 2],
     pub to: [f64; 2],
-    pub scale: f64,
+    pub distance: f64,
+    pub size: f64,
     pub rotation: f64,
 }
 
@@ -211,14 +218,14 @@ impl FollowPose {
         let vx = (point[0] - self.from[0]) * aspect;
         let vy = point[1] - self.from[1];
         let (sine, cosine) = self.rotation.to_radians().sin_cos();
-        let rx = (cosine * vx - sine * vy) * self.scale;
-        let ry = (sine * vx + cosine * vy) * self.scale;
+        let rx = (cosine * vx - sine * vy) * self.distance;
+        let ry = (sine * vx + cosine * vy) * self.distance;
         [self.to[0] + rx / aspect, self.to[1] + ry]
     }
 
     /// The point of the frame that [`FollowPose::map`] takes to `point`: undoes the pose.
     pub fn unmap(&self, point: [f64; 2], aspect: f64) -> [f64; 2] {
-        let scale = if self.scale.abs() > 1.0e-12 { self.scale } else { 1.0 };
+        let scale = if self.distance.abs() > 1.0e-12 { self.distance } else { 1.0 };
         let vx = (point[0] - self.to[0]) * aspect / scale;
         let vy = (point[1] - self.to[1]) / scale;
         let (sine, cosine) = self.rotation.to_radians().sin_cos();
@@ -541,7 +548,7 @@ impl Project {
         let (from, from_size, from_angle) = to_output(point, crate::schedule::clip_transform_at(lane, clip, t, output_aspect), output_aspect, motion.aspect);
         let scale = if lock.link.follow_scale && from_size > MIN_POSE_SIZE && to_size > MIN_POSE_SIZE { to_size / from_size } else { 1.0 };
         let rotation = if lock.link.follow_rotation { to_angle - from_angle } else { 0.0 };
-        Some(FollowPose { from, to, scale: scale * lock.zoom, rotation })
+        Some(FollowPose { from, to, distance: scale * lock.zoom, size: scale * lock.zoom, rotation })
     }
 
     /// The clip that follows with the clip at (`track`, `clip`) as its reference, if one does.
@@ -626,9 +633,14 @@ impl Project {
         let (to, to_size, to_angle) = to_output(point, transform, output_aspect, motion.aspect);
         // A corner pin brings scale and rotation with it; the pose then stands for it where only a
         // placed rectangle is wanted (a gizmo, a box on the preview).
-        let scale = if (follow.link.follow_scale || follow.perspective) && from_size > 0.0 { to_size / from_size } else { 1.0 };
+        let ratio = if from_size > 0.0 { to_size / from_size } else { 1.0 };
+        let size = if follow.link.follow_scale || follow.perspective { ratio } else { 1.0 };
+        let distance = if follow.follow_distance_scale || follow.perspective { ratio } else { 1.0 };
         let rotation = if follow.link.follow_rotation || follow.perspective { to_angle - from_angle } else { 0.0 };
-        Some(FollowPose { from, to: [to[0] + follow.offset[0], to[1] + follow.offset[1]], scale, rotation })
+        // The offset grows only with the distance flag; a corner pin keeps it as it is (see `follow_pin`).
+        let offset_scale = if follow.follow_distance_scale { ratio } else { 1.0 };
+        let offset = [follow.offset[0] * offset_scale, follow.offset[1] * offset_scale];
+        Some(FollowPose { from, to: [to[0] + offset[0], to[1] + offset[1]], distance, size, rotation })
     }
 }
 
@@ -700,7 +712,7 @@ pub fn follow_region(project: &Project, clip: &Clip, link: &TrackLink, region: R
         1.0
     };
     let rotation = if link.follow_rotation { point.angle - anchor.angle } else { 0.0 };
-    let pose = FollowPose { from: [anchor.cx, anchor.cy], to: [point.cx, point.cy], scale, rotation };
+    let pose = FollowPose { from: [anchor.cx, anchor.cy], to: [point.cx, point.cy], distance: scale, size: scale, rotation };
     let [cx, cy] = pose.map([region.cx, region.cy], aspect);
     RegionBox { cx, cy, w: region.w * scale, h: region.h * scale, angle: region.angle + rotation }
 }

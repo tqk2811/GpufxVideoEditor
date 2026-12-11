@@ -75,7 +75,7 @@ fn resized_placement(start: PlacedRect, grip: Grip, moved: (f64, f64)) -> ClipPl
 /// in parts of the frame.
 fn at_anchor(placement: ClipPlacement, pose: Option<FollowPose>, ratio: f64, output_aspect: f64) -> ClipPlacement {
     let Some(pose) = pose else { return placement };
-    let scale = if pose.scale > 1.0e-6 { pose.scale } else { 1.0 };
+    let scale = if pose.size > 1.0e-6 { pose.size } else { 1.0 };
     let middle = [placement.x + placement.width / 2.0, placement.y + placement.width * ratio / 2.0];
     let [x, y] = pose.unmap(middle, output_aspect);
     let width = (placement.width / scale).clamp(MIN_PLACEMENT_WIDTH, MAX_PLACEMENT_WIDTH);
@@ -345,14 +345,14 @@ mod tests {
     #[test]
     fn a_following_clip_is_edited_at_its_anchor() {
         // The object moved a quarter of the frame right and grew twice since the anchor.
-        let pose = FollowPose { from: [0.5, 0.5], to: [0.75, 0.5], scale: 2.0, rotation: 0.0 };
+        let pose = FollowPose { from: [0.5, 0.5], to: [0.75, 0.5], distance: 2.0, size: 2.0, rotation: 0.0 };
         let shown = ClipPlacement { x: 0.65, y: 0.4, width: 0.2 };
         let home = at_anchor(shown, Some(pose), 1.0, 1.0);
         assert!(close(home.width, 0.1) && close(home.x, 0.45) && close(home.y, 0.45), "{home:?}");
         // Drawn with the pose again, the anchor place is where the frame was.
         let middle = pose.map([home.x + home.width / 2.0, home.y + home.width / 2.0], 1.0);
         assert!(close(middle[0], 0.75) && close(middle[1], 0.5), "{middle:?}");
-        let turned = FollowPose { rotation: 90.0, scale: 1.0, ..pose };
+        let turned = FollowPose { rotation: 90.0, distance: 1.0, size: 1.0, ..pose };
         let back = turned.unmap(turned.map([0.6, 0.3], 16.0 / 9.0), 16.0 / 9.0);
         assert!(close(back[0], 0.6) && close(back[1], 0.3), "{back:?}");
         assert_eq!(at_anchor(shown, None, 1.0, 1.0), shown);
@@ -482,7 +482,7 @@ mod tests {
         project.motion_tracks.push(engine::MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![sample(0, 0.25), sample(2, 0.75)] });
         let link = engine::TrackLink { track_id: 1, anchor_source_time: engine::Time::ZERO, follow_scale: false, follow_rotation: false, smooth: 0.0 };
         let mut censor = engine::censor_clip(engine::Time::ZERO, engine::Time::from_ticks(engine::TICKS_PER_SECOND), engine::CensorContent::default(), Some(ClipPlacement { x: 0.1, y: 0.1, width: 0.2 }));
-        censor.follow = Some(engine::Follow { link, ref_track: 0, ref_clip: 0, offset: [0.0, 0.0], perspective: false });
+        censor.follow = Some(engine::Follow { link, ref_track: 0, ref_clip: 0, offset: [0.0, 0.0], perspective: false, follow_distance_scale: false });
         let mut stickers = engine::Track { kind: engine::TrackKind::Sticker, ..project.tracks[0].clone() };
         stickers.clips = vec![censor];
         stickers.transitions.clear();

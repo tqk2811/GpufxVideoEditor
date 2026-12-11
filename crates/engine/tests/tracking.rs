@@ -35,7 +35,7 @@ fn sticker(start: i64, duration: i64) -> engine::Clip {
 /// A video clip of `a.mp4` on track 0 and a sticker following it on track 1, from 0 for 2 s.
 fn rig(reference: engine::Clip, anchor: i64) -> Project {
     let mut overlay = sticker(0, 2 * SECOND);
-    overlay.follow = Some(Follow { link: link(anchor), ref_track: 0, ref_clip: 0, offset: [0.0, 0.0], perspective: false });
+    overlay.follow = Some(Follow { link: link(anchor), ref_track: 0, ref_clip: 0, offset: [0.0, 0.0], perspective: false, follow_distance_scale: false });
     let mut stickers = track(vec![overlay], Vec::new());
     stickers.kind = TrackKind::Sticker;
     let mut p = project(FRAME, vec![track(vec![reference], Vec::new()), stickers]);
@@ -174,7 +174,7 @@ fn set_follow_refuses_what_does_not_hold() {
     let p = rig(clip("a.mp4", 0, 0, 2 * SECOND), 0);
     let key = ClipKey { track: 1, clip: 0 };
     let bad = |follow: Follow| matches!(set_follow(&p, key, Some(follow)), Err(EditError::Invalid(errors)) if matches!(errors[0], ValidationError::InvalidFollow { .. }));
-    let good = Follow { link: link(0), ref_track: 0, ref_clip: 0, offset: [0.0, 0.0], perspective: false };
+    let good = Follow { link: link(0), ref_track: 0, ref_clip: 0, offset: [0.0, 0.0], perspective: false, follow_distance_scale: false };
     assert!(bad(Follow { link: TrackLink { track_id: 9, ..link(0) }, ..good }), "no such track");
     assert!(bad(Follow { link: link(3 * SECOND), ..good }), "anchor not shown");
     assert!(bad(Follow { ref_track: 1, ..good }), "itself");
@@ -334,7 +334,7 @@ fn a_copy_put_before_the_reference_does_not_take_the_follow() {
 fn a_reference_clip_cannot_follow_and_says_so() {
     let mut p = rig(clip("a.mp4", 0, 0, 2 * SECOND), 0);
     p.tracks.push(track(vec![clip("a.mp4", 0, 0, 2 * SECOND)], Vec::new()));
-    let follow = Follow { link: link(0), ref_track: 2, ref_clip: 0, offset: [0.0, 0.0], perspective: false };
+    let follow = Follow { link: link(0), ref_track: 2, ref_clip: 0, offset: [0.0, 0.0], perspective: false, follow_distance_scale: false };
     let Err(EditError::Invalid(errors)) = set_follow(&p, ClipKey { track: 0, clip: 0 }, Some(follow)) else { panic!("refused") };
     let ValidationError::InvalidFollow { problem, .. } = &errors[0] else { panic!("{errors:?}") };
     assert!(problem.contains("reference of clip 0 on track 1"), "{problem}");
@@ -385,4 +385,54 @@ fn a_point_of_the_picture_maps_to_the_frame_and_back() {
     assert!((middle[0] - 0.35).abs() < 1e-9 && (middle[1] - 0.45).abs() < 1e-9, "{middle:?}");
     let back = mapping.to_source(mapping.to_frame([0.2, 0.9]));
     assert!((back[0] - 0.2).abs() < 1e-9 && (back[1] - 0.9).abs() < 1e-9, "{back:?}");
+}
+
+/// A rig whose object stays in the middle of the frame and grows from 0.1 to 0.2 over 2 s, so at
+/// 1 s (frame 30) it is 1.5 times its size at the anchor.
+fn growing_rig(size: bool, distance: bool, offset: [f64; 2]) -> Project {
+    let mut p = rig(clip("a.mp4", 0, 0, 2 * SECOND), 0);
+    let grown = |seconds: f64, side: f64| TrackSample { w: side, h: side, ..sample(seconds, 0.5, 0.5) };
+    p.motion_tracks[0].samples = vec![grown(0.0, 0.1), grown(2.0, 0.2)];
+    let follow = p.tracks[1].clips[0].follow.as_mut().unwrap();
+    follow.link.follow_scale = size;
+    follow.follow_distance_scale = distance;
+    follow.offset = offset;
+    p
+}
+
+/// The middle and width of the sticker at output frame `frame`.
+fn middle_and_width(p: &Project, frame: i64) -> ((f64, f64), f64) {
+    let layers = layers_at_frame(p, frame);
+    let layer = layers.iter().find(|layer| layer.track == 1).expect("the sticker shows");
+    let LayerContent::Clip(sample) = layer.content else { panic!("no transition") };
+    let rect = sample.transform.rect(ASPECT, 1.0);
+    ((rect.x + rect.width / 2.0, rect.y + rect.height / 2.0), rect.width)
+}
+
+#[test]
+fn the_distance_flag_alone_scales_the_vector_to_the_object_and_not_the_size() {
+    let p = growing_rig(false, true, [0.0, 0.0]);
+    let (centre, width) = middle_and_width(&p, 30);
+    close(centre, (0.5 + (HOME.0 - 0.5) * 1.5, 0.5 + (HOME.1 - 0.5) * 1.5));
+    assert!((width - 0.1).abs() < 1e-6, "{width}");
+}
+
+#[test]
+fn the_size_flag_alone_scales_the_size_and_not_the_distance() {
+    let p = growing_rig(true, false, [0.0, 0.0]);
+    let (centre, width) = middle_and_width(&p, 30);
+    close(centre, HOME);
+    assert!((width - 0.15).abs() < 1e-3, "{width}");
+}
+
+#[test]
+fn the_distance_flag_scales_the_offset_too() {
+    let offset = [0.1, -0.05];
+    let p = growing_rig(false, true, offset);
+    let (centre, _) = middle_and_width(&p, 30);
+    close(centre, (0.5 + (HOME.0 - 0.5) * 1.5 + offset[0] * 1.5, 0.5 + (HOME.1 - 0.5) * 1.5 + offset[1] * 1.5));
+    // Without it the offset is added as it is.
+    let p = growing_rig(false, false, offset);
+    let (centre, _) = middle_and_width(&p, 30);
+    close(centre, (HOME.0 + offset[0], HOME.1 + offset[1]));
 }
