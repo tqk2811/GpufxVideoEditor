@@ -3130,7 +3130,7 @@ fn preview_paths(shared: &Arc<ProjectPaths>, proxies: HashMap<PathBuf, d3d12_bac
 fn proxy_sources(project: &Project, paths: &ProjectPaths) -> Vec<(String, PathBuf)> {
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for track in project.tracks.iter().chain(project.compounds.iter().flat_map(|compound| &compound.tracks)).filter(|track| !track.is_audio()) {
+    for track in project.tracks.iter().filter(|track| !track.is_audio()) {
         for clip in &track.clips {
             if !clip.names_file() || clip.is_image() || d3d12_backend::is_asset_source(&clip.source) || !seen.insert(clip.source.as_str()) {
                 continue;
@@ -3253,7 +3253,7 @@ mod tests {
             markers: Vec::new(),
             beats: Default::default(),
             motion_tracks: Vec::new(),
-            compounds: Vec::new(), template: None,
+            template: None,
         };
         let paths = ProjectPaths::new(std::path::Path::new(r"D:\work\p.json"), Vec::new());
         let found = proxy_sources(&project, &paths);

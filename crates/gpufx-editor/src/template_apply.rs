@@ -445,7 +445,7 @@ mod tests {
     ]}"#;
 
     fn template() -> Project {
-        let project = Project::from_json(PROJECT).unwrap();
+        let project = Project::from_flat_json(PROJECT).unwrap();
         crate::project_file::with_absolute_sources(project, Path::new("C:/tpl/project.json"))
     }
 
@@ -650,7 +650,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("i18n")).unwrap();
         std::fs::write(dir.join("manifest.json"), r#"{"format":1,"type":"template","id":"t","name":"Vlog","version":"1","aspect":"9:16","duration_ms":7000,"labels":{"opening":"Opening shot"}}"#).unwrap();
-        std::fs::write(dir.join("project.json"), PROJECT).unwrap();
+        std::fs::write(dir.join("project.json"), engine::Project::from_flat_json(&PROJECT).expect("a flat test project").to_json()).unwrap();
         std::fs::write(dir.join("i18n/vi.json"), r#"{"name":"Nhật ký","items":{"opening":{"name":"Cảnh mở"}}}"#).unwrap();
         let loaded = load_template(&dir).unwrap();
         assert_eq!((loaded.name("vi"), loaded.name("en")), ("Nhật ký".to_owned(), "Vlog".to_owned()));

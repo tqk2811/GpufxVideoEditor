@@ -101,7 +101,7 @@ fn run(gpu: &Arc<Gpu>, project: &Project, root: Option<&Path>) -> Capture {
 }
 
 fn parse(json: &str) -> Project {
-    Project::from_json(json).expect("project parses")
+    Project::from_flat_json(json).expect("project parses")
 }
 
 fn pixel(rgba: &[u8], x: u32, y: u32) -> [i32; 3] {

@@ -47,6 +47,22 @@ pub struct MotionPath {
     /// the shorter piece keeps the motion of the whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<f64>,
+    /// Layer model: the point the frame turns, scales and skews around, in the 0..1 space of the
+    /// frame, in place of the static anchor while present. Not drawn before layer model phase 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_x: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_y: Option<String>,
+    /// Layer model: factors on the width and the height of the frame, times its scale (empty: 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_x: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_y: Option<String>,
+    /// Layer model: degrees of skew added to those of the layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skew_x: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skew_y: Option<String>,
     /// The parsed expressions, made on first use. They are of the texts above as they were then:
     /// a path whose texts changed afterwards is parsed again on each use (build a new path instead).
     #[serde(skip)]
@@ -59,7 +75,7 @@ fn is_zero(value: &f64) -> bool {
 
 impl PartialEq for MotionPath {
     fn eq(&self, other: &Self) -> bool {
-        self.x == other.x && self.y == other.y && self.rotation == other.rotation && self.origin == other.origin && self.span == other.span
+        self.x == other.x && self.y == other.y && self.rotation == other.rotation && self.origin == other.origin && self.span == other.span && self.frame_equations() == other.frame_equations()
     }
 }
 
@@ -78,6 +94,12 @@ pub enum PathField {
     X,
     Y,
     Rotation,
+    AnchorX,
+    AnchorY,
+    ScaleX,
+    ScaleY,
+    SkewX,
+    SkewY,
 }
 
 impl PathField {
@@ -86,6 +108,12 @@ impl PathField {
             PathField::X => "x",
             PathField::Y => "y",
             PathField::Rotation => "rotation",
+            PathField::AnchorX => "anchor_x",
+            PathField::AnchorY => "anchor_y",
+            PathField::ScaleX => "scale_x",
+            PathField::ScaleY => "scale_y",
+            PathField::SkewX => "skew_x",
+            PathField::SkewY => "skew_y",
         }
     }
 }
@@ -141,12 +169,30 @@ impl PathPreset {
 
 impl MotionPath {
     pub fn new(x: impl Into<String>, y: impl Into<String>, rotation: Option<String>) -> Self {
-        Self { x: x.into(), y: y.into(), rotation, origin: 0.0, span: None, compiled: OnceLock::new() }
+        Self { x: x.into(), y: y.into(), rotation, origin: 0.0, span: None, anchor_x: None, anchor_y: None, scale_x: None, scale_y: None, skew_x: None, skew_y: None, compiled: OnceLock::new() }
     }
 
     /// The same path with an empty cache of parsed expressions, its time base kept.
     pub fn fresh(&self) -> Self {
-        Self { origin: self.origin, span: self.span, ..Self::new(self.x.clone(), self.y.clone(), self.rotation.clone()) }
+        let [anchor_x, anchor_y, scale_x, scale_y, skew_x, skew_y] = self.frame_equations().map(|(_, text)| text.cloned());
+        Self { origin: self.origin, span: self.span, anchor_x, anchor_y, scale_x, scale_y, skew_x, skew_y, ..Self::new(self.x.clone(), self.y.clone(), self.rotation.clone()) }
+    }
+
+    /// The equations of the frame a layer path adds (anchor, scale and skew), with their fields.
+    pub fn frame_equations(&self) -> [(PathField, Option<&String>); 6] {
+        [
+            (PathField::AnchorX, self.anchor_x.as_ref()),
+            (PathField::AnchorY, self.anchor_y.as_ref()),
+            (PathField::ScaleX, self.scale_x.as_ref()),
+            (PathField::ScaleY, self.scale_y.as_ref()),
+            (PathField::SkewX, self.skew_x.as_ref()),
+            (PathField::SkewY, self.skew_y.as_ref()),
+        ]
+    }
+
+    /// Whether the path has an equation of the frame (anchor, scale or skew) that is not empty.
+    pub fn has_frame_equations(&self) -> bool {
+        self.frame_equations().iter().any(|(_, text)| text.is_some_and(|text| !text.trim().is_empty()))
     }
 
     /// Whether `texts` are the texts of the path now, compared in place (no copy per sample).
@@ -179,7 +225,20 @@ impl MotionPath {
         }
     }
 
-    /// The first expression that does not parse, and why.
+    /// Every expression that does not parse, with why, the equations of the frame included. The
+    /// frame equations take the variables of `x` and `y`.
+    pub fn problems(&self) -> Vec<(PathField, String)> {
+        let position = position_vars();
+        let mut problems: Vec<(PathField, String)> = self.problem().into_iter().collect();
+        for (field, text) in self.frame_equations() {
+            if let Some(Err(e)) = text.map(|text| parse_optional(text, &position)) {
+                problems.push((field, e));
+            }
+        }
+        problems
+    }
+
+    /// The first expression of the position or the rotation that does not parse, and why.
     pub fn problem(&self) -> Option<(PathField, String)> {
         let position = position_vars();
         if let Err(e) = parse_optional(&self.x, &position) {

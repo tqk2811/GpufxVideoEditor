@@ -22,9 +22,16 @@ fn render(project: &PathBuf, out: &PathBuf, hashes: &PathBuf) -> Output {
     Command::new(env!("CARGO_BIN_EXE_gpufx-render")).arg(project).arg("--out").arg(out).arg("--hashes").arg(hashes).output().expect("run gpufx-render")
 }
 
+/// The file text of `json`, written in the flat shape (tracks of clips) the tests were written in:
+/// the layer model of version 2 (layer model phase 1). Text that is not a flat project (a broken
+/// file a test means to give) is kept as it is.
+fn as_file(json: &str) -> String {
+    engine::Project::from_flat_json(json).map_or_else(|_| json.to_owned(), |project| project.to_json())
+}
+
 fn write_project(dir: &PathBuf, json: &str) -> PathBuf {
     let path = dir.join("project.json");
-    std::fs::write(&path, json).expect("write the project file");
+    std::fs::write(&path, as_file(json)).expect("write the project file");
     path
 }
 
@@ -269,7 +276,7 @@ fn a_project_without_audio_output_keeps_its_frames_and_has_no_audio_stream() {
     assert_eq!(stream_field(&silent_out, "a", "codec_name"), "", "the source has audio but the project asks for none");
 
     let with_audio = dir.join("with-audio.json");
-    std::fs::write(&with_audio, audio_project(&clip, 1, 1, AUDIO_OUTPUT)).expect("write the project");
+    std::fs::write(&with_audio, as_file(&audio_project(&clip, 1, 1, AUDIO_OUTPUT))).expect("write the project");
     let (out, hashes) = (dir.join("audio.mp4"), dir.join("audio.txt"));
     let result = render(&with_audio, &out, &hashes);
     assert!(result.status.success(), "render failed: {}", String::from_utf8_lossy(&result.stderr));
@@ -346,7 +353,7 @@ fn overlapping_clips_are_rejected() {
         json_path(&a),
         json_path(&b)
     );
-    expect_rejected("reject-overlap", &tracks, "track 0: clip 0 overlaps clip 1");
+    expect_rejected("reject-overlap", &tracks, "track 0: layer 2 starts before layer 1 ends");
 }
 
 #[test]

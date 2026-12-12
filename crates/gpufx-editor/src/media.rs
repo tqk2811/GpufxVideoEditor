@@ -111,7 +111,7 @@ impl MediaLibrary {
 
     /// Adds every source the clips of `project` use and the library does not have yet.
     pub fn adopt_project_media(&mut self, project: &Project) {
-        for track in project.tracks.iter().chain(project.compounds.iter().flat_map(|compound| &compound.tracks)) {
+        for track in project.tracks.iter() {
             let kind = if track.is_audio() { MediaKind::Audio } else { MediaKind::Video };
             // A text or censor clip names no file, so it is no media item.
             for clip in track.clips.iter().filter(|clip| clip.names_file()) {
@@ -206,7 +206,7 @@ mod tests {
     }
 
     fn project(tracks: Vec<Track>) -> Project {
-        Project { version: SUPPORTED_VERSION, output: Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks, markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None }
+        Project { version: SUPPORTED_VERSION, output: Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks, markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
     }
 
     fn probe(video: Option<i64>, audio: Option<i64>) -> MediaProbe {

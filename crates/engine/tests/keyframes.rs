@@ -49,7 +49,7 @@ fn a_project_without_motion_saves_as_it_did() {
 #[test]
 fn a_file_of_an_older_version_loads_with_no_motion() {
     let text = r#"{"version":1,"output":{"width":16,"height":16,"frame_rate":{"num":900,"den":1}},"tracks":[{"clips":[{"source":"a","start":0,"source_in":0,"duration":200,"placement":{"x":0.25,"y":0.5,"width":0.5}}]}]}"#;
-    let loaded = Project::from_json(text).unwrap();
+    let loaded = Project::from_flat_json(text).unwrap();
     assert_eq!(clip_of(&loaded, 0).motion, Default::default());
     let at_zero = clip_of(&loaded, 0).transform_at(t(0));
     assert_eq!((at_zero.opacity, at_zero.rotation), (1.0, 0.0));
@@ -61,7 +61,7 @@ fn motion_survives_a_save_and_a_load() {
     let mut original = animated();
     original.version = engine::SUPPORTED_VERSION;
     let text = serde_json::to_string(&original).unwrap();
-    assert_eq!(Project::from_json(&text).unwrap(), original);
+    assert_eq!(Project::from_flat_json(&text).unwrap(), original);
     assert!(text.contains(r#""easing":"ease_in_out""#), "{text}");
 }
 

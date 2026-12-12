@@ -258,7 +258,7 @@ fn a_mix_of_cuts_reads_the_right_seconds_of_the_source() {
                   {{"source":"{source}","start":0,"source_in":315000,"duration":45000}},
                   {{"source":"{source}","start":45000,"source_in":157500,"duration":45000}}]}}]}}"#
         );
-        let project = Project::from_json(&json).expect("project parses");
+        let project = Project::from_flat_json(&json).expect("project parses");
         let paths = Arc::new(ProjectPaths::new(&dir.join("project.json"), Vec::new()));
         let mut files = AudioFiles::new(paths);
         let mut mixed = vec![0.0f32; 48_000 * 2];
@@ -370,7 +370,7 @@ fn a_reversed_chunk_reads_the_same_samples_whatever_was_read_before() {
             r#"{{"version":1,"output":{{"width":64,"height":64,"frame_rate":{{"num":30,"den":1}},"audio":{{"sample_rate":48000,"channels":2,"bitrate":128000}}}},"tracks":[
                 {{"kind":"audio","clips":[{{"source":"{source}","start":0,"source_in":90000,"duration":270000,"reverse":true}}]}}]}}"#
         );
-        let project = Project::from_json(&json).expect("project parses");
+        let project = Project::from_flat_json(&json).expect("project parses");
         // Timeline 51000 reads file chunk 8 (frames 131072..147456), timeline 41000 chunk 9.
         let after_lower = mix_in_turn(&dir, &project, &[51_000, 41_000]);
         let alone = mix_in_turn(&dir, &project, &[41_000]);
@@ -402,7 +402,7 @@ fn two_whole_files_joined_by_a_transition_keep_their_level() {
                   {{"source":"{source}","start":540000,"source_in":0,"duration":540000}}],
                   "transitions":[{{"after_clip":0,"package":"fade","duration":90000}}]}}]}}"#
         );
-        let project = Project::from_json(&json).expect("project parses");
+        let project = Project::from_flat_json(&json).expect("project parses");
         let mut files = AudioFiles::new(Arc::new(ProjectPaths::new(&dir.join("project.json"), Vec::new())));
         let start = 5 * RATE;
         let mut mixed = vec![0.0f32; 2 * RATE as usize * 2];

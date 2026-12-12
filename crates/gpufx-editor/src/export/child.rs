@@ -38,7 +38,7 @@ pub fn sibling_render_exe() -> PathBuf {
 /// A package that is not found stays as it is: only a hidden track can get here with one.
 fn absolute_project(project: &Project, paths: &ProjectPaths) -> Project {
     let mut stored = project.clone();
-    for track in stored.tracks.iter_mut().chain(stored.compounds.iter_mut().flat_map(|compound| &mut compound.tracks)) {
+    for track in stored.tracks.iter_mut() {
         for clip in &mut track.clips {
             // A pack that cannot be found stays as it is, so the render reports which one it needs.
             if let Some(engine::FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
@@ -79,7 +79,7 @@ struct TemporaryProject(PathBuf);
 
 impl TemporaryProject {
     fn write(project: &Project, paths: &ProjectPaths) -> Result<Self, String> {
-        let text = serde_json::to_string_pretty(&absolute_project(project, paths)).map_err(|e| format!("serialising the project failed: {e}"))?;
+        let text = absolute_project(project, paths).to_json();
         let target = std::env::temp_dir().join("gpufx-export.json");
         let path = reserve_temporary(&target).map_err(|e| format!("creating the temporary project failed: {e}"))?;
         let file = Self(path);
@@ -307,7 +307,7 @@ mod tests {
 
     fn project(source: &str, package: &str) -> Project {
         let clip = Clip { source: source.into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(9000), effects: vec![Effect { package: package.into(), params: Map::new(), keyframes: Default::default(), region: None }], gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false };
-        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { kind: TrackKind::Video, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: true, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None }
+        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { kind: TrackKind::Video, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: true, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
     }
 
     fn job(dir: &Path, mode: &str) -> ExportJob {
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(lines[1..], ["--out", dir.join("ok.mp4").to_str().unwrap(), "--encoder", "libx264", "--packages", r"D:\roots\one", "--progress", "json"]);
         assert!(!Path::new(lines[0]).exists(), "the temporary project is gone: {}", lines[0]);
         assert!(lines[0].contains("gpufx-export") && lines[0].ends_with(".json"));
-        let copied: Project = serde_json::from_str(&std::fs::read_to_string(dir.join("ok.project.json")).expect("the fake kept a copy")).expect("a project");
+        let copied = Project::from_json(&std::fs::read_to_string(dir.join("ok.project.json")).expect("the fake kept a copy")).expect("a project");
         let clip = &copied.tracks[0].clips[0];
         assert_eq!(clip.source, dir.join("clip.mp4").to_string_lossy(), "same meaning as beside the project file");
         assert!(copied.tracks[0].hidden, "hidden tracks stay hidden");

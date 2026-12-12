@@ -211,7 +211,7 @@ fn the_structure_of_a_hidden_track_is_still_checked() {
 #[test]
 fn old_project_files_load_and_new_fields_round_trip() {
     let old = r#"{"version":1,"output":{"width":16,"height":16,"frame_rate":{"num":30,"den":1}},"tracks":[{"clips":[]}]}"#;
-    let loaded = Project::from_json(old).unwrap();
+    let loaded = Project::from_flat_json(old).unwrap();
     assert!(!loaded.tracks[0].locked && !loaded.tracks[0].hidden);
     let written = serde_json::to_string(&loaded).unwrap();
     assert!(!written.contains("locked") && !written.contains("hidden"), "{written}");
@@ -220,14 +220,14 @@ fn old_project_files_load_and_new_fields_round_trip() {
     flagged.tracks[0].locked = true;
     flagged.tracks[1].hidden = true;
     flagged.version = engine::SUPPORTED_VERSION;
-    let read_back = Project::from_json(&serde_json::to_string(&flagged).unwrap()).unwrap();
+    let read_back = Project::from_flat_json(&serde_json::to_string(&flagged).unwrap()).unwrap();
     assert_eq!(read_back, flagged);
 }
 
 #[test]
 fn a_file_of_another_version_is_refused() {
-    let other = r#"{"version":2,"output":{"width":16,"height":16,"frame_rate":{"num":30,"den":1}},"tracks":[{"clips":[],"locked":true}]}"#;
-    assert!(matches!(Project::from_json(other), Err(engine::LoadError::UnsupportedVersion(2))));
+    let other = r#"{"version":3,"output":{"width":16,"height":16,"frame_rate":{"num":30,"den":1}},"tracks":[{"locked":true}]}"#;
+    assert!(matches!(Project::from_json(other), Err(engine::LoadError::UnsupportedVersion(3))));
 }
 
 #[test]

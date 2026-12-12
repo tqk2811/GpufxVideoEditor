@@ -96,7 +96,7 @@ fn a_placement_is_left_out_of_the_file_when_absent_and_read_back_when_set() {
     let text = serde_json::to_string(&start).unwrap();
     assert!(!text.contains("placement"), "{text}");
     let placed = set_placement(&start, ClipKey { track: 0, clip: 0 }, Some(ClipPlacement { x: 0.5, y: 0.5, width: 0.25 })).unwrap();
-    assert_eq!(Project::from_json(&serde_json::to_string(&placed).unwrap()).unwrap(), placed);
+    assert_eq!(Project::from_flat_json(&serde_json::to_string(&placed).unwrap()).unwrap(), placed);
 }
 
 #[test]

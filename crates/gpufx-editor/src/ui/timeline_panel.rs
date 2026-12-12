@@ -498,9 +498,6 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
         let mut clear = false;
         let reversed = state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).map(|clip| clip.reverse);
         let mut reverse = None;
-        let (is_compound, on_audio) = (state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).is_some_and(|clip| clip.is_compound()), state.project().tracks.get(key.track).is_some_and(|track| track.is_audio()));
-        let mut make_compound = false;
-        let mut break_compound = false;
         let mut copy_attributes = false;
         let mut paste_attributes = false;
         let can_paste = state.has_copied_attributes();
@@ -521,16 +518,6 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
                 }
             };
             enabled(ui, Message::DeleteShortcut, &mut delete);
-            if !on_audio {
-                let button = ui.add_enabled(!locked, egui::Button::new(language.t(Message::MakeCompound))).on_hover_text(language.t(Message::MakeCompoundHint));
-                if button.clicked() {
-                    make_compound = true;
-                    ui.close();
-                }
-            }
-            if is_compound {
-                enabled(ui, Message::BreakCompound, &mut break_compound);
-            }
             if ui.button(language.t(Message::CopyAttributesShortcut)).clicked() {
                 copy_attributes = true;
                 ui.close();
@@ -596,18 +583,14 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
             state.ui.clip_menu = None;
             state.arrange_on_beats(key, every as usize);
         }
-        if delete || detect || clear || reverse.is_some() || make_compound || break_compound {
+        if delete || detect || clear || reverse.is_some() {
             state.ui.clip_menu = None;
             state.select(Some(key));
         }
         if copy_attributes || paste_attributes {
             state.ui.clip_menu = None;
         }
-        if make_compound {
-            state.make_compound_from(key);
-        } else if break_compound {
-            state.break_compound_at(key);
-        } else if copy_attributes {
+        if copy_attributes {
             // From the clip right-clicked, which may be one of several selected.
             let others = state.selected_clips();
             state.select(Some(key));
@@ -768,8 +751,6 @@ pub fn draw_clip(painter: &egui::Painter, paint: &ClipPaint<'_>) {
     }
     let name = if paint.clip.is_adjustment() {
         paint.language.t(Message::AdjustmentLayer).into()
-    } else if let Some(id) = paint.clip.compound_id() {
-        format!("{} {id}", paint.language.t(Message::CompoundClip)).into()
     } else {
         clip_name(paint.clip)
     };

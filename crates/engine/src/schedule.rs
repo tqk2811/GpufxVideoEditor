@@ -180,7 +180,7 @@ fn without_empty_slots(content: LayerContent<'_>) -> Option<LayerContent<'_>> {
     }
 }
 
-/// The clips of `project` (not those inside compounds) that are template slots with no media,
+/// The clips of `project` that are template slots with no media,
 /// on tracks that are not hidden: what an export leaves out.
 pub fn empty_slots(project: &Project) -> Vec<crate::ClipKey> {
     project

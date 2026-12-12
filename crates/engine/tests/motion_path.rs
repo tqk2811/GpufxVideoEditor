@@ -120,7 +120,7 @@ fn the_path_saves_loads_and_undoes() {
     let mut history = EditHistory::new(one_clip(), 10);
     history.apply(|p| set_motion_path(p, KEY, Some(PathPreset::Spiral.path()))).unwrap();
     let text = serde_json::to_string(history.current()).unwrap();
-    let loaded = Project::from_json(&text).unwrap();
+    let loaded = Project::from_flat_json(&text).unwrap();
     assert_eq!(loaded.tracks[0].clips[0].motion.path, Some(PathPreset::Spiral.path()));
     let offset = loaded.tracks[0].clips[0].motion.path.as_ref().unwrap().offset_at(1.0, 2.0);
     close(offset[0], 0.15, "spiral x halfway");

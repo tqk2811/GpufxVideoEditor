@@ -53,7 +53,7 @@ pub struct SlotChoice {
     pub label: String,
 }
 
-/// The clips of `project` (its own tracks, not those inside compounds) that can become slots, in
+/// The clips of `project` that can become slots, in
 /// timeline order: media clips of video and sticker tracks (`media`), clips of audio tracks
 /// (`audio`) and text clips (`text`). Marked at first: a clip that already is a slot (keeping its
 /// number, kind and label), and a picture the user brought in (a file, not a pack's `asset:`).
@@ -70,7 +70,7 @@ pub fn slot_choices(project: &Project, english_label: impl Fn(&ClipSlot) -> Opti
             }
             let (kind, marked) = if clip.is_text() {
                 (SlotKind::Text, false)
-            } else if clip.is_censor() || clip.is_adjustment() || clip.is_compound() || clip.source.is_empty() {
+            } else if clip.is_censor() || clip.is_adjustment() || clip.source.is_empty() {
                 continue;
             } else if track.kind == TrackKind::Audio {
                 (SlotKind::Audio, false)
@@ -143,7 +143,7 @@ pub fn template_project(project: &Project, choices: &[SlotChoice], aspect_of: im
         }
         clip.slot = Some(slot);
     }
-    let bytes = serde_json::to_vec(&made).map_err(|e| e.to_string())?;
+    let bytes = made.to_json().into_bytes();
     crate::template_install::check_project(&bytes).map_err(|problem| format!("{problem:?}"))?;
     Ok(made)
 }
@@ -230,7 +230,7 @@ pub fn build_folder(project: &Project, paths: &ProjectPaths, info: &TemplateInfo
     let mut stored = project.clone();
     crate::project_bundle::relocate(&mut stored, &relocated);
     let stored = crate::project_file::with_relative_sources(&stored, &folder.join(PROJECT_FILE));
-    let text = serde_json::to_string_pretty(&stored).map_err(|e| format!("serialising the project failed: {e}"))?;
+    let text = stored.to_json();
     fs::write(folder.join(PROJECT_FILE), text).map_err(|e| io(PROJECT_FILE, e))?;
     if let Some(preview) = preview {
         fs::write(folder.join(PREVIEW_FILE), preview).map_err(|e| io(PREVIEW_FILE, e))?;
@@ -563,7 +563,7 @@ mod tests {
             markers: Vec::new(),
             beats: Default::default(),
             motion_tracks: Vec::new(),
-            compounds: Vec::new(),
+            
             template: None,
         }
     }

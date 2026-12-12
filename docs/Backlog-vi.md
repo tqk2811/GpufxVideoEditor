@@ -1,14 +1,9 @@
 # Backlog
 
-### [Vừa] Clip gộp (compound clip): chưa có tiếng, chưa mở để sửa bên trong
+### [Cao] Mô hình layer: bỏ ánh xạ tạm sang mô hình phẳng (giai đoạn 2/3)
 
-Clip gộp (`compound:<id>`, `Project::compounds`, `engine::make_compound`/`break_compound`) đã vẽ được, gộp và tách được từ menu chuột phải của clip và qua MCP. Còn thiếu:
-- Âm thanh: `audio_segments_with` (`crates/engine/src/audio_schedule.rs`) bỏ qua clip gộp, nên tiếng của clip video bên trong bị mất; cần trộn tiếng của timeline con theo speed/trim của clip gộp. Vì vậy "Tạo clip gộp" không nhận clip của track âm thanh.
-- Mở timeline con trên bảng timeline (nhấp đúp, breadcrumb "Project > Compound N" để quay lại): chưa làm; muốn sửa bên trong phải tách ra rồi gộp lại.
-- Chọn clip: editor chưa có chọn nhiều clip, nên "Tạo clip gộp" lấy clip đang chọn cùng các clip của track video/sticker/chữ khác (hiện, không khoá) nằm trọn trong khoảng thời gian của nó (`compound_selection` trong `crates/gpufx-editor/src/editor.rs`, lựa chọn tạm).
-- Trim phải của clip gộp không bị chặn ở độ dài compound (quá đó hiện trong suốt).
-- Matte (xoá nền) trên clip gộp bị bỏ qua. Project bên trong được dựng lại (clone) mỗi khi project đổi, so sánh tracks mỗi khung.
-Ghi ngày 2026-12-09.
+Giai đoạn 1 đã có kiểu layer và file version 2 (`crates/engine/src/layer.rs`), nhưng lịch, render, thao tác sửa và editor vẫn chạy trên `Project` phẳng: đọc file qua `LayerProject::to_flat`, ghi qua `LayerProject::from_flat`. Hệ quả tạm: id layer đánh lại mỗi lần lưu (chưa bền), file có nhóm/skew/effect layer/zoom-pan nội dung… bị từ chối khi mở ("not shown before layer model phase 2"), tâm y của `placement` giả định nguồn cùng tỉ lệ khung xuất. Test viết theo hình phẳng đọc qua `Project::from_flat_json` (chỉ cho test). Không có test nào bị `#[ignore]` ở giai đoạn 1. Luật ở `docs/designs/LayerRules-vi.md`, mục "Ánh xạ tạm".
+Ghi ngày 2026-12-13.
 
 ### [Vừa] Bộ lọc âm thanh có trạng thái: xử lý theo khối 1 giây + preroll tới 3 giây tốn CPU
 

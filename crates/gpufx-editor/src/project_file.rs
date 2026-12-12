@@ -178,7 +178,7 @@ pub fn with_absolute_sources(mut project: Project, file: &Path) -> Project {
 /// Writes `project` to `file` through a temporary file, so a failure leaves any earlier save intact.
 /// The previous save, if any, is first copied to `<file>.bak`; a failed copy does not stop the save.
 pub fn save_project_file(project: &Project, file: &Path) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(&with_relative_sources(project, file)).map_err(|e| format!("serialising the project failed: {e}"))?;
+    let text = with_relative_sources(project, file).to_json();
     if file.is_file() {
         if let Err(error) = std::fs::copy(file, backup_path(file)) {
             eprintln!("keeping the previous save of {} as .bak failed: {error}", file.display());
@@ -279,7 +279,7 @@ mod tests {
 
     fn project(sources: Vec<String>) -> Project {
         let clips = sources.into_iter().enumerate().map(|(i, source)| clip(source, i as i64 * 900)).collect();
-        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None }
+        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
     }
 
     #[test]
@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn a_project_missing_two_packs_names_each_once_in_one_message() {
         let sources = ["asset:sfx/zeta-pack/audio/a.flac", "asset:music/alpha-pack/audio/b.mp3", "asset:sfx/zeta-pack/audio/c.flac"];
-        let text = serde_json::to_string(&project(sources.iter().map(|source| (*source).to_owned()).collect())).unwrap();
+        let text = project(sources.iter().map(|source| (*source).to_owned()).collect()).to_json();
         let file = Path::new(r"D:\Work\p.json");
         let error = parse_project(&text, file, &ProjectPaths::roots_only(file, Vec::new())).unwrap_err();
         let (alpha, zeta) = (error.find("'alpha-pack'"), error.find("'zeta-pack'"));
@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn other_errors_still_name_the_first_problem_only() {
-        let text = serde_json::to_string(&project(vec![r"D:\Work\gone.mp4".to_owned()])).unwrap();
+        let text = project(vec![r"D:\Work\gone.mp4".to_owned()]).to_json();
         struct NothingExists;
         impl Resolver for NothingExists {
             fn source_exists(&self, _: &str) -> bool {
@@ -461,14 +461,15 @@ mod tests {
 
     #[test]
     fn only_the_current_version_opens() {
-        let text = r#"{"version":1,"output":{"width":16,"height":16,"frame_rate":{"num":30,"den":1}},"tracks":[{"clips":[]}]}"#;
+        let text = r#"{"version":2,"output":{"width":16,"height":16,"frame_rate":{"num":30,"den":1}},"tracks":[{"layers":[]}]}"#;
         let opened = parse_project(text, Path::new(r"D:\p.json"), &AcceptAll).unwrap();
         assert_eq!(opened.version, SUPPORTED_VERSION);
-        assert!(parse_project(&text.replace(r#""version":1"#, r#""version":2"#), Path::new(r"D:\p.json"), &AcceptAll).is_err());
+        let old = parse_project(&text.replace(r#""version":2"#, r#""version":1"#), Path::new(r"D:\p.json"), &AcceptAll).expect_err("version 1 is refused");
+        assert!(old.contains("no conversion"), "{old}");
     }
 
     fn project_at(num: u32, den: u32) -> String {
-        format!(r#"{{"version":1,"output":{{"width":16,"height":16,"frame_rate":{{"num":{num},"den":{den}}}}},"tracks":[]}}"#)
+        format!(r#"{{"version":2,"output":{{"width":16,"height":16,"frame_rate":{{"num":{num},"den":{den}}}}},"tracks":[]}}"#)
     }
 
     #[test]

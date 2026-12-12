@@ -40,7 +40,7 @@ impl AudioSource for Silence {
 
 #[test]
 fn pull_does_not_allocate() {
-    let project = Project::from_json(
+    let project = Project::from_flat_json(
         r#"{"version":1,"output":{"width":16,"height":16,"frame_rate":{"num":30,"den":1},"audio":{"sample_rate":48000,"channels":2,"bitrate":128000}},"tracks":[
         {"clips":[{"source":"a","start":0,"source_in":0,"duration":90000}]}]}"#,
     )
@@ -60,7 +60,7 @@ fn pull_does_not_allocate() {
 
 #[test]
 fn discard_stale_does_not_allocate() {
-    let project = Project::from_json(
+    let project = Project::from_flat_json(
         r#"{"version":1,"output":{"width":16,"height":16,"frame_rate":{"num":30,"den":1},"audio":{"sample_rate":48000,"channels":2,"bitrate":128000}},"tracks":[
         {"clips":[{"source":"a","start":0,"source_in":0,"duration":90000}]}]}"#,
     )

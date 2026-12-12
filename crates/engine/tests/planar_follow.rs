@@ -106,7 +106,7 @@ fn quads_round_trip_validate_and_are_left_out_when_absent() {
     let p = rig(true);
     let text = serde_json::to_string(&p).unwrap();
     assert!(text.contains(r#""quad":[[0.25,0.25]"#) && text.contains(r#""perspective":true"#), "{text}");
-    let back = Project::from_json(&text).unwrap();
+    let back = Project::from_flat_json(&text).unwrap();
     assert!(back.tracks[1].clips[0].follow.unwrap().perspective);
     assert_quad(back.motion_tracks[0].samples[1].quad.unwrap(), LATER);
     let plain = rig(false);

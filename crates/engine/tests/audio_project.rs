@@ -44,8 +44,8 @@ const SPEC_EXAMPLE: &str = r#"{
 
 #[test]
 fn audio_fields_load() {
-    let p = Project::from_json(SPEC_EXAMPLE).unwrap();
-    assert_eq!(p.version, 1);
+    let p = Project::from_flat_json(SPEC_EXAMPLE).unwrap();
+    assert_eq!(p.version, engine::SUPPORTED_VERSION);
     assert_eq!(
         p.output.audio,
         Some(AudioOutput {
@@ -67,9 +67,9 @@ fn audio_fields_load() {
 
 #[test]
 fn audio_fields_round_trip_through_json() {
-    let p = Project::from_json(SPEC_EXAMPLE).unwrap();
+    let p = Project::from_flat_json(SPEC_EXAMPLE).unwrap();
     let text = serde_json::to_string(&p).unwrap();
-    assert_eq!(Project::from_json(&text).unwrap(), p);
+    assert_eq!(Project::from_flat_json(&text).unwrap(), p);
 }
 
 #[test]
@@ -77,7 +77,7 @@ fn a_malformed_audio_field_is_a_json_error() {
     let text = r#"{"version":1,"output":{"width":1,"height":1,"frame_rate":{"num":30,"den":1}},
         "tracks":[{"kind":"subtitle","clips":[]}]}"#;
     assert!(matches!(
-        Project::from_json(text),
+        Project::from_flat_json(text),
         Err(engine::LoadError::Json(_))
     ));
 }

@@ -214,5 +214,5 @@ fn a_negative_duration_round_trips_in_the_file() {
     let held = set_animation(&start(), key(0), enter(-HALF)).unwrap();
     let text = serde_json::to_string(&held).unwrap();
     assert!(text.contains(&format!("\"duration\":{}", -HALF)), "{text}");
-    assert_eq!(Project::from_json(&text).unwrap(), held);
+    assert_eq!(Project::from_flat_json(&text).unwrap(), held);
 }

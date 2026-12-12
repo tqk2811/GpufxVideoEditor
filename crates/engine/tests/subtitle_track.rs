@@ -32,7 +32,7 @@ fn old_projects_have_no_subtitle_and_the_field_round_trips() {
     let next = add_subtitle_track(&empty(), SubtitleTrack { style: Some("s/low".into()) }, vec![cue("A", 0, 9000)]).unwrap();
     let json = serde_json::to_string(&next).unwrap();
     assert!(json.contains("\"subtitle\""));
-    assert_eq!(Project::from_json(&json).unwrap(), next);
+    assert_eq!(Project::from_flat_json(&json).unwrap(), next);
     let plain = empty();
     let mut with_track = plain.clone();
     with_track.tracks.push(track(vec![], vec![]));

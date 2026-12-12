@@ -38,7 +38,7 @@ fn rejects_unknown_version() {
 
 #[test]
 fn rejects_malformed_json() {
-    assert!(matches!(Project::from_json("{"), Err(LoadError::Json(_))));
+    assert!(matches!(Project::from_flat_json("{"), Err(LoadError::Json(_))));
 }
 
 #[test]

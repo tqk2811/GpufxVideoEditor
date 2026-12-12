@@ -318,4 +318,10 @@ Giai đoạn 2 và 3 chạy song song trên hai nhánh từ giai đoạn 1; 4, 5
 
 ## Câu hỏi còn mở
 
-Chưa có.
+Lựa chọn tạm của giai đoạn 1 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md):
+
+- Kiểu mô hình layer nằm ở module `engine::layer` (`LayerProject`, `Track`, `Layer`…); `engine::Project` vẫn là mô hình phẳng cho lịch/render/sửa/editor, đọc/ghi file version 2 qua ánh xạ tạm `to_flat`/`from_flat`. Giai đoạn 2/3 chuyển engine sang `LayerProject` rồi bỏ mô hình phẳng. (tạm, chờ user duyệt)
+- `ClipContent` nằm cạnh clip trong `LayerClip { clip, content }` (serde flatten) thay vì là trường của `Clip`, để không đụng mô hình phẳng; giai đoạn 3 gộp vào `Clip`. (tạm, chờ user duyệt)
+- Opacity tĩnh của clip nằm trong `ClipContent.opacity`; opacity tĩnh của layer trong `LayerMotion.opacity`. (tạm, chờ user duyệt)
+- `LayerFrame.auto_size` mặc định false trong file (editor bật khi tạo layer chữ ở giai đoạn sau); `fit` mặc định `cover` trong file, layer video mới do editor đặt `contain` (quyết định bổ sung 1). (tạm, chờ user duyệt)
+- `ContentCrop` ghi `left/top/right/bottom` trong 0..1 của nguồn. `ClipSlot.aspect` và `CensorContent.aspect` chưa bỏ (giai đoạn 7 và 2). (tạm, chờ user duyệt)

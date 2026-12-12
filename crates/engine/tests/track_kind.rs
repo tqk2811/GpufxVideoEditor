@@ -75,7 +75,7 @@ fn new_kinds_round_trip_in_the_project_file() {
     let p = with_tracks(&[TrackKind::Sticker, TrackKind::Text]);
     let json = serde_json::to_string(&p).unwrap();
     assert!(json.contains("\"sticker\"") && json.contains("\"text\""), "{json}");
-    assert_eq!(Project::from_json(&json).unwrap(), p);
+    assert_eq!(Project::from_flat_json(&json).unwrap(), p);
     assert!(validate(&p, &AcceptAll).is_empty());
 }
 
@@ -93,7 +93,7 @@ fn an_adjustment_clip_goes_on_a_video_track_and_round_trips() {
     assert!(p.tracks[0].clips[0].is_adjustment());
     let json = serde_json::to_string(&p).unwrap();
     assert!(json.contains("\"adjustment:\""), "{json}");
-    let back = Project::from_json(&json).unwrap();
+    let back = Project::from_flat_json(&json).unwrap();
     assert_eq!(back, p);
     assert!(back.tracks[0].clips[0].is_adjustment());
     assert!(validate(&p, &AcceptAll).is_empty(), "{:?}", validate(&p, &AcceptAll));

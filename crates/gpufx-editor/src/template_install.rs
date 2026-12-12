@@ -281,7 +281,7 @@ mod tests {
     fn files(extra: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
         let mut files: Vec<(String, Vec<u8>)> = vec![
             ("manifest.json".to_owned(), MANIFEST_JSON.as_bytes().to_vec()),
-            ("project.json".to_owned(), PROJECT_JSON.as_bytes().to_vec()),
+            ("project.json".to_owned(), engine::Project::from_flat_json(&PROJECT_JSON).expect("a flat test project").to_json().into_bytes()),
             ("preview.webp".to_owned(), b"RIFF".to_vec()),
             ("i18n/vi.json".to_owned(), r#"{"name":"Vlog máy quay","items":{"opening":{"name":"Cảnh mở đầu"}}}"#.as_bytes().to_vec()),
             ("media/audio/song.mp3".to_owned(), b"mp3".to_vec()),
@@ -404,7 +404,7 @@ mod tests {
         let fills = crate::template_apply::preset_fills(&crate::template_apply::slots_of(&template.project));
         let made = crate::template_apply::apply(&template.project, &fills);
         assert_eq!(made.template.as_deref(), Some("Vlog-Camera"), "the project names (the manifest id, matched without case) the template it came from");
-        let made = engine::Project::from_json(&serde_json::to_string(&made).unwrap()).unwrap();
+        let made = engine::Project::from_flat_json(&serde_json::to_string(&made).unwrap()).unwrap();
         assert_eq!(made.template.as_deref(), Some("Vlog-Camera"), "and keeps it once saved");
         let paths = crate::project_file::project_paths(None, made.template.as_deref(), std::slice::from_ref(&root));
         assert_eq!(fs::read(paths.asset_path("asset:sticker/t-tpl-rec/rec.webp").unwrap()).unwrap(), b"webp", "the template's copy wins over the installed one");
@@ -434,7 +434,7 @@ mod tests {
             bad_project[1].1 = br#"{"tracks":[]}"#.to_vec();
             assert!(matches!(install(&dir, &bad_project, from_folder, false), Err(ImportProblem::TemplateBadProject(_))));
             let mut slot_on_audio = files(&[]);
-            slot_on_audio[1].1 = PROJECT_JSON.replace(r#""kind":"video""#, r#""kind":"audio""#).into_bytes();
+            slot_on_audio[1].1 = engine::Project::from_flat_json(&PROJECT_JSON.replace(r#""kind":"video""#, r#""kind":"audio""#)).expect("a flat test project").to_json().into_bytes();
             assert!(matches!(install(&dir, &slot_on_audio, from_folder, false), Err(ImportProblem::TemplateBadProject(_))), "a slot that cannot go on its track");
             let mut loose = files(&[]);
             loose[0].1 = MANIFEST_JSON.replace(r#""tags""#, r#""extra":1,"tags""#).into_bytes();

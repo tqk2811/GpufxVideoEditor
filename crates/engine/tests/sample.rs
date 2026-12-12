@@ -9,7 +9,7 @@ const SAMPLE: &str = include_str!("data/sample.json");
 
 #[test]
 fn sample_project_parses() {
-    let p = Project::from_json(SAMPLE).expect("sample parses");
+    let p = Project::from_flat_json(SAMPLE).expect("sample parses");
     assert_eq!(p.version, engine::SUPPORTED_VERSION);
     assert_eq!(
         (p.output.width, p.output.height, p.output.frame_rate),
@@ -29,7 +29,7 @@ fn sample_project_parses() {
 
 #[test]
 fn sample_project_is_valid_and_schedules() {
-    let p = Project::from_json(SAMPLE).unwrap();
+    let p = Project::from_flat_json(SAMPLE).unwrap();
     let resolver = SetResolver {
         sources: vec!["a.mp4", "b.mp4", "overlay.png"],
         packages: vec!["mix", "blur"],
@@ -50,7 +50,7 @@ fn sample_project_is_valid_and_schedules() {
 
 #[test]
 fn project_round_trips_through_json() {
-    let p = Project::from_json(SAMPLE).unwrap();
+    let p = Project::from_flat_json(SAMPLE).unwrap();
     let text = serde_json::to_string(&p).unwrap();
-    assert_eq!(Project::from_json(&text).unwrap(), p);
+    assert_eq!(Project::from_flat_json(&text).unwrap(), p);
 }

@@ -287,26 +287,6 @@ fn is_text_clip(project: &Project, key: ClipKey) -> bool {
     project.tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).is_some_and(Clip::is_text)
 }
 
-/// The clips "Make compound clip" takes with `key`: `key` itself and every clip of another visible,
-/// unlocked video, sticker or text track that lies inside its time. The editor has no multiple
-/// selection yet, so the selected clip's span stands for it (provisional).
-pub fn compound_selection(project: &Project, key: ClipKey) -> Vec<ClipKey> {
-    let Some(clip) = project.tracks.get(key.track).and_then(|track| track.clips.get(key.clip)) else { return Vec::new() };
-    let (start, end) = (clip.start, clip.start.saturating_add(clip.duration));
-    let mut keys = vec![key];
-    for (t, track) in project.tracks.iter().enumerate() {
-        if t == key.track || track.is_audio() || track.hidden || track.locked {
-            continue;
-        }
-        for (c, other) in track.clips.iter().enumerate() {
-            if other.start >= start && other.start.saturating_add(other.duration) <= end {
-                keys.push(ClipKey { track: t, clip: c });
-            }
-        }
-    }
-    keys
-}
-
 /// What the status line says for a refused edit. No `_` arm: a new reason must be given a message.
 fn refusal_message(project: &Project, error: &EditError) -> Message {
     let label = |track: usize| track_label(project, track);
@@ -337,7 +317,7 @@ fn refusal_message(project: &Project, error: &EditError) -> Message {
         EditError::KeyframeNotFound { key, .. } => Message::EditKeyframeNotFound(label(key.track)),
         EditError::NoPlacement { key } => Message::EditNoPlacement(label(key.track)),
         EditError::MarkerNotFound { marker } => Message::EditMarkerNotFound(marker + 1),
-        EditError::NotText { .. } | EditError::NotCensor { .. } | EditError::MotionTrackNotFound { .. } | EditError::TrackRunStale { .. } | EditError::NotFollowing { .. } | EditError::BakePerspective { .. } | EditError::NotLocked { .. } | EditError::NotCompound { .. } | EditError::CompoundRefused { .. } | EditError::NotImage { .. } | EditError::KenBurnsStrength { .. } | EditError::AudioFilterParams { .. } => Message::EditInvalid(error.to_string()),
+        EditError::NotText { .. } | EditError::NotCensor { .. } | EditError::MotionTrackNotFound { .. } | EditError::TrackRunStale { .. } | EditError::NotFollowing { .. } | EditError::BakePerspective { .. } | EditError::NotLocked { .. } | EditError::NotImage { .. } | EditError::KenBurnsStrength { .. } | EditError::AudioFilterParams { .. } => Message::EditInvalid(error.to_string()),
         EditError::Invalid(errors) => Message::EditInvalid(errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")),
     }
 }
@@ -715,7 +695,7 @@ pub(crate) fn default_project() -> Project {
             audio: Some(AudioOutput { sample_rate: 48_000, channels: 2, bitrate: 192_000 }),
         },
         tracks: Vec::new(),
-        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None,
+        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None,
     }
 }
 
@@ -2738,33 +2718,6 @@ impl EditorState {
             self.status = Status::Info(Message::AdjustmentLayerAdded);
         }
         added
-    }
-
-    /// Makes a compound clip of `key` and the clips [`compound_selection`] adds to it, as one undo
-    /// step, and selects it.
-    pub fn make_compound_from(&mut self, key: ClipKey) -> bool {
-        let keys = compound_selection(self.project(), key);
-        let made = std::cell::Cell::new(None);
-        let done = self.run(|project| {
-            let (next, at) = engine::make_compound(project, &keys)?;
-            made.set(Some(at));
-            Ok(next)
-        });
-        if done {
-            self.selection = made.get();
-            self.status = Status::Info(Message::CompoundMade);
-        }
-        done
-    }
-
-    /// Puts the clips of the compound clip `key` back on the timeline, as one undo step.
-    pub fn break_compound_at(&mut self, key: ClipKey) -> bool {
-        let done = self.run(|project| engine::break_compound(project, key));
-        if done {
-            self.selection = None;
-            self.status = Status::Info(Message::CompoundBroken);
-        }
-        done
     }
 
     /// Changes how the selected censor clip hides, as one undo step.

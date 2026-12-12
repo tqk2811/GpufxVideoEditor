@@ -67,7 +67,7 @@ impl FrameSink for Capture {
 
 /// Validates and renders `json`; fails the test on a validation error.
 fn render_project(gpu: &Arc<Gpu>, json: &str, capture: &mut Capture) -> Result<(), RenderError> {
-    let project = Project::from_json(json).expect("project parses");
+    let project = Project::from_flat_json(json).expect("project parses");
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
     let errors = validate(&project, paths.as_ref());
     assert!(errors.is_empty(), "invalid project: {errors:?}");
@@ -88,7 +88,7 @@ const H: u32 = CLIP_HEIGHT;
 
 /// Renders `json` with its audio through the real decoder; returns the mixed samples and their hash.
 fn render_pcm(gpu: &Arc<Gpu>, json: &str) -> (usize, String) {
-    let project = Project::from_json(json).expect("project parses");
+    let project = Project::from_flat_json(json).expect("project parses");
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
     let errors = validate(&project, paths.as_ref());
     assert!(errors.is_empty(), "invalid project: {errors:?}");
@@ -170,7 +170,7 @@ fn times_a_multi_clip_decode_and_mix() {
         clip_json(&b, 0, 10, 170),
         clip_json(&a, 0, 5, 170)
     );
-    let project = Project::from_json(&project_json(W, H, &tracks)).expect("project parses");
+    let project = Project::from_flat_json(&project_json(W, H, &tracks)).expect("project parses");
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
     let mut rounds = Vec::new();
     for _ in 0..3 {
@@ -247,7 +247,7 @@ fn a_ramped_clip_shows_the_source_frames_of_its_curve() {
     let ramp = r#""ramp":{"points":[{"at":0,"speed":0.5,"ease":"inOutSine"},{"at":0.5,"speed":3,"ease":"linear"},{"at":1,"speed":1}]}"#;
     let clip = format!(r#"{{"source":"{}","start":0,"source_in":{},"duration":{},{ramp}}}"#, json_path(&a), 10 * FRAME, 40 * FRAME);
     let json = project_json(W, H, &format!(r#"{{"clips":[{clip}]}}"#));
-    let project = Project::from_json(&json).expect("project parses");
+    let project = Project::from_flat_json(&json).expect("project parses");
     let parsed = &project.tracks[0].clips[0];
     let wanted: Vec<i64> = (0..40).collect();
     let mut capture = Capture::new(&wanted);
@@ -557,7 +557,7 @@ fn exported_pcm(gpu: &Arc<Gpu>, source_in: i64, duration: i64, speed: f64) -> Ve
     let clip = tone_clip_with_video();
     let source = json_path(&clip);
     let json = format!(r#"{{"version":1,"output":{{"width":{W},"height":{H},"frame_rate":{{"num":90000,"den":{FRAME}}},"audio":{{"sample_rate":48000,"channels":2,"bitrate":128000}}}},"tracks":[{{"clips":[{{"source":"{source}","start":0,"source_in":{source_in},"duration":{duration},"speed":{speed}}}]}}]}}"#);
-    let project = Project::from_json(&json).expect("project parses");
+    let project = Project::from_flat_json(&json).expect("project parses");
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
     assert!(validate(&project, paths.as_ref()).is_empty());
     let mut files = AudioFiles::new(paths.clone());
@@ -586,8 +586,8 @@ fn an_exported_tone_keeps_its_frequency_and_the_timeline_length_at_2x_and_half()
 
 /// `json` rendered by a compositor that already holds the graphs from `first`.
 fn render_after(gpu: &Arc<Gpu>, first: &str, json: &str, frames: &[i64]) -> Capture {
-    let earlier = Project::from_json(first).expect("project parses");
-    let project = Project::from_json(json).expect("project parses");
+    let earlier = Project::from_flat_json(first).expect("project parses");
+    let project = Project::from_flat_json(json).expect("project parses");
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
     let mut compositor = D3d12Compositor::new(gpu.clone(), paths, project.output.width, project.output.height).expect("compositor");
     render(&earlier, &mut compositor, &mut Capture::new(&[])).expect("first render");

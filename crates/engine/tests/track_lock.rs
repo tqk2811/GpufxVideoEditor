@@ -203,12 +203,12 @@ fn the_lock_round_trips_and_leaves_its_defaults_out() {
     let p = rig(clip("a.mp4", 0, 0, 2 * SECOND), lock(0, false, false));
     let text = serde_json::to_string(&p).unwrap();
     assert!(text.contains(r#""lock":{"track_id":7,"anchor_source_time":0}"#), "{text}");
-    assert_eq!(Project::from_json(&text).unwrap(), p);
+    assert_eq!(Project::from_flat_json(&text).unwrap(), p);
     let mut with = lock(SECOND, true, true);
     with.zoom = 1.5;
     with.link.smooth = 0.2;
     let p = rig(clip("a.mp4", 0, 0, 2 * SECOND), with);
-    let back = Project::from_json(&serde_json::to_string(&p).unwrap()).unwrap();
+    let back = Project::from_flat_json(&serde_json::to_string(&p).unwrap()).unwrap();
     assert_eq!(back.tracks[0].clips[0].lock, Some(with));
 }
 

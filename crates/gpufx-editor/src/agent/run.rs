@@ -680,19 +680,6 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 .map_err(refused)?;
             result.insert("clip".to_owned(), clip_json(clip_at(state.project(), track, start)));
         }
-        AgentEdit::CompoundMake { clips } => {
-            let keys: Vec<ClipKey> = clips.into_iter().map(Into::into).collect();
-            let made = std::cell::Cell::new(None);
-            state
-                .apply_agent_command(|project| {
-                    let (next, at) = engine::make_compound(project, &keys)?;
-                    made.set(Some(at));
-                    Ok(next)
-                })
-                .map_err(refused)?;
-            result.insert("clip".to_owned(), clip_json(made.get()));
-        }
-        AgentEdit::CompoundBreak { clip } => state.apply_agent_command(|project| engine::break_compound(project, clip.into())).map_err(refused)?,
         AgentEdit::AdjustmentAdd { track, start, duration } => {
             let named = track.or_else(|| crate::editor::adjustment_track(state.project(), start, duration));
             let track = named.unwrap_or(state.project().tracks.len());
@@ -1427,7 +1414,7 @@ fn project_summary(project: &Project) -> Value {
     // Clips whose audio filter cannot play: silent, and an export refuses them.
     let audio_filter_problems: Vec<Value> = engine::audio_filter_problems(project, &engine::audio_filters(), false)
         .into_iter()
-        .map(|problem| json!({"compound": problem.compound, "track": problem.track, "clip": problem.clip, "filter": problem.filter, "reason": problem.reason}))
+        .map(|problem| json!({"track": problem.track, "clip": problem.clip, "filter": problem.filter, "reason": problem.reason}))
         .collect();
     json!({"project": project, "duration": duration, "frames": frames, "audio_filter_problems": audio_filter_problems})
 }

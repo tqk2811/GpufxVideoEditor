@@ -28,7 +28,7 @@ fn root_with_template(name: &str) -> PathBuf {
     let folder = root.join("packages/template/t-mcp");
     std::fs::create_dir_all(folder.join("media")).unwrap();
     std::fs::write(folder.join("manifest.json"), MANIFEST).unwrap();
-    std::fs::write(folder.join("project.json"), PROJECT).unwrap();
+    std::fs::write(folder.join("project.json"), engine::Project::from_flat_json(&PROJECT).expect("a flat test project").to_json()).unwrap();
     root
 }
 

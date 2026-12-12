@@ -71,7 +71,12 @@ impl Drop for Scratch {
 }
 
 fn project_text(source: &str) -> String {
-    format!(r#"{{"version":1,"output":{{"width":16,"height":16,"frame_rate":{{"num":30,"den":1}},"audio":{{"sample_rate":48000,"channels":2,"bitrate":128000}}}},"tracks":[{{"kind":"audio","clips":[{{"source":"{source}","start":0,"source_in":0,"duration":90000}}]}}]}}"#)
+    flat_to_file(&format!(r#"{{"version":1,"output":{{"width":16,"height":16,"frame_rate":{{"num":30,"den":1}},"audio":{{"sample_rate":48000,"channels":2,"bitrate":128000}}}},"tracks":[{{"kind":"audio","clips":[{{"source":"{source}","start":0,"source_in":0,"duration":90000}}]}}]}}"#))
+}
+
+/// The file text (layer model, version 2) of a project written in the flat shape.
+fn flat_to_file(json: &str) -> String {
+    engine::Project::from_flat_json(json).expect("a flat test project").to_json()
 }
 
 fn install(scratch: &Scratch, root: &Path) -> ImportOutcome {

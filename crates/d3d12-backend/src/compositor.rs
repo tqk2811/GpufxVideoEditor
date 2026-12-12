@@ -475,7 +475,7 @@ pub enum SourceFrame {
     /// The picture of the tracks below an adjustment clip, read as the clip's frame (see
     /// [`D3d12Compositor::adjust_impl`]). Opaque, at the project size.
     Canvas(D3d12Frame),
-    /// The picture of the tracks inside a compound clip, read as the clip's frame (see
+    /// A canvas placed as a whole, read as the clip's frame (see
     /// [`D3d12Compositor::place_canvas`]): at the project size, with transparency.
     Layers(D3d12Frame),
 }
@@ -2319,7 +2319,7 @@ impl Compositor for D3d12Compositor {
 
     fn place_canvas(&mut self, key: ClipKey, image: ImageId, effects: &[ProjectEffect], transform: ClipTransform, clock: ClipClock, at: FrameContext) -> Result<ImageId, RenderError> {
         if image == BLANK_IMAGE {
-            return Err(RenderError("a compound clip with no picture was placed".to_owned()));
+            return Err(RenderError("a canvas with no picture was placed".to_owned()));
         }
         let mut frame = SourceFrame::Layers(self.images[image.0].composited_top(self.width, self.height));
         let placed = self.prepare_picture(key, &mut frame, effects, None, transform, clock, Self::info(at));
@@ -2891,7 +2891,7 @@ mod tests {
         let Some(mut compositor) = censor_rig() else { return };
         let (width, height) = (compositor.width, compositor.height);
         let aspect = f64::from(width) / f64::from(height);
-        let mut project = engine::Project::from_json(r#"{"version":1,"output":{"width":640,"height":360,"frame_rate":{"num":30,"den":1}},"tracks":[
+        let mut project = engine::Project::from_flat_json(r#"{"version":1,"output":{"width":640,"height":360,"frame_rate":{"num":30,"den":1}},"tracks":[
             {"clips":[{"source":"a.mp4","start":0,"source_in":0,"duration":180000,"lock":{"track_id":7,"anchor_source_time":0,"perspective":true}}]}]}"#).expect("a project");
         let planar = |seconds: f64, quad| engine::TrackSample::from_quad(engine::Time::from_ticks((seconds * 90_000.0) as i64), quad, aspect, 1.0, false);
         let first = [[0.2, 0.3], [0.45, 0.3], [0.45, 0.7], [0.2, 0.7]];

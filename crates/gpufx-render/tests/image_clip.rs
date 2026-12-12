@@ -88,7 +88,7 @@ impl FrameSink for Capture {
 }
 
 fn run(gpu: &Arc<Gpu>, json: &str, capture: &mut Capture) -> Result<(), RenderError> {
-    let project = Project::from_json(json).expect("project parses");
+    let project = Project::from_flat_json(json).expect("project parses");
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
     let errors = validate(&project, paths.as_ref());
     assert!(errors.is_empty(), "invalid project: {errors:?}");
@@ -173,7 +173,7 @@ impl Drop for AlphaPackages {
 }
 
 fn run_with_root(gpu: &Arc<Gpu>, json: &str, root: &Path, capture: &mut Capture) -> Result<(), RenderError> {
-    let project = Project::from_json(json).expect("project parses");
+    let project = Project::from_flat_json(json).expect("project parses");
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root(), root.to_path_buf()]));
     let errors = validate(&project, paths.as_ref());
     assert!(errors.is_empty(), "invalid project: {errors:?}");
@@ -292,7 +292,7 @@ fn a_clip_longer_than_five_seconds_keeps_showing_the_picture_and_the_file_is_rea
     let picture = scratch.png("blue.png", (WIDTH, HEIGHT), |_, _| [10, 20, 200, 255]);
     // 8 seconds at 30 fps: 240 frames, with the last frames past five seconds.
     let project = project_json(&image_track(&picture, 240, ""));
-    let parsed = Project::from_json(&project).unwrap();
+    let parsed = Project::from_flat_json(&project).unwrap();
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
     let mut compositor = D3d12Compositor::new(gpu.clone(), paths.clone(), WIDTH, HEIGHT).expect("compositor");
     let mut renderer = engine::render::FrameRenderer::default();
@@ -342,10 +342,6 @@ fn a_cropped_clip_draws_nothing_outside_its_rectangle() {
     }
 }
 
-fn project_with_compounds(tracks: &str, compounds: &str) -> String {
-    format!(r#"{{"version":1,"output":{{"width":{WIDTH},"height":{HEIGHT},"frame_rate":{{"num":90000,"den":{FRAME}}}}},"tracks":[{tracks}],"compounds":[{compounds}]}}"#)
-}
-
 /// X keyframes from `from` at the start of a clip to `to` two frames later.
 fn slide_x(from: f64, to: f64) -> String {
     format!(r#""motion":{{"keyframes":{{"x":[{{"at":0,"value":{from}}},{{"at":{},"value":{to}}}]}}}}"#, 2 * FRAME)
@@ -369,7 +365,6 @@ fn near(v: u32, edges: &[u32]) -> bool {
 }
 
 const RED: [i32; 3] = [255, 0, 0];
-const GREEN: [i32; 3] = [0, 255, 0];
 const BLACK: [i32; 3] = [0, 0, 0];
 
 /// A clip whose X slides keeps its crop on its moving box: the cut moves with it, and nothing of
@@ -391,59 +386,6 @@ fn a_moving_cropped_clip_shows_nothing_outside_its_moved_box() {
                 return None;
             }
             Some(if (left..right).contains(&x) && (9..27).contains(&y) { RED } else { BLACK })
-        });
-    }
-}
-
-/// Red where the picture's x is below 16, green past it.
-fn red_then_green(scratch: &Scratch) -> PathBuf {
-    scratch.png("split.png", (WIDTH, HEIGHT), |x, _| if x < 16 { [255, 0, 0, 255] } else { [0, 255, 0, 255] })
-}
-
-/// A compound clip as a layer: its crop is the frame (x 16..48, y 9..27). The frame stays while
-/// the clip inside it pans right: the content moves inside the frame and stays cut to it.
-#[test]
-fn the_content_of_a_framed_layer_moves_while_the_frame_stays() {
-    let _lock = gpu_lock();
-    let Some(gpu) = gpu() else { return };
-    let scratch = Scratch::new("frame-content");
-    let inner = image_track(&red_then_green(&scratch), 3, &format!(",{}", slide_x(0.0, 0.25)));
-    let layer = format!(r#"{{"clips":[{{"source":"compound:1","start":0,"source_in":0,"duration":{},"crop":{{"x":0.25,"y":0.25,"width":0.5,"height":0.5}}}}]}}"#, 3 * FRAME);
-    let mut capture = Capture::new(&[0, 2]);
-    run(&gpu, &project_with_compounds(&layer, &format!(r#"{{"id":"1","tracks":[{inner}]}}"#)), &mut capture).expect("rendered");
-    // Frame 0: the frame shows the picture's x 16..48, green. Frame 2: the picture moved 16
-    // pixels right, so the frame shows its x 0..32: red up to 32, then green.
-    for (frame, split) in [(0, 16), (2, 32)] {
-        assert_frame(capture.frame(frame), &format!("frame {frame}"), |x, y| {
-            if near(x, &[16, 48, split]) || near(y, &[9, 27]) {
-                return None;
-            }
-            let inside = (16..48).contains(&x) && (9..27).contains(&y);
-            Some(if !inside { BLACK } else if x < split { RED } else { GREEN })
-        });
-    }
-}
-
-/// The layer's frame slides left 16 pixels while the content inside pans right 16 pixels: the
-/// frame carries the content along, the content's own move shows inside the moved frame.
-#[test]
-fn a_framed_layer_and_its_content_move_together() {
-    let _lock = gpu_lock();
-    let Some(gpu) = gpu() else { return };
-    let scratch = Scratch::new("frame-both");
-    let inner = image_track(&red_then_green(&scratch), 3, &format!(",{}", slide_x(0.0, 0.25)));
-    let layer = format!(r#"{{"clips":[{{"source":"compound:1","start":0,"source_in":0,"duration":{},{},"crop":{{"x":0.25,"y":0.25,"width":0.5,"height":0.5}}}}]}}"#, 3 * FRAME, slide_x(0.0, -0.25));
-    let mut capture = Capture::new(&[0, 2]);
-    run(&gpu, &project_with_compounds(&layer, &format!(r#"{{"id":"1","tracks":[{inner}]}}"#)), &mut capture).expect("rendered");
-    // Frame 0: the frame is x 16..48, green. Frame 2: the frame is x 0..32 and the content sits
-    // where it began on screen (moved right inside a frame moved left): red to 16, then green.
-    for (frame, (left, right, split)) in [(0, (16, 48, 16)), (2, (0, 32, 16))] {
-        assert_frame(capture.frame(frame), &format!("frame {frame}"), |x, y| {
-            if near(x, &[left, right, split]) || near(y, &[9, 27]) {
-                return None;
-            }
-            let inside = (left..right).contains(&x) && (9..27).contains(&y);
-            Some(if !inside { BLACK } else if x < split { RED } else { GREEN })
         });
     }
 }

@@ -400,8 +400,6 @@ pub fn set_audio_filters(effects: AudioFilters) {
 /// A clip whose audio filter cannot play ([`crate::project::Clip::audio_filter_problem_in`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioFilterProblem {
-    /// `None` on the project's own tracks, else the id of the compound the clip is in.
-    pub compound: Option<String>,
     pub track: usize,
     pub clip: usize,
     pub filter: Option<String>,
@@ -410,9 +408,6 @@ pub struct AudioFilterProblem {
 
 impl std::fmt::Display for AudioFilterProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(compound) = &self.compound {
-            write!(f, "compound {compound}, ")?;
-        }
         write!(f, "track {}, clip {}", self.track, self.clip)?;
         if let Some(filter) = &self.filter {
             write!(f, ", audio filter {filter}")?;
@@ -421,13 +416,13 @@ impl std::fmt::Display for AudioFilterProblem {
     }
 }
 
-/// Every clip of `project` (and of its compounds) whose audio filter cannot play, in `table`. With
+/// Every clip of `project` whose audio filter cannot play, in `table`. With
 /// `probe`, each plugin used is started once first, so a plugin whose `gpufx_init` fails shows here
 /// before any sound is mixed; an export does that and refuses the project when this is not empty.
 pub fn audio_filter_problems(project: &crate::project::Project, table: &AudioFilters, probe: bool) -> Vec<AudioFilterProblem> {
     let mut problems = Vec::new();
-    let timelines = std::iter::once((None, &project.tracks)).chain(project.compounds.iter().map(|compound| (Some(compound.id.to_string()), &compound.tracks)));
-    for (compound, tracks) in timelines {
+    {
+        let tracks = &project.tracks;
         for (t, track) in tracks.iter().enumerate() {
             for (c, clip) in track.clips.iter().enumerate() {
                 if clip.audio_filter.is_none() && clip.audio_filter_params.is_empty() {
@@ -441,7 +436,7 @@ pub fn audio_filter_problems(project: &crate::project::Project, table: &AudioFil
                     }
                 }
                 if let Some(reason) = clip.audio_filter_problem_in(table) {
-                    problems.push(AudioFilterProblem { compound: compound.clone(), track: t, clip: c, filter: clip.audio_filter.clone(), reason });
+                    problems.push(AudioFilterProblem { track: t, clip: c, filter: clip.audio_filter.clone(), reason });
                 }
             }
         }

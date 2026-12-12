@@ -1,4 +1,9 @@
-//! Project model: the project JSON, in its one current format version.
+//! Project model: the flat model of tracks of clips the engine works on, and the clips.
+//!
+//! Layer model phase 1: the file is the layer model of [`crate::layer`] (format version 2); this
+//! flat model is what the schedule, the renderer, the edits and the editor still use, read from
+//! and written to the file through [`crate::layer::LayerProject::to_flat`] and
+//! [`crate::layer::LayerProject::from_flat`].
 
 use crate::frame_rate::FrameRate;
 use crate::keyframe::{ClipMotion, Keyframe};
@@ -9,8 +14,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-/// The project format version: the only one this engine reads and writes.
-pub const SUPPORTED_VERSION: u32 = 1;
+/// The project format version: the only one this engine reads and writes. Version 2 is the layer
+/// model ([`crate::layer::LayerProject`]); version 1, tracks of clips, is refused with no
+/// conversion.
+pub const SUPPORTED_VERSION: u32 = 2;
 
 /// A whole project: output settings and tracks (bottom track first).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -36,40 +43,12 @@ pub struct Project {
     /// (see [`crate::tracking`]). Left out of the file when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub motion_tracks: Vec<crate::tracking::MotionTrack>,
-    /// The sub-timelines that compound clips show (see [`COMPOUND_SOURCE_PREFIX`]). Left out of
-    /// the file when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub compounds: Vec<Compound>,
     /// The id of the installed template the project was made from. The packs that template brings
     /// (`packages/template/<id>/packages`) are looked for before the installed ones (see
     /// `d3d12_backend::ProjectPaths::with_template`). Left out of the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
 }
-
-/// A sub-timeline shown by compound clips: tracks of its own, with the canvas and frame rate of
-/// the project. Its length is the end of its last clip.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Compound {
-    /// The id compound clips name it by, after [`COMPOUND_SOURCE_PREFIX`].
-    pub id: String,
-    /// Tracks in compositing order, index 0 at the bottom, times from 0.
-    pub tracks: Vec<Track>,
-}
-
-impl Compound {
-    /// The end of its last clip.
-    pub fn duration(&self) -> Time {
-        self.tracks.iter().flat_map(|track| &track.clips).filter_map(Clip::end).max().unwrap_or(Time::ZERO)
-    }
-}
-
-/// How deep compound clips may nest: a compound clip of the project is depth 1.
-pub const MAX_COMPOUND_DEPTH: usize = 4;
-
-/// The start of the `source` of a compound clip: `compound:<id>`, where `<id>` names one of
-/// [`Project::compounds`]. It names no file.
-pub const COMPOUND_SOURCE_PREFIX: &str = "compound:";
 
 /// The longest label of a [`Marker`], in characters.
 pub const MAX_MARKER_LABEL: usize = 200;
@@ -193,8 +172,8 @@ impl TrackKind {
         let censor = source == CENSOR_SOURCE;
         match self {
             TrackKind::Video => !text && !censor && !is_sticker_source(source),
-            TrackKind::Audio => !text && !censor && source != ADJUSTMENT_SOURCE && !source.starts_with(COMPOUND_SOURCE_PREFIX) && !is_image_source(source) && !is_sticker_source(source),
-            TrackKind::Sticker => !text && !source.starts_with(COMPOUND_SOURCE_PREFIX) && (is_image_source(source) || is_sticker_source(source) || source == CENSOR_SOURCE),
+            TrackKind::Audio => !text && !censor && source != ADJUSTMENT_SOURCE && !is_image_source(source) && !is_sticker_source(source),
+            TrackKind::Sticker => !text && (is_image_source(source) || is_sticker_source(source) || source == CENSOR_SOURCE),
             TrackKind::Text => text,
         }
     }
@@ -347,9 +326,7 @@ pub struct Clip {
     pub slot: Option<ClipSlot>,
     /// Cuts the placed picture to a rectangle measured on the clip's own box (see [`ClipCrop`]),
     /// so the cut moves and scales with the clip: its place, keyframes, motion path, animation and
-    /// tracking. What falls outside is transparent. On a compound clip it is the frame of a layer:
-    /// the compound moves the frame with everything inside, while the clips inside move, zoom and
-    /// pan on their own, cut to the frame. The rectangle stays upright: it does not turn with a
+    /// tracking. What falls outside is transparent. The rectangle stays upright: it does not turn with a
     /// rotation, nor bend with a corner pin. Used by a template slot to keep its media in the box
     /// of the slot while the box moves (see `docs/plans/spec-template-vi.md`), and by the user as
     /// "Crop frame". Not keyframed itself. Absent: no cut. Ignored on audio tracks and censor
@@ -1724,18 +1701,27 @@ pub enum LoadError {
     Json(serde_json::Error),
     /// The project declares a version this engine does not support.
     UnsupportedVersion(u32),
+    /// The layer project has problems (see [`crate::layer::validate_layers`]).
+    Layers(Vec<crate::layer::LayerError>),
+    /// The layer project uses something the flat model cannot show yet (layer model phase 1);
+    /// the text names the layer and the field.
+    NotShownYet(String),
 }
 
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LoadError::Json(e) => write!(f, "invalid project JSON: {e}"),
-            LoadError::UnsupportedVersion(v) => {
-                write!(
-                    f,
-                    "unsupported project version {v} (supported: {SUPPORTED_VERSION})"
-                )
+            LoadError::UnsupportedVersion(v) if *v < SUPPORTED_VERSION => write!(
+                f,
+                "project version {v} is an old format (tracks of clips) that this editor no longer opens, and there is no conversion; it opens version {SUPPORTED_VERSION} (layers)"
+            ),
+            LoadError::UnsupportedVersion(v) => write!(f, "unsupported project version {v} (supported: {SUPPORTED_VERSION})"),
+            LoadError::Layers(errors) => {
+                let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                write!(f, "the project is not valid: {}", lines.join("; "))
             }
+            LoadError::NotShownYet(problem) => write!(f, "{problem}"),
         }
     }
 }
@@ -1748,19 +1734,28 @@ impl Project {
         f64::from(self.output.width) / f64::from(self.output.height.max(1))
     }
 
-    /// Parses a project and rejects unknown versions. Does not run [`crate::validate`].
+    /// Reads a project file (the layer model, version 2) into the flat model: refuses other
+    /// versions, a layer project with problems and what the flat model cannot show yet (see
+    /// [`crate::layer::LayerProject::from_json`] and [`crate::layer::LayerProject::to_flat`]). Does
+    /// not run [`crate::validate`].
     pub fn from_json(text: &str) -> Result<Project, LoadError> {
-        /// Only the version, read first, so a file of another version is refused as such and not
-        /// as a field that does not parse.
-        #[derive(Deserialize)]
-        struct Versioned {
-            version: u32,
-        }
-        let versioned: Versioned = serde_json::from_str(text).map_err(LoadError::Json)?;
-        if versioned.version != SUPPORTED_VERSION {
-            return Err(LoadError::UnsupportedVersion(versioned.version));
-        }
-        serde_json::from_str(text).map_err(LoadError::Json)
+        crate::layer::LayerProject::from_json(text)?.to_flat()
+    }
+
+    /// The project as file text: the layer model, version 2 (see
+    /// [`crate::layer::LayerProject::from_flat`]).
+    pub fn to_json(&self) -> String {
+        crate::layer::LayerProject::from_flat(self).to_json()
+    }
+
+    /// Reads the flat model itself from JSON in its own shape (tracks of clips), whatever version
+    /// it names, and sets the version to [`SUPPORTED_VERSION`]. Temporary, layer model phase 1:
+    /// for the tests written on the flat model; never for a file a user saved.
+    #[doc(hidden)]
+    pub fn from_flat_json(text: &str) -> Result<Project, LoadError> {
+        let mut project: Project = serde_json::from_str(text).map_err(LoadError::Json)?;
+        project.version = SUPPORTED_VERSION;
+        Ok(project)
     }
 
     /// The beats kept for the source of `clip`, unless it is a still or none were found.
@@ -1777,25 +1772,14 @@ impl Project {
         clip.beat_times(self.clip_beats(clip).map_or(&[][..], |beats| &beats.beats[..]))
     }
 
-    /// The compound named `id`.
-    pub fn compound(&self, id: &str) -> Option<&Compound> {
-        self.compounds.iter().find(|compound| compound.id == id)
-    }
-
-    /// Every clip of the project, those inside compounds too.
+    /// Every clip of the project.
     pub fn all_clips(&self) -> impl Iterator<Item = &Clip> + '_ {
-        self.tracks.iter().chain(self.compounds.iter().flat_map(|compound| &compound.tracks)).flat_map(|track| &track.clips)
+        self.tracks.iter().flat_map(|track| &track.clips)
     }
 
-    /// Every clip of the project, those inside compounds too, to change.
+    /// Every clip of the project, to change.
     pub fn all_clips_mut(&mut self) -> impl Iterator<Item = &mut Clip> + '_ {
-        self.tracks.iter_mut().chain(self.compounds.iter_mut().flat_map(|compound| &mut compound.tracks)).flat_map(|track| &mut track.clips)
-    }
-
-    /// The project a compound clip shows: the tracks of `compound` with the output, beats, motion
-    /// tracks and compounds of this project, and no markers.
-    pub fn compound_project(&self, compound: &Compound) -> Project {
-        Project { version: self.version, output: self.output.clone(), tracks: compound.tracks.clone(), markers: Vec::new(), beats: self.beats.clone(), motion_tracks: self.motion_tracks.clone(), compounds: self.compounds.clone(), template: self.template.clone() }
+        self.tracks.iter_mut().flat_map(|track| &mut track.clips)
     }
 
     /// Whether some clip of the project shows `source` with its sound (not as a still).
@@ -1898,23 +1882,13 @@ impl Clip {
     /// Whether `source` names a file (or an asset) to read: not text, a censor region, an
     /// adjustment clip or a slot with no media.
     pub fn names_file(&self) -> bool {
-        !self.is_text() && !self.is_censor() && !self.is_adjustment() && !self.is_compound() && !self.is_empty_slot()
+        !self.is_text() && !self.is_censor() && !self.is_adjustment() && !self.is_empty_slot()
     }
 
     /// Whether the clip is a slot of a template with no media yet: an empty `source` on a slot that
     /// is not text. It draws no picture and plays no sound.
     pub fn is_empty_slot(&self) -> bool {
         self.slot.as_ref().is_some_and(|slot| slot.kind != SlotKind::Text) && self.source.is_empty() && self.text.is_none()
-    }
-
-    /// The id of the sub-timeline a compound clip shows, or `None` for another clip.
-    pub fn compound_id(&self) -> Option<&str> {
-        self.source.strip_prefix(COMPOUND_SOURCE_PREFIX)
-    }
-
-    /// Whether the clip is a compound clip (see [`COMPOUND_SOURCE_PREFIX`]).
-    pub fn is_compound(&self) -> bool {
-        self.compound_id().is_some()
     }
 
     /// Whether the clip is a censor region.

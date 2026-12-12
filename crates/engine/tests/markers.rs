@@ -41,7 +41,7 @@ fn markers_and_beats_are_left_out_of_the_file_when_there_are_none() {
     let plain = project(3000, vec![track(vec![clip("a.mp4", 0, 0, SECOND)], Vec::new())]);
     let json = serde_json::to_string(&plain).unwrap();
     assert!(!json.contains("markers") && !json.contains("beats"), "{json}");
-    assert_eq!(Project::from_json(&json).unwrap(), plain);
+    assert_eq!(Project::from_flat_json(&json).unwrap(), plain);
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn markers_and_beats_survive_a_round_trip() {
     assert!(json.contains("\"markers\"") && json.contains("\"beats\"") && json.contains("\"downbeat\":true"), "{json}");
     // A plain marker and a plain beat keep only their time.
     assert!(json.contains("{\"at\":90000}"), "{json}");
-    let back = Project::from_json(&json).unwrap();
+    let back = Project::from_flat_json(&json).unwrap();
     assert_eq!(back, project);
     assert_eq!(back.markers[0].at, s(1), "sorted by time");
 }

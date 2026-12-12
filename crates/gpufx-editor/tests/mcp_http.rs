@@ -95,7 +95,7 @@ fn opens_a_project_edits_it_and_captures_by_time_and_by_frame() {
     let dir = scratch("stdio");
     let file = dir.join("project.json");
     let project = json!({"version": 1, "output": {"width": 640, "height": 360, "frame_rate": {"num": 90000, "den": FRAME}}, "tracks": [{"clips": [{"source": a, "start": 0, "source_in": 0, "duration": 60 * FRAME}]}]});
-    std::fs::write(&file, project.to_string()).unwrap();
+    std::fs::write(&file, engine::Project::from_flat_json(&project.to_string()).expect("a flat test project").to_json()).unwrap();
 
     let mut client = Client::start();
     let tools = client.mcp.rpc("tools/list", json!({}));
@@ -145,7 +145,7 @@ fn clip_set_speed_changes_what_a_capture_shows() {
     let dir = scratch("speed");
     let file = dir.join("project.json");
     let project = json!({"version": 1, "output": {"width": 640, "height": 360, "frame_rate": {"num": 90000, "den": FRAME}}, "tracks": [{"clips": [{"source": a, "start": 0, "source_in": 0, "duration": 60 * FRAME}]}]});
-    std::fs::write(&file, project.to_string()).unwrap();
+    std::fs::write(&file, engine::Project::from_flat_json(&project.to_string()).expect("a flat test project").to_json()).unwrap();
 
     let mut client = Client::start();
     let tools = client.mcp.rpc("tools/list", json!({}));
@@ -204,7 +204,7 @@ fn long_project(file: &std::path::Path, clips: i64) {
     let (a, _) = clip_paths();
     let clips: Vec<Value> = (0..clips).map(|i| json!({"source": a, "start": i * 150 * FRAME, "source_in": 0, "duration": 150 * FRAME})).collect();
     let project = json!({"version": 1, "output": {"width": 640, "height": 360, "frame_rate": {"num": 90000, "den": FRAME}}, "tracks": [{"clips": clips}]});
-    std::fs::write(file, project.to_string()).unwrap();
+    std::fs::write(file, engine::Project::from_flat_json(&project.to_string()).expect("a flat test project").to_json()).unwrap();
 }
 
 fn wait_for(limit: u64, mut done: impl FnMut() -> bool) -> bool {

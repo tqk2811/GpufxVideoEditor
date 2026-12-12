@@ -36,7 +36,7 @@ fn text_clip_round_trips_through_json() {
     let p = project_with(vec![c]);
     let json = serde_json::to_string(&p).unwrap();
     assert!(json.contains("\"in\":"), "{json}");
-    assert_eq!(Project::from_json(&json).unwrap(), p);
+    assert_eq!(Project::from_flat_json(&json).unwrap(), p);
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn a_font_file_and_a_system_font_round_trip() {
     let p = project_with(vec![c]);
     let json = serde_json::to_string(&p).unwrap();
     assert!(json.contains(r#""font":{"kind":"file","path":"fonts/My Font.ttf"}"#), "{json}");
-    assert_eq!(Project::from_json(&json).unwrap(), p);
+    assert_eq!(Project::from_flat_json(&json).unwrap(), p);
     let system: FontRef = serde_json::from_str(r#"{"kind":"system","family":"Arial"}"#).unwrap();
     assert_eq!(system, FontRef::System { family: "Arial".into() });
     assert_eq!(serde_json::from_str::<FontRef>(r#"{"kind":"default"}"#).unwrap(), FontRef::Default);
@@ -61,7 +61,7 @@ fn project_without_text_loads_and_saves_unchanged() {
     let p = project_with(vec![clip("a.mp4", 0, 0, 9000)]);
     let json = serde_json::to_string(&p).unwrap();
     assert!(!json.contains("\"text\""));
-    let loaded = Project::from_json(&json).unwrap();
+    let loaded = Project::from_flat_json(&json).unwrap();
     assert_eq!(loaded.tracks[0].clips[0].text, None);
     assert_eq!(serde_json::to_string(&loaded).unwrap(), json);
 }
@@ -70,7 +70,7 @@ fn project_without_text_loads_and_saves_unchanged() {
 fn minimal_text_json_gets_defaults() {
     let p = project_with(vec![clip("a.mp4", 0, 0, 9000)]);
     let json = serde_json::to_string(&p).unwrap().replace("\"source\":\"a.mp4\"", "\"source\":\"text:\",\"text\":{\"content\":\"Hi\",\"size\":0.1}");
-    let loaded = Project::from_json(&json).unwrap();
+    let loaded = Project::from_flat_json(&json).unwrap();
     let text = loaded.tracks[0].clips[0].text.as_ref().unwrap();
     assert_eq!(text.font, FontRef::Default);
     assert_eq!(text.fill.main_color(), [255, 255, 255, 255]);
@@ -151,7 +151,7 @@ fn a_layered_text_round_trips_through_json_with_tagged_paints() {
     assert!(json.contains(r#""fill":{"kind":"gradient","stops":[{"position":0.0,"color":[255,0,0,255]}"#), "{json}");
     assert!(json.contains(r#""image":{"kind":"pack","pack":"gold","file":"textures/gold.png"},"fit":"glyph""#), "{json}");
     assert!(json.contains(r#""cells":3,"flip_x":true,"base":{"kind":"gradient""#) && json.contains(r#""per_glyph":true"#), "{json}");
-    assert_eq!(Project::from_json(&json).unwrap(), p);
+    assert_eq!(Project::from_flat_json(&json).unwrap(), p);
     // Absent layers are left out and read back as none; a missing fill is white.
     let plain = serde_json::to_string(&TextContent::new("Hi", 0.1)).unwrap();
     assert!(!plain.contains("outlines") && !plain.contains("shadows"), "{plain}");

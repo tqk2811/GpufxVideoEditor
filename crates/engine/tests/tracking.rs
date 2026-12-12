@@ -305,7 +305,7 @@ fn the_new_fields_round_trip_and_are_left_out_when_absent() {
     p.tracks[1].clips.push(engine::censor_clip(t(2 * SECOND), t(SECOND), CensorContent { shape: RegionShape::Ellipse, mode: CensorMode::Solid { color: [1, 2, 3, 255] }, ..Default::default() }, Some(ClipPlacement { x: 0.1, y: 0.1, width: 0.3 })));
     p.tracks[0].clips[0].effects.push(engine::Effect { region: Some(EffectRegion { shape: RegionShape::Rect, cx: 0.5, cy: 0.5, w: 0.2, h: 0.1, angle: 10.0, feather: 0.0, link: None, perspective: false, corners: None }), ..effect("pixelate") });
     let text = serde_json::to_string(&p).unwrap();
-    let back = Project::from_json(&text).unwrap();
+    let back = Project::from_flat_json(&text).unwrap();
     assert_eq!(back, p);
     assert!(text.contains(r#""track_id":7"#) && text.contains(r#""kind":"solid""#), "{text}");
     assert_eq!(Time::ZERO, back.tracks[1].clips[0].follow.unwrap().link.anchor_source_time);

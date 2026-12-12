@@ -580,13 +580,7 @@ impl Autosave {
         if let Some(old) = self.written.take().filter(|old| *old != id) {
             self.send(Job::Remove(old));
         }
-        let text = match serde_json::to_string_pretty(state.project()) {
-            Ok(text) => text,
-            Err(e) => {
-                eprintln!("gpufx-editor: serialising the autosave failed: {e}");
-                return;
-            }
-        };
+        let text = state.project().to_json();
         let meta = Meta { original: state.project_file().map(Path::to_path_buf), revision: state.revision(), saved_at: unix_now(), pid: self.me.pid, process_started: self.me.started, app_version: env!("CARGO_PKG_VERSION").to_owned() };
         self.send(Job::Write { id: id.clone(), text, meta });
         self.written = Some(id);
@@ -829,7 +823,7 @@ mod tests {
         assert_eq!(meta.original.as_deref(), Some(original.as_path()));
         assert_eq!(meta.owner(), me);
         assert_eq!(meta.revision, state.revision());
-        let project: engine::Project = serde_json::from_str(&store.project_text(&id).unwrap()).unwrap();
+        let project = engine::Project::from_json(&store.project_text(&id).unwrap()).unwrap();
         assert_eq!(project.tracks.len(), 2);
         assert!(files_under(store.root()).iter().all(|file| file.starts_with(store.root())));
 

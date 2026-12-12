@@ -15,12 +15,12 @@ const PROJECT: &str = r#"{"version":1,"output":{"width":16,"height":16,"frame_ra
 const TOTAL: usize = 48_000;
 
 fn project() -> Project {
-    Project::from_json(PROJECT).expect("valid project")
+    Project::from_flat_json(PROJECT).expect("valid project")
 }
 
 fn project_of(ticks: i64) -> Project {
     let text = PROJECT.replace("\"duration\":90000", &format!("\"duration\":{ticks}"));
-    Project::from_json(&text).expect("valid project")
+    Project::from_flat_json(&text).expect("valid project")
 }
 
 fn channel() -> (AudioProducer, AudioConsumer, AudioClock) {

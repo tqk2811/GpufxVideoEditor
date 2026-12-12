@@ -18,7 +18,7 @@ fn project_of(clips: Vec<engine::Clip>) -> Project {
         version: SUPPORTED_VERSION,
         output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::from_frame_duration(t(FRAME)).unwrap(), audio: None },
         tracks: vec![Track { kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
-        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), compounds: Vec::new(), template: None,
+        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None,
     }
 }
 
@@ -76,7 +76,7 @@ fn a_ramp_is_saved_and_checked() {
     project = set_speed_ramp(&project, key(0), Some(RampPreset::FastMiddle.ramp())).unwrap();
     let text = serde_json::to_string(&project).unwrap();
     assert!(text.contains("\"ramp\""));
-    assert_eq!(Project::from_json(&text).unwrap(), project);
+    assert_eq!(Project::from_flat_json(&text).unwrap(), project);
     let bad = SpeedRamp::new(vec![RampPoint { at: 0.0, speed: 1.0, ease: Ease::Linear }, RampPoint { at: 0.5, speed: 20.0, ease: Ease::Linear }]);
     assert!(set_speed_ramp(&project, key(0), Some(bad.clone())).is_err());
     let mut broken = project.clone();
