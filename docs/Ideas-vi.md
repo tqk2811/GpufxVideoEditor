@@ -85,3 +85,7 @@ API [Openverse](https://api.openverse.org/v1/) tìm audio/ảnh giấy phép CC 
 ## nhận dạng giọng nói tích hợp (WhisperX)
 
 `subtitle_add_words` đã nhận mốc từng từ từ bên ngoài. [m-bain/whisperX](https://github.com/m-bain/whisperX) (BSD-2) cho mốc từng từ chính xác nhờ forced alignment và tách người nói. Có thể chạy như server local giống server TTS local dùng cho lồng tiếng để editor tự tạo phụ đề karaoke từ một nút bấm, đổi màu theo người nói. Model nặng, cần GPU CUDA. Ghi ngày 2026-12-11.
+
+## quay màn hình / cửa sổ kèm ghi chuột và phím
+
+Quay toàn màn hình, một vùng hoặc một cửa sổ (Windows Graphics Capture, đường GPU sẵn có) thành clip trong project. Song song, hook chuột và bàn phím (low-level hook) ghi luồng sự kiện có mốc thời gian (vị trí con trỏ, click, cuộn, phím bấm) vào file đi kèm clip, không đốt vào hình. Nhờ vậy sau khi quay vẫn chỉnh được: ẩn hoặc phóng to con trỏ, làm mượt đường di chuyển, hiệu ứng vòng tròn khi click, tự zoom theo vùng đang thao tác, hiện phím tắt đã bấm thành chữ trên hình. Cần lọc phím nhạy cảm (ô mật khẩu) và cho tắt ghi phím. Ghi ngày 2026-12-12.
