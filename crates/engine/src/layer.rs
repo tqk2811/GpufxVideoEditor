@@ -906,10 +906,12 @@ impl LayerProject {
         max_in(&self.tracks)
     }
 
-    /// The layer project of the flat model `project` (temporary, layer model phase 1): each picture
-    /// track becomes a track whose layers each wrap one clip (a subtitle track one layer holding
-    /// every cue), audio tracks become sound tracks after them. Layer ids are given from 1 in
-    /// order, so they are not kept between two conversions.
+    /// The layer project of the flat model `project` (temporary, layer model phases 1-2): each
+    /// picture track becomes a track whose layers each wrap one clip (a subtitle track one layer
+    /// holding every cue), audio tracks become sound tracks after them. Layer ids are given from 1
+    /// in order, so they are not kept between two conversions. The tracks up to the highest one
+    /// with a censor or adjustment clip go into one group of the output frame, so those clips
+    /// still change every track below them.
     ///
     /// A clip's place becomes its layer: `placement` the frame width and the centre (the centre y
     /// is taken as if the source had the shape of the output, provisional), rotation, keyframes of
@@ -969,6 +971,22 @@ impl LayerProject {
             }
             tracks.push(Track { layers, transitions, locked: track.locked, hidden: track.hidden, name: None });
         }
+        // A censor or adjustment clip of the flat model changes every track below it; in the layer
+        // model it changes only what is below it in its group. The tracks up to the highest one
+        // holding such a clip go into one group of the output frame, so the picture stays (layer
+        // model phase 2, tạm, chờ user duyệt).
+        let changes_below = |track: &Track| track.layers.iter().any(|layer| layer.clips.iter().any(|held| held.clip.is_censor() || held.clip.is_adjustment()));
+        if let Some(top) = tracks.iter().rposition(changes_below) {
+            fn max_in(tracks: &[Track]) -> u64 {
+                tracks.iter().flat_map(|track| &track.layers).map(|layer| layer.id.0.max(max_in(&layer.tracks))).max().unwrap_or(0)
+            }
+            let id = LayerId(max_in(&tracks).max(next_id - 1) + 1);
+            let inner: Vec<Track> = tracks.drain(..=top).collect();
+            let end = inner.iter().flat_map(|track| &track.layers).filter_map(Layer::end).max().unwrap_or(Time::ZERO).max(Time::from_ticks(1));
+            let mut group = Layer::new(id, LayerKind::Group, Time::ZERO, end);
+            group.tracks = inner;
+            tracks.insert(0, Track { layers: vec![group], transitions: Vec::new(), locked: false, hidden: false, name: None });
+        }
         LayerProject {
             version: SUPPORTED_VERSION,
             output: project.output.clone(),
@@ -981,86 +999,39 @@ impl LayerProject {
         }
     }
 
-    /// The flat model of the project (temporary, layer model phase 1), which the schedule, the
-    /// renderer, the edits and the editor still use: each layer's clips go on a track of the kind
-    /// of its layers, moved by the start of the layer, and the layer's frame and motion go back
-    /// onto them (the reverse of [`LayerProject::from_flat`]); the sound tracks come after the
-    /// picture tracks. Refused, with the layer and the field, for what the flat model cannot show
-    /// yet: groups, layers of several kinds on one track, layer effects, skew, a moved anchor,
-    /// layer opacity, the new path equations, `auto_size`, a frame aspect and content zoom, pan
-    /// or turn.
+    /// The flat view of the project (temporary, until layer model phases 4-6 move the editor onto
+    /// the layer model): what the timeline, the inspector, the flat edits and the sound mix still
+    /// read. Each layer's clips go on a track of the kind of its layers, moved by the start of the
+    /// layer (and of the groups around it); the tracks inside a group come right after the track
+    /// of the group, hidden or locked when a track around them is (a hidden group track mutes the
+    /// video clips inside, user chá»‘t 2026-12-13); the sound tracks come after the picture tracks.
     ///
-    /// This is the one boundary between the layer model and the flat model: the edits of the layer
-    /// model ([`crate::layer_edit`]) work on [`LayerProject`], and whatever still consumes the flat
-    /// model (schedule, render, the editor until layer model phases 2 and 4-6) converts here and
-    /// nowhere else.
-    pub fn to_flat(&self) -> Result<Project, LoadError> {
-        let unsupported = |id: LayerId, field: &str| LoadError::NotShownYet(format!("layer {id}, {field}: not shown before layer model phase 2"));
-        // Where each layer's clips land: (flat track, index of its first clip).
+    /// Nothing is refused: what the flat model cannot show (a group itself, layer effects and
+    /// opacity, skew, a moved anchor, the frame equations of a path, `auto_size`, a frame aspect,
+    /// content zoom, pan, turn) is left out of the view. The picture is not drawn from this view
+    /// but from the layer project itself ([`crate::layer_render`]); a flat project read from a file
+    /// keeps the layer project it came from ([`Project::layer_project`]), which is the one boundary.
+    pub fn to_flat(&self) -> Project {
+        self.flat_view().0
+    }
+
+    /// [`Self::to_flat`] and where the clips of each layer that is not a group landed: the flat
+    /// track and the index of its first clip there.
+    pub fn flat_view(&self) -> (Project, HashMap<LayerId, (usize, usize)>) {
         let mut placed: HashMap<LayerId, (usize, usize)> = HashMap::new();
         let mut tracks = Vec::new();
-        for (t, track) in self.tracks.iter().enumerate() {
-            let mut kind = None;
-            let mut subtitle = None;
-            for layer in &track.layers {
-                if layer.is_group() {
-                    return Err(unsupported(layer.id, "kind group"));
-                }
-                let this = match layer.kind {
-                    LayerKind::Video => TrackKind::Video,
-                    LayerKind::Sticker => TrackKind::Sticker,
-                    LayerKind::Text | LayerKind::Subtitle => TrackKind::Text,
-                    LayerKind::Group => unreachable!("refused above"),
-                };
-                // A censor or adjustment layer is a sticker layer; it may share a video track.
-                let only_effects = layer.clips.iter().all(|held| held.clip.is_censor() || held.clip.is_adjustment());
-                match kind {
-                    None => kind = Some(this),
-                    Some(k) if k == this => {}
-                    Some(TrackKind::Video) if this == TrackKind::Sticker && only_effects => {}
-                    Some(TrackKind::Sticker) if this == TrackKind::Video => kind = Some(TrackKind::Video),
-                    Some(_) => return Err(LoadError::NotShownYet(format!("track {t}: layers of several kinds on one track are not shown before layer model phase 2"))),
-                }
-                if layer.subtitle.is_some() {
-                    subtitle = layer.subtitle.clone();
-                }
-            }
-            let mut clips = Vec::new();
-            let mut transitions = Vec::new();
-            for layer in &track.layers {
-                placed.insert(layer.id, (tracks.len(), clips.len()));
-                let base = clips.len();
-                for held in &layer.clips {
-                    clips.push(flat_clip_of_layer(layer, held, &unsupported)?);
-                }
-                transitions.extend(layer.transitions.iter().map(|tr| Transition { after_clip: tr.after_clip + base, ..tr.clone() }));
-            }
-            for tr in &track.transitions {
-                let at = track.layers.iter().position(|layer| layer.id == tr.after_layer).expect("checked by validate_layers");
-                let (_, first) = placed[&track.layers[at].id];
-                let after_clip = first + track.layers[at].clips.len().saturating_sub(1);
-                transitions.push(Transition { after_clip, package: tr.package.clone(), duration: tr.duration, params: tr.params.clone() });
-            }
-            transitions.sort_by_key(|tr| tr.after_clip);
-            tracks.push(FlatTrack { kind: kind.unwrap_or_default(), clips, transitions, locked: track.locked, hidden: track.hidden, subtitle });
-        }
-        // The follows name a flat clip now.
-        for (track, layer_track) in tracks.iter_mut().zip(&self.tracks) {
-            let mut c = 0;
-            for layer in &layer_track.layers {
-                for _ in &layer.clips {
-                    if let Some(follow) = layer.motion.follow {
-                        let (ref_track, first) = *placed.get(&follow.ref_layer).ok_or_else(|| LoadError::NotShownYet(format!("layer {}, motion.follow: follows layer {}, which the project does not have", layer.id, follow.ref_layer)))?;
-                        track.clips[c].follow = Some(Follow { link: follow.link, ref_track, ref_clip: first + follow.ref_clip, offset: follow.offset, follow_distance_scale: follow.follow_distance_scale, perspective: follow.perspective });
-                    }
-                    c += 1;
-                }
+        // The follows, set once every layer has its place: (flat track, flat clip, follow).
+        let mut follows: Vec<(usize, usize, LayerFollow)> = Vec::new();
+        flatten_tracks(&self.tracks, Time::ZERO, false, false, &mut tracks, &mut placed, &mut follows);
+        for (t, c, follow) in follows {
+            if let Some((ref_track, first)) = placed.get(&follow.ref_layer).copied() {
+                tracks[t].clips[c].follow = Some(Follow { link: follow.link, ref_track, ref_clip: first + follow.ref_clip, offset: follow.offset, follow_distance_scale: follow.follow_distance_scale, perspective: follow.perspective });
             }
         }
         for audio in &self.audio_tracks {
             tracks.push(FlatTrack { kind: TrackKind::Audio, clips: audio.clips.clone(), transitions: audio.transitions.clone(), locked: audio.locked, hidden: audio.muted, subtitle: None });
         }
-        Ok(Project {
+        let project = Project {
             version: SUPPORTED_VERSION,
             output: self.output.clone(),
             tracks,
@@ -1068,7 +1039,64 @@ impl LayerProject {
             beats: self.beats.clone(),
             motion_tracks: self.motion_tracks.clone(),
             template: self.template.clone(),
-        })
+            layer_origin: Default::default(),
+        };
+        (project, placed)
+    }
+}
+
+/// Puts `layer_tracks` (whose times count from `offset`) on `tracks` for [`LayerProject::flat_view`].
+fn flatten_tracks(layer_tracks: &[Track], offset: Time, hidden: bool, locked: bool, tracks: &mut Vec<FlatTrack>, placed: &mut HashMap<LayerId, (usize, usize)>, follows: &mut Vec<(usize, usize, LayerFollow)>) {
+    for track in layer_tracks {
+        let (hidden, locked) = (hidden || track.hidden, locked || track.locked);
+        let mut kind = None;
+        let mut subtitle = None;
+        for layer in track.layers.iter().filter(|layer| !layer.is_group()) {
+            let this = match layer.kind {
+                LayerKind::Video => TrackKind::Video,
+                LayerKind::Sticker => TrackKind::Sticker,
+                LayerKind::Text | LayerKind::Subtitle | LayerKind::Group => TrackKind::Text,
+            };
+            // A video track takes the others' layers in the view.
+            kind = match kind {
+                None => Some(this),
+                Some(TrackKind::Video) => Some(TrackKind::Video),
+                Some(_) if this == TrackKind::Video => Some(TrackKind::Video),
+                Some(k) => Some(k),
+            };
+            if layer.subtitle.is_some() {
+                subtitle = layer.subtitle.clone();
+            }
+        }
+        let index = tracks.len();
+        let mut clips = Vec::new();
+        let mut transitions = Vec::new();
+        for layer in track.layers.iter().filter(|layer| !layer.is_group()) {
+            placed.insert(layer.id, (index, clips.len()));
+            let base = clips.len();
+            for held in &layer.clips {
+                if let Some(follow) = layer.motion.follow {
+                    follows.push((index, clips.len(), follow));
+                }
+                clips.push(flat_clip_of_layer(layer, held, offset));
+            }
+            transitions.extend(layer.transitions.iter().map(|tr| Transition { after_clip: tr.after_clip + base, ..tr.clone() }));
+        }
+        for tr in &track.transitions {
+            let Some(at) = track.layers.iter().position(|layer| layer.id == tr.after_layer) else { continue };
+            let (layer, next) = (&track.layers[at], track.layers.get(at + 1));
+            // A transition next to a group has no clip on this track to stand on.
+            if layer.is_group() || next.is_none_or(Layer::is_group) || layer.clips.is_empty() {
+                continue;
+            }
+            let (_, first) = placed[&layer.id];
+            transitions.push(Transition { after_clip: first + layer.clips.len() - 1, package: tr.package.clone(), duration: tr.duration, params: tr.params.clone() });
+        }
+        transitions.sort_by_key(|tr| tr.after_clip);
+        tracks.push(FlatTrack { kind: kind.unwrap_or_default(), clips, transitions, locked, hidden, subtitle });
+        for group in track.layers.iter().filter(|layer| layer.is_group()) {
+            flatten_tracks(&group.tracks, offset.saturating_add(group.start), hidden, locked, tracks, placed, follows);
+        }
     }
 }
 
@@ -1123,41 +1151,25 @@ fn layer_of_flat_clip(id: LayerId, kind: LayerKind, clip: &Clip, reference: impl
     layer
 }
 
-/// The clip of the flat model for clip `held` of `layer` (see [`LayerProject::to_flat`]); its
-/// follow is set by the caller.
-fn flat_clip_of_layer(layer: &Layer, held: &LayerClip, unsupported: &impl Fn(LayerId, &str) -> LoadError) -> Result<Clip, LoadError> {
-    let id = layer.id;
+/// The clip of the flat view for clip `held` of `layer`, whose times count from `offset` (see
+/// [`LayerProject::flat_view`]); its follow is set by the caller. What the flat model cannot show
+/// is left out of the view (the picture is drawn from the layer model).
+fn flat_clip_of_layer(layer: &Layer, held: &LayerClip, offset: Time) -> Clip {
     let (frame, motion, content) = (&layer.frame, &layer.motion, &held.content);
-    if !layer.effects.is_empty() {
-        return Err(unsupported(id, "effects"));
-    }
-    if motion.skew_x != 0.0 || motion.skew_y != 0.0 || motion.keyframes.contains_key(&LayerProperty::SkewX) || motion.keyframes.contains_key(&LayerProperty::SkewY) {
-        return Err(unsupported(id, "motion.skew"));
-    }
-    if motion.anchor != [0.5, 0.5] {
-        return Err(unsupported(id, "motion.anchor"));
-    }
-    if motion.opacity != 1.0 || motion.keyframes.contains_key(&LayerProperty::Opacity) {
-        return Err(unsupported(id, "motion.opacity"));
-    }
-    if motion.path.as_ref().is_some_and(MotionPath::has_frame_equations) {
-        return Err(unsupported(id, "motion.path"));
-    }
-    if frame.auto_size || frame.aspect.is_some() || frame.padding != 0.0 {
-        return Err(unsupported(id, "frame"));
-    }
-    if content.zoom != 1.0 || content.pan != [0.5, 0.5] || content.rotation != 0.0 || content.keyframes.keys().any(|property| *property != ContentProperty::Opacity) {
-        return Err(unsupported(id, "clips.content"));
-    }
     let mut clip = held.clip.clone();
-    clip.start = layer.start.saturating_add(clip.start);
+    clip.start = offset.saturating_add(layer.start).saturating_add(clip.start);
     if layer.kind != LayerKind::Subtitle && layer.clips.len() == 1 {
         clip.slot = clip.slot.take().or_else(|| layer.slot.clone());
     }
     let width = frame.width * motion.scale;
     let moved = motion.x != 0.5 || motion.y != 0.5 || width != 1.0 || motion.keyframes.contains_key(&LayerProperty::X) || motion.keyframes.contains_key(&LayerProperty::Y) || motion.keyframes.contains_key(&LayerProperty::Scale);
     clip.placement = moved.then(|| ClipPlacement { x: motion.x - width / 2.0, y: motion.y - width / 2.0, width });
-    let mut flat = ClipMotion { opacity: content.opacity, rotation: motion.rotation, keyframes: BTreeMap::new(), path: motion.path.clone() };
+    let path = motion.path.as_ref().map(|path| {
+        let mut path = path.fresh();
+        (path.anchor_x, path.anchor_y, path.scale_x, path.scale_y, path.skew_x, path.skew_y) = (None, None, None, None, None, None);
+        path
+    });
+    let mut flat = ClipMotion { opacity: content.opacity, rotation: motion.rotation, keyframes: BTreeMap::new(), path };
     for (property, keys) in &motion.keyframes {
         let shifted = |offset: f64, factor: f64| keys.iter().map(|key| Keyframe { value: key.value * factor + offset, ..key.clone() }).collect::<Vec<_>>();
         let (property, keys) = match property {
@@ -1165,7 +1177,7 @@ fn flat_clip_of_layer(layer: &Layer, held: &LayerClip, unsupported: &impl Fn(Lay
             LayerProperty::Y => (ClipProperty::Y, shifted(-width / 2.0, 1.0)),
             LayerProperty::Scale => (ClipProperty::Width, shifted(0.0, frame.width)),
             LayerProperty::Rotation => (ClipProperty::Rotation, keys.clone()),
-            LayerProperty::SkewX | LayerProperty::SkewY | LayerProperty::Opacity => unreachable!("refused above"),
+            LayerProperty::SkewX | LayerProperty::SkewY | LayerProperty::Opacity => continue,
         };
         flat.keyframes.insert(property, keys);
     }
@@ -1178,5 +1190,5 @@ fn flat_clip_of_layer(layer: &Layer, held: &LayerClip, unsupported: &impl Fn(Lay
         clip.crop = Some(ClipCrop { x: crop.left, y: crop.top, width: crop.right - crop.left, height: crop.bottom - crop.top });
     }
     clip.lock = motion.lock;
-    Ok(clip)
+    clip
 }

@@ -76,6 +76,7 @@ pub fn project_at(frame_rate: engine::FrameRate, tracks: Vec<Track>) -> Project 
         },
         tracks,
         markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None,
+        layer_origin: Default::default(),
     }
 }
 

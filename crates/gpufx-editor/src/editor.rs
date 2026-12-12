@@ -696,6 +696,7 @@ pub(crate) fn default_project() -> Project {
         },
         tracks: Vec::new(),
         markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None,
+        layer_origin: Default::default(),
     }
 }
 

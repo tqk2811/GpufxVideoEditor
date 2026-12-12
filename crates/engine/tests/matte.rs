@@ -15,6 +15,7 @@ fn project_of(clips: Vec<engine::Clip>) -> Project {
         beats: Default::default(),
         motion_tracks: Vec::new(),
         template: None,
+        layer_origin: Default::default(),
     }
 }
 

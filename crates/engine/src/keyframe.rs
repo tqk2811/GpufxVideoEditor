@@ -269,6 +269,12 @@ pub struct ClipTransform {
     /// The rectangle the placed picture is cut to, in parts of its box as placed by everything
     /// above (see [`Clip::crop`]).
     pub crop: Option<crate::ClipCrop>,
+    /// Layer model: where the picture goes in the image it is drawn on (the canvas of a layer
+    /// frame, or the frame of the parent). When set it replaces everything above about the place
+    /// (placement, keyframes, follow, pin, crop); opacity and blur still apply, and for
+    /// [`crate::layer_render::PictureLayout::Content`] so do `shift`, `zoom`, `stretch` and
+    /// `rotation`, measured in the frame (see [`crate::layer_render`]).
+    pub layout: Option<crate::layer_render::PictureLayout>,
 }
 
 impl Default for ClipTransform {
@@ -280,7 +286,7 @@ impl Default for ClipTransform {
 impl ClipTransform {
     /// A clip with no motion at all at `placement`.
     pub fn still(placement: Option<ClipPlacement>) -> Self {
-        Self { placement, x: None, y: None, width: None, opacity: 1.0, rotation: 0.0, rotates: false, shift: [0.0, 0.0], zoom: 1.0, stretch: [1.0, 1.0], blur: 0.0, follow: None, pin: None, crop: None }
+        Self { placement, x: None, y: None, width: None, opacity: 1.0, rotation: 0.0, rotates: false, shift: [0.0, 0.0], zoom: 1.0, stretch: [1.0, 1.0], blur: 0.0, follow: None, pin: None, crop: None, layout: None }
     }
 
     /// This transform with `pose` of a preset animation on top.
@@ -394,6 +400,7 @@ impl Clip {
             follow: None,
             pin: None,
             crop: self.crop,
+            layout: None,
         }
     }
 

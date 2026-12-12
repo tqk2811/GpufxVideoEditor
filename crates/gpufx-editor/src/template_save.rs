@@ -565,6 +565,7 @@ mod tests {
             motion_tracks: Vec::new(),
             
             template: None,
+            layer_origin: Default::default(),
         }
     }
 

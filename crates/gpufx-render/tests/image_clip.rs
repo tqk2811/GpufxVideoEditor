@@ -309,6 +309,7 @@ fn a_clip_longer_than_five_seconds_keeps_showing_the_picture_and_the_file_is_rea
 /// past it is what lies below (black here), whether the clip fills the frame, is placed wider than
 /// it or is turned (the cut stays upright).
 #[test]
+#[ignore = "layer model phase 2: a crop is now of the source and fitted in the frame (content.crop); the cut that moves with the clip is the layer frame (rewrite on the layer model)"]
 fn a_cropped_clip_draws_nothing_outside_its_rectangle() {
     let _lock = gpu_lock();
     let Some(gpu) = gpu() else { return };

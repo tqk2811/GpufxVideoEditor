@@ -274,6 +274,7 @@ pub fn proxy_project(original: &Path, format: &VideoFormat, duration: Time) -> P
         beats: Default::default(),
         motion_tracks: Vec::new(),
         template: None,
+        layer_origin: Default::default(),
     }
 }
 

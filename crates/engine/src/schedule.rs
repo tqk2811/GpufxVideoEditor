@@ -170,7 +170,7 @@ pub fn layers_at_frame(project: &Project, frame: i64) -> Vec<Layer<'_>> {
 /// `content` without the template slots that have no media yet, which draw nothing: a transition
 /// with one side empty shows the other side alone, a clip that is an empty slot shows nothing.
 /// The editor draws their placeholders over the preview itself.
-fn without_empty_slots(content: LayerContent<'_>) -> Option<LayerContent<'_>> {
+pub(crate) fn without_empty_slots(content: LayerContent<'_>) -> Option<LayerContent<'_>> {
     match content {
         LayerContent::Clip(sample) if sample.model.is_empty_slot() => None,
         LayerContent::Transition { from, to, .. } if from.model.is_empty_slot() && to.model.is_empty_slot() => None,
@@ -260,7 +260,7 @@ pub(crate) fn clip_transform_at(track: &Track, clip: usize, t: Time, output_aspe
     sample_at(track, clip, t, output_aspect).transform
 }
 
-fn sample_at(track: &Track, clip: usize, t: Time, output_aspect: f64) -> SourceSample<'_> {
+pub(crate) fn sample_at(track: &Track, clip: usize, t: Time, output_aspect: f64) -> SourceSample<'_> {
     let c = &track.clips[clip];
     let offset = t.saturating_sub(c.start);
     let (visible_start, visible_end) = visible_span(track, clip);
@@ -312,7 +312,7 @@ pub(crate) fn transition_window(transition: &Transition, next: &Clip) -> (Time, 
     (start, start.saturating_add(transition.duration))
 }
 
-fn content_at(track: &Track, t: Time, output_aspect: f64) -> Option<LayerContent<'_>> {
+pub(crate) fn content_at(track: &Track, t: Time, output_aspect: f64) -> Option<LayerContent<'_>> {
     for tr in &track.transitions {
         let Some(b) = track.clips.get(tr.after_clip + 1) else {
             continue;

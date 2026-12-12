@@ -3254,6 +3254,7 @@ mod tests {
             beats: Default::default(),
             motion_tracks: Vec::new(),
             template: None,
+            layer_origin: Default::default(),
         };
         let paths = ProjectPaths::new(std::path::Path::new(r"D:\work\p.json"), Vec::new());
         let found = proxy_sources(&project, &paths);

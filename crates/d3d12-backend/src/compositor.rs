@@ -1895,6 +1895,9 @@ impl D3d12Compositor {
 
     /// [`Self::place`] without the blur.
     fn place_sharp(&mut self, picture: ImageId, transform: ClipTransform, source_aspect: f64, margin: (f64, f64), through_alpha: bool, info: &FrameInfo) -> Result<ImageId, String> {
+        if let Some(layout) = transform.layout {
+            return self.place_laid_out(picture, layout, transform, source_aspect, margin, through_alpha, info);
+        }
         let (width, height) = (self.width, self.height);
         let mut rect = with_margin(transform.rect(f64::from(width) / f64::from(height), source_aspect), margin);
         let mut transform = transform;
@@ -1937,6 +1940,39 @@ impl D3d12Compositor {
         self.images[output.0].premultiplied = true;
         self.release_image(picture);
         Ok(output)
+    }
+
+    /// [`Self::place_sharp`] of a picture laid out by the layer model (see
+    /// [`engine::layer_render::PictureLayout`]): drawn on the four corners the layout gives, after a
+    /// first pass that cuts the crop of its source. A layout that puts the picture on the whole
+    /// image, opaque, gives the picture back at no cost (the fast path of a layer of the output
+    /// frame).
+    #[allow(clippy::too_many_arguments)]
+    fn place_laid_out(&mut self, picture: ImageId, layout: engine::layer_render::PictureLayout, transform: ClipTransform, source_aspect: f64, margin: (f64, f64), through_alpha: bool, info: &FrameInfo) -> Result<ImageId, String> {
+        let aspect = f64::from(self.width) / f64::from(self.height);
+        let resolved = layout.resolve(&transform, source_aspect, margin);
+        let opacity = transform.opacity.clamp(0.0, 1.0);
+        let square = resolved.corners.map(|[x, y]| [x * aspect, y]);
+        // Every check that can fail comes before the first pass, which gives `picture` back.
+        // A picture of no size (a zoom from nothing) or no opacity draws nothing: the shader is
+        // given the whole image at no opacity instead.
+        let (params, opacity) = if opacity <= 0.0 || engine::tracker::homography::quad_area(&square).abs() < 1e-12 {
+            (pin_params(&engine::layer_render::UNIT_CORNERS, aspect).expect("the unit square is convex"), 0.0)
+        } else {
+            let params = pin_params(&resolved.corners, aspect).ok_or_else(|| format!("the picture lands on corners that make no convex shape: {:?}", resolved.corners))?;
+            (params, opacity)
+        };
+        let mut picture = picture;
+        let mut through_alpha = through_alpha;
+        if let Some(cut) = resolved.cut {
+            let cut = pin_params(&cut, aspect).ok_or_else(|| format!("the crop of the source gives no picture: {cut:?}"))?;
+            picture = self.place_pinned(picture, cut, 1.0, info)?;
+            through_alpha = true;
+        }
+        if engine::layer_render::is_unit(&resolved.corners) && opacity >= 1.0 && !through_alpha {
+            return Ok(picture);
+        }
+        self.place_pinned(picture, params, opacity, info)
     }
 
     /// Draws `picture` with its corners pinned where `params` say (see [`pin_params`]), in
@@ -2884,6 +2920,52 @@ mod tests {
         assert_eq!(&rgba[((180 * 640 + 320) * 4) as usize..][..3], [255, 0, 0], "a box of colour over nothing");
         assert_eq!(&rgba[..3], [0, 0, 0], "black around it");
         assert!(matches!(compositor.hide(BLANK_IMAGE, &middle_region(CensorMode::Blur { radius: 10.0 }), 1.0, &FrameInfo::new(0.0, 0)), Ok(BLANK_IMAGE)));
+    }
+
+    /// Lays a red picture of the whole frame out by `layout` (for a source of `source_aspect`) and
+    /// reads the result.
+    fn laid_out(compositor: &mut D3d12Compositor, layout: engine::layer_render::PictureLayout, source_aspect: f64, opacity: f64) -> Vec<u8> {
+        let (width, height) = (compositor.width, compositor.height);
+        let rgba = (0..width * height).flat_map(|_| [255, 0, 0, 255]).collect();
+        let picture = StillPicture { width, height, rgba, has_alpha: false };
+        let image = ImageId(compositor.images.push(Image::upload(&compositor.gpu, &picture).expect("an upload")));
+        let transform = ClipTransform { layout: Some(layout), opacity, ..ClipTransform::default() };
+        let output = compositor.place_sharp(image, transform, source_aspect, (0.0, 0.0), false, &FrameInfo::new(0.0, 0)).expect("laid out");
+        let mut rgba = Vec::new();
+        compositor.read(output, &mut rgba).expect("read");
+        compositor.release(output);
+        rgba
+    }
+
+    /// Layer model: the basic layouts on the GPU, read back at a few pixels (golden points).
+    #[test]
+    fn a_layer_layout_draws_the_frame_and_the_fitted_content_where_the_math_says() {
+        use engine::layer::{ContentCrop, ContentFit};
+        use engine::layer_render::{ContentPlacement, PictureLayout, UNIT_CORNERS};
+        let Some(mut compositor) = censor_rig() else { return };
+        let alpha = |rgba: &[u8], x: u32, y: u32| rgba[((y * 640 + x) * 4 + 3) as usize];
+        // The fast path: the whole frame, opaque, is the picture itself.
+        let rgba = laid_out(&mut compositor, PictureLayout::Quad(UNIT_CORNERS), 640.0 / 360.0, 1.0);
+        assert_eq!((red(&rgba, 0, 0), red(&rgba, 639, 359)), (255, 255));
+        // A frame of the left half: red there, transparent on the right.
+        let left = [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]];
+        let rgba = laid_out(&mut compositor, PictureLayout::Quad(left), 640.0 / 360.0, 1.0);
+        assert_eq!((red(&rgba, 100, 180), alpha(&rgba, 100, 180)), (255, 255));
+        assert_eq!(alpha(&rgba, 500, 180), 0, "outside the frame");
+        // A square source contained in the 640x360 frame: 360 px wide in the middle (140..500).
+        let content = ContentPlacement { fit: ContentFit::Contain, pan: [0.5, 0.5], zoom: 1.0, rotation: 0.0, crop: ContentCrop::default(), frame: [640.0, 360.0] };
+        let rgba = laid_out(&mut compositor, PictureLayout::Content(content), 1.0, 1.0);
+        assert_eq!(alpha(&rgba, 145, 180), 255);
+        assert_eq!(alpha(&rgba, 495, 180), 255);
+        assert_eq!(alpha(&rgba, 130, 180), 0, "left of the contained box");
+        assert_eq!(alpha(&rgba, 510, 180), 0, "right of it");
+        // Covered, it fills the frame; at half opacity it is half red.
+        let rgba = laid_out(&mut compositor, PictureLayout::Content(ContentPlacement { fit: ContentFit::Cover, ..content }), 1.0, 0.5);
+        assert!((120..=135).contains(&alpha(&rgba, 10, 10)), "{}", alpha(&rgba, 10, 10));
+        // A crop of the left half of a source of the frame's shape, stretched: the whole frame.
+        let cropped = ContentPlacement { fit: ContentFit::Stretch, crop: ContentCrop { left: 0.0, top: 0.0, right: 0.5, bottom: 1.0 }, ..content };
+        let rgba = laid_out(&mut compositor, PictureLayout::Content(cropped), 640.0 / 360.0, 1.0);
+        assert_eq!((alpha(&rgba, 5, 5), alpha(&rgba, 634, 354)), (255, 255));
     }
 
     #[test]

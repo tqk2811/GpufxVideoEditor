@@ -248,6 +248,7 @@ fn the_flat_model_goes_through_the_file_unchanged() {
         beats: Default::default(),
         motion_tracks: Vec::new(),
         template: None,
+        layer_origin: Default::default(),
     };
     let text = flat.to_json();
     let layers = LayerProject::from_json(&text).expect("a valid version 2 file");
@@ -266,10 +267,13 @@ fn the_flat_model_goes_through_the_file_unchanged() {
     assert_eq!(back, expected);
 }
 
+/// Layer model phase 2: a file with a group opens (the picture is drawn from the layer project),
+/// and saved again unchanged it keeps the group, which its flat view leaves out.
 #[test]
-fn a_group_is_not_shown_by_the_flat_model_yet_and_says_so() {
-    let text = project(vec![track(vec![nested(1)])]).to_json();
-    let error = Project::from_json(&text).expect_err("groups wait for layer model phase 2");
-    assert!(matches!(&error, LoadError::NotShownYet(_)), "{error:?}");
-    assert!(error.to_string().contains("layer 1, kind group"), "{error}");
+fn a_group_opens_and_an_unchanged_view_saves_it_back_whole() {
+    let layers = project(vec![track(vec![nested(1)])]);
+    let text = layers.to_json();
+    let view = Project::from_json(&text).expect("a group opens");
+    assert_eq!(view.layer_project().into_owned(), layers);
+    assert_eq!(LayerProject::from_json(&view.to_json()).unwrap(), layers);
 }

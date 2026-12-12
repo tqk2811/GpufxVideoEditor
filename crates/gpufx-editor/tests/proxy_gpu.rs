@@ -55,6 +55,7 @@ fn one_clip_project(source: &Path, seconds: i64) -> Arc<Project> {
         beats: Default::default(),
         motion_tracks: Vec::new(),
         template: None,
+        layer_origin: Default::default(),
     })
 }
 

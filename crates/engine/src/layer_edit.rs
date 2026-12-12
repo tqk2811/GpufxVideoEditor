@@ -393,6 +393,7 @@ fn clip_project(output: &Output, layer: &Layer) -> Project {
         beats: Default::default(),
         motion_tracks: Vec::new(),
         template: None,
+        layer_origin: Default::default(),
     }
 }
 

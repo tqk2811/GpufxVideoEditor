@@ -336,3 +336,14 @@ Lựa chọn tạm của giai đoạn 3 (tạm, chờ user duyệt), chi tiết 
 - Bỏ nhóm chèn mỗi track con thành track mới ngay trên track của nhóm (không trộn vào track sẵn có). (tạm, chờ user duyệt)
 - Bake follow nhận hàm `pose(t)` từ bên gọi (lịch của giai đoạn 2 tính tư thế follow); Ken Burns/auto reframe lấy tỉ lệ khung = `frame.aspect`, trống thì tỉ lệ khung xuất (chưa tính khung nhóm cha). (tạm, chờ user duyệt)
 - Layer sticker mới: khung rộng bằng khung cha (`width: 1`) với tỉ lệ nguồn. (tạm, chờ user duyệt)
+
+Lựa chọn tạm của giai đoạn 2 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Render" và "Ánh xạ tạm":
+
+- Render hình chạy thẳng trên `LayerProject`; editor còn giữ `Project` phẳng tới giai đoạn 4-6, nên chỗ chuyển duy nhất là `Project::layer_project`: project đọc từ file chưa sửa thì vẽ và lưu đúng layer gốc, đã sửa thì đổi qua `from_flat` (mất nhóm/skew/effect layer… nếu file có). (tạm, chờ user duyệt)
+- `to_flat` không còn từ chối: thứ khung nhìn phẳng không có chỉ vắng khỏi khung nhìn, vẫn được vẽ; track con của nhóm thừa hưởng `hidden`/`locked`. (tạm, chờ user duyệt)
+- `from_flat` bọc các track từ dưới lên tới track cao nhất có censor/adjustment vào một nhóm bằng khung xuất, để censor/adjustment của mô hình phẳng vẫn tác động mọi track bên dưới. (tạm, chờ user duyệt)
+- Thứ tự biến đổi khung: scale, rồi skew, rồi xoay, quanh tâm xoay. (tạm, chờ user duyệt)
+- Adjustment tác động cả canvas nhóm, không giới hạn trong khung layer của nó. (tạm, chờ user duyệt)
+- Layer chữ `auto_size` và layer phụ đề tạm lấy khung bằng khung cha (chưa đo hộp chữ lớn nhất, quyết định 23, 24); chữ chưa vẽ sắc theo scale layer. (tạm, chờ user duyệt)
+- Lock trên nhóm bị từ chối (nhóm không có clip để đọc vật thể). (tạm, chờ user duyệt)
+- `CensorContent.aspect` chưa bỏ (render layer không dùng nó; bỏ cùng editor ở giai đoạn 5). (tạm, chờ user duyệt)

@@ -48,6 +48,38 @@ pub struct Project {
     /// `d3d12_backend::ProjectPaths::with_template`). Left out of the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// The layer project this flat view was read from, while the view is unchanged (see
+    /// [`Project::layer_project`]). Not part of the file; never counts in a comparison.
+    #[serde(skip)]
+    pub layer_origin: LayerOrigin,
+}
+
+/// The layer project a flat view was made from ([`crate::layer::LayerProject::flat_view`]), with
+/// the view as it was made, so [`Project::layer_project`] can tell whether the view was edited
+/// since. Temporary, layer model phase 2: goes away once the editor works on the layer model
+/// (phases 4-6). Compares equal to any other, so it never makes two projects differ.
+#[derive(Clone, Default)]
+pub struct LayerOrigin(Option<Arc<(Project, crate::layer::LayerProject)>>);
+
+impl LayerOrigin {
+    /// The origin of `view`, made from `layers`.
+    pub fn new(view: &Project, layers: crate::layer::LayerProject) -> LayerOrigin {
+        let mut view = view.clone();
+        view.layer_origin = LayerOrigin::default();
+        LayerOrigin(Some(Arc::new((view, layers))))
+    }
+}
+
+impl PartialEq for LayerOrigin {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl fmt::Debug for LayerOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() { "LayerOrigin(kept)" } else { "LayerOrigin(none)" })
+    }
 }
 
 /// The longest label of a [`Marker`], in characters.
@@ -1703,9 +1735,6 @@ pub enum LoadError {
     UnsupportedVersion(u32),
     /// The layer project has problems (see [`crate::layer::validate_layers`]).
     Layers(Vec<crate::layer::LayerError>),
-    /// The layer project uses something the flat model cannot show yet (layer model phase 1);
-    /// the text names the layer and the field.
-    NotShownYet(String),
 }
 
 impl fmt::Display for LoadError {
@@ -1721,7 +1750,6 @@ impl fmt::Display for LoadError {
                 let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
                 write!(f, "the project is not valid: {}", lines.join("; "))
             }
-            LoadError::NotShownYet(problem) => write!(f, "{problem}"),
         }
     }
 }
@@ -1739,13 +1767,32 @@ impl Project {
     /// [`crate::layer::LayerProject::from_json`] and [`crate::layer::LayerProject::to_flat`]). Does
     /// not run [`crate::validate`].
     pub fn from_json(text: &str) -> Result<Project, LoadError> {
-        crate::layer::LayerProject::from_json(text)?.to_flat()
+        let layers = crate::layer::LayerProject::from_json(text)?;
+        let mut view = layers.to_flat();
+        view.layer_origin = LayerOrigin::new(&view, layers);
+        Ok(view)
     }
 
-    /// The project as file text: the layer model, version 2 (see
-    /// [`crate::layer::LayerProject::from_flat`]).
+    /// The project as file text: the layer model, version 2 (see [`Project::layer_project`]).
     pub fn to_json(&self) -> String {
-        crate::layer::LayerProject::from_flat(self).to_json()
+        self.layer_project().to_json()
+    }
+
+    /// The layer project behind this flat view: THE one boundary between the flat model (editor,
+    /// flat edits, sound mix) and the layer model (file, schedule and render of the picture),
+    /// layer model phase 2, until phases 4-6 move the editor onto the layer model.
+    ///
+    /// A view read from a file and not edited since gives the layer project it was read from,
+    /// whole (groups, skew, layer effects… which the view leaves out). Any other view is turned
+    /// into a layer project by [`crate::layer::LayerProject::from_flat`]; an edited view of a
+    /// file loses what the view left out (backlog, layer model phases 4-6).
+    pub fn layer_project(&self) -> std::borrow::Cow<'_, crate::layer::LayerProject> {
+        if let Some(origin) = &self.layer_origin.0 {
+            if origin.0 == *self {
+                return std::borrow::Cow::Borrowed(&origin.1);
+            }
+        }
+        std::borrow::Cow::Owned(crate::layer::LayerProject::from_flat(self))
     }
 
     /// Reads the flat model itself from JSON in its own shape (tracks of clips), whatever version
