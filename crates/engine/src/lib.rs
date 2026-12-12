@@ -27,6 +27,7 @@ pub mod frame_rate;
 pub mod karaoke;
 pub mod keyframe;
 pub mod layer;
+pub mod layer_edit;
 pub mod ken_burns;
 pub mod motion_path;
 pub mod project;

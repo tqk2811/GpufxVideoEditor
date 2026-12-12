@@ -1,0 +1,336 @@
+//! The edit commands of the layer model (layer model phase 3): layers, groups, keyframes of the
+//! layer and of the content, trims and splits with their keyframe offsets, durable ids and undo.
+
+mod common;
+
+use common::{clip, t};
+use engine::layer::{ClipContent, ContentFit, ContentProperty, Layer, LayerFrame, LayerId, LayerKind, LayerMotion, LayerProject, LayerProperty, LayerTransition, Track};
+use engine::layer_edit::{self as edit, ClipKey, Edge, EditError, LayerAttributes, LayerHistory, LayerPose};
+use engine::{Keyframe, Output, Time, SUPPORTED_VERSION};
+
+const S: i64 = engine::TICKS_PER_SECOND;
+
+fn output() -> Output {
+    Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }
+}
+
+fn empty() -> LayerProject {
+    LayerProject { version: SUPPORTED_VERSION, output: output(), tracks: vec![Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
+}
+
+/// A project with one video layer of `a.mp4` from 1 s for 4 s, playing the source from 2 s.
+fn one_video() -> (LayerProject, LayerId) {
+    edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("a.mp4", S, 2 * S, 4 * S), None).expect("a video layer")
+}
+
+fn layer(project: &LayerProject, id: LayerId) -> &Layer {
+    edit::find_layer(project, id).expect("the layer is there")
+}
+
+fn key(at: i64, value: f64) -> Keyframe {
+    Keyframe { at: t(at), value, easing: Default::default() }
+}
+
+#[test]
+fn a_clip_layer_wraps_the_clip_and_ids_stay_through_save_and_load() {
+    let (project, first) = one_video();
+    let wrapped = layer(&project, first);
+    assert_eq!((wrapped.start, wrapped.duration), (t(S), t(4 * S)));
+    assert_eq!(wrapped.clips[0].clip.start, Time::ZERO, "the clip counts from the start of its layer");
+    assert_eq!(wrapped.clips[0].content.fit, ContentFit::Contain, "a new video layer shows the whole source");
+    let (project, second) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("b.mp4", 6 * S, 0, S), None).unwrap();
+    // Remove the first: the second keeps its id, and so does a third added after.
+    let project = edit::remove_layer(&project, first).unwrap();
+    let (project, third) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("c.mp4", 8 * S, 0, S), None).unwrap();
+    assert_ne!(third, second);
+    let read = LayerProject::from_json(&project.to_json()).expect("reads back");
+    assert_eq!(read, project, "save and load keep every layer id");
+    assert!(edit::find_layer(&read, second).is_some_and(|l| l.clips[0].clip.source == "b.mp4"));
+}
+
+#[test]
+fn a_layer_refuses_a_clip_of_another_kind_and_locked_tracks_refuse_edits() {
+    let (project, id) = one_video();
+    let error = edit::add_clip(&project, id, engine::edit::text_clip(Time::ZERO, t(S), engine::TextContent::new("x", 40.0))).expect_err("a video layer takes no text");
+    assert!(matches!(error, EditError::WrongLayerKind { id: e, .. } if e == id));
+    let locked = edit::set_track_locked(&project, None, 0, true).unwrap();
+    assert_eq!(edit::set_layer_frame(&locked, id, LayerFrame { width: 0.5, ..LayerFrame::default() }), Err(EditError::TrackLocked { parent: None, track: 0 }));
+}
+
+#[test]
+fn moving_a_layer_in_time_takes_everything_inside_along() {
+    let (project, id) = one_video();
+    let project = edit::set_layer_keyframe(&project, id, LayerProperty::X, t(S), 0.2, None).unwrap();
+    let moved = edit::move_layer_time(&project, id, t(10 * S), None).unwrap();
+    let after = layer(&moved, id);
+    assert_eq!(after.start, t(10 * S));
+    assert_eq!(after.clips, layer(&project, id).clips, "clip times count from the layer");
+    assert_eq!(after.motion, layer(&project, id).motion, "keyframes count from the layer");
+}
+
+#[test]
+fn layer_and_content_keyframes_check_their_time_and_value() {
+    let (project, id) = one_video();
+    assert_eq!(edit::set_layer_keyframe(&project, id, LayerProperty::Scale, t(4 * S), 2.0, None), Err(EditError::OutsideLayer { id, at: t(4 * S) }));
+    assert!(matches!(edit::set_layer_keyframe(&project, id, LayerProperty::Opacity, t(0), 2.0, None), Err(EditError::BadValue { .. })));
+    let k = ClipKey { layer: id, clip: 0 };
+    let project = edit::set_content_keyframe(&project, k, ContentProperty::Zoom, t(S), 1.5, None).unwrap();
+    assert_eq!(layer(&project, id).clips[0].content.keyframes[&ContentProperty::Zoom], vec![key(S, 1.5)]);
+    let project = edit::remove_content_keyframe(&project, k, ContentProperty::Zoom, t(S)).unwrap();
+    assert!(layer(&project, id).clips[0].content.keyframes.is_empty());
+    assert_eq!(edit::remove_layer_keyframe(&project, id, LayerProperty::X, t(0)), Err(EditError::KeyframeNotFound { id, at: t(0) }));
+}
+
+#[test]
+fn trimming_the_start_keeps_keyframes_at_their_project_time() {
+    // Two clips in one layer, so the edge does not drag a single clip.
+    let (project, id) = one_video();
+    let project = edit::add_clip(&project, id, clip("b.mp4", 4 * S, 0, 2 * S)).unwrap();
+    assert_eq!(layer(&project, id).duration, t(6 * S), "a clip past the end grows the layer");
+    let project = edit::set_layer_keyframe(&project, id, LayerProperty::X, t(2 * S), 0.3, None).unwrap();
+    let project = edit::set_content_keyframe(&project, ClipKey { layer: id, clip: 0 }, ContentProperty::PanX, t(2 * S), 0.4, None).unwrap();
+    let trimmed = edit::trim_layer(&project, id, Edge::Start, t(2 * S)).unwrap();
+    let after = layer(&trimmed, id);
+    assert_eq!((after.start, after.duration), (t(2 * S), t(5 * S)));
+    assert_eq!(after.motion.keyframes[&LayerProperty::X], vec![key(S, 0.3)], "the layer keyframe stays at 3 s on the project");
+    let first = &after.clips[0];
+    assert_eq!((first.clip.start, first.clip.duration, first.clip.source_in), (Time::ZERO, t(3 * S), t(3 * S)), "the clip is cut with the layer");
+    assert_eq!(first.content.keyframes[&ContentProperty::PanX], vec![key(S, 0.4)], "the content keyframe stays at 3 s on the project");
+    assert_eq!(after.clips[1].clip.start, t(3 * S));
+}
+
+#[test]
+fn the_edge_of_a_one_clip_layer_drags_the_clip() {
+    let (project, id) = one_video();
+    // The clip plays the source from 2 s, so the start goes back at most 2 s.
+    let out = edit::trim_layer(&project, id, Edge::Start, t(0)).unwrap();
+    let after = layer(&out, id);
+    assert_eq!((after.start, after.duration), (t(0), t(5 * S)));
+    assert_eq!((after.clips[0].clip.start, after.clips[0].clip.duration, after.clips[0].clip.source_in), (Time::ZERO, t(5 * S), t(S)));
+    let longer = edit::trim_layer(&project, id, Edge::End, t(7 * S)).unwrap();
+    assert_eq!(layer(&longer, id).clips[0].clip.duration, t(6 * S));
+    assert_eq!(layer(&longer, id).duration, t(6 * S));
+}
+
+#[test]
+fn splitting_a_layer_gives_each_part_its_clips_and_keyframes() {
+    let (project, id) = one_video();
+    let project = edit::set_layer_keyframe(&project, id, LayerProperty::Rotation, t(0), 0.0, None).unwrap();
+    let project = edit::set_layer_keyframe(&project, id, LayerProperty::Rotation, t(3 * S), 90.0, None).unwrap();
+    let project = edit::set_content_keyframe(&project, ClipKey { layer: id, clip: 0 }, ContentProperty::Zoom, t(3 * S), 2.0, None).unwrap();
+    let (split, right) = edit::split_layer(&project, id, t(3 * S)).unwrap();
+    let (l, r) = (layer(&split, id), layer(&split, right));
+    assert_eq!((l.start, l.duration, r.start, r.duration), (t(S), t(2 * S), t(3 * S), t(2 * S)));
+    assert_eq!(r.frame, l.frame);
+    assert_eq!(r.motion.keyframes[&LayerProperty::Rotation], vec![key(-2 * S, 0.0), key(S, 90.0)], "the right part's keyframes shift by the cut");
+    assert_eq!(l.motion.keyframes[&LayerProperty::Rotation], project_layer_keys(&project, id));
+    assert_eq!(r.clips[0].clip.start, Time::ZERO);
+    assert_eq!(r.clips[0].clip.source_in, t(4 * S));
+    assert_eq!(r.clips[0].content.keyframes[&ContentProperty::Zoom], vec![key(S, 2.0)]);
+    assert!(right.0 > id.0, "the right part gets a new id");
+}
+
+fn project_layer_keys(project: &LayerProject, id: LayerId) -> Vec<Keyframe> {
+    layer(project, id).motion.keyframes[&LayerProperty::Rotation].clone()
+}
+
+#[test]
+fn splitting_at_several_times_makes_a_layer_per_part() {
+    let (project, id) = one_video();
+    let (split, parts) = edit::split_layer_at_times(&project, id, &[t(4 * S), t(2 * S)]).unwrap();
+    assert_eq!(parts.len(), 3);
+    let starts: Vec<Time> = parts.iter().map(|p| layer(&split, *p).start).collect();
+    assert_eq!(starts, vec![t(S), t(2 * S), t(4 * S)]);
+}
+
+#[test]
+fn a_slower_clip_grows_its_layer_and_ripples_the_later_layers() {
+    let (project, id) = one_video();
+    let (project, later) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("b.mp4", 5 * S, 0, S), None).unwrap();
+    let slow = edit::set_clip_speed(&project, ClipKey { layer: id, clip: 0 }, 0.5).unwrap();
+    assert_eq!(layer(&slow, id).duration, t(8 * S));
+    assert_eq!(layer(&slow, later).start, t(9 * S), "the next layer moves by as much");
+}
+
+fn two_layers_on_two_tracks() -> (LayerProject, LayerId, LayerId) {
+    let (project, video) = one_video();
+    let (project, track) = edit::add_track(&project, None).unwrap();
+    let (project, sticker) = edit::add_clip_layer(&project, LayerKind::Sticker, None, track, clip("s.png", 2 * S, 0, S), Some(1.0)).unwrap();
+    let motion = LayerMotion { x: 0.3, rotation: 20.0, ..LayerMotion::default() };
+    let project = edit::set_layer_motion(&project, sticker, motion).unwrap();
+    (project, video, sticker)
+}
+
+#[test]
+fn grouping_keeps_the_picture() {
+    let (project, video, sticker) = two_layers_on_two_tracks();
+    let (grouped, group) = edit::group_layers(&project, &[video, sticker]).unwrap();
+    let g = layer(&grouped, group);
+    assert!(g.is_group());
+    assert_eq!((g.start, g.duration), (t(S), t(4 * S)));
+    assert_eq!(g.frame, LayerFrame::default(), "the group is as large as the parent frame");
+    assert_eq!(g.motion, LayerMotion::default(), "and does not move");
+    assert_eq!(g.tracks.len(), 2, "each track of the layers becomes a track of the group, in order");
+    assert_eq!(g.tracks[0].layers[0].id, video);
+    assert_eq!(g.tracks[1].layers[0].id, sticker);
+    for id in [video, sticker] {
+        let (before, after) = (layer(&project, id), layer(&grouped, id));
+        assert_eq!((&before.frame, &before.motion, &before.clips), (&after.frame, &after.motion, &after.clips), "the frame and the motion of each layer stay");
+        assert_eq!(after.start.saturating_add(g.start), before.start, "times count from the group");
+    }
+    assert_eq!(edit::layer_place(&grouped, video).unwrap().parent, Some(group));
+    // Ungrouping gives the layers back as they were.
+    let back = edit::ungroup(&grouped, group).unwrap();
+    for id in [video, sticker] {
+        assert_eq!(layer(&back, id), layer(&project, id));
+    }
+}
+
+#[test]
+fn ungrouping_folds_the_opacity_and_refuses_what_would_change_the_picture() {
+    let (project, video, sticker) = two_layers_on_two_tracks();
+    let (grouped, group) = edit::group_layers(&project, &[video, sticker]).unwrap();
+    let faded = edit::set_layer_motion(&grouped, group, LayerMotion { opacity: 0.5, ..LayerMotion::default() }).unwrap();
+    let back = edit::ungroup(&faded, group).unwrap();
+    assert_eq!(layer(&back, video).motion.opacity, 0.5);
+    let turned = edit::set_layer_motion(&grouped, group, LayerMotion { rotation: 10.0, ..LayerMotion::default() }).unwrap();
+    assert_eq!(edit::ungroup(&turned, group), Err(EditError::UngroupRefused { id: group, field: "motion" }));
+    let small = edit::set_layer_frame(&grouped, group, LayerFrame { width: 0.5, ..LayerFrame::default() }).unwrap();
+    assert_eq!(edit::ungroup(&small, group), Err(EditError::UngroupRefused { id: group, field: "frame" }));
+    assert_eq!(edit::ungroup(&grouped, video), Err(EditError::NotGroup { id: video }));
+}
+
+#[test]
+fn a_group_cannot_go_into_itself_and_groups_take_siblings_only() {
+    let (project, video, sticker) = two_layers_on_two_tracks();
+    let (grouped, group) = edit::group_layers(&project, &[video]).unwrap();
+    assert_eq!(edit::move_layer(&grouped, group, Some(group), 0), Err(EditError::IntoItself { id: group, parent: group }));
+    assert_eq!(edit::group_layers(&grouped, &[video, sticker]), Err(EditError::NotSiblings { ids: vec![video, sticker] }));
+    // A layer moves into the group onto a new track of it.
+    let (grouped, inner) = edit::add_track(&grouped, Some(group)).unwrap();
+    let moved = edit::move_layer(&grouped, sticker, Some(group), inner).unwrap();
+    assert_eq!(edit::layer_place(&moved, sticker).unwrap().parent, Some(group));
+}
+
+#[test]
+fn a_transition_in_the_way_is_refused_with_the_layer() {
+    let (project, first) = one_video();
+    let (mut project, second) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("b.mp4", 5 * S, 0, S), None).unwrap();
+    project.tracks[0].transitions.push(LayerTransition { after_layer: first, package: "fade".into(), duration: t(S / 2), params: Default::default() });
+    assert_eq!(edit::move_layer_time(&project, second, t(7 * S), None), Err(EditError::TransitionInTheWay { id: second }));
+    assert_eq!(edit::group_layers(&project, &[first]), Err(EditError::TransitionInTheWay { id: first }));
+    // The transition after a split layer follows its right part.
+    let (split, right) = edit::split_layer(&project, first, t(3 * S)).unwrap();
+    assert_eq!(split.tracks[0].transitions[0].after_layer, right);
+}
+
+#[test]
+fn splitting_a_group_splits_the_layers_inside() {
+    let (project, video, sticker) = two_layers_on_two_tracks();
+    let (grouped, group) = edit::group_layers(&project, &[video, sticker]).unwrap();
+    let (split, right) = edit::split_layer(&grouped, group, t(4 * S)).unwrap();
+    let (l, r) = (layer(&split, group), layer(&split, right));
+    assert_eq!((l.duration, r.start, r.duration), (t(3 * S), t(4 * S), t(S)));
+    assert_eq!(r.tracks[0].layers.len(), 1, "the video goes on in the right group");
+    assert_eq!(r.tracks[0].layers[0].start, Time::ZERO);
+    assert!(r.tracks[1].layers.is_empty(), "the sticker ended before the cut");
+    assert!(LayerProject::from_json(&split.to_json()).is_ok());
+}
+
+#[test]
+fn trimming_a_group_trims_the_layers_inside() {
+    let (project, video, sticker) = two_layers_on_two_tracks();
+    let (grouped, group) = edit::group_layers(&project, &[video, sticker]).unwrap();
+    let trimmed = edit::trim_layer(&grouped, group, Edge::Start, t(3 * S)).unwrap();
+    let g = layer(&trimmed, group);
+    assert_eq!((g.start, g.duration), (t(3 * S), t(2 * S)));
+    assert!(edit::find_layer(&trimmed, sticker).is_none(), "the sticker ended at 3 s, so it is trimmed away");
+    let v = layer(&trimmed, video);
+    assert_eq!((v.start, v.duration, v.clips[0].clip.source_in), (Time::ZERO, t(2 * S), t(4 * S)));
+}
+
+#[test]
+fn face_censors_come_in_a_group_with_their_video() {
+    let (project, video) = one_video();
+    let mut censor = clip(engine::CENSOR_SOURCE, 0, 0, 2 * S);
+    censor.censor = Some(engine::CensorContent::default());
+    let frame = LayerFrame { width: 0.2, aspect: Some(1.0), ..LayerFrame::default() };
+    let (with, group, censors) = edit::add_censor_group(&project, video, vec![edit::CensorLayer { clip: censor, frame: frame.clone(), motion: LayerMotion::default() }]).unwrap();
+    assert_eq!(edit::layer_place(&with, video).unwrap().parent, Some(group));
+    assert_eq!(censors.len(), 1);
+    let c = layer(&with, censors[0]);
+    assert_eq!((c.kind, &c.frame), (LayerKind::Sticker, &frame));
+    assert_eq!(edit::layer_place(&with, censors[0]).unwrap().track, 1, "the censor is above the video");
+}
+
+#[test]
+fn ken_burns_becomes_content_keyframes() {
+    let (project, id) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("photo.jpg", 0, 0, 3 * S), None).unwrap();
+    let k = ClipKey { layer: id, clip: 0 };
+    let out = edit::set_content_ken_burns(&project, k, engine::KenBurnsPreset::ZoomIn, 0.2, 1, 1.0).unwrap();
+    let content = &layer(&out, id).clips[0].content;
+    assert_eq!(content.fit, ContentFit::Cover);
+    let zoom = &content.keyframes[&ContentProperty::Zoom];
+    assert!((zoom[0].value - 1.0).abs() < 1e-9 && (zoom[1].value - 1.2).abs() < 1e-9, "{zoom:?}");
+    assert!(content.keyframes[&ContentProperty::PanX].iter().all(|k| (k.value - 0.5).abs() < 1e-9), "a zoom in stays centred");
+    assert!(layer(&out, id).motion.keyframes.is_empty(), "the layer does not move");
+    let (video, vid) = one_video();
+    assert_eq!(edit::set_content_ken_burns(&video, ClipKey { layer: vid, clip: 0 }, engine::KenBurnsPreset::ZoomIn, 0.2, 1, 1.0), Err(EditError::NotImage { key: ClipKey { layer: vid, clip: 0 } }));
+}
+
+#[test]
+fn baking_a_follow_writes_layer_keyframes() {
+    let (project, id) = one_video();
+    let link = engine::TrackLink { track_id: 1, anchor_source_time: Time::ZERO, follow_scale: false, follow_rotation: true, smooth: 0.0 };
+    let follow = engine::layer::LayerFollow { link, ref_layer: id, ref_clip: 0, offset: [0.0, 0.0], follow_distance_scale: false, perspective: false };
+    let project = edit::set_layer_follow(&project, id, Some(follow)).unwrap();
+    let baked = edit::bake_layer_follow(&project, id, |at| Some(LayerPose { x: 0.5 + at.ticks() as f64 / (100.0 * S as f64), y: 0.4, scale: 1.0, rotation: 5.0 })).unwrap();
+    let motion = &layer(&baked, id).motion;
+    assert!(motion.follow.is_none());
+    assert_eq!(motion.keyframes[&LayerProperty::X].len(), 120, "a keyframe per output frame of the 4 s layer");
+    assert!(motion.keyframes.contains_key(&LayerProperty::Rotation) && !motion.keyframes.contains_key(&LayerProperty::Scale));
+    assert_eq!(edit::bake_layer_follow(&baked, id, |_| None), Err(EditError::NotFollowing { id }));
+}
+
+#[test]
+fn pasting_layer_attributes_reports_what_it_leaves_out() {
+    let (project, video, sticker) = two_layers_on_two_tracks();
+    let (project, text) = edit::add_layer(&project, LayerKind::Text, None, 1, t(4 * S), t(S)).unwrap();
+    let parts = LayerAttributes { motion: true, frame: true, effects: true };
+    let (pasted, skipped) = edit::paste_layer_attributes(&project, text, &[video, text], parts).unwrap();
+    assert!(!layer(&pasted, video).frame.auto_size);
+    assert_eq!(skipped.len(), 2, "{skipped:?}");
+    assert_eq!((skipped[0].id, skipped[0].part), (video, "frame.auto_size"));
+    assert_eq!((skipped[1].id, skipped[1].part), (text, "all"));
+    let (pasted, _) = edit::paste_layer_attributes(&project, sticker, &[video], LayerAttributes { motion: true, ..Default::default() }).unwrap();
+    assert_eq!(layer(&pasted, video).motion, layer(&project, sticker).motion);
+    let content = ClipContent { zoom: 2.0, ..ClipContent::default() };
+    let project = edit::set_clip_content(&project, ClipKey { layer: sticker, clip: 0 }, content.clone()).unwrap();
+    let pasted = edit::paste_clip_content(&project, ClipKey { layer: sticker, clip: 0 }, &[ClipKey { layer: video, clip: 0 }]).unwrap();
+    assert_eq!(layer(&pasted, video).clips[0].content, content);
+}
+
+#[test]
+fn every_command_is_one_undo_step() {
+    let (project, id) = one_video();
+    let mut history = LayerHistory::new(project.clone(), 10);
+    history.apply(|p| edit::set_layer_keyframe(p, id, LayerProperty::X, t(0), 0.1, None)).unwrap();
+    history.apply(|p| edit::split_layer(p, id, t(3 * S)).map(|(p, _)| p)).unwrap();
+    assert!(history.apply(|p| edit::trim_layer(p, id, Edge::End, t(0))).is_err(), "a refused command adds no step");
+    assert!(history.undo());
+    assert_eq!(layer(history.current(), id).duration, t(4 * S));
+    assert!(history.undo());
+    assert_eq!(history.current(), &project);
+    assert!(!history.undo());
+    assert!(history.redo());
+    assert!(layer(history.current(), id).motion.keyframes.contains_key(&LayerProperty::X));
+}
+
+#[test]
+fn audio_tracks_take_clips_apart_from_layers() {
+    let (project, track) = edit::add_audio_track(&empty()).unwrap();
+    let project = edit::add_audio_clip(&project, track, clip("music.mp3", 0, 0, 5 * S)).unwrap();
+    assert_eq!(project.audio_tracks[track].clips.len(), 1);
+    let project = edit::remove_audio_clip(&project, edit::AudioClipKey { track, clip: 0 }).unwrap();
+    assert!(project.audio_tracks[track].clips.is_empty());
+}

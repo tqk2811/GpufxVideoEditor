@@ -1,0 +1,1603 @@
+//! Edit commands of the layer model (layer model phase 3, see `docs/plans/spec-layer-model-vi.md`
+//! "Thao tác sửa và undo" and the rules in `docs/designs/LayerRules-vi.md`).
+//!
+//! Every command takes a [`LayerProject`] and returns a new one, or an [`EditError`] naming the
+//! layer and why; the input is never changed, so one command is one undo step ([`LayerHistory`]).
+//! Layers are named by their durable [`LayerId`], never by an index: the ids stay through every
+//! edit and through saving and loading ([`LayerProject::to_json`] / [`LayerProject::from_json`]).
+//! A new layer gets the id after the largest in the project.
+//!
+//! Time: every time inside a layer (its clips, its keyframes and path, the layers of a group)
+//! counts from the start of the layer, so moving a layer moves everything in it. Trimming or
+//! splitting a layer keeps every keyframe at its place on the project: the times inside are
+//! shifted by what the start moved.
+//!
+//! Clip-level work that the flat model already does right (trimming a clip against its source,
+//! splitting it with its fades, holds and karaoke, changing its speed) runs through
+//! [`crate::edit`] on a one-track flat project of the clips of one layer, and the result goes back
+//! into the layer. Its refusals come back as [`EditError::Clip`] with the layer id.
+
+use crate::edit::EditError as FlatEditError;
+use crate::keyframe::{sample_keyframes, upsert_keyframe, Easing, Keyframe};
+use crate::ken_burns::{plan as ken_burns_plan, KenBurnsPreset, MAX_KEN_BURNS_STRENGTH};
+use crate::layer::{validate_layers, AudioTrack, ClipContent, ContentFit, ContentProperty, Layer, LayerClip, LayerError, LayerFollow, LayerFrame, LayerId, LayerKind, LayerMotion, LayerProject, LayerProperty, Track};
+use crate::motion_path::MotionPath;
+use crate::project::{Clip, Effect, Output, Project, Track as FlatTrack, TrackKind, SUPPORTED_VERSION};
+use crate::render::ClipKey as FlatClipKey;
+use crate::time::{Time, TICKS_PER_SECOND};
+use crate::tracking::TrackLock;
+use std::collections::VecDeque;
+use std::fmt;
+
+/// A clip inside a layer: the layer's id and the index of the clip in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClipKey {
+    pub layer: LayerId,
+    pub clip: usize,
+}
+
+/// A clip of a sound track: the index of the track in [`LayerProject::audio_tracks`] and of the
+/// clip in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AudioClipKey {
+    pub track: usize,
+    pub clip: usize,
+}
+
+/// Which edge of a layer [`trim_layer`] moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Start,
+    End,
+}
+
+/// Why a layer edit was refused. The input project is unchanged in every case.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditError {
+    /// No layer has this id.
+    LayerNotFound { id: LayerId },
+    /// The parent (the project with `None`, else a group) has no track with this index.
+    TrackNotFound { parent: Option<LayerId>, track: usize },
+    /// No sound track has this index.
+    AudioTrackNotFound { track: usize },
+    /// The layer has no clip with this index.
+    ClipNotFound { key: ClipKey },
+    /// The sound track has no clip with this index.
+    AudioClipNotFound { key: AudioClipKey },
+    /// The layer is no group, so it holds no tracks.
+    NotGroup { id: LayerId },
+    /// The layer is a group, so it holds no clips.
+    IsGroup { id: LayerId },
+    /// A layer of this kind does not take a clip of this source.
+    WrongLayerKind { id: LayerId, kind: LayerKind, source: String },
+    /// The track (or the track of a group above it) is locked.
+    TrackLocked { parent: Option<LayerId>, track: usize },
+    /// The layer would overlap another layer of the track.
+    Overlap { parent: Option<LayerId>, track: usize, id: LayerId, start: Time, end: Time },
+    /// A group cannot go inside itself or inside one of its own layers.
+    IntoItself { id: LayerId, parent: LayerId },
+    /// The layers to group do not all sit under the same parent.
+    NotSiblings { ids: Vec<LayerId> },
+    /// No layer was given to group, or one was given twice.
+    NothingToGroup,
+    /// A transition touches the layer; the command would cut it loose. Remove it first.
+    TransitionInTheWay { id: LayerId },
+    /// The group cannot be undone without changing the picture: `field` of the group (its frame,
+    /// motion, effects...) has no place on its layers.
+    UngroupRefused { id: LayerId, field: &'static str },
+    /// The time is not inside the layer (or, for a cut, not strictly inside it).
+    OutsideLayer { id: LayerId, at: Time },
+    /// The time is not inside the clip.
+    OutsideClip { key: ClipKey, at: Time },
+    /// There is no keyframe at this time.
+    KeyframeNotFound { id: LayerId, at: Time },
+    /// A value is out of its limits.
+    BadValue { id: LayerId, field: String, problem: String },
+    /// The layer follows no motion track.
+    NotFollowing { id: LayerId },
+    /// The follow pins the corners in perspective, which keyframes cannot hold.
+    BakePerspective { id: LayerId },
+    /// The pose of the follow is unknown at this time (layer-local).
+    NoPose { id: LayerId, at: Time },
+    /// Ken Burns moves a still image, not video, text or a censor box.
+    NotImage { key: ClipKey },
+    /// The Ken Burns strength is not from 0 to [`MAX_KEN_BURNS_STRENGTH`].
+    KenBurnsStrength { strength: f64 },
+    /// The project has no motion track with this id on the source of the clip.
+    MotionTrackNotFound { id: u32 },
+    /// A clip-level edit of the clips of `layer` was refused; `error` names the clip by its index
+    /// in the layer (its `track` is always 0).
+    Clip { layer: LayerId, error: FlatEditError },
+    /// The result has problems (see [`validate_layers`]).
+    Invalid(Vec<LayerError>),
+}
+
+impl fmt::Display for EditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let place = |parent: &Option<LayerId>, track: &usize| match parent {
+            Some(parent) => format!("group {parent}, track {track}"),
+            None => format!("track {track}"),
+        };
+        match self {
+            EditError::LayerNotFound { id } => write!(f, "layer {id}: no such layer"),
+            EditError::TrackNotFound { parent, track } => write!(f, "{}: no such track", place(parent, track)),
+            EditError::AudioTrackNotFound { track } => write!(f, "audio track {track}: no such track"),
+            EditError::ClipNotFound { key } => write!(f, "layer {}, clip {}: no such clip", key.layer, key.clip),
+            EditError::AudioClipNotFound { key } => write!(f, "audio track {}, clip {}: no such clip", key.track, key.clip),
+            EditError::NotGroup { id } => write!(f, "layer {id}: not a group"),
+            EditError::IsGroup { id } => write!(f, "layer {id}: a group holds layers, not clips"),
+            EditError::WrongLayerKind { id, kind, source } => write!(f, "layer {id}: a {} layer does not take `{source}`", kind.name()),
+            EditError::TrackLocked { parent, track } => write!(f, "{}: locked", place(parent, track)),
+            EditError::Overlap { parent, track, id, start, end } => write!(f, "layer {id}: {start}..{end} overlaps another layer on {}", place(parent, track)),
+            EditError::IntoItself { id, parent } => write!(f, "layer {id}: cannot go into group {parent}, which is itself or inside it"),
+            EditError::NotSiblings { ids } => {
+                let ids: Vec<String> = ids.iter().map(LayerId::to_string).collect();
+                write!(f, "layers {}: not all under the same parent", ids.join(", "))
+            }
+            EditError::NothingToGroup => write!(f, "no layer to group, or a layer named twice"),
+            EditError::TransitionInTheWay { id } => write!(f, "layer {id}: a transition touches it; remove the transition first"),
+            EditError::UngroupRefused { id, field } => write!(f, "group {id}: its {field} cannot move onto its layers, so ungrouping would change the picture"),
+            EditError::OutsideLayer { id, at } => write!(f, "layer {id}: {at} is not inside the layer"),
+            EditError::OutsideClip { key, at } => write!(f, "layer {}, clip {}: {at} is not inside the clip", key.layer, key.clip),
+            EditError::KeyframeNotFound { id, at } => write!(f, "layer {id}: no keyframe at {at}"),
+            EditError::BadValue { id, field, problem } => write!(f, "layer {id}, {field}: {problem}"),
+            EditError::NotFollowing { id } => write!(f, "layer {id}: follows no motion track"),
+            EditError::BakePerspective { id } => write!(f, "layer {id}: a follow in perspective has no keyframes"),
+            EditError::NoPose { id, at } => write!(f, "layer {id}: the follow has no pose at {at}"),
+            EditError::NotImage { key } => write!(f, "layer {}, clip {}: Ken Burns moves a still image", key.layer, key.clip),
+            EditError::KenBurnsStrength { strength } => write!(f, "Ken Burns strength {strength} is not within 0..{MAX_KEN_BURNS_STRENGTH}"),
+            EditError::MotionTrackNotFound { id } => write!(f, "motion track {id}: not found on the source of the clip"),
+            EditError::Clip { layer, error } => write!(f, "layer {layer}: {error}"),
+            EditError::Invalid(errors) => {
+                let errors: Vec<String> = errors.iter().map(LayerError::to_string).collect();
+                write!(f, "{}", errors.join("; "))
+            }
+        }
+    }
+}
+
+impl std::error::Error for EditError {}
+
+// ---------------------------------------------------------------------------------------------
+// Finding layers.
+
+/// Where a layer sits: its parent (`None` for the project), the track and the index in it, and
+/// whether that track or a track of a group above it is locked (with the first locked place).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerPlace {
+    pub parent: Option<LayerId>,
+    pub track: usize,
+    pub index: usize,
+    locked: Option<(Option<LayerId>, usize)>,
+}
+
+fn find_in(tracks: &[Track], id: LayerId, parent: Option<LayerId>, locked: Option<(Option<LayerId>, usize)>) -> Option<LayerPlace> {
+    for (t, track) in tracks.iter().enumerate() {
+        let locked = locked.or(track.locked.then_some((parent, t)));
+        for (index, layer) in track.layers.iter().enumerate() {
+            if layer.id == id {
+                return Some(LayerPlace { parent, track: t, index, locked });
+            }
+            if let Some(found) = find_in(&layer.tracks, id, Some(layer.id), locked) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Where layer `id` sits.
+pub fn layer_place(project: &LayerProject, id: LayerId) -> Option<LayerPlace> {
+    find_in(&project.tracks, id, None, None)
+}
+
+/// Layer `id`, wherever it is.
+pub fn find_layer(project: &LayerProject, id: LayerId) -> Option<&Layer> {
+    fn walk(tracks: &[Track], id: LayerId) -> Option<&Layer> {
+        tracks.iter().flat_map(|track| &track.layers).find_map(|layer| if layer.id == id { Some(layer) } else { walk(&layer.tracks, id) })
+    }
+    walk(&project.tracks, id)
+}
+
+fn walk_mut(tracks: &mut [Track], id: LayerId) -> Option<&mut Layer> {
+    for track in tracks.iter_mut() {
+        for layer in track.layers.iter_mut() {
+            if layer.id == id {
+                return Some(layer);
+            }
+            if let Some(found) = walk_mut(&mut layer.tracks, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn layer_mut(project: &mut LayerProject, id: LayerId) -> Result<&mut Layer, EditError> {
+    walk_mut(&mut project.tracks, id).ok_or(EditError::LayerNotFound { id })
+}
+
+fn layer_ref(project: &LayerProject, id: LayerId) -> Result<&Layer, EditError> {
+    find_layer(project, id).ok_or(EditError::LayerNotFound { id })
+}
+
+/// The place of layer `id`, refused when it is locked.
+fn writable(project: &LayerProject, id: LayerId) -> Result<LayerPlace, EditError> {
+    let place = layer_place(project, id).ok_or(EditError::LayerNotFound { id })?;
+    match place.locked {
+        Some((parent, track)) => Err(EditError::TrackLocked { parent, track }),
+        None => Ok(place),
+    }
+}
+
+fn tracks_mut(project: &mut LayerProject, parent: Option<LayerId>) -> Result<&mut Vec<Track>, EditError> {
+    match parent {
+        None => Ok(&mut project.tracks),
+        Some(id) => {
+            let layer = layer_mut(project, id)?;
+            if !layer.is_group() {
+                return Err(EditError::NotGroup { id });
+            }
+            Ok(&mut layer.tracks)
+        }
+    }
+}
+
+/// Whether the tracks of `parent` may change: the parent itself is not on a locked track.
+fn parent_writable(project: &LayerProject, parent: Option<LayerId>) -> Result<(), EditError> {
+    if let Some(id) = parent {
+        writable(project, id)?;
+        if !layer_ref(project, id)?.is_group() {
+            return Err(EditError::NotGroup { id });
+        }
+    }
+    Ok(())
+}
+
+fn track_writable(project: &mut LayerProject, parent: Option<LayerId>, track: usize) -> Result<&mut Track, EditError> {
+    let target = tracks_mut(project, parent)?.get_mut(track).ok_or(EditError::TrackNotFound { parent, track })?;
+    if target.locked {
+        return Err(EditError::TrackLocked { parent, track });
+    }
+    Ok(target)
+}
+
+/// The id after the largest in the project.
+pub fn next_layer_id(project: &LayerProject) -> LayerId {
+    LayerId(project.max_layer_id() + 1)
+}
+
+fn finish(project: LayerProject) -> Result<LayerProject, EditError> {
+    let errors = validate_layers(&project);
+    if errors.is_empty() {
+        Ok(project)
+    } else {
+        Err(EditError::Invalid(errors))
+    }
+}
+
+/// Puts `layer` into `track` in start order, refused when it overlaps a layer there.
+fn insert_layer(track: &mut Track, layer: Layer, parent: Option<LayerId>, index: usize) -> Result<(), EditError> {
+    let end = layer.end().unwrap_or(Time::MAX);
+    if track.layers.iter().any(|other| other.start < end && other.end().unwrap_or(Time::MAX) > layer.start) {
+        return Err(EditError::Overlap { parent, track: index, id: layer.id, start: layer.start, end });
+    }
+    let at = track.layers.partition_point(|other| other.start < layer.start);
+    track.layers.insert(at, layer);
+    Ok(())
+}
+
+/// Whether a transition of `track` touches layer `id` (after it, or after the layer before it).
+fn touches_transition(track: &Track, id: LayerId) -> bool {
+    let Some(at) = track.layers.iter().position(|layer| layer.id == id) else {
+        return false;
+    };
+    let before = at.checked_sub(1).map(|i| track.layers[i].id);
+    track.transitions.iter().any(|tr| tr.after_layer == id || Some(tr.after_layer) == before)
+}
+
+/// Takes layer `id` out of its track, with the transitions touching it.
+fn take_layer(project: &mut LayerProject, place: LayerPlace) -> Result<Layer, EditError> {
+    let track = &mut tracks_mut(project, place.parent)?[place.track];
+    let layer = track.layers.remove(place.index);
+    let before = place.index.checked_sub(1).map(|i| track.layers[i].id);
+    track.transitions.retain(|tr| tr.after_layer != layer.id && Some(tr.after_layer) != before);
+    Ok(layer)
+}
+
+/// Every layer id inside `layer` (not its own).
+fn ids_inside(layer: &Layer, ids: &mut Vec<LayerId>) {
+    for child in layer.tracks.iter().flat_map(|track| &track.layers) {
+        ids.push(child.id);
+        ids_inside(child, ids);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shifting time inside a layer.
+
+fn shift_keys(keys: &mut [Keyframe], delta: Time) {
+    for key in keys {
+        key.at = key.at.saturating_add(delta);
+    }
+}
+
+fn seconds(time: Time) -> f64 {
+    time.ticks() as f64 / TICKS_PER_SECOND as f64
+}
+
+/// Shifts the keyframes and the path of `motion` by `delta`, for a layer of `length` whose start
+/// moves by `-delta` while its motion keeps its place on the project. The path keeps its span.
+fn shift_motion(motion: &mut LayerMotion, delta: Time, length: Time) {
+    for keys in motion.keyframes.values_mut() {
+        shift_keys(keys, delta);
+    }
+    if let Some(path) = motion.path.as_mut() {
+        path.span = Some(path.local_time(0.0, seconds(length)).1);
+        path.origin = path.local_time(0.0, 0.0).0 - seconds(delta);
+    }
+}
+
+fn shift_effects(effects: &mut [Effect], delta: Time) {
+    for effect in effects {
+        for keys in effect.keyframes.values_mut() {
+            shift_keys(keys, delta);
+        }
+    }
+}
+
+fn shift_content(content: &mut ClipContent, delta: Time) {
+    for keys in content.keyframes.values_mut() {
+        shift_keys(keys, delta);
+    }
+}
+
+/// Moves everything inside `layer` by `delta` (its clips, its keyframes, its path, its child
+/// layers), for a start that moves by `-delta`: what is inside keeps its place on the project.
+fn shift_inside(layer: &mut Layer, delta: Time) {
+    let length = layer.duration;
+    shift_motion(&mut layer.motion, delta, length);
+    shift_effects(&mut layer.effects, delta);
+    for held in &mut layer.clips {
+        held.clip.start = held.clip.start.saturating_add(delta);
+    }
+    for child in layer.tracks.iter_mut().flat_map(|track| &mut track.layers) {
+        child.start = child.start.saturating_add(delta);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The clips of a layer on a flat track.
+
+/// Whether a layer of `kind` takes `clip` (the rule of [`TrackKind::accepts_clip`]; censor and
+/// adjustment clips go in sticker layers, adjustment also in video layers).
+pub fn kind_accepts(kind: LayerKind, clip: &Clip) -> bool {
+    match kind {
+        LayerKind::Video => TrackKind::Video.accepts_clip(clip),
+        LayerKind::Sticker => clip.is_adjustment() || TrackKind::Sticker.accepts_clip(clip),
+        LayerKind::Text | LayerKind::Subtitle => clip.is_text(),
+        LayerKind::Group => false,
+    }
+}
+
+/// A one-track flat project of the clips of `layer`, at their project times (`origin` is the
+/// start of the layer), for the clip-level commands of [`crate::edit`].
+fn clip_project(output: &Output, layer: &Layer) -> Project {
+    let clips: Vec<Clip> = layer.clips.iter().map(|held| Clip { start: held.clip.start.saturating_add(layer.start), ..held.clip.clone() }).collect();
+    let kind = [TrackKind::Video, TrackKind::Sticker, TrackKind::Text].into_iter().find(|kind| clips.iter().all(|clip| kind.accepts_clip(clip))).unwrap_or(TrackKind::Video);
+    Project {
+        version: SUPPORTED_VERSION,
+        output: output.clone(),
+        tracks: vec![FlatTrack { kind, clips, transitions: layer.transitions.clone(), locked: false, hidden: false, subtitle: layer.subtitle.clone() }],
+        markers: Vec::new(),
+        beats: Default::default(),
+        motion_tracks: Vec::new(),
+        template: None,
+    }
+}
+
+fn flat_key(clip: usize) -> FlatClipKey {
+    FlatClipKey { track: 0, clip }
+}
+
+/// Puts the clips of `temp` back into `layer`, whose start is now `start`, with `contents` (one
+/// per clip, in order).
+fn clips_back(layer: &mut Layer, temp: Project, contents: Vec<ClipContent>) {
+    let track = temp.tracks.into_iter().next().expect("a clip project has one track");
+    debug_assert_eq!(track.clips.len(), contents.len());
+    layer.clips = track.clips.into_iter().zip(contents).map(|(clip, content)| LayerClip { clip: Clip { start: clip.start.saturating_sub(layer.start), ..clip }, content }).collect();
+    layer.transitions = track.transitions;
+}
+
+fn clip_error(layer: LayerId) -> impl Fn(FlatEditError) -> EditError {
+    move |error| EditError::Clip { layer, error }
+}
+
+/// Whether `layer` holds one clip that fills it: dragging the edge of such a layer drags the
+/// clip (user decision 11 of 2026-12-13).
+fn one_filling_clip(layer: &Layer) -> bool {
+    layer.clips.len() == 1 && layer.clips[0].clip.start == Time::ZERO && layer.clips[0].clip.duration == layer.duration
+}
+
+/// Grows layer `id` to hold its clips when one now ends past it, and moves the later layers of
+/// its track by as much (ripple, user decision 12 of 2026-12-13). A layer never shrinks here.
+fn fit_layer_to_clips(project: &mut LayerProject, id: LayerId) -> Result<(), EditError> {
+    let place = layer_place(project, id).ok_or(EditError::LayerNotFound { id })?;
+    let track = &mut tracks_mut(project, place.parent)?[place.track];
+    let layer = &mut track.layers[place.index];
+    let end = layer.clips.iter().filter_map(|held| held.clip.end()).max().unwrap_or(Time::ZERO);
+    if end <= layer.duration {
+        return Ok(());
+    }
+    let grow = end.saturating_sub(layer.duration);
+    let old_end = layer.end().unwrap_or(Time::MAX);
+    layer.duration = end;
+    for later in track.layers.iter_mut().skip(place.index + 1) {
+        if later.start >= old_end {
+            later.start = later.start.saturating_add(grow);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tracks.
+
+/// Adds an empty picture track on top of the tracks of `parent` (the project, or a group).
+/// Returns the project and the index of the new track.
+pub fn add_track(project: &LayerProject, parent: Option<LayerId>) -> Result<(LayerProject, usize), EditError> {
+    parent_writable(project, parent)?;
+    let mut next = project.clone();
+    let tracks = tracks_mut(&mut next, parent)?;
+    tracks.push(Track::default());
+    let index = tracks.len() - 1;
+    Ok((finish(next)?, index))
+}
+
+/// Removes track `track` of `parent` with every layer on it.
+pub fn remove_track(project: &LayerProject, parent: Option<LayerId>, track: usize) -> Result<LayerProject, EditError> {
+    parent_writable(project, parent)?;
+    let mut next = project.clone();
+    track_writable(&mut next, parent, track)?;
+    tracks_mut(&mut next, parent)?.remove(track);
+    finish(next)
+}
+
+/// Adds an empty sound track after the others. Returns the project and its index.
+pub fn add_audio_track(project: &LayerProject) -> Result<(LayerProject, usize), EditError> {
+    let mut next = project.clone();
+    next.audio_tracks.push(AudioTrack::default());
+    let index = next.audio_tracks.len() - 1;
+    Ok((finish(next)?, index))
+}
+
+/// Locks or unlocks track `track` of `parent`. Allowed on a locked track.
+pub fn set_track_locked(project: &LayerProject, parent: Option<LayerId>, track: usize, locked: bool) -> Result<LayerProject, EditError> {
+    let mut next = project.clone();
+    tracks_mut(&mut next, parent)?.get_mut(track).ok_or(EditError::TrackNotFound { parent, track })?.locked = locked;
+    finish(next)
+}
+
+/// Hides or shows track `track` of `parent`.
+pub fn set_track_hidden(project: &LayerProject, parent: Option<LayerId>, track: usize, hidden: bool) -> Result<LayerProject, EditError> {
+    let mut next = project.clone();
+    tracks_mut(&mut next, parent)?.get_mut(track).ok_or(EditError::TrackNotFound { parent, track })?.hidden = hidden;
+    finish(next)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layers.
+
+/// Adds an empty layer of `kind` on track `track` of `parent` from `start` for `duration`. A text
+/// layer fits its frame to its text (`auto_size`). Returns the project and the new layer's id.
+pub fn add_layer(project: &LayerProject, kind: LayerKind, parent: Option<LayerId>, track: usize, start: Time, duration: Time) -> Result<(LayerProject, LayerId), EditError> {
+    parent_writable(project, parent)?;
+    let id = next_layer_id(project);
+    let mut layer = Layer::new(id, kind, start, duration);
+    layer.frame.auto_size = kind == LayerKind::Text;
+    let mut next = project.clone();
+    insert_layer(track_writable(&mut next, parent, track)?, layer, parent, track)?;
+    Ok((finish(next)?, id))
+}
+
+/// Adds a layer of `kind` wrapping `clip` on track `track` of `parent`: the layer starts where the
+/// clip starts (`clip.start` is a time of the parent) and lasts as long. Video and image layers
+/// fill the parent frame and show the whole source (`fit: contain`); a sticker layer gets the
+/// shape of its source (`source_aspect`, width over height) at the width of the parent frame; a
+/// text layer fits its frame to its text (user decision 1 of 2026-12-13).
+pub fn add_clip_layer(project: &LayerProject, kind: LayerKind, parent: Option<LayerId>, track: usize, clip: Clip, source_aspect: Option<f64>) -> Result<(LayerProject, LayerId), EditError> {
+    parent_writable(project, parent)?;
+    let id = next_layer_id(project);
+    if !kind_accepts(kind, &clip) {
+        return Err(EditError::WrongLayerKind { id, kind, source: clip.source.clone() });
+    }
+    let mut layer = Layer::new(id, kind, clip.start, clip.duration);
+    let mut content = ClipContent { fit: ContentFit::Contain, ..ClipContent::default() };
+    match kind {
+        LayerKind::Sticker => {
+            layer.frame.aspect = source_aspect.filter(|aspect| aspect.is_finite() && *aspect > 0.0);
+        }
+        LayerKind::Text => {
+            layer.frame.auto_size = true;
+            content.fit = ContentFit::Cover;
+        }
+        _ => {}
+    }
+    layer.clips.push(LayerClip { clip: Clip { start: Time::ZERO, ..clip }, content });
+    let mut next = project.clone();
+    insert_layer(track_writable(&mut next, parent, track)?, layer, parent, track)?;
+    Ok((finish(next)?, id))
+}
+
+/// Removes layer `id` (a group with everything in it) and the transitions touching it.
+pub fn remove_layer(project: &LayerProject, id: LayerId) -> Result<LayerProject, EditError> {
+    let place = writable(project, id)?;
+    let mut next = project.clone();
+    take_layer(&mut next, place)?;
+    finish(next)
+}
+
+/// Moves layer `id`, keeping its times, onto track `track` of `parent` (the project or a group,
+/// at any depth). A group cannot go into itself. Refused when a transition touches the layer.
+pub fn move_layer(project: &LayerProject, id: LayerId, parent: Option<LayerId>, track: usize) -> Result<LayerProject, EditError> {
+    let place = writable(project, id)?;
+    if let Some(target) = parent {
+        let mut inside = vec![id];
+        ids_inside(layer_ref(project, id)?, &mut inside);
+        if inside.contains(&target) {
+            return Err(EditError::IntoItself { id, parent: target });
+        }
+    }
+    parent_writable(project, parent)?;
+    if touches_transition(&tracks_of(project, place.parent)?[place.track], id) {
+        return Err(EditError::TransitionInTheWay { id });
+    }
+    let mut next = project.clone();
+    let layer = take_layer(&mut next, place)?;
+    insert_layer(track_writable(&mut next, parent, track)?, layer, parent, track)?;
+    finish(next)
+}
+
+fn tracks_of(project: &LayerProject, parent: Option<LayerId>) -> Result<&Vec<Track>, EditError> {
+    match parent {
+        None => Ok(&project.tracks),
+        Some(id) => Ok(&layer_ref(project, id)?.tracks),
+    }
+}
+
+/// Moves layer `id` to start at `start` (a time of its parent), on track `track` of the same
+/// parent when given. Everything inside moves with it, as its times count from its start.
+/// Refused when a transition touches the layer.
+pub fn move_layer_time(project: &LayerProject, id: LayerId, start: Time, track: Option<usize>) -> Result<LayerProject, EditError> {
+    let place = writable(project, id)?;
+    let layer = layer_ref(project, id)?;
+    let to_track = track.unwrap_or(place.track);
+    if layer.start == start && to_track == place.track {
+        return Ok(project.clone());
+    }
+    if touches_transition(&tracks_of(project, place.parent)?[place.track], id) {
+        return Err(EditError::TransitionInTheWay { id });
+    }
+    let mut next = project.clone();
+    let mut layer = take_layer(&mut next, place)?;
+    layer.start = start;
+    insert_layer(track_writable(&mut next, place.parent, to_track)?, layer, place.parent, to_track)?;
+    finish(next)
+}
+
+/// Changes one layer by `change`, refused when it is locked.
+fn change_layer(project: &LayerProject, id: LayerId, change: impl FnOnce(&mut Layer) -> Result<(), EditError>) -> Result<LayerProject, EditError> {
+    writable(project, id)?;
+    let mut next = project.clone();
+    change(layer_mut(&mut next, id)?)?;
+    finish(next)
+}
+
+/// Sets the frame of layer `id`.
+pub fn set_layer_frame(project: &LayerProject, id: LayerId, frame: LayerFrame) -> Result<LayerProject, EditError> {
+    change_layer(project, id, |layer| {
+        layer.frame = frame;
+        Ok(())
+    })
+}
+
+/// Sets the whole motion of layer `id` (position, scale, turn, skew, anchor, opacity, keyframes,
+/// path, follow and lock).
+pub fn set_layer_motion(project: &LayerProject, id: LayerId, motion: LayerMotion) -> Result<LayerProject, EditError> {
+    change_layer(project, id, |layer| {
+        layer.motion = motion;
+        Ok(())
+    })
+}
+
+/// Sets the effects of layer `id`, drawn on the composed picture of the layer.
+pub fn set_layer_effects(project: &LayerProject, id: LayerId, effects: Vec<Effect>) -> Result<LayerProject, EditError> {
+    change_layer(project, id, |layer| {
+        layer.effects = effects;
+        Ok(())
+    })
+}
+
+/// Sets `value` of `property` of layer `id` at `at` (from the start of the layer, inside it),
+/// replacing a keyframe there. `easing` of `None` keeps the easing of the one replaced.
+pub fn set_layer_keyframe(project: &LayerProject, id: LayerId, property: LayerProperty, at: Time, value: f64, easing: Option<Easing>) -> Result<LayerProject, EditError> {
+    change_layer(project, id, |layer| {
+        if at < Time::ZERO || at >= layer.duration {
+            return Err(EditError::OutsideLayer { id, at });
+        }
+        if !property.accepts(value) {
+            return Err(EditError::BadValue { id, field: format!("motion.keyframes.{}", property.name()), problem: format!("{value} is out of its limits") });
+        }
+        upsert_keyframe(layer.motion.keyframes.entry(property).or_default(), at, value, easing);
+        Ok(())
+    })
+}
+
+/// Removes the keyframe of `property` of layer `id` at `at`.
+pub fn remove_layer_keyframe(project: &LayerProject, id: LayerId, property: LayerProperty, at: Time) -> Result<LayerProject, EditError> {
+    change_layer(project, id, |layer| {
+        let keys = layer.motion.keyframes.get_mut(&property).ok_or(EditError::KeyframeNotFound { id, at })?;
+        let index = keys.iter().position(|key| key.at == at).ok_or(EditError::KeyframeNotFound { id, at })?;
+        keys.remove(index);
+        if keys.is_empty() {
+            layer.motion.keyframes.remove(&property);
+        }
+        Ok(())
+    })
+}
+
+/// Sets or clears the motion path of layer `id`.
+pub fn set_layer_path(project: &LayerProject, id: LayerId, path: Option<MotionPath>) -> Result<LayerProject, EditError> {
+    change_layer(project, id, |layer| {
+        layer.motion.path = path;
+        Ok(())
+    })
+}
+
+/// Sets or clears the follow of layer `id`; a follow takes the place of a lock.
+pub fn set_layer_follow(project: &LayerProject, id: LayerId, follow: Option<LayerFollow>) -> Result<LayerProject, EditError> {
+    if let Some(follow) = &follow {
+        layer_ref(project, follow.ref_layer)?;
+    }
+    change_layer(project, id, |layer| {
+        if follow.is_some() {
+            layer.motion.lock = None;
+        }
+        layer.motion.follow = follow;
+        Ok(())
+    })
+}
+
+/// Sets or clears the lock of layer `id`; a lock takes the place of a follow.
+pub fn set_layer_lock(project: &LayerProject, id: LayerId, lock: Option<TrackLock>) -> Result<LayerProject, EditError> {
+    change_layer(project, id, |layer| {
+        if lock.is_some() {
+            layer.motion.follow = None;
+        }
+        layer.motion.lock = lock;
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clips in layers.
+
+fn held_mut(layer: &mut Layer, key: ClipKey) -> Result<&mut LayerClip, EditError> {
+    if layer.is_group() {
+        return Err(EditError::IsGroup { id: key.layer });
+    }
+    layer.clips.get_mut(key.clip).ok_or(EditError::ClipNotFound { key })
+}
+
+/// Adds `clip` (its start counts from the start of the layer) to layer `id`, which must take its
+/// source. A clip that ends past the layer grows it, and the later layers of the track move by as
+/// much. The clip keeps the default content (`cover`).
+pub fn add_clip(project: &LayerProject, id: LayerId, clip: Clip) -> Result<LayerProject, EditError> {
+    writable(project, id)?;
+    let mut next = project.clone();
+    let layer = layer_mut(&mut next, id)?;
+    if layer.is_group() {
+        return Err(EditError::IsGroup { id });
+    }
+    if !kind_accepts(layer.kind, &clip) {
+        return Err(EditError::WrongLayerKind { id, kind: layer.kind, source: clip.source.clone() });
+    }
+    let at = layer.clips.partition_point(|held| held.clip.start < clip.start);
+    layer.clips.insert(at, LayerClip::new(clip));
+    for transition in &mut layer.transitions {
+        if transition.after_clip >= at {
+            transition.after_clip += 1;
+        }
+    }
+    fit_layer_to_clips(&mut next, id)?;
+    finish(next)
+}
+
+/// Removes clip `key` and the transitions touching it. The layer keeps its time.
+pub fn remove_clip(project: &LayerProject, key: ClipKey) -> Result<LayerProject, EditError> {
+    writable(project, key.layer)?;
+    let mut next = project.clone();
+    let layer = layer_mut(&mut next, key.layer)?;
+    held_mut(layer, key)?;
+    layer.clips.remove(key.clip);
+    layer.transitions.retain(|tr| tr.after_clip != key.clip && tr.after_clip + 1 != key.clip);
+    for transition in &mut layer.transitions {
+        if transition.after_clip > key.clip {
+            transition.after_clip -= 1;
+        }
+    }
+    finish(next)
+}
+
+/// Sets the content of clip `key`: fit, pan, zoom, turn, crop of the source, opacity, keyframes.
+/// A clip moved to another layer keeps its content and sits by the frame of its new layer.
+pub fn set_clip_content(project: &LayerProject, key: ClipKey, content: ClipContent) -> Result<LayerProject, EditError> {
+    change_layer(project, key.layer, |layer| {
+        held_mut(layer, key)?.content = content;
+        Ok(())
+    })
+}
+
+/// Sets `value` of `property` of the content of clip `key` at `at` (from the start of the clip,
+/// inside it), replacing a keyframe there.
+pub fn set_content_keyframe(project: &LayerProject, key: ClipKey, property: ContentProperty, at: Time, value: f64, easing: Option<Easing>) -> Result<LayerProject, EditError> {
+    change_layer(project, key.layer, |layer| {
+        let held = held_mut(layer, key)?;
+        if at < Time::ZERO || at >= held.clip.duration {
+            return Err(EditError::OutsideClip { key, at });
+        }
+        if !property.accepts(value) {
+            return Err(EditError::BadValue { id: key.layer, field: format!("clips[{}].content.keyframes.{}", key.clip, property.name()), problem: format!("{value} is out of its limits") });
+        }
+        upsert_keyframe(held.content.keyframes.entry(property).or_default(), at, value, easing);
+        Ok(())
+    })
+}
+
+/// Removes the keyframe of `property` of the content of clip `key` at `at`.
+pub fn remove_content_keyframe(project: &LayerProject, key: ClipKey, property: ContentProperty, at: Time) -> Result<LayerProject, EditError> {
+    change_layer(project, key.layer, |layer| {
+        let held = held_mut(layer, key)?;
+        let keys = held.content.keyframes.get_mut(&property).ok_or(EditError::KeyframeNotFound { id: key.layer, at })?;
+        let index = keys.iter().position(|k| k.at == at).ok_or(EditError::KeyframeNotFound { id: key.layer, at })?;
+        keys.remove(index);
+        if keys.is_empty() {
+            held.content.keyframes.remove(&property);
+        }
+        Ok(())
+    })
+}
+
+/// Changes the speed of clip `key` (through [`crate::edit::set_speed`]). A clip that now lasts
+/// past its layer grows the layer, and the later layers of the track move by as much (ripple,
+/// user decision 12 of 2026-12-13).
+pub fn set_clip_speed(project: &LayerProject, key: ClipKey, speed: f64) -> Result<LayerProject, EditError> {
+    writable(project, key.layer)?;
+    let layer = layer_ref(project, key.layer)?;
+    if layer.is_group() {
+        return Err(EditError::IsGroup { id: key.layer });
+    }
+    if key.clip >= layer.clips.len() {
+        return Err(EditError::ClipNotFound { key });
+    }
+    let temp = clip_project(&project.output, layer);
+    let temp = crate::edit::set_speed(&temp, flat_key(key.clip), speed).map_err(clip_error(key.layer))?;
+    let contents = layer.clips.iter().map(|held| held.content.clone()).collect();
+    let mut next = project.clone();
+    clips_back(layer_mut(&mut next, key.layer)?, temp, contents);
+    fit_layer_to_clips(&mut next, key.layer)?;
+    finish(next)
+}
+
+/// Adds `clip` to sound track `track` (its start is a project time).
+pub fn add_audio_clip(project: &LayerProject, track: usize, clip: Clip) -> Result<LayerProject, EditError> {
+    let mut next = project.clone();
+    let target = next.audio_tracks.get_mut(track).ok_or(EditError::AudioTrackNotFound { track })?;
+    if target.locked {
+        return Err(EditError::TrackLocked { parent: None, track });
+    }
+    let at = target.clips.partition_point(|other| other.start < clip.start);
+    target.clips.insert(at, clip);
+    for transition in &mut target.transitions {
+        if transition.after_clip >= at {
+            transition.after_clip += 1;
+        }
+    }
+    finish(next)
+}
+
+/// Removes clip `key` of a sound track and the transitions touching it.
+pub fn remove_audio_clip(project: &LayerProject, key: AudioClipKey) -> Result<LayerProject, EditError> {
+    let mut next = project.clone();
+    let target = next.audio_tracks.get_mut(key.track).ok_or(EditError::AudioTrackNotFound { track: key.track })?;
+    if target.locked {
+        return Err(EditError::TrackLocked { parent: None, track: key.track });
+    }
+    if key.clip >= target.clips.len() {
+        return Err(EditError::AudioClipNotFound { key });
+    }
+    target.clips.remove(key.clip);
+    target.transitions.retain(|tr| tr.after_clip != key.clip && tr.after_clip + 1 != key.clip);
+    for transition in &mut target.transitions {
+        if transition.after_clip > key.clip {
+            transition.after_clip -= 1;
+        }
+    }
+    finish(next)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Trimming and splitting layers.
+
+/// Moves the `edge` of layer `id` to `at` (a time of its parent). Keyframes, the path and the
+/// clips keep their place on the project: trimming the start shifts the times inside by what the
+/// start moved. Clips that fall out are removed, a clip across the new edge is cut with it (for a
+/// group, the layers inside likewise). A layer of one clip that fills it drags the clip: its edge
+/// goes out as far as the source allows (user decision 11 of 2026-12-13). Refused when the layer
+/// would overlap its neighbour or a transition holds the edge.
+pub fn trim_layer(project: &LayerProject, id: LayerId, edge: Edge, at: Time) -> Result<LayerProject, EditError> {
+    let place = writable(project, id)?;
+    let track = &tracks_of(project, place.parent)?[place.track];
+    let layer = &track.layers[place.index];
+    let before = place.index.checked_sub(1).map(|i| track.layers[i].id);
+    let held = match edge {
+        Edge::Start => before.is_some_and(|before| track.transitions.iter().any(|tr| tr.after_layer == before)),
+        Edge::End => track.transitions.iter().any(|tr| tr.after_layer == id),
+    };
+    if held {
+        return Err(EditError::TransitionInTheWay { id });
+    }
+    let mut trimmed = layer.clone();
+    match edge {
+        Edge::Start => trim_start_of(&project.output, &mut trimmed, at)?,
+        Edge::End => trim_end_of(&project.output, &mut trimmed, at)?,
+    }
+    let mut next = project.clone();
+    let target = &mut tracks_mut(&mut next, place.parent)?[place.track];
+    target.layers.remove(place.index);
+    insert_layer(target, trimmed, place.parent, place.track)?;
+    finish(next)
+}
+
+fn trim_start_of(output: &Output, layer: &mut Layer, at: Time) -> Result<(), EditError> {
+    let id = layer.id;
+    let end = layer.end().ok_or(EditError::OutsideLayer { id, at })?;
+    if at >= end || at < Time::ZERO {
+        return Err(EditError::OutsideLayer { id, at });
+    }
+    if at == layer.start {
+        return Ok(());
+    }
+    let old_start = layer.start;
+    if one_filling_clip(layer) {
+        let temp = crate::edit::trim_start(&clip_project(output, layer), flat_key(0), at).map_err(clip_error(id))?;
+        let new_start = temp.tracks[0].clips[0].start;
+        let mut content = layer.clips[0].content.clone();
+        shift_content(&mut content, old_start.saturating_sub(new_start));
+        clips_back(layer, temp, vec![content]);
+        set_start(layer, new_start, end);
+        return Ok(());
+    }
+    if layer.is_group() {
+        let cut = at.saturating_sub(old_start);
+        for track in &mut layer.tracks {
+            let gone: Vec<LayerId> = track.layers.iter().filter(|child| child.end().is_some_and(|e| e <= cut)).map(|child| child.id).collect();
+            drop_layers(track, &gone);
+            for child in &mut track.layers {
+                if child.start < cut {
+                    trim_start_of(output, child, cut)?;
+                }
+            }
+        }
+    } else if at > old_start {
+        let mut temp = clip_project(output, layer);
+        let mut contents: Vec<ClipContent> = layer.clips.iter().map(|held| held.content.clone()).collect();
+        while temp.tracks[0].clips.first().is_some_and(|clip| clip.end().is_some_and(|e| e <= at)) {
+            temp = crate::edit::delete_clip(&temp, flat_key(0)).map_err(clip_error(id))?;
+            contents.remove(0);
+        }
+        if let Some(first) = temp.tracks[0].clips.first().filter(|clip| clip.start < at) {
+            let was = first.start;
+            temp = crate::edit::trim_start(&temp, flat_key(0), at).map_err(clip_error(id))?;
+            shift_content(&mut contents[0], was.saturating_sub(temp.tracks[0].clips[0].start));
+        }
+        clips_back(layer, temp, contents);
+    }
+    set_start(layer, at, end);
+    Ok(())
+}
+
+/// Moves the start of `layer` to `start` keeping its end at `end` and everything inside at its
+/// place on the project. Clip starts are in layer time already shifted by `clips_back` for the
+/// non-group case, so only motion, effects and children move here when the clips came back.
+fn set_start(layer: &mut Layer, start: Time, end: Time) {
+    let delta = layer.start.saturating_sub(start);
+    // The clips that came back through `clips_back` count from the old start; shift them with the
+    // rest.
+    shift_inside(layer, delta);
+    layer.start = start;
+    layer.duration = end.saturating_sub(start);
+}
+
+fn drop_layers(track: &mut Track, gone: &[LayerId]) {
+    if gone.is_empty() {
+        return;
+    }
+    let positions: Vec<usize> = gone.iter().filter_map(|id| track.layers.iter().position(|layer| layer.id == *id)).collect();
+    let befores: Vec<LayerId> = positions.iter().filter_map(|i| i.checked_sub(1).map(|b| track.layers[b].id)).collect();
+    track.transitions.retain(|tr| !gone.contains(&tr.after_layer) && !befores.contains(&tr.after_layer));
+    track.layers.retain(|layer| !gone.contains(&layer.id));
+}
+
+fn trim_end_of(output: &Output, layer: &mut Layer, at: Time) -> Result<(), EditError> {
+    let id = layer.id;
+    if at <= layer.start {
+        return Err(EditError::OutsideLayer { id, at });
+    }
+    let end = layer.end().ok_or(EditError::OutsideLayer { id, at })?;
+    if at == end {
+        return Ok(());
+    }
+    if one_filling_clip(layer) {
+        let content = layer.clips[0].content.clone();
+        let temp = crate::edit::trim_end(&clip_project(output, layer), flat_key(0), at).map_err(clip_error(id))?;
+        let new_end = temp.tracks[0].clips[0].end().unwrap_or(at);
+        clips_back(layer, temp, vec![content]);
+        layer.duration = new_end.saturating_sub(layer.start);
+        return Ok(());
+    }
+    let cut = at.saturating_sub(layer.start);
+    if layer.is_group() {
+        for track in &mut layer.tracks {
+            let gone: Vec<LayerId> = track.layers.iter().filter(|child| child.start >= cut).map(|child| child.id).collect();
+            drop_layers(track, &gone);
+            for child in &mut track.layers {
+                if child.end().is_some_and(|e| e > cut) {
+                    trim_end_of(output, child, cut)?;
+                }
+            }
+        }
+    } else if at < end {
+        let mut temp = clip_project(output, layer);
+        let mut contents: Vec<ClipContent> = layer.clips.iter().map(|held| held.content.clone()).collect();
+        while temp.tracks[0].clips.last().is_some_and(|clip| clip.start >= at) {
+            let last = temp.tracks[0].clips.len() - 1;
+            temp = crate::edit::delete_clip(&temp, flat_key(last)).map_err(clip_error(id))?;
+            contents.pop();
+        }
+        if temp.tracks[0].clips.last().is_some_and(|clip| clip.end().is_some_and(|e| e > at)) {
+            let index = temp.tracks[0].clips.len() - 1;
+            temp = crate::edit::trim_end(&temp, flat_key(index), at).map_err(clip_error(id))?;
+        }
+        clips_back(layer, temp, contents);
+    }
+    layer.duration = cut;
+    Ok(())
+}
+
+/// Splits layer `id` at `at` (a time of its parent) into two layers on the same track: both copy
+/// the frame, the motion and the effects; each keeps its own part of the clips and of the layers
+/// inside, and the right one's times shift so that every keyframe keeps its place on the project.
+/// A clip across the cut is split by [`crate::edit::split_clip`], which may move the cut a little
+/// to keep the sound aligned; the layer is cut where the clip was. Returns the project and the id
+/// of the right part, which also takes the transition after the layer.
+pub fn split_layer(project: &LayerProject, id: LayerId, at: Time) -> Result<(LayerProject, LayerId), EditError> {
+    let place = writable(project, id)?;
+    let mut next_id = next_layer_id(project).0;
+    let mut next = project.clone();
+    let track = &mut tracks_mut(&mut next, place.parent)?[place.track];
+    let mut left = track.layers[place.index].clone();
+    let right = split_of(&project.output, &mut left, at, &mut next_id)?;
+    let right_id = right.id;
+    track.layers[place.index] = left;
+    track.layers.insert(place.index + 1, right);
+    for transition in &mut track.transitions {
+        if transition.after_layer == id {
+            transition.after_layer = right_id;
+        }
+    }
+    Ok((finish(next)?, right_id))
+}
+
+/// Splits `layer` at `at` (parent time); `layer` keeps the left part, the right part is returned.
+fn split_of(output: &Output, layer: &mut Layer, at: Time, next_id: &mut u64) -> Result<Layer, EditError> {
+    let id = layer.id;
+    let end = layer.end().ok_or(EditError::OutsideLayer { id, at })?;
+    if at <= layer.start || at >= end {
+        return Err(EditError::OutsideLayer { id, at });
+    }
+    let mut cut = at.saturating_sub(layer.start);
+    let mut right = layer.clone();
+    right.id = LayerId(*next_id);
+    *next_id += 1;
+    if layer.is_group() {
+        right.tracks = Vec::new();
+        let mut left_tracks = Vec::new();
+        for track in std::mem::take(&mut layer.tracks) {
+            let mut left_track = Track { layers: Vec::new(), transitions: Vec::new(), ..track.clone() };
+            let mut right_track = Track { layers: Vec::new(), transitions: Vec::new(), ..track.clone() };
+            let mut renamed = Vec::new();
+            for mut child in track.layers {
+                let child_end = child.end().unwrap_or(Time::MAX);
+                if child_end <= cut {
+                    left_track.layers.push(child);
+                } else if child.start >= cut {
+                    right_track.layers.push(child);
+                } else {
+                    let tail = split_of(output, &mut child, cut, next_id)?;
+                    if tail.start != cut {
+                        return Err(EditError::BadValue { id: child.id, field: "split".to_owned(), problem: format!("the clip inside could only be cut at {}, not at the cut of group {id}", tail.start) });
+                    }
+                    renamed.push((child.id, tail.id));
+                    left_track.layers.push(child);
+                    right_track.layers.push(tail);
+                }
+            }
+            for mut transition in track.transitions {
+                let after = renamed.iter().find(|(old, _)| *old == transition.after_layer).map(|(_, new)| *new);
+                if let Some(new) = after {
+                    transition.after_layer = new;
+                }
+                let on_left = left_track.layers.iter().position(|l| l.id == transition.after_layer);
+                let on_right = right_track.layers.iter().position(|l| l.id == transition.after_layer);
+                match (on_left, on_right) {
+                    (Some(i), _) if i + 1 < left_track.layers.len() => left_track.transitions.push(transition),
+                    (_, Some(i)) if i + 1 < right_track.layers.len() => right_track.transitions.push(transition),
+                    _ => return Err(EditError::TransitionInTheWay { id: transition.after_layer }),
+                }
+            }
+            left_tracks.push(left_track);
+            right.tracks.push(right_track);
+        }
+        layer.tracks = left_tracks;
+    } else {
+        let mut temp = clip_project(output, layer);
+        let mut contents: Vec<ClipContent> = layer.clips.iter().map(|held| held.content.clone()).collect();
+        if let Some(index) = temp.tracks[0].clips.iter().position(|clip| clip.start < at && clip.end().is_some_and(|e| e > at)) {
+            let was = temp.tracks[0].clips[index].start;
+            temp = crate::edit::split_clip(&temp, flat_key(index), at).map_err(clip_error(id))?;
+            let second = temp.tracks[0].clips[index + 1].start;
+            let mut tail = contents[index].clone();
+            shift_content(&mut tail, was.saturating_sub(second));
+            contents.insert(index + 1, tail);
+            cut = second.saturating_sub(layer.start);
+        }
+        let absolute = layer.start.saturating_add(cut);
+        let flat = temp.tracks.remove(0);
+        let split_at = flat.clips.partition_point(|clip| clip.start < absolute);
+        let mut left_transitions = Vec::new();
+        let mut right_transitions = Vec::new();
+        for mut transition in flat.transitions {
+            if transition.after_clip + 1 < split_at {
+                left_transitions.push(transition);
+            } else if transition.after_clip >= split_at {
+                transition.after_clip -= split_at;
+                right_transitions.push(transition);
+            } else {
+                return Err(EditError::TransitionInTheWay { id });
+            }
+        }
+        let mut clips: Vec<LayerClip> = flat.clips.into_iter().zip(contents).map(|(clip, content)| LayerClip { clip: Clip { start: clip.start.saturating_sub(layer.start), ..clip }, content }).collect();
+        let tail = clips.split_off(split_at);
+        layer.clips = clips;
+        layer.transitions = left_transitions;
+        right.clips = tail;
+        right.transitions = right_transitions;
+    }
+    // The right part starts at the cut: shift what it holds back by the cut.
+    let length = layer.duration;
+    right.duration = length.saturating_sub(cut);
+    right.start = layer.start.saturating_add(cut);
+    let delta = Time::from_ticks(-cut.ticks());
+    shift_motion(&mut right.motion, delta, length);
+    shift_effects(&mut right.effects, delta);
+    for held in &mut right.clips {
+        held.clip.start = held.clip.start.saturating_add(delta);
+    }
+    for child in right.tracks.iter_mut().flat_map(|track| &mut track.layers) {
+        child.start = child.start.saturating_add(delta);
+    }
+    // The left part keeps its path span, so the path does not stretch over the shorter layer.
+    if let Some(path) = layer.motion.path.as_mut() {
+        path.span = Some(path.local_time(0.0, seconds(length)).1);
+    }
+    layer.duration = cut;
+    Ok(right)
+}
+
+/// Splits layer `id` at every time of `times` (parent times, strictly inside it), for a cut by
+/// scenes or by beats: each part is a layer of its own with a copy of the frame and the motion
+/// (user decision 13 of 2026-12-13). Returns the project and the ids of the parts in order.
+pub fn split_layer_at_times(project: &LayerProject, id: LayerId, times: &[Time]) -> Result<(LayerProject, Vec<LayerId>), EditError> {
+    let mut sorted: Vec<Time> = times.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let mut next = project.clone();
+    let mut parts = vec![id];
+    let mut current = id;
+    for at in sorted {
+        let (split, right) = split_layer(&next, current, at)?;
+        next = split;
+        parts.push(right);
+        current = right;
+    }
+    Ok((next, parts))
+}
+
+/// Lays layers `ids` (in that order, on their own tracks) out on `beats` as
+/// [`crate::edit::beat_layout`] does with clips: each moves to start on a beat and its end is
+/// trimmed to the next beat it reaches.
+pub fn arrange_layers_on_beats(project: &LayerProject, ids: &[LayerId], beats: &[Time], every: usize) -> Result<LayerProject, EditError> {
+    let layers: Vec<&Layer> = ids.iter().map(|id| layer_ref(project, *id)).collect::<Result<_, _>>()?;
+    let Some(first) = layers.first() else {
+        return Ok(project.clone());
+    };
+    let durations: Vec<Time> = layers.iter().map(|layer| layer.duration).collect();
+    let layout = crate::edit::beat_layout(&durations, first.start, beats, every);
+    let mut next = project.clone();
+    // Move from the last so a layer never lands on one not moved yet.
+    for (id, (start, duration)) in ids.iter().zip(layout).rev() {
+        let layer = layer_ref(&next, *id)?;
+        if layer.duration != duration {
+            next = trim_layer(&next, *id, Edge::End, layer.start.saturating_add(duration))?;
+        }
+        next = move_layer_time(&next, *id, start, None)?;
+    }
+    Ok(next)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Groups.
+
+/// Puts layers `ids`, which must all sit under the same parent, into a new group. The group is
+/// as large as the parent frame and does not move, so the picture stays as it was: every layer
+/// keeps its frame and motion (user rule of 2026-12-12). The group goes on the lowest track of the
+/// layers and spans them all; inside, each track that held some of them becomes a track of the
+/// group, in the same order. Refused when a transition touches one of them, or when the group
+/// would overlap another layer of its track. Returns the project and the group's id.
+pub fn group_layers(project: &LayerProject, ids: &[LayerId]) -> Result<(LayerProject, LayerId), EditError> {
+    if ids.is_empty() || (1..ids.len()).any(|i| ids[..i].contains(&ids[i])) {
+        return Err(EditError::NothingToGroup);
+    }
+    let places: Vec<LayerPlace> = ids.iter().map(|id| writable(project, *id)).collect::<Result<_, _>>()?;
+    let parent = places[0].parent;
+    if places.iter().any(|place| place.parent != parent) {
+        return Err(EditError::NotSiblings { ids: ids.to_vec() });
+    }
+    let tracks = tracks_of(project, parent)?;
+    for (id, place) in ids.iter().zip(&places) {
+        if touches_transition(&tracks[place.track], *id) {
+            return Err(EditError::TransitionInTheWay { id: *id });
+        }
+    }
+    let group_id = next_layer_id(project);
+    let mut next = project.clone();
+    let parent_tracks = tracks_mut(&mut next, parent)?;
+    let mut members: Vec<(usize, Layer)> = Vec::new();
+    for id in ids {
+        for (t, track) in parent_tracks.iter_mut().enumerate() {
+            if let Some(i) = track.layers.iter().position(|layer| layer.id == *id) {
+                members.push((t, track.layers.remove(i)));
+            }
+        }
+    }
+    let start = members.iter().map(|(_, layer)| layer.start).min().unwrap_or(Time::ZERO);
+    let end = members.iter().filter_map(|(_, layer)| layer.end()).max().unwrap_or(start);
+    let mut used: Vec<usize> = members.iter().map(|(t, _)| *t).collect();
+    used.sort();
+    used.dedup();
+    let mut group = Layer::new(group_id, LayerKind::Group, start, end.saturating_sub(start));
+    for t in &used {
+        let mut inner = Track { name: parent_tracks[*t].name.clone(), hidden: parent_tracks[*t].hidden, ..Track::default() };
+        for (_, layer) in members.iter().filter(|(mt, _)| mt == t) {
+            let mut layer = layer.clone();
+            layer.start = layer.start.saturating_sub(start);
+            let at = inner.layers.partition_point(|other| other.start < layer.start);
+            inner.layers.insert(at, layer);
+        }
+        group.tracks.push(inner);
+    }
+    let lowest = used[0];
+    insert_layer(&mut parent_tracks[lowest], group, parent, lowest)?;
+    Ok((finish(next)?, group_id))
+}
+
+/// Takes the layers of group `id` out of it, back into its parent: each track of the group becomes
+/// a track of the parent right above the group's track, so the stacking stays. The opacity of the
+/// group multiplies into each layer (user decision 10 of 2026-12-13). Refused, with the field,
+/// when the group has what its layers cannot take without changing the picture: a frame other
+/// than the parent frame, any motion but a static opacity, effects, or a template slot.
+pub fn ungroup(project: &LayerProject, id: LayerId) -> Result<LayerProject, EditError> {
+    let place = writable(project, id)?;
+    let group = layer_ref(project, id)?;
+    if !group.is_group() {
+        return Err(EditError::NotGroup { id });
+    }
+    let refuse = |field| Err(EditError::UngroupRefused { id, field });
+    if !group.frame.is_default() {
+        return refuse("frame");
+    }
+    let motion = LayerMotion { opacity: 1.0, ..group.motion.clone() };
+    if !motion.is_default() {
+        return refuse("motion");
+    }
+    if !group.effects.is_empty() {
+        return refuse("effects");
+    }
+    if group.slot.is_some() {
+        return refuse("slot");
+    }
+    if touches_transition(&tracks_of(project, place.parent)?[place.track], id) {
+        return Err(EditError::TransitionInTheWay { id });
+    }
+    let opacity = group.motion.opacity;
+    let mut next = project.clone();
+    let group = take_layer(&mut next, place)?;
+    let parent_tracks = tracks_mut(&mut next, place.parent)?;
+    for (k, mut inner) in group.tracks.into_iter().enumerate() {
+        for layer in &mut inner.layers {
+            layer.start = layer.start.saturating_add(group.start);
+            layer.motion.opacity *= opacity;
+            if let Some(keys) = layer.motion.keyframes.get_mut(&LayerProperty::Opacity) {
+                for key in keys {
+                    key.value *= opacity;
+                }
+            }
+        }
+        parent_tracks.insert(place.track + 1 + k, inner);
+    }
+    finish(next)
+}
+
+/// A censor layer for [`add_censor_group`]: its clip (start from the start of the video layer),
+/// frame and motion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CensorLayer {
+    pub clip: Clip,
+    pub frame: LayerFrame,
+    pub motion: LayerMotion,
+}
+
+/// Puts video layer `video` and new censor layers (kind sticker, each on a track of its own above
+/// the video) into a new group as large as the parent frame, so the censors only cover that video
+/// (automatic face censoring, user decision 4 of 2026-12-13). Returns the project, the group id
+/// and the censor layer ids.
+pub fn add_censor_group(project: &LayerProject, video: LayerId, censors: Vec<CensorLayer>) -> Result<(LayerProject, LayerId, Vec<LayerId>), EditError> {
+    let (mut next, group) = group_layers(project, &[video])?;
+    let mut ids = Vec::new();
+    let offset = layer_ref(&next, video)?.start;
+    for censor in censors {
+        let (added, track) = add_track(&next, Some(group))?;
+        let (added, id) = add_clip_layer(&added, LayerKind::Sticker, Some(group), track, Clip { start: censor.clip.start.saturating_add(offset), ..censor.clip }, None)?;
+        next = added;
+        let layer = layer_mut(&mut next, id)?;
+        layer.frame = censor.frame;
+        layer.motion = censor.motion;
+        layer.clips[0].content.fit = ContentFit::Cover;
+        ids.push(id);
+    }
+    Ok((finish(next)?, group, ids))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Content motion: Ken Burns and auto reframe.
+
+/// The width over height of the frame of `layer` (the output when it has no aspect of its own).
+fn frame_aspect(project: &LayerProject, layer: &Layer) -> f64 {
+    layer.frame.aspect.unwrap_or(f64::from(project.output.width) / f64::from(project.output.height.max(1)))
+}
+
+/// Gives the still image of clip `key` (a picture of `source_aspect`) a slow zoom or pan as
+/// content keyframes (zoom, pan x, pan y) at its first and last frame, eased; the content shows
+/// `cover` (see [`crate::ken_burns`]).
+pub fn set_content_ken_burns(project: &LayerProject, key: ClipKey, preset: KenBurnsPreset, strength: f64, seed: u64, source_aspect: f64) -> Result<LayerProject, EditError> {
+    if !(0.0..=MAX_KEN_BURNS_STRENGTH).contains(&strength) {
+        return Err(EditError::KenBurnsStrength { strength });
+    }
+    let layer = layer_ref(project, key.layer)?;
+    let aspect = frame_aspect(project, layer);
+    let frame = project.output.frame_rate.frame_duration();
+    change_layer(project, key.layer, |layer| {
+        let held = held_mut(layer, key)?;
+        let clip = &held.clip;
+        if !clip.is_image() || clip.is_text() || clip.is_censor() {
+            return Err(EditError::NotImage { key });
+        }
+        let last = clip.duration.saturating_sub(frame);
+        if last <= Time::ZERO {
+            return Err(EditError::OutsideClip { key, at: last });
+        }
+        let plan = ken_burns_plan(preset, strength, seed, aspect, source_aspect);
+        let relative = aspect / source_aspect;
+        let cover = if relative <= 1.0 { 1.0 / relative } else { 1.0 };
+        // A placement of the flat plan, as zoom over `cover` and the centre of the picture.
+        let view = |place: crate::project::ClipPlacement| {
+            let height = place.width * relative;
+            [place.width / cover, place.x + place.width / 2.0, place.y + height / 2.0]
+        };
+        let (from, to) = (view(plan.start), view(plan.end));
+        let content = &mut held.content;
+        content.fit = ContentFit::Cover;
+        content.zoom = from[0];
+        content.pan = [from[1], from[2]];
+        for (i, property) in [ContentProperty::Zoom, ContentProperty::PanX, ContentProperty::PanY].into_iter().enumerate() {
+            content.keyframes.insert(property, vec![Keyframe { at: Time::ZERO, value: from[i], easing: Easing::EaseInOut }, Keyframe { at: last, value: to[i], easing: Easing::Linear }]);
+        }
+        Ok(())
+    })
+}
+
+/// Reframes clip `key` to follow motion track `track_id` of its source: the clip shows `cover`
+/// with the zoom that makes the reframe window fill the frame, and pan keyframes at the output
+/// frames the simplified path keeps (see [`crate::reframe`]). The layer frame stays the whole
+/// output. `output_size`, when given, first becomes the size of the output.
+pub fn auto_reframe_content(project: &LayerProject, key: ClipKey, track_id: u32, options: &crate::reframe::ReframeOptions, output_size: Option<(u32, u32)>) -> Result<LayerProject, EditError> {
+    use crate::reframe::{crop_path, crop_size, simplify_path};
+    writable(project, key.layer)?;
+    let layer = layer_ref(project, key.layer)?;
+    let held = layer.clips.get(key.clip).ok_or(EditError::ClipNotFound { key })?;
+    let clip = &held.clip;
+    let track = project.motion_tracks.iter().find(|track| track.id == track_id && track.media_path == clip.source).ok_or(EditError::MotionTrackNotFound { id: track_id })?;
+    let mut next = project.clone();
+    if let Some((width, height)) = output_size {
+        next.output.width = width;
+        next.output.height = height;
+    }
+    let rate = next.output.frame_rate;
+    let clip_start = layer.start.saturating_add(clip.start);
+    let first = rate.frame_at(clip_start).max(0);
+    let end = clip_start.saturating_add(clip.duration);
+    let count = (rate.frames_before(end) - first).max(1);
+    let offsets: Vec<Time> = (0..count).filter_map(|i| rate.frame_start(first + i)).map(|t| t.max(clip_start).saturating_sub(clip_start)).collect();
+    let subject: Vec<Option<[f64; 2]>> = offsets.iter().map(|offset| track.point_at(clip.source_time_at(*offset), 0.0).map(|p| [p.cx, p.cy])).collect();
+    let frame_seconds = seconds(rate.frame_duration());
+    let size = crop_size(track.aspect, options.target_aspect);
+    let path = crop_path(&subject, frame_seconds, size, options).ok_or(EditError::MotionTrackNotFound { id: track_id })?;
+    let mut tolerance = options.tolerance.max(1e-6);
+    let mut kept = simplify_path(&path, tolerance);
+    while kept.len() > crate::keyframe::MAX_KEYFRAMES {
+        tolerance *= 2.0;
+        kept = simplify_path(&path, tolerance);
+    }
+    // The window fills the frame: the source is 1/size of the frame, and its centre sits so that
+    // the window's centre is at the centre of the frame.
+    let target_aspect = options.target_aspect;
+    let relative = target_aspect / track.aspect;
+    let cover = if relative <= 1.0 { 1.0 / relative } else { 1.0 };
+    let zoom = (1.0 / size[0]) / cover;
+    let limit = crate::layer::MAX_LAYER_OFFSET;
+    let mut pan_x = Vec::new();
+    let mut pan_y = Vec::new();
+    for index in kept {
+        let [cx, cy] = path[index];
+        pan_x.push(Keyframe { at: offsets[index], value: (0.5 + (0.5 - cx) / size[0]).clamp(-limit, limit), easing: Easing::Linear });
+        pan_y.push(Keyframe { at: offsets[index], value: (0.5 + (0.5 - cy) / size[1]).clamp(-limit, limit), easing: Easing::Linear });
+    }
+    let target = layer_mut(&mut next, key.layer)?;
+    target.motion.lock = None;
+    let content = &mut held_mut(target, key)?.content;
+    content.fit = ContentFit::Cover;
+    content.zoom = zoom.clamp(*crate::layer::SCALE_RANGE.start(), *crate::layer::SCALE_RANGE.end());
+    content.pan = [pan_x[0].value, pan_y[0].value];
+    content.keyframes.insert(ContentProperty::PanX, pan_x);
+    content.keyframes.insert(ContentProperty::PanY, pan_y);
+    finish(next)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Baking a follow.
+
+/// Where a follow puts a layer at one time: the values of its X, Y, Scale and Rotation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerPose {
+    pub x: f64,
+    pub y: f64,
+    pub scale: f64,
+    pub rotation: f64,
+}
+
+/// Turns the follow of layer `id` into layer keyframes: X and Y at every output frame of the layer
+/// (every few frames past [`crate::keyframe::MAX_KEYFRAMES`]), Scale when the follow follows the
+/// scale and Rotation when it follows the turn, each at `pose(t)` for `t` from the start of the
+/// layer; then the follow goes. The keyframes replace those of the same properties. A follow in
+/// perspective is refused. `pose` comes from the schedule of the layer model (phase 2); a time it
+/// has no pose for is refused with that time.
+pub fn bake_layer_follow(project: &LayerProject, id: LayerId, pose: impl Fn(Time) -> Option<LayerPose>) -> Result<LayerProject, EditError> {
+    writable(project, id)?;
+    let layer = layer_ref(project, id)?;
+    let follow = layer.motion.follow.ok_or(EditError::NotFollowing { id })?;
+    if follow.perspective {
+        return Err(EditError::BakePerspective { id });
+    }
+    let rate = project.output.frame_rate;
+    let first = rate.frame_at(layer.start).max(0);
+    let end = layer.end().unwrap_or(layer.start);
+    let count = (rate.frames_before(end) - first).max(1) as usize;
+    let max = crate::keyframe::MAX_KEYFRAMES;
+    let step = count.div_ceil(max - 1).max(1);
+    let mut times: Vec<Time> = (0..count).step_by(step).filter_map(|i| rate.frame_start(first + i as i64)).map(|t| t.max(layer.start).saturating_sub(layer.start)).collect();
+    let last = rate.frame_start(first + count as i64 - 1).unwrap_or(layer.start).max(layer.start).saturating_sub(layer.start);
+    if step > 1 && times.last().is_none_or(|at| *at < last) {
+        times.push(last);
+    }
+    times.dedup();
+    let mut baked: [Vec<Keyframe>; 4] = Default::default();
+    for at in times {
+        let pose = pose(at).ok_or(EditError::NoPose { id, at })?;
+        let values = [
+            pose.x.clamp(-crate::layer::MAX_LAYER_OFFSET, crate::layer::MAX_LAYER_OFFSET),
+            pose.y.clamp(-crate::layer::MAX_LAYER_OFFSET, crate::layer::MAX_LAYER_OFFSET),
+            pose.scale.clamp(*crate::layer::SCALE_RANGE.start(), *crate::layer::SCALE_RANGE.end()),
+            pose.rotation.clamp(-crate::keyframe::MAX_ROTATION, crate::keyframe::MAX_ROTATION),
+        ];
+        for (list, value) in baked.iter_mut().zip(values) {
+            list.push(Keyframe { at, value, easing: Easing::Linear });
+        }
+    }
+    let [x, y, scale, rotation] = baked;
+    change_layer(project, id, |layer| {
+        let keyframes = &mut layer.motion.keyframes;
+        keyframes.insert(LayerProperty::X, x);
+        keyframes.insert(LayerProperty::Y, y);
+        if follow.link.follow_scale {
+            keyframes.insert(LayerProperty::Scale, scale);
+        }
+        if follow.link.follow_rotation {
+            keyframes.insert(LayerProperty::Rotation, rotation);
+        }
+        layer.motion.follow = None;
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pasting attributes.
+
+/// Which groups of attributes [`paste_layer_attributes`] copies ("Chuyển động layer", user
+/// decision 22 of 2026-12-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LayerAttributes {
+    pub motion: bool,
+    pub frame: bool,
+    pub effects: bool,
+}
+
+/// A part of a paste left out for one target, and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PasteSkip {
+    pub id: LayerId,
+    pub part: &'static str,
+    pub reason: &'static str,
+}
+
+/// Copies the chosen attributes of layer `from` onto layers `to`, in one step. What a target
+/// cannot take is left out and reported, never silently: the frame's `auto_size` on a layer that
+/// is no text layer (the rest of the frame is copied), a follow of the target itself (the rest of
+/// the motion is copied), and the source itself as a target.
+pub fn paste_layer_attributes(project: &LayerProject, from: LayerId, to: &[LayerId], parts: LayerAttributes) -> Result<(LayerProject, Vec<PasteSkip>), EditError> {
+    let source = layer_ref(project, from)?.clone();
+    let mut next = project.clone();
+    let mut skipped = Vec::new();
+    for id in to {
+        writable(project, *id)?;
+        if *id == from {
+            skipped.push(PasteSkip { id: *id, part: "all", reason: "the layer copied from" });
+            continue;
+        }
+        let target = layer_mut(&mut next, *id)?;
+        if parts.frame {
+            let mut frame = source.frame.clone();
+            if frame.auto_size && target.kind != LayerKind::Text {
+                frame.auto_size = false;
+                skipped.push(PasteSkip { id: *id, part: "frame.auto_size", reason: "only a text layer fits its frame to its text" });
+            }
+            target.frame = frame;
+        }
+        if parts.motion {
+            let mut motion = source.motion.clone();
+            if motion.follow.is_some_and(|follow| follow.ref_layer == *id) {
+                motion.follow = None;
+                skipped.push(PasteSkip { id: *id, part: "motion.follow", reason: "a layer cannot follow an object of its own clip" });
+            }
+            target.motion = motion;
+        }
+        if parts.effects {
+            target.effects = source.effects.clone();
+        }
+    }
+    Ok((finish(next)?, skipped))
+}
+
+/// Copies the content of clip `from` (fit, pan, zoom, turn, crop, opacity, keyframes) onto clips
+/// `to`, in one step: the "Transform" group of a clip paste (user decision 22 of 2026-12-13).
+pub fn paste_clip_content(project: &LayerProject, from: ClipKey, to: &[ClipKey]) -> Result<LayerProject, EditError> {
+    let content = layer_ref(project, from.layer)?.clips.get(from.clip).ok_or(EditError::ClipNotFound { key: from })?.content.clone();
+    let mut next = project.clone();
+    for key in to {
+        writable(project, key.layer)?;
+        held_mut(layer_mut(&mut next, key.layer)?, *key)?.content = content.clone();
+    }
+    finish(next)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Undo.
+
+/// Snapshot undo and redo over a layer project, keeping at most `depth` undo steps; the layer
+/// model's counterpart of [`crate::edit::EditHistory`].
+#[derive(Debug, Clone)]
+pub struct LayerHistory {
+    current: LayerProject,
+    undo: VecDeque<LayerProject>,
+    redo: Vec<LayerProject>,
+    depth: usize,
+}
+
+impl LayerHistory {
+    pub fn new(project: LayerProject, depth: usize) -> Self {
+        Self { current: project, undo: VecDeque::new(), redo: Vec::new(), depth }
+    }
+
+    pub fn current(&self) -> &LayerProject {
+        &self.current
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Runs `command` on the current project and records the result as one step. A refused
+    /// command, or one that changes nothing, adds no step.
+    pub fn apply(&mut self, command: impl FnOnce(&LayerProject) -> Result<LayerProject, EditError>) -> Result<&LayerProject, EditError> {
+        let next = command(&self.current)?;
+        if next != self.current {
+            let previous = std::mem::replace(&mut self.current, next);
+            if self.depth > 0 {
+                if self.undo.len() == self.depth {
+                    self.undo.pop_front();
+                }
+                self.undo.push_back(previous);
+            }
+            self.redo.clear();
+        }
+        Ok(&self.current)
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo.pop_back() else {
+            return false;
+        };
+        self.redo.push(std::mem::replace(&mut self.current, previous));
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        let previous = std::mem::replace(&mut self.current, next);
+        self.undo.push_back(previous);
+        true
+    }
+}
+
+/// The value of `property` of a layer's motion at `at` (from its start): the keyframes when it
+/// has some, else the static value.
+pub fn layer_value_at(motion: &LayerMotion, property: LayerProperty, at: Time) -> f64 {
+    if let Some(value) = motion.keyframes.get(&property).and_then(|keys| sample_keyframes(keys, at)) {
+        return value;
+    }
+    match property {
+        LayerProperty::X => motion.x,
+        LayerProperty::Y => motion.y,
+        LayerProperty::Scale => motion.scale,
+        LayerProperty::Rotation => motion.rotation,
+        LayerProperty::SkewX => motion.skew_x,
+        LayerProperty::SkewY => motion.skew_y,
+        LayerProperty::Opacity => motion.opacity,
+    }
+}

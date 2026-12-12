@@ -2,7 +2,7 @@
 
 ### [Cao] Mô hình layer: bỏ ánh xạ tạm sang mô hình phẳng (giai đoạn 2/3)
 
-Giai đoạn 1 đã có kiểu layer và file version 2 (`crates/engine/src/layer.rs`), nhưng lịch, render, thao tác sửa và editor vẫn chạy trên `Project` phẳng: đọc file qua `LayerProject::to_flat`, ghi qua `LayerProject::from_flat`. Hệ quả tạm: id layer đánh lại mỗi lần lưu (chưa bền), file có nhóm/skew/effect layer/zoom-pan nội dung… bị từ chối khi mở ("not shown before layer model phase 2"), tâm y của `placement` giả định nguồn cùng tỉ lệ khung xuất. Test viết theo hình phẳng đọc qua `Project::from_flat_json` (chỉ cho test). Không có test nào bị `#[ignore]` ở giai đoạn 1. Luật ở `docs/designs/LayerRules-vi.md`, mục "Ánh xạ tạm".
+Giai đoạn 1 đã có kiểu layer và file version 2 (`crates/engine/src/layer.rs`), nhưng lịch, render, thao tác sửa và editor vẫn chạy trên `Project` phẳng: đọc file qua `LayerProject::to_flat`, ghi qua `LayerProject::from_flat`. Hệ quả tạm: id layer đánh lại mỗi lần lưu (chưa bền), file có nhóm/skew/effect layer/zoom-pan nội dung… bị từ chối khi mở ("not shown before layer model phase 2"), tâm y của `placement` giả định nguồn cùng tỉ lệ khung xuất. Test viết theo hình phẳng đọc qua `Project::from_flat_json` (chỉ cho test). Không có test nào bị `#[ignore]` ở giai đoạn 1. Giai đoạn 3 đã có thao tác sửa trên `LayerProject` (`crates/engine/src/layer_edit.rs`), nhưng editor/MCP chưa dùng: còn đổi editor/MCP sang `layer_edit` (giai đoạn 4-6), lúc đó bỏ `from_flat` để id bền qua lần lưu của editor và gộp `ClipContent` vào `Clip`; giai đoạn 3 cũng không `#[ignore]` test nào. Luật ở `docs/designs/LayerRules-vi.md`, mục "Ánh xạ tạm".
 Ghi ngày 2026-12-13.
 
 ### [Vừa] Bộ lọc âm thanh có trạng thái: xử lý theo khối 1 giây + preroll tới 3 giây tốn CPU

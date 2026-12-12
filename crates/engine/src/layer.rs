@@ -989,6 +989,11 @@ impl LayerProject {
     /// yet: groups, layers of several kinds on one track, layer effects, skew, a moved anchor,
     /// layer opacity, the new path equations, `auto_size`, a frame aspect and content zoom, pan
     /// or turn.
+    ///
+    /// This is the one boundary between the layer model and the flat model: the edits of the layer
+    /// model ([`crate::layer_edit`]) work on [`LayerProject`], and whatever still consumes the flat
+    /// model (schedule, render, the editor until layer model phases 2 and 4-6) converts here and
+    /// nowhere else.
     pub fn to_flat(&self) -> Result<Project, LoadError> {
         let unsupported = |id: LayerId, field: &str| LoadError::NotShownYet(format!("layer {id}, {field}: not shown before layer model phase 2"));
         // Where each layer's clips land: (flat track, index of its first clip).

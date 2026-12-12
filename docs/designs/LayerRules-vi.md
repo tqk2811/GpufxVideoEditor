@@ -2,7 +2,7 @@
 
 Nơi DUY NHẤT ghi luật nghiệp vụ về mô hình layer: cấu trúc project version 2 (track, layer, nhóm, khung, chuyển động, nội dung clip, track âm thanh), luật kiểm tra và cách đọc/ghi file. Người đọc: người phát triển editor và agent code. Thiết kế đầy đủ và lý do nằm ở [spec-layer-model-vi.md](../plans/spec-layer-model-vi.md); file này chỉ ghi luật đã có trong code. Code thắng tài liệu: thấy lệch thì sửa tài liệu theo code hoặc ghi backlog.
 
-Trạng thái: giai đoạn 1 (kiểu dữ liệu, file, kiểm tra). Lịch, render, thao tác sửa và editor vẫn chạy trên mô hình phẳng cũ qua ánh xạ tạm (mục cuối).
+Trạng thái: giai đoạn 1 (kiểu dữ liệu, file, kiểm tra) và giai đoạn 3 (thao tác sửa trên `LayerProject`, mục "Thao tác sửa"). Lịch, render và editor vẫn chạy trên mô hình phẳng cũ qua ánh xạ tạm (mục cuối); `LayerProject::to_flat` là chỗ chuyển DUY NHẤT.
 
 ## File project
 
@@ -36,12 +36,34 @@ Trạng thái: giai đoạn 1 (kiểu dữ liệu, file, kiểm tra). Lịch, re
 - Clip trong layer không được mang trường của mô hình phẳng (`placement`, `crop`, `motion`, `follow`, `lock`) ([layer.rs:655](../../crates/engine/src/layer.rs#L655)).
 - Compound clip đã bỏ hẳn (kiểu, lệnh gộp/tách, tool MCP `compound_make`/`compound_break`, menu) (user chốt 2026-12-12).
 
+## Thao tác sửa (giai đoạn 3)
+
+Mọi thao tác ở `crates/engine/src/layer_edit.rs`: nhận `LayerProject`, trả project mới hoặc `EditError` có layer id; project vào không đổi nên một thao tác là một bước undo (`LayerHistory`, [layer_edit.rs:1529](../../crates/engine/src/layer_edit.rs#L1529)). Kết quả luôn qua `validate_layers` ([layer_edit.rs:270](../../crates/engine/src/layer_edit.rs#L270)). (user chốt 2026-12-12)
+
+- Layer đánh địa chỉ bằng `id` bền: `ClipKey { layer, clip }`, âm thanh `AudioClipKey { track, clip }`. Layer mới lấy id lớn nhất + 1 ([layer_edit.rs:266](../../crates/engine/src/layer_edit.rs#L266)); id giữ nguyên qua sửa, lưu và mở lại `LayerProject` (user chốt 2026-12-12).
+- Track bị khoá (kể cả track của nhóm cha) từ chối mọi thao tác lên layer trong nó ([layer_edit.rs:225](../../crates/engine/src/layer_edit.rs#L225)).
+- Layer nhận clip theo kind: video nhận như track video cũ, sticker nhận ảnh/sticker/censor/adjustment, text và subtitle chỉ nhận chữ, nhóm không nhận clip ([layer_edit.rs:374](../../crates/engine/src/layer_edit.rs#L374)) (user chốt 2026-12-12).
+- Thả media: layer mới bọc một clip, dài bằng clip; video/ảnh khung bằng khung cha với `fit: contain`, sticker khung theo tỉ lệ nguồn, chữ bật `auto_size` ([layer_edit.rs:508](../../crates/engine/src/layer_edit.rs#L508)) (user chốt 2026-12-13).
+- Dời layer theo thời gian (`move_layer_time`) hoặc sang track/nhóm khác (`move_layer`) mang theo mọi thứ bên trong vì thời gian tính từ đầu layer; nhóm không vào được chính nó hay nhóm con của nó ([layer_edit.rs:542](../../crates/engine/src/layer_edit.rs#L542), [layer_edit.rs:571](../../crates/engine/src/layer_edit.rs#L571)) (user chốt 2026-12-12).
+- Keyframe layer tính từ đầu layer, phải nằm trong layer; keyframe nội dung tính từ đầu clip, phải nằm trong clip ([layer_edit.rs:623](../../crates/engine/src/layer_edit.rs#L623), [layer_edit.rs:743](../../crates/engine/src/layer_edit.rs#L743)) (user chốt 2026-12-12).
+- Follow và lock loại trừ nhau: đặt cái này thì bỏ cái kia ([layer_edit.rs:658](../../crates/engine/src/layer_edit.rs#L658), [layer_edit.rs:672](../../crates/engine/src/layer_edit.rs#L672)).
+- Trim layer giữ keyframe, path và clip ở nguyên thời điểm trên project (cắt mép trái thì trừ bù thời gian bên trong, path dời `origin` và giữ `span`); clip rơi ra ngoài bị xoá, clip vắt qua mép bị cắt theo; nhóm thì cắt các layer con như vậy ([layer_edit.rs:838](../../crates/engine/src/layer_edit.rs#L838)) (user chốt 2026-12-12).
+- Layer một clip lấp đầy layer: kéo mép là kéo clip, dài ra theo phần nguồn còn dư ([layer_edit.rs:418](../../crates/engine/src/layer_edit.rs#L418)) (user chốt 2026-12-13).
+- Tách layer: hai layer chép khung/chuyển động/effect, mỗi bên giữ phần clip và layer con của mình, bên phải dời mốc thời gian và nhận id mới cùng transition sau layer; clip vắt qua được tách bằng `split_clip` (có thể lệch chút để giữ tiếng khớp, layer tách theo chỗ clip tách) ([layer_edit.rs:984](../../crates/engine/src/layer_edit.rs#L984)) (user chốt 2026-12-12). Cắt theo cảnh/nhịp tách thành nhiều layer ([layer_edit.rs:1111](../../crates/engine/src/layer_edit.rs#L1111)) (user chốt 2026-12-13).
+- Clip dài ra (đổi speed, thêm clip quá đuôi) làm layer nới theo và ripple các layer phía sau trên cùng track; layer không tự co ([layer_edit.rs:424](../../crates/engine/src/layer_edit.rs#L424)) (user chốt 2026-12-13).
+- Gom nhóm: các layer phải cùng cha; nhóm bằng khung cha, không chuyển động, nên hình giữ nguyên; mỗi track có layer được gom thành một track con theo đúng thứ tự ([layer_edit.rs:1158](../../crates/engine/src/layer_edit.rs#L1158)) (user chốt 2026-12-12).
+- Bỏ nhóm: opacity nhóm nhân vào con; khung khác khung cha, chuyển động khác opacity tĩnh, effect hay `slot` của nhóm thì từ chối kèm tên trường ([layer_edit.rs:1210](../../crates/engine/src/layer_edit.rs#L1210)) (user chốt 2026-12-13).
+- Kiểm duyệt khuôn mặt tự bọc nhóm {video, các layer censor}, mỗi censor một track con phía trên video ([layer_edit.rs:1265](../../crates/engine/src/layer_edit.rs#L1265)) (user chốt 2026-12-13).
+- Ken Burns và auto reframe ghi keyframe nội dung (zoom/pan, `fit: cover`), không đụng chuyển động layer ([layer_edit.rs:1293](../../crates/engine/src/layer_edit.rs#L1293), [layer_edit.rs:1334](../../crates/engine/src/layer_edit.rs#L1334)); bake follow ghi keyframe layer X/Y (Scale, Rotation nếu follow theo), follow phối cảnh bị từ chối ([layer_edit.rs:1405](../../crates/engine/src/layer_edit.rs#L1405)) (user chốt 2026-12-12).
+- Dán thuộc tính: nhóm "Chuyển động layer" (motion, frame, effect) giữa các layer, nội dung clip giữa các clip; phần không dán được thì trả danh sách bỏ qua kèm lý do ([layer_edit.rs:1477](../../crates/engine/src/layer_edit.rs#L1477), [layer_edit.rs:1513](../../crates/engine/src/layer_edit.rs#L1513)) (user chốt 2026-12-13).
+- Thao tác chạm transition giữa hai layer (dời, gom nhóm, bỏ nhóm, trim mép có transition) bị từ chối với id layer, không tự xoá transition. (tạm, chờ user duyệt)
+
 ## Ánh xạ tạm sang mô hình phẳng (giai đoạn 1)
 
 Tạm thời, bỏ ở giai đoạn 2/3 (user chốt 2026-12-13, quyết định 19: giữa các giai đoạn app được phép chạy sai, chỉ cần build và test xanh).
 
-- Đọc: `LayerProject::to_flat` ([layer.rs:992](../../crates/engine/src/layer.rs#L992)) trải clip của từng layer lên track phẳng theo kind, cộng `start` của layer; track âm thanh xếp sau các track hình. Thứ mô hình phẳng chưa vẽ được thì từ chối với lỗi có layer id và trường, không bỏ qua: nhóm, nhiều kind trên một track (trừ layer censor/adjustment trên track video), effect layer, skew, anchor lệch tâm, opacity layer, phương trình path mới, `auto_size`/`aspect`/`padding`, zoom/pan/xoay nội dung ([layer.rs:993](../../crates/engine/src/layer.rs#L993)). `fit` bị bỏ qua (phẳng luôn hiện cả nguồn). (tạm, chờ user duyệt)
-- Ghi: `LayerProject::from_flat` ([layer.rs:918](../../crates/engine/src/layer.rs#L918)) bọc mỗi clip một layer (track phụ đề thành một layer `subtitle` chứa mọi câu), censor/adjustment thành layer `sticker`; `placement` thành `frame.width` và tâm, với tâm y tính như nguồn cùng tỉ lệ khung xuất; xoay, keyframe x/y/width/xoay, path, follow, lock lên layer; opacity, crop lên nội dung với `fit: contain` ([layer.rs:1086](../../crates/engine/src/layer.rs#L1086)). Id layer đánh lại từ 1 mỗi lần ghi, nên chưa bền qua lần lưu. (tạm, chờ user duyệt)
+- Đọc: `LayerProject::to_flat` ([layer.rs:997](../../crates/engine/src/layer.rs#L997)) trải clip của từng layer lên track phẳng theo kind, cộng `start` của layer; track âm thanh xếp sau các track hình. Thứ mô hình phẳng chưa vẽ được thì từ chối với lỗi có layer id và trường, không bỏ qua: nhóm, nhiều kind trên một track (trừ layer censor/adjustment trên track video), effect layer, skew, anchor lệch tâm, opacity layer, phương trình path mới, `auto_size`/`aspect`/`padding`, zoom/pan/xoay nội dung ([layer.rs:998](../../crates/engine/src/layer.rs#L998)). `fit` bị bỏ qua (phẳng luôn hiện cả nguồn). (tạm, chờ user duyệt)
+- Ghi: `LayerProject::from_flat` ([layer.rs:918](../../crates/engine/src/layer.rs#L918)) bọc mỗi clip một layer (track phụ đề thành một layer `subtitle` chứa mọi câu), censor/adjustment thành layer `sticker`; `placement` thành `frame.width` và tâm, với tâm y tính như nguồn cùng tỉ lệ khung xuất; xoay, keyframe x/y/width/xoay, path, follow, lock lên layer; opacity, crop lên nội dung với `fit: contain` ([layer.rs:1091](../../crates/engine/src/layer.rs#L1091)). Id layer đánh lại từ 1 mỗi lần ghi, nên chưa bền qua lần lưu. (tạm, chờ user duyệt)
 - `Project::from_flat_json` chỉ cho test viết theo hình phẳng cũ, không bao giờ cho file người dùng ([project.rs:1755](../../crates/engine/src/project.rs#L1755)).
 
 ## Câu hỏi còn mở

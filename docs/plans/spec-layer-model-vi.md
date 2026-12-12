@@ -325,3 +325,14 @@ Lựa chọn tạm của giai đoạn 1 (tạm, chờ user duyệt), chi tiết 
 - Opacity tĩnh của clip nằm trong `ClipContent.opacity`; opacity tĩnh của layer trong `LayerMotion.opacity`. (tạm, chờ user duyệt)
 - `LayerFrame.auto_size` mặc định false trong file (editor bật khi tạo layer chữ ở giai đoạn sau); `fit` mặc định `cover` trong file, layer video mới do editor đặt `contain` (quyết định bổ sung 1). (tạm, chờ user duyệt)
 - `ContentCrop` ghi `left/top/right/bottom` trong 0..1 của nguồn. `ClipSlot.aspect` và `CensorContent.aspect` chưa bỏ (giai đoạn 7 và 2). (tạm, chờ user duyệt)
+
+Lựa chọn tạm của giai đoạn 3 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Thao tác sửa":
+
+- Thao tác sửa mới nằm ở module riêng `engine::layer_edit` trên `LayerProject`; `edit.rs` phẳng vẫn giữ cho editor/MCP tới giai đoạn 4-6 (đổi editor sang `LayerProject` cần viết lại timeline/inspector/MCP, đúng phạm vi các giai đoạn đó). Vì editor còn lưu qua `from_flat`, id layer chỉ bền khi lưu/mở `LayerProject` trực tiếp. (tạm, chờ user duyệt)
+- `ClipContent` vẫn nằm cạnh clip trong `LayerClip` (chưa gộp vào `Clip`): `Clip` còn dùng chung với mô hình phẳng, gộp lúc bỏ mô hình phẳng. (tạm, chờ user duyệt)
+- Trim/tách/đổi speed clip trong layer chạy lại thao tác phẳng (`edit::trim_start`, `split_clip`, `set_speed`) trên một project phẳng một track chứa clip của layer, để giữ nguyên luật fade/hold/karaoke/tiếng; lỗi trả `EditError::Clip` kèm layer id. (tạm, chờ user duyệt)
+- Thao tác chạm transition giữa hai layer (dời, gom nhóm, bỏ nhóm, trim mép có transition) bị từ chối, không tự xoá transition. (tạm, chờ user duyệt)
+- Gom nhóm đặt nhóm lên track thấp nhất trong các layer được gom. (tạm, chờ user duyệt)
+- Bỏ nhóm chèn mỗi track con thành track mới ngay trên track của nhóm (không trộn vào track sẵn có). (tạm, chờ user duyệt)
+- Bake follow nhận hàm `pose(t)` từ bên gọi (lịch của giai đoạn 2 tính tư thế follow); Ken Burns/auto reframe lấy tỉ lệ khung = `frame.aspect`, trống thì tỉ lệ khung xuất (chưa tính khung nhóm cha). (tạm, chờ user duyệt)
+- Layer sticker mới: khung rộng bằng khung cha (`width: 1`) với tỉ lệ nguồn. (tạm, chờ user duyệt)
