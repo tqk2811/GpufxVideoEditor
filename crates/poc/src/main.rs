@@ -1,4 +1,4 @@
-//! Phase 0 proof of concept. See docs/plans/spec-poc-phase0-vi.md.
+//! Phase 0 proof of concept. See docs/plans/spec-poc-phase0-vi.md at commit 627f867 (removed since).
 
 #![cfg(windows)]
 

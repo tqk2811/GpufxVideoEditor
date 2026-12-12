@@ -1,4 +1,4 @@
-//! `bench`: the phase 0 measurements of docs/plans/spec-poc-phase0-vi.md, in a real window.
+//! `bench`: the phase 0 measurements of docs/plans/spec-poc-phase0-vi.md (at commit 627f867), in a real window.
 //!
 //! Each step of the event loop does one unit of work, so the window keeps pumping messages.
 

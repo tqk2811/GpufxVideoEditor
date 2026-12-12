@@ -48,7 +48,7 @@ Preview dùng file proxy (độ phân giải thấp) thì model chạy trên ả
 
 ### [Thấp] Tua clip GOP dài vẫn chậm khi tắt proxy
 
-Clip H.264 GOP 250 có B-frame tua p95 502 ms so với ngưỡng đề xuất 200 ms (`docs/plans/result-poc-phase0-vi.md`). Chế độ proxy Tự động nay tạo proxy cho cả video có keyframe cách nhau quá `AUTO_LONG_GOP` (2 giây, lựa chọn tạm; `crates/gpufx-editor/src/proxy.rs`, đọc bằng `probe_keyframe_gap`), nhưng khi tắt proxy, hoặc trong lúc proxy chưa làm xong, clip GOP dài vẫn tua chậm. Nên cân nhắc cache hoặc giải mã trước quanh playhead. Ghi ngày 2026-11-09, cập nhật 2026-11-30.
+Clip H.264 GOP 250 có B-frame tua p95 502 ms so với ngưỡng đề xuất 200 ms (kết quả POC giai đoạn 0, `docs/plans/result-poc-phase0-vi.md` ở commit 627f867, đã xoá). Chế độ proxy Tự động nay tạo proxy cho cả video có keyframe cách nhau quá `AUTO_LONG_GOP` (2 giây, lựa chọn tạm; `crates/gpufx-editor/src/proxy.rs`, đọc bằng `probe_keyframe_gap`), nhưng khi tắt proxy, hoặc trong lúc proxy chưa làm xong, clip GOP dài vẫn tua chậm. Nên cân nhắc cache hoặc giải mã trước quanh playhead. Ghi ngày 2026-11-09, cập nhật 2026-11-30.
 
 ### [Thấp] PoC vẫn chờ decoder rảnh trên CPU trước mỗi lần mix
 

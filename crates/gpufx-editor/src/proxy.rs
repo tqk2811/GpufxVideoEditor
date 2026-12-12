@@ -39,7 +39,7 @@ pub const AUTO_MIN_HEIGHT: u32 = 1080;
 /// In [`ProxyMode::Auto`], sources with keyframes further apart than this get a proxy too,
 /// whatever their height (above [`PROXY_HEIGHT`]): seeking one decodes up to a whole GOP. A
 /// provisional choice: H.264 with a GOP of 250 seeks at p95 502 ms against the 200 ms aimed for
-/// (`docs/plans/result-poc-phase0-vi.md`), and 2 s is the GOP most cameras and encoders default to,
+/// (phase 0 POC results, `docs/plans/result-poc-phase0-vi.md` at commit 627f867), and 2 s is the GOP most cameras and encoders default to,
 /// so footage at or under it is left alone.
 pub const AUTO_LONG_GOP: Duration = Duration::from_secs(2);
 /// How much of a source is read for its keyframe distance: enough to tell a GOP longer than
