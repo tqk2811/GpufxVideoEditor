@@ -31,6 +31,7 @@
   "floatingWindowFailed": "A window for the torn off panels could not open, so they went back to the main window: {detail}",
   "editTrackNotFound": "Track {number} does not exist",
   "editInvalid": "The result is not valid: {detail}",
+  "editLayerRefused": "The layers refused the edit: {detail}",
   "dialogOpen": "Close the open dialog first",
   "loadRunning": "Wait for the current load to finish",
   "loadDropped": "The load in progress was dropped",

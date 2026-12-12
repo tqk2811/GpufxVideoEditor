@@ -307,7 +307,7 @@ impl LayerScene {
                     if let ([clip], Some(slot)) = (clips.as_mut_slice(), &layer.slot) {
                         clip.slot.get_or_insert_with(|| slot.clone());
                     }
-                    lanes.insert(layer.id, FlatTrack { kind: Default::default(), clips, transitions: layer.transitions.clone(), locked: false, hidden: false, subtitle: None });
+                    lanes.insert(layer.id, FlatTrack { origin: Default::default(), kind: Default::default(), clips, transitions: layer.transitions.clone(), locked: false, hidden: false, subtitle: None });
                 }
             }
         }

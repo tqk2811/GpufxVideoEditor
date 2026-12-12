@@ -18,14 +18,14 @@ use gpufx_editor::project_file::{package_roots, project_paths};
 fn clip(name: &str, duration: Time) -> Clip {
     let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-clips")).join(name);
     let source = std::path::absolute(source).expect("absolute path").to_string_lossy().into_owned();
-    Clip { source, start: Time::ZERO, source_in: Time::ZERO, duration, effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
+    Clip { origin: Default::default(), source, start: Time::ZERO, source_in: Time::ZERO, duration, effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
 }
 
 fn project(clips: Vec<Clip>) -> Arc<Project> {
     Arc::new(Project {
         version: SUPPORTED_VERSION,
         output: Output { width: 320, height: 180, frame_rate: engine::FrameRate::whole(30), audio: None },
-        tracks: vec![Track { kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
+        tracks: vec![Track { origin: Default::default(), kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
         markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None,
         layer_origin: Default::default(),
     })

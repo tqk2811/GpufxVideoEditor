@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn a_track_writes_back_its_texts_in_order() {
-        let mut track = Track { kind: TrackKind::Video, clips: Vec::new(), transitions: Vec::new(), locked: false, hidden: false, subtitle: None };
+        let mut track = Track { origin: Default::default(), kind: TrackKind::Video, clips: Vec::new(), transitions: Vec::new(), locked: false, hidden: false, subtitle: None };
         track.clips.push(text_clip(ms(3000), ms(1000), TextContent::new("Two\nlines", 0.05)));
         track.clips.push(text_clip(ms(1000), ms(1500), TextContent::new("One", 0.05)));
         track.clips.push(engine::Clip { text: None, source: "a.mp4".to_owned(), ..text_clip(ms(5000), ms(1000), TextContent::new("x", 0.05)) });

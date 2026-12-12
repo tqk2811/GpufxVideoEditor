@@ -31,6 +31,7 @@
   "floatingWindowFailed": "Không mở được cửa sổ cho các bảng đã kéo ra, nên chúng được đưa về cửa sổ chính: {detail}",
   "editTrackNotFound": "Track {number} không tồn tại",
   "editInvalid": "Kết quả không hợp lệ: {detail}",
+  "editLayerRefused": "Layer từ chối thao tác: {detail}",
   "dialogOpen": "Hãy đóng hộp thoại đang mở trước",
   "loadRunning": "Hãy chờ nạp xong tệp hiện tại",
   "loadDropped": "Đã bỏ tệp đang nạp",

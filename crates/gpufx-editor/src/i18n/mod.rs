@@ -190,6 +190,9 @@ pub enum Message {
     EditSplitInsideHold { track: TrackLabel, at: String },
     /// The validator's own list, which stays in English under a translated prefix.
     EditInvalid(String),
+    /// The layer project refused an edit (a layer command, or an edit of the flat view with no
+    /// faithful place on the layers); the detail names the layer.
+    EditLayerRefused(String),
     LanguageSaveFailed(String),
     PanelSizesSaveFailed(String),
     FloatingWindowFailed(String),
@@ -1084,6 +1087,7 @@ impl Message {
         Message::FloatingWindowFailed(detail) => Text::key("floatingWindowFailed").arg("detail", detail),
         Message::EditTrackNotFound(number) => Text::key("editTrackNotFound").arg("number", number),
         Message::EditInvalid(detail) => Text::key("editInvalid").arg("detail", detail),
+        Message::EditLayerRefused(detail) => Text::key("editLayerRefused").arg("detail", detail),
         Message::DialogOpen => Text::key("dialogOpen"),
         Message::LoadRunning => Text::key("loadRunning"),
         Message::LoadDropped => Text::key("loadDropped"),
@@ -2072,6 +2076,7 @@ mod tests {
         Message::EditSplitInsideTransition { track: TrackLabel::Video(2), at: s() },
         Message::EditSplitInsideHold { track: TrackLabel::Video(2), at: s() },
         Message::EditInvalid(s()),
+        Message::EditLayerRefused(s()),
         Message::LanguageSaveFailed(s()),
         Message::PanelSizesSaveFailed(s()),
         Message::FloatingWindowFailed(s()),

@@ -142,6 +142,15 @@ pub enum EditError {
     AudioFilterParams { key: ClipKey, problem: String },
     /// The result would not pass validation.
     Invalid(Vec<ValidationError>),
+    /// The edit was refused by the layer project behind the flat view (see
+    /// [`crate::layer::LayerProject::apply_flat`] and [`crate::layer_edit`]).
+    Layer(Box<crate::layer_edit::EditError>),
+}
+
+impl From<crate::layer_edit::EditError> for EditError {
+    fn from(error: crate::layer_edit::EditError) -> Self {
+        EditError::Layer(Box::new(error))
+    }
 }
 
 impl fmt::Display for EditError {
@@ -213,6 +222,7 @@ impl fmt::Display for EditError {
             NotImage { key } => write!(f, "track {}, clip {}: the clip is no still image", key.track, key.clip),
             AudioFilterParams { key, problem } => write!(f, "track {}, clip {}: audio filter parameters: {problem}", key.track, key.clip),
             KenBurnsStrength { strength } => write!(f, "the Ken Burns strength {strength} is outside 0 to {MAX_KEN_BURNS_STRENGTH}"),
+            Layer(error) => write!(f, "{error}"),
             Invalid(errors) => {
                 write!(f, "the result is not valid:")?;
                 for error in errors {
@@ -360,7 +370,7 @@ pub fn clip_at(project: &Project, track: usize, start: Time) -> Option<ClipKey> 
 /// Appends an empty track above the others.
 pub fn add_track(project: &Project, kind: TrackKind) -> Result<Project, EditError> {
     let mut next = project.clone();
-    next.tracks.push(Track {
+    next.tracks.push(Track { origin: Default::default(),
         kind,
         clips: Vec::new(),
         transitions: Vec::new(),
@@ -396,7 +406,7 @@ pub fn remove_track(project: &Project, track: usize) -> Result<Project, EditErro
 pub fn add_subtitle_track(project: &Project, subtitle: SubtitleTrack, clips: Vec<Clip>) -> Result<Project, EditError> {
     let mut next = project.clone();
     let track = next.tracks.len();
-    let mut target = Track { kind: TrackKind::Text, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: Some(subtitle) };
+    let mut target = Track { origin: Default::default(), kind: TrackKind::Text, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: Some(subtitle) };
     sort_track(&mut target);
     for pair in target.clips.windows(2) {
         let end = pair[0].start.saturating_add(pair[0].duration);
@@ -484,7 +494,7 @@ pub fn add_text_clip(project: &Project, track: usize, start: Time, duration: Tim
 
 /// A text clip showing `text` from `start` for `duration`, with nothing else set.
 pub fn text_clip(start: Time, duration: Time, text: TextContent) -> Clip {
-    Clip {
+    Clip { origin: Default::default(),
         source: TEXT_SOURCE.to_owned(),
         start,
         source_in: Time::ZERO,

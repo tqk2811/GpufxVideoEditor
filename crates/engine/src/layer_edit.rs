@@ -108,6 +108,9 @@ pub enum EditError {
     /// A clip-level edit of the clips of `layer` was refused; `error` names the clip by its index
     /// in the layer (its `track` is always 0).
     Clip { layer: LayerId, error: FlatEditError },
+    /// An edit of the flat view ([`LayerProject::apply_flat`]) has no faithful place on the layer
+    /// project, so it is refused rather than written with a loss.
+    ViewEdit { problem: String },
     /// The result has problems (see [`validate_layers`]).
     Invalid(Vec<LayerError>),
 }
@@ -148,6 +151,7 @@ impl fmt::Display for EditError {
             EditError::KenBurnsStrength { strength } => write!(f, "Ken Burns strength {strength} is not within 0..{MAX_KEN_BURNS_STRENGTH}"),
             EditError::MotionTrackNotFound { id } => write!(f, "motion track {id}: not found on the source of the clip"),
             EditError::Clip { layer, error } => write!(f, "layer {layer}: {error}"),
+            EditError::ViewEdit { problem } => write!(f, "the edit cannot be written onto the layers: {problem}"),
             EditError::Invalid(errors) => {
                 let errors: Vec<String> = errors.iter().map(LayerError::to_string).collect();
                 write!(f, "{}", errors.join("; "))
@@ -199,7 +203,7 @@ pub fn find_layer(project: &LayerProject, id: LayerId) -> Option<&Layer> {
     walk(&project.tracks, id)
 }
 
-fn walk_mut(tracks: &mut [Track], id: LayerId) -> Option<&mut Layer> {
+pub fn walk_mut(tracks: &mut [Track], id: LayerId) -> Option<&mut Layer> {
     for track in tracks.iter_mut() {
         for layer in track.layers.iter_mut() {
             if layer.id == id {
@@ -230,7 +234,7 @@ fn writable(project: &LayerProject, id: LayerId) -> Result<LayerPlace, EditError
     }
 }
 
-fn tracks_mut(project: &mut LayerProject, parent: Option<LayerId>) -> Result<&mut Vec<Track>, EditError> {
+pub(crate) fn tracks_mut(project: &mut LayerProject, parent: Option<LayerId>) -> Result<&mut Vec<Track>, EditError> {
     match parent {
         None => Ok(&mut project.tracks),
         Some(id) => {
@@ -328,7 +332,7 @@ fn seconds(time: Time) -> f64 {
 
 /// Shifts the keyframes and the path of `motion` by `delta`, for a layer of `length` whose start
 /// moves by `-delta` while its motion keeps its place on the project. The path keeps its span.
-fn shift_motion(motion: &mut LayerMotion, delta: Time, length: Time) {
+pub(crate) fn shift_motion(motion: &mut LayerMotion, delta: Time, length: Time) {
     for keys in motion.keyframes.values_mut() {
         shift_keys(keys, delta);
     }
@@ -338,7 +342,7 @@ fn shift_motion(motion: &mut LayerMotion, delta: Time, length: Time) {
     }
 }
 
-fn shift_effects(effects: &mut [Effect], delta: Time) {
+pub(crate) fn shift_effects(effects: &mut [Effect], delta: Time) {
     for effect in effects {
         for keys in effect.keyframes.values_mut() {
             shift_keys(keys, delta);
@@ -388,7 +392,7 @@ fn clip_project(output: &Output, layer: &Layer) -> Project {
     Project {
         version: SUPPORTED_VERSION,
         output: output.clone(),
-        tracks: vec![FlatTrack { kind, clips, transitions: layer.transitions.clone(), locked: false, hidden: false, subtitle: layer.subtitle.clone() }],
+        tracks: vec![FlatTrack { origin: Default::default(), kind, clips, transitions: layer.transitions.clone(), locked: false, hidden: false, subtitle: layer.subtitle.clone() }],
         markers: Vec::new(),
         beats: Default::default(),
         motion_tracks: Vec::new(),

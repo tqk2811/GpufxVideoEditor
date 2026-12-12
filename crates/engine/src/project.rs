@@ -244,6 +244,9 @@ pub struct Track {
     /// per cue. Absent on every other track.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<SubtitleTrack>,
+    /// Which track of the layer project this track of a flat view shows. Not part of the file.
+    #[serde(skip)]
+    pub origin: TrackOrigin,
 }
 
 /// What makes a track a subtitle track.
@@ -365,6 +368,42 @@ pub struct Clip {
     /// clips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<ClipCrop>,
+    /// Which clip of the layer project this clip of a flat view shows (see [`ClipOrigin`]). Not
+    /// part of the file; never counts in a comparison.
+    #[serde(skip)]
+    pub origin: ClipOrigin,
+}
+
+/// The layer and clip index a clip of a flat view ([`crate::layer::LayerProject::flat_view`])
+/// shows, so an edit of the view can be written back onto the layer project without losing what
+/// the view leaves out ([`crate::layer::LayerProject::apply_flat`]). Absent on a clip a flat edit
+/// made; a flat edit that copies a clip (a cut) copies its origin. Compares equal to any other.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClipOrigin(pub Option<(crate::layer::LayerId, usize)>);
+
+impl PartialEq for ClipOrigin {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// Which track of the layer project a track of a flat view shows: a picture track of `parent`
+/// (the project with `None`, else a group) at `index`, or a sound track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackRef {
+    Picture { parent: Option<crate::layer::LayerId>, index: usize },
+    Audio(usize),
+}
+
+/// The [`TrackRef`] of a track of a flat view; absent on a track a flat edit added. Compares
+/// equal to any other.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrackOrigin(pub Option<TrackRef>);
+
+impl PartialEq for TrackOrigin {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// What a slot of a template takes.
@@ -2125,7 +2164,7 @@ pub(crate) mod tests_support {
 
     /// A plain clip of one second at the start of the timeline.
     pub(crate) fn clip() -> Clip {
-        Clip { source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
+        Clip { origin: Default::default(), source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
     }
 }
 

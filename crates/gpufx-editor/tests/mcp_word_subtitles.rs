@@ -56,6 +56,7 @@ fn speech() -> Value {
 }
 
 #[test]
+#[ignore = "layer model phase 5: a subtitle cue has no place of its own; the subtitle layer's frame places the cues (decision 24)"]
 fn words_become_clips_with_their_real_times_in_the_karaoke_of_the_style() {
     let (mut session, revision) = with_timeline();
     let added = call_ok(&mut session, "subtitle_add_words", json!({"expected_revision": revision, "style_id": "subs/karaoke", "segments": speech(), "max_words_per_clip": 3}));

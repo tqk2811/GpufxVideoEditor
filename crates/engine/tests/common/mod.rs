@@ -8,7 +8,7 @@ pub fn t(ticks: i64) -> Time {
 }
 
 pub fn clip(source: &str, start: i64, source_in: i64, duration: i64) -> Clip {
-    Clip {
+    Clip { origin: Default::default(),
         source: source.to_string(),
         start: t(start),
         source_in: t(source_in),
@@ -81,7 +81,7 @@ pub fn project_at(frame_rate: engine::FrameRate, tracks: Vec<Track>) -> Project 
 }
 
 pub fn track(clips: Vec<Clip>, transitions: Vec<Transition>) -> Track {
-    Track {
+    Track { origin: Default::default(),
         kind: TrackKind::Video,
         clips,
         transitions,
@@ -92,7 +92,7 @@ pub fn track(clips: Vec<Clip>, transitions: Vec<Transition>) -> Track {
 }
 
 pub fn audio_track(clips: Vec<Clip>) -> Track {
-    Track {
+    Track { origin: Default::default(),
         kind: TrackKind::Audio,
         clips,
         transitions: Vec::new(),

@@ -15,7 +15,7 @@ fn validate_rejects_a_per_unit_pack_preset_on_a_clip_that_is_not_text() {
     c.animation.enter = Some(AnimationRef { preset: "pack/rise".into(), duration: t(9000) });
     let mut p: Project = project(3003, vec![]);
     p.version = engine::SUPPORTED_VERSION;
-    p.tracks.push(Track { kind: TrackKind::Video, clips: vec![c], transitions: vec![], locked: false, hidden: false, subtitle: None });
+    p.tracks.push(Track { origin: Default::default(), kind: TrackKind::Video, clips: vec![c], transitions: vec![], locked: false, hidden: false, subtitle: None });
     assert_eq!(validate(&p, &AcceptAll), vec![ValidationError::PerUnitAnimationNotText { track: 0, clip: 0, group: "in", preset: "pack/rise".into() }]);
     p.tracks[0].clips[0].source = TEXT_SOURCE.to_owned();
     p.tracks[0].clips[0].text = Some(engine::TextContent::new("Hi", 0.08));

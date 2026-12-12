@@ -269,7 +269,7 @@ pub fn proxy_project(original: &Path, format: &VideoFormat, duration: Time) -> P
         version: SUPPORTED_VERSION,
         // The proxy keeps whole-tick frames so its frames line up with [`ProxyTiming`].
         output: Output { width, height, frame_rate: FrameRate::from_frame_duration(frame_duration).unwrap_or(FrameRate::whole(30)), audio: None },
-        tracks: vec![Track { kind: TrackKind::Video, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
+        tracks: vec![Track { origin: Default::default(), kind: TrackKind::Video, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
         markers: Vec::new(),
         beats: Default::default(),
         motion_tracks: Vec::new(),

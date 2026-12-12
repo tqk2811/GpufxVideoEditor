@@ -449,11 +449,11 @@ mod tests {
 
     fn project_of(source: &str, seconds: i64, audio: bool, clip_track: TrackKind) -> Project {
         let duration = Time::from_seconds(seconds).unwrap();
-        let clip = Clip { source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration, effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false };
+        let clip = Clip { origin: Default::default(), source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration, effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false };
         Project {
             version: SUPPORTED_VERSION,
             output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: audio.then_some(AudioOutput { sample_rate: 48_000, channels: 2, bitrate: 192_000 }) },
-            tracks: vec![Track { kind: clip_track, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
+            tracks: vec![Track { origin: Default::default(), kind: clip_track, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
             markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None,
             layer_origin: Default::default(),
         }

@@ -468,5 +468,33 @@ pub fn edit_error_code(error: &EditError) -> &'static str {
         EditError::AudioFilterParams { .. } => "invalid_params",
         EditError::MarkerNotFound { .. } => "marker_not_found",
         EditError::Invalid(_) => "invalid_project",
+        EditError::Layer(error) => layer_error_code(error),
+    }
+}
+
+/// The stable code of a refusal of the layer project. No `_` arm: a new reason must be given one.
+pub fn layer_error_code(error: &engine::layer_edit::EditError) -> &'static str {
+    use engine::layer_edit::EditError as E;
+    match error {
+        E::LayerNotFound { .. } => "layer_not_found",
+        E::TrackNotFound { .. } | E::AudioTrackNotFound { .. } => "track_not_found",
+        E::ClipNotFound { .. } | E::AudioClipNotFound { .. } => "clip_not_found",
+        E::NotGroup { .. } | E::IsGroup { .. } | E::WrongLayerKind { .. } => "wrong_layer_kind",
+        E::TrackLocked { .. } => "track_locked",
+        E::Overlap { .. } => "overlap",
+        E::IntoItself { .. } | E::NotSiblings { .. } | E::NothingToGroup | E::UngroupRefused { .. } => "group_refused",
+        E::TransitionInTheWay { .. } => "transition_in_the_way",
+        E::OutsideLayer { .. } | E::OutsideClip { .. } => "outside_layer",
+        E::KeyframeNotFound { .. } => "keyframe_not_found",
+        E::BadValue { .. } | E::KenBurnsStrength { .. } => "out_of_range",
+        E::NotFollowing { .. } => "not_following",
+        E::BakePerspective { .. } => "bake_perspective",
+        E::NoPose { .. } => "no_pose",
+        E::NotImage { .. } => "not_image",
+        E::MotionTrackNotFound { .. } => "motion_track_not_found",
+        E::Clip { error, .. } => edit_error_code(error),
+        E::ViewEdit { .. } => "layer_view_refused",
+        E::Invalid(errors) if errors.iter().any(|e| matches!(e, engine::layer::LayerError::GroupTooDeep { .. })) => "group_too_deep",
+        E::Invalid(_) => "invalid_project",
     }
 }

@@ -64,7 +64,7 @@ mod tests {
         clip.effects.push(engine::Effect { package: "blur".to_owned(), params: Default::default(), keyframes: Default::default(), region: None });
         clip.motion.rotation = 10.0;
         let mut project = crate::editor::default_project();
-        project.tracks.push(engine::Track { kind: engine::TrackKind::Video, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None });
+        project.tracks.push(engine::Track { origin: Default::default(), kind: engine::TrackKind::Video, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None });
         let bare = without_clip_effects(&project);
         assert!(bare.tracks[0].clips[0].effects.is_empty());
         assert_eq!(bare.tracks[0].clips[0].motion.rotation, 10.0);

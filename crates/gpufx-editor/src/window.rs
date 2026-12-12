@@ -3241,7 +3241,7 @@ mod tests {
         use engine::{Output, Track, SUPPORTED_VERSION};
         let second = Time::from_ticks(engine::TICKS_PER_SECOND);
         let clip = |source: &str| new_clip(source, Time::ZERO, second);
-        let track = |kind, clips| Track { kind, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None };
+        let track = |kind, clips| Track { origin: Default::default(), kind, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None };
         let project = Project {
             version: SUPPORTED_VERSION,
             output: Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None },

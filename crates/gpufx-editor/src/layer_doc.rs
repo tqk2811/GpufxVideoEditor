@@ -1,0 +1,227 @@
+//! The project the editor holds: a layer project ([`LayerProject`]) with its undo history, and the
+//! flat view of it ([`LayerProject::view`]) that most screens and commands still read and edit.
+//!
+//! Every edit ends on the layer project: an edit of the view is written back by
+//! [`LayerProject::apply_flat`], which keeps ids, groups and everything the view leaves out; an
+//! edit of the layers ([`DocHistory::apply_layers`]) runs a command of [`engine::layer_edit`]
+//! directly. Saving, rendering and exporting read the layer project through the view's origin
+//! ([`Project::layer_project`]), so nothing goes through the lossy
+//! [`LayerProject::from_flat`]. See `docs/designs/LayerRules-vi.md`, "Khung nhìn phẳng của editor".
+
+use engine::layer::LayerProject;
+use engine::{EditError, Project, TrackRef};
+use std::collections::VecDeque;
+
+/// Snapshot undo and redo over a layer project, with the flat view of the current one.
+#[derive(Debug, Clone)]
+pub struct DocHistory {
+    current: LayerProject,
+    view: Project,
+    undo: VecDeque<LayerProject>,
+    redo: Vec<LayerProject>,
+    depth: usize,
+}
+
+impl DocHistory {
+    /// A history starting at the layer project behind `project` (the one it was read from, or
+    /// [`LayerProject::from_flat`] of a project made in memory). A `depth` of 0 keeps no undo steps.
+    pub fn new(project: Project, depth: usize) -> Self {
+        Self::from_layers(project.layer_project().into_owned(), depth)
+    }
+
+    /// A history starting at `layers`.
+    pub fn from_layers(layers: LayerProject, depth: usize) -> Self {
+        let view = layers.view();
+        Self { current: layers, view, undo: VecDeque::new(), redo: Vec::new(), depth }
+    }
+
+    /// The flat view of the current project.
+    pub fn current(&self) -> &Project {
+        &self.view
+    }
+
+    /// The current layer project.
+    pub fn layers(&self) -> &LayerProject {
+        &self.current
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// The view after `command` (an edit of the view), written onto the layers, without recording
+    /// it: for a drag shown live. Commit it with [`DocHistory::commit_view`].
+    pub fn preview(&self, command: impl FnOnce(&Project) -> Result<Project, EditError>) -> Result<Project, EditError> {
+        let after = command(&self.view)?;
+        if after == self.view {
+            return Ok(self.view.clone());
+        }
+        Ok(self.current.apply_flat(&self.view, &after)?.view())
+    }
+
+    /// Runs `command` on the view and records the result, written onto the layers, as one step.
+    /// A refused command changes nothing, and neither does one that changes nothing.
+    pub fn apply(&mut self, command: impl FnOnce(&Project) -> Result<Project, EditError>) -> Result<&Project, EditError> {
+        let after = command(&self.view)?;
+        if after == self.view {
+            return Ok(&self.view);
+        }
+        let next = self.current.apply_flat(&self.view, &after)?;
+        self.push(next);
+        Ok(&self.view)
+    }
+
+    /// Runs `command`, an edit of the layer project, and records the result as one step.
+    pub fn apply_layers(&mut self, command: impl FnOnce(&LayerProject) -> Result<LayerProject, engine::layer_edit::EditError>) -> Result<&Project, EditError> {
+        let next = command(&self.current)?;
+        self.push(next);
+        Ok(&self.view)
+    }
+
+    /// Records a view made by [`DocHistory::preview`] as one step.
+    pub fn commit_view(&mut self, shown: &Project) {
+        let next = shown.layer_project().into_owned();
+        self.push(next);
+    }
+
+    fn push(&mut self, next: LayerProject) {
+        if next == self.current {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.current, next);
+        self.view = self.current.view();
+        if self.depth > 0 {
+            if self.undo.len() == self.depth {
+                self.undo.pop_front();
+            }
+            self.undo.push_back(previous);
+        }
+        self.redo.clear();
+    }
+
+    /// Applies `change` to the view of the current project and of every undo and redo step alike,
+    /// as no step of its own: for a change that must hold whatever is undone, such as files that
+    /// moved. A step the change cannot be written onto is left as it was.
+    pub fn rewrite_all(&mut self, mut change: impl FnMut(&mut Project)) {
+        let mut rewrite = |layers: &mut LayerProject| {
+            let before = layers.view();
+            let mut after = before.clone();
+            change(&mut after);
+            if let Ok(next) = layers.apply_flat(&before, &after) {
+                *layers = next;
+            }
+        };
+        rewrite(&mut self.current);
+        self.undo.iter_mut().for_each(&mut rewrite);
+        self.redo.iter_mut().for_each(&mut rewrite);
+        self.view = self.current.view();
+    }
+
+    /// Locks or unlocks track `track` of the view without an undo step, in every snapshot that has
+    /// the same layer track (see [`engine::EditHistory::set_track_locked`]).
+    pub fn set_track_locked(&mut self, track: usize, locked: bool) -> Result<(), EditError> {
+        let origin = self.view.tracks.get(track).ok_or(EditError::TrackNotFound { track })?.origin.0;
+        let set = |layers: &mut LayerProject| match origin {
+            Some(TrackRef::Audio(a)) => {
+                if let Some(target) = layers.audio_tracks.get_mut(a) {
+                    target.locked = locked;
+                }
+            }
+            Some(TrackRef::Picture { parent, index }) => {
+                if let Some(target) = picture_track(layers, parent, index) {
+                    target.locked = locked;
+                }
+            }
+            None => {}
+        };
+        set(&mut self.current);
+        self.undo.iter_mut().for_each(set);
+        self.redo.iter_mut().for_each(set);
+        self.view = self.current.view();
+        Ok(())
+    }
+
+    /// Goes back one step. Returns whether there was a step.
+    pub fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo.pop_back() else {
+            return false;
+        };
+        self.redo.push(std::mem::replace(&mut self.current, previous));
+        self.view = self.current.view();
+        true
+    }
+
+    /// Goes forward one undone step. Returns whether there was a step.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        let previous = std::mem::replace(&mut self.current, next);
+        self.undo.push_back(previous);
+        self.view = self.current.view();
+        true
+    }
+}
+
+/// Picture track `index` of `parent` (the project, or a group).
+fn picture_track(layers: &mut LayerProject, parent: Option<engine::layer::LayerId>, index: usize) -> Option<&mut engine::layer::Track> {
+    match parent {
+        None => layers.tracks.get_mut(index),
+        Some(id) => engine::layer_edit::walk_mut(&mut layers.tracks, id)?.tracks.get_mut(index),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::layer::{LayerKind, Track};
+    use engine::layer_edit as edit;
+    use engine::{Output, Time, SUPPORTED_VERSION};
+
+    fn clip(source: &str, start: i64, duration: i64) -> engine::Clip {
+        crate::editor::new_clip(source, Time::from_ticks(start), Time::from_ticks(duration))
+    }
+
+    /// A video layer at the bottom and a skewed video layer in a group above it.
+    fn grouped() -> (LayerProject, engine::layer::LayerId, engine::layer::LayerId) {
+        let empty = LayerProject { version: SUPPORTED_VERSION, output: Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track::default(), Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let (p, _) = edit::add_clip_layer(&empty, LayerKind::Video, None, 0, clip("a.mp4", 0, 360_000), None).unwrap();
+        let (p, b) = edit::add_clip_layer(&p, LayerKind::Video, None, 1, clip("b.mp4", 90_000, 180_000), None).unwrap();
+        let mut motion = edit::find_layer(&p, b).unwrap().motion.clone();
+        motion.skew_y = -7.0;
+        let p = edit::set_layer_motion(&p, b, motion).unwrap();
+        let (p, group) = edit::group_layers(&p, &[b]).unwrap();
+        (p, b, group)
+    }
+
+    #[test]
+    fn a_flat_edit_saves_and_loads_with_its_ids_group_and_skew() {
+        let (layers, b, group) = grouped();
+        let mut history = DocHistory::from_layers(layers.clone(), 10);
+        let key = history.current().tracks.iter().enumerate().find_map(|(track, flat)| flat.clips.iter().position(|clip| clip.source == "b.mp4").map(|clip| engine::ClipKey { track, clip })).unwrap();
+        history.apply(|view| engine::set_gain(view, key, -3.0)).unwrap();
+        let saved = history.current().to_json();
+        let read = LayerProject::from_json(&saved).unwrap();
+        assert_eq!(&read, history.layers(), "save and load give the same layers");
+        let layer = edit::find_layer(&read, b).expect("the layer keeps its id");
+        assert_eq!((layer.motion.skew_y, layer.clips[0].clip.gain_db), (-7.0, -3.0));
+        assert!(edit::find_layer(&read, group).is_some_and(|g| g.is_group()));
+        assert!(history.undo());
+        assert_eq!(history.layers(), &layers, "one undo step");
+    }
+
+    #[test]
+    fn a_layer_edit_is_one_step_and_shows_in_the_view() {
+        let (layers, b, group) = grouped();
+        let mut history = DocHistory::from_layers(layers, 10);
+        history.apply_layers(|p| edit::ungroup(p, group)).unwrap();
+        assert!(edit::find_layer(history.layers(), group).is_none());
+        assert!(history.current().tracks.iter().flat_map(|t| &t.clips).any(|clip| clip.origin.0.is_some_and(|(id, _)| id == b)));
+        assert!(history.undo());
+        assert!(edit::find_layer(history.layers(), group).is_some());
+    }
+}

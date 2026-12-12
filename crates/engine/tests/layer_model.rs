@@ -240,9 +240,9 @@ fn the_flat_model_goes_through_the_file_unchanged() {
         version: SUPPORTED_VERSION,
         output: output(),
         tracks: vec![
-            engine::Track { kind: engine::TrackKind::Video, clips: vec![clip("a.mp4", 0, 0, 100), clip("a.mp4", 100, 100, 100)], transitions: vec![common::transition(0, 20)], locked: true, hidden: false, subtitle: None },
-            engine::Track { kind: engine::TrackKind::Audio, clips: vec![clip("m.mp3", 0, 0, 300)], transitions: Vec::new(), locked: false, hidden: true, subtitle: None },
-            engine::Track { kind: engine::TrackKind::Sticker, clips: vec![placed], transitions: Vec::new(), locked: false, hidden: false, subtitle: None },
+            engine::Track { origin: Default::default(), kind: engine::TrackKind::Video, clips: vec![clip("a.mp4", 0, 0, 100), clip("a.mp4", 100, 100, 100)], transitions: vec![common::transition(0, 20)], locked: true, hidden: false, subtitle: None },
+            engine::Track { origin: Default::default(), kind: engine::TrackKind::Audio, clips: vec![clip("m.mp3", 0, 0, 300)], transitions: Vec::new(), locked: false, hidden: true, subtitle: None },
+            engine::Track { origin: Default::default(), kind: engine::TrackKind::Sticker, clips: vec![placed], transitions: Vec::new(), locked: false, hidden: false, subtitle: None },
         ],
         markers: Vec::new(),
         beats: Default::default(),

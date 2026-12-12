@@ -247,7 +247,7 @@ mod tests {
     }
 
     fn track(kind: TrackKind, clips: Vec<Clip>) -> Track {
-        Track { kind, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }
+        Track { origin: Default::default(), kind, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }
     }
 
     fn source_clip() -> Clip {
