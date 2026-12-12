@@ -2,7 +2,7 @@
 
 Ghi thiết kế chuyển project từ "track chứa clip, mỗi clip tự di chuyển" sang **mô hình layer**: layer sở hữu khung và mọi chuyển động, clip chỉ là nội dung trong khung. Người đọc: người phát triển editor và agent code. Liên quan: [plan-video-editor-vi.md](plan-video-editor-vi.md), [spec-template-vi.md](spec-template-vi.md), [spec-mcp-server-vi.md](spec-mcp-server-vi.md). Code thắng tài liệu: thấy lệch thì sửa tài liệu theo code hoặc ghi backlog.
 
-Tài liệu viết trên nhánh `feat/layer-model`, tách từ `feat/templates` ở commit `ce6dc24`. Mọi link code trỏ vào code ở commit đó (trước khi đổi mô hình).
+Tài liệu viết trên commit `ce6dc24` (nay trong master); code làm trên nhánh `feat/layer-model` tách từ master. Mọi link code trỏ vào code ở commit đó (trước khi đổi mô hình).
 
 ## Tóm tắt quyết định (đã chốt 2026-12-12)
 
@@ -268,6 +268,36 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 - Editor: test thao tác nhóm/bỏ nhóm giữ nguyên ảnh; undo; inspector đúng tab; i18n cho `Message` mới (`en.json`, `vi.json`).
 - MCP: round-trip tool layer; test cũ của compound xoá.
 - Test ảnh (golden) cho bố cục cơ bản trên D3D12.
+
+## Quyết định bổ sung (user chốt 2026-12-13)
+
+Các chỗ spec chưa rõ, tìm ra khi khảo sát code trước lúc làm (user chốt 2026-12-13):
+
+1. Layer mới: video/ảnh nền khung bằng khung cha, `fit: contain` (giữ như `placement: None` hiện nay); sticker/ảnh chèn khung theo tỉ lệ nguồn, rộng vừa khung cha.
+2. `frame.aspect` là `Option`: trống = theo khung cha (đổi khung xuất không méo layer nền); kéo tay mới ghi số.
+3. Phụ đề: một layer `subtitle` chứa nhiều clip (câu), cho phép khoảng trống (trong suốt).
+4. Kiểm duyệt khuôn mặt tự động (`add_face_censors`) tự bọc nhóm {video, các censor}, nhóm bằng khung xuất.
+5. Vùng censor = khung layer; bỏ `CensorContent.aspect`, `points` đo theo khung. Layer chứa censor/adjustment dùng kind `sticker`.
+6. Animation vào/ra của clip đo theo khung layer; chữ thì khung nới theo animation, video/sticker thì bị cắt.
+7. Giữ follow/lock phối cảnh (`perspective`): bẻ canvas khung layer theo homography.
+8. Follow tham chiếu `ref_layer: LayerId` + `ref_clip: index`; lock lấy clip đang hiện tại thời điểm đó, không có clip dùng nguồn tracking thì báo lỗi.
+9. `EffectRegion` và toạ độ tham số effect của clip đo trên nội dung clip sau fit (đi theo pan/zoom).
+10. Bỏ nhóm: cộng dồn opacity vào con; chuyển động/cắt khung/effect của nhóm không gộp được vào con thì từ chối kèm thông báo rõ.
+11. Layer một clip: kéo mép khối là kéo clip (dài ra theo phần nguồn còn dư).
+12. Clip dài ra (hold, speed): ripple các layer phía sau trên cùng track như hiện nay.
+13. Cắt theo cảnh / xếp theo nhịp tách thành **layer** (mỗi phần chép khung và chuyển động).
+14. Tiếng của video trong nhóm có phát; `hidden` của track hoặc nhóm cha thì tắt tiếng; opacity layer không ảnh hưởng tiếng.
+15. `AudioTrack`: `clips`, `locked`, `muted`, `name` (thêm transitions nếu code đang có crossfade âm thanh).
+16. Ô chờ audio của template giữ `slot` ở clip trên `audio_tracks`; ô hình ở layer. Bỏ `ClipSlot.aspect` (trùng `frame.aspect`).
+17. Template mẫu trong submodule `external/GpufxVideoEditor-Assets`: sửa trên nhánh local của submodule, không push.
+18. Git: nhánh `feat/layer-model` từ master; mỗi giai đoạn một nhánh con, push nhánh phụ, không đụng master.
+19. Giữa các giai đoạn app được phép chạy sai, chỉ cần build và test xanh; test cũ không còn đúng thì `#[ignore]` kèm lý do và ghi backlog, giai đoạn sau bật lại.
+20. MCP/agent: track lồng đánh địa chỉ `{parent: layer_id | null, index}`; transition giữa layer dùng `after_layer: LayerId`, giữa clip dùng `{layer, after_clip}`.
+21. Layer bản đầu chưa có `hidden`/`locked` riêng; dùng track hoặc track con.
+22. Dán thuộc tính: thêm nhóm "Chuyển động layer" (motion, frame, effect layer) dán giữa các layer; nhóm Transform của clip thành `ClipContent`; mục bị bỏ qua thì báo rõ.
+23. Layer chữ `auto_size`: khung theo hộp lớn nhất của mọi clip trong layer, cố định suốt layer.
+24. Phụ đề: khung rộng bằng khung xuất, cao đủ `max_lines`, `y` lấy từ `anchor_y` của style.
+25. Layer có `opacity` tĩnh; tham số effect của layer có keyframe, thời gian từ đầu layer.
 
 ## Kế hoạch theo giai đoạn
 
