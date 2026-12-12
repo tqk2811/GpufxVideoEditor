@@ -321,6 +321,71 @@ fn rotation(c: &Compiled, t: f64, d: f64, output_aspect: f64) -> f64 {
     finite(expr.eval(&[t, d, p, heading(c, t, d, output_aspect)]))
 }
 
+/// One sample of the path of a layer (layer model), every equation read as it is: nothing that is
+/// not finite is turned into 0 (see [`MotionPath::layer_sample`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerPathSample {
+    /// Offset of the frame, in parts of the parent frame.
+    pub offset: [f64; 2],
+    /// Degrees added to the rotation of the layer.
+    pub rotation: f64,
+    /// The pivot in the 0..1 space of the frame, per axis, when the path has an equation for it.
+    pub anchor: [Option<f64>; 2],
+    /// Factors on the width and the height of the frame (1 without an equation).
+    pub scale: [f64; 2],
+    /// Degrees of skew added to those of the layer.
+    pub skew: [f64; 2],
+}
+
+impl MotionPath {
+    /// Every equation of the path of a layer at path time `t` of a path of span `d`, for a parent
+    /// frame of `aspect` (which `dir` needs). Fails with the field and why when an equation does
+    /// not parse or gives a value that is not finite: a layer path never counts such a value as 0
+    /// (user chốt 2026-12-12).
+    pub fn layer_sample(&self, t: f64, d: f64, aspect: f64) -> Result<LayerPathSample, (PathField, String)> {
+        let position = position_vars();
+        let vars = position_values(t, d);
+        let read = |field: PathField, text: Option<&String>| -> Result<Option<f64>, (PathField, String)> {
+            let Some(expr) = text.map(|text| parse_optional(text, &position)).transpose().map_err(|e| (field, e))?.flatten() else { return Ok(None) };
+            let value = expr.eval_raw(&vars);
+            if value.is_finite() {
+                Ok(Some(value))
+            } else {
+                Err((field, format!("the value is {value}, not a finite number")))
+            }
+        };
+        let x = read(PathField::X, Some(&self.x))?.unwrap_or(0.0);
+        let y = read(PathField::Y, Some(&self.y))?.unwrap_or(0.0);
+        let rotation = match self.rotation.as_ref().filter(|text| !text.trim().is_empty()) {
+            None => 0.0,
+            Some(text) => {
+                let expr = parse_optional(text, &rotation_vars()).map_err(|e| (PathField::Rotation, e))?.expect("not empty");
+                // The heading reads `x` and `y` around `t`; they were finite at `t` itself.
+                let compiled = Compiled { x: parse_optional(&self.x, &position).ok().flatten(), y: parse_optional(&self.y, &position).ok().flatten(), rotation: None };
+                let ([x0, y0], [x1, y1]) = (offset_raw(&compiled, t - DIR_STEP, d), offset_raw(&compiled, t + DIR_STEP, d));
+                let aspect = if aspect.is_finite() && aspect > 0.0 { aspect } else { 1.0 };
+                let (dx, dy) = ((x1 - x0) * aspect, y1 - y0);
+                let dir = if dx.abs() < 1e-12 && dy.abs() < 1e-12 { 0.0 } else { dy.atan2(dx).to_degrees() };
+                let value = expr.eval_raw(&[vars[0], vars[1], vars[2], dir]);
+                if !value.is_finite() {
+                    return Err((PathField::Rotation, format!("the value is {value}, not a finite number")));
+                }
+                value
+            }
+        };
+        let anchor = [read(PathField::AnchorX, self.anchor_x.as_ref())?, read(PathField::AnchorY, self.anchor_y.as_ref())?];
+        let scale = [read(PathField::ScaleX, self.scale_x.as_ref())?.unwrap_or(1.0), read(PathField::ScaleY, self.scale_y.as_ref())?.unwrap_or(1.0)];
+        let skew = [read(PathField::SkewX, self.skew_x.as_ref())?.unwrap_or(0.0), read(PathField::SkewY, self.skew_y.as_ref())?.unwrap_or(0.0)];
+        Ok(LayerPathSample { offset: [x, y], rotation, anchor, scale, skew })
+    }
+}
+
+/// [`offset`] with no value turned into 0.
+fn offset_raw(c: &Compiled, t: f64, d: f64) -> [f64; 2] {
+    let vars = position_values(t, d);
+    [c.x.as_ref().map_or(0.0, |e| e.eval_raw(&vars)), c.y.as_ref().map_or(0.0, |e| e.eval_raw(&vars))]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
