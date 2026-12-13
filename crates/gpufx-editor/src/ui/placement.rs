@@ -4,7 +4,7 @@
 //! or a corner of the content to zoom it; the part of the content the frame cuts away is outlined
 //! and shaded outside the frame. See `docs/designs/LayerRules-vi.md`, section "Overlay player".
 
-use crate::editor::{content_corners, layer_corners, moved_position, panned, scaled_by_grip, turned_by_handle, wheel_zoomed, EditorState};
+use crate::editor::{content_corners, layer_corners, moved_position, tracked_layer_corners, panned, scaled_by_grip, turned_by_handle, wheel_zoomed, EditorState};
 use egui::{Color32, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Vec2};
 use engine::layer::{ContentProperty, LayerId, LayerProperty};
 use engine::layer_edit as edit;
@@ -175,14 +175,16 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, pictu
 /// The corners on the output of the frame layer `id` sits in: its group's, or the output.
 fn parent_corners(state: &EditorState, id: LayerId, at: Time) -> [[f64; 2]; 4] {
     let layers = state.layers_shown();
-    edit::layer_place(&layers, id).and_then(|place| place.parent).and_then(|parent| layer_corners(&layers, parent, at)).unwrap_or([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+    edit::layer_place(&layers, id).and_then(|place| place.parent).and_then(|parent| tracked_layer_corners(&layers, parent, at, false)).unwrap_or([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
 }
 
 /// Draws and handles the frame of layer `id`: the body moves it, the corners scale it, the round
 /// handle above the top side turns it.
 fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: Rect, id: LayerId) {
     let at = state.playhead();
-    let Some(corners) = layer_corners(&state.layers_shown(), id, at) else { return };
+    // Where the picture shows the frame: follow and lock move it (the drag still edits the place
+    // they start from).
+    let Some(corners) = tracked_layer_corners(&state.layers_shown(), id, at, false) else { return };
     let screen = corners_on_screen(&corners, picture);
     let centre = middle(&screen);
     let scope = ui.scope_id();
@@ -244,7 +246,7 @@ fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: 
 fn content_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: Rect, key: edit::ClipKey, view: ClipKey) {
     let at = state.playhead();
     let layers = state.layers_shown().into_owned();
-    let (Some(frame), Some(layer)) = (layer_corners(&layers, key.layer, at), edit::find_layer(&layers, key.layer)) else { return };
+    let (Some(frame), Some(layer)) = (tracked_layer_corners(&layers, key.layer, at, false), edit::find_layer(&layers, key.layer)) else { return };
     let Some(offset) = state.content_playhead_offset(key) else { return };
     let Some(clip) = state.project().tracks.get(view.track).and_then(|track| track.clips.get(view.clip)).cloned() else { return };
     let parent = parent_corners(state, key.layer, at);

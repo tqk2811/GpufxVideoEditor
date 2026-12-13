@@ -41,7 +41,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 mod layers;
-pub use layers::{acts_on_nothing, ancestry, content_corners, in_frame_axes, layer_corners, layer_start, moved_position, panned, scaled_by_grip, sized_by_hand, takes_auto_size, turned_by_handle, wheel_zoomed, with_content_value as content_with_value, with_layer_value as layers_with_value, WHEEL_ZOOM_STEP};
+pub use layers::{acts_on_nothing, ancestry, clip_picture_corners, content_corners, tracked_layer_corners, tracked_layer_place, in_frame_axes, layer_corners, layer_start, moved_position, panned, scaled_by_grip, sized_by_hand, takes_auto_size, turned_by_handle, wheel_zoomed, with_content_value as content_with_value, with_layer_value as layers_with_value, WHEEL_ZOOM_STEP};
 
 #[path = "editor_layers.rs"]
 mod timeline_layers;

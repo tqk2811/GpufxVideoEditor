@@ -148,7 +148,19 @@ impl EditorState {
         if at < clip.start || at >= clip.start.saturating_add(clip.duration) {
             return None;
         }
-        let mapping = self.project().clip_frame_mapping_for(key.track, key.clip, at, self.clip_aspect(clip), motion_track)?;
+        let mapping = match self.layer_clip_key(key) {
+            // In a layer: the source lies in the frame of the layer, through its groups, skew,
+            // follow and lock; a lock of the layer is left out while its own track is edited.
+            Some(layer) => {
+                let layers = self.layers_shown();
+                let own_lock = engine::layer_edit::find_layer(&layers, layer.layer).and_then(|found| found.motion.lock);
+                let locked_on = motion_track.is_some_and(|id| own_lock.is_some_and(|lock| lock.link.track_id == id));
+                let corners = crate::editor::clip_picture_corners(&layers, layer, at, self.clip_aspect(clip), locked_on)?;
+                let pin = engine::layer_render::frame_map(&corners)?;
+                FrameMapping { rect: engine::PlacedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }, rotation: 0.0, output_aspect: self.project().output_aspect(), pin: Some(pin) }
+            }
+            None => self.project().clip_frame_mapping_for(key.track, key.clip, at, self.clip_aspect(clip), motion_track)?,
+        };
         Some((mapping, clip.source_time_at(at.saturating_sub(clip.start)).max(Time::ZERO)))
     }
 

@@ -361,30 +361,80 @@ pub fn takes_auto_size(kind: LayerKind) -> bool {
 /// project, through the frames of its groups. Follow and lock are left out: the overlay edits the
 /// place they start from.
 pub fn layer_corners(project: &LayerProject, id: LayerId, at: Time) -> Option<[[f64; 2]; 4]> {
+    layer_place_on_output(project, None, id, at).map(|(corners, _)| corners)
+}
+
+/// The corners of the frame of layer `id` on the output (0..1) at `at`, as the picture shows it:
+/// through the frames of its groups, skew included, and moved by the follow or lock of the layer
+/// and of its groups ([`engine::layer_render::LayerScene::tracked_corners`]). With
+/// `without_lock`, a lock of the layer itself is left out, so a box on the motion track it reads
+/// is not drawn through itself.
+pub fn tracked_layer_corners(project: &LayerProject, id: LayerId, at: Time, without_lock: bool) -> Option<[[f64; 2]; 4]> {
+    tracked_layer_place(project, id, at, without_lock).map(|(corners, _)| corners)
+}
+
+/// [`tracked_layer_corners`] with the size of the frame in pixels at scale 1.
+pub fn tracked_layer_place(project: &LayerProject, id: LayerId, at: Time, without_lock: bool) -> Option<([[f64; 2]; 4], [f64; 2])> {
+    let tracked = ancestry(project, id)?.iter().any(|layer| layer.motion.follow.is_some() || layer.motion.lock.is_some());
+    if !tracked {
+        return layer_place_on_output(project, None, id, at);
+    }
+    let mut project = project.clone();
+    if without_lock {
+        if let Some(layer) = edit::walk_mut(&mut project.tracks, id) {
+            layer.motion.lock = None;
+        }
+    }
+    let scene = engine::layer_render::LayerScene::new(project);
+    layer_place_on_output(scene.project(), Some(&scene), id, at)
+}
+
+/// The corners on the output of the frame of layer `id` at `at` and its size in pixels at scale 1,
+/// moved by follow and lock through `scene` when given.
+fn layer_place_on_output(project: &LayerProject, scene: Option<&engine::layer_render::LayerScene>, id: LayerId, at: Time) -> Option<([[f64; 2]; 4], [f64; 2])> {
+    const UNIT: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let chain = ancestry(project, id)?;
     let output = [f64::from(project.output.width), f64::from(project.output.height)];
     let mut parent = output;
     let mut start = Time::ZERO;
-    let mut map: Option<engine::tracker::homography::Homography> = None;
-    let mut corners = [[0.0; 2]; 4];
+    let mut map = engine::layer_render::frame_map(&UNIT)?;
+    let mut corners = UNIT;
     for layer in chain {
         start = start.saturating_add(layer.start);
         let offset = at.saturating_sub(start).clamp(Time::ZERO, layer.duration.saturating_sub(Time::from_ticks(1)).max(Time::ZERO));
         let place = engine::layer_render::layer_place(layer, offset, parent).ok()?;
-        corners = match &map {
-            Some(map) => {
-                let mut out = [[0.0; 2]; 4];
-                for (o, c) in out.iter_mut().zip(place.corners) {
-                    *o = map.apply(c)?;
-                }
-                out
-            }
-            None => place.corners,
-        };
-        map = engine::layer_render::frame_map(&corners);
+        let mut local = place.corners;
+        if let Some(scene) = scene {
+            let shown = (!layer.is_group()).then(|| layer.clips.iter().rposition(|held| held.clip.start <= offset)).flatten();
+            local = scene.tracked_corners(layer, shown, local, &map, at).ok()?;
+        }
+        let mut out = [[0.0; 2]; 4];
+        for (o, c) in out.iter_mut().zip(local) {
+            *o = map.apply(c)?;
+        }
+        corners = out;
+        map = engine::layer_render::frame_map(&corners)?;
         parent = place.frame;
     }
-    Some(corners)
+    Some((corners, parent))
+}
+
+/// The corners on the output of the picture of clip `key` (its whole source, before the frame
+/// cuts it) at `at` on the project, through the frame of its layer as
+/// [`tracked_layer_place`] gives it and the content's place in that frame. For an overlay that
+/// draws points of the source, such as the boxes of a motion track.
+pub fn clip_picture_corners(project: &LayerProject, key: edit::ClipKey, at: Time, source_aspect: f64, without_lock: bool) -> Option<[[f64; 2]; 4]> {
+    let layer = edit::find_layer(project, key.layer)?;
+    let held = layer.clips.get(key.clip)?;
+    let (frame_corners, frame) = tracked_layer_place(project, key.layer, at, without_lock)?;
+    let start = crate::timeline::layers::parent_start(project, edit::layer_place(project, key.layer).and_then(|place| place.parent)).saturating_add(layer.start).saturating_add(held.clip.start);
+    let content = content_corners(layer, key.clip, at.saturating_sub(start), frame, source_aspect)?;
+    let map = engine::layer_render::frame_map(&frame_corners)?;
+    let mut out = [[0.0; 2]; 4];
+    for (o, c) in out.iter_mut().zip(content) {
+        *o = map.apply(c)?;
+    }
+    Some(out)
 }
 
 /// Where the content of clip `index` of `layer` lies, as corners in the 0..1 space of the frame,
@@ -606,6 +656,26 @@ mod tests {
         let p = edit::set_layer_motion(&p, group, motion).unwrap();
         let corners = layer_corners(&p, id, Time::ZERO).unwrap();
         assert!(close(corners[0], [0.0, 0.25]) && close(corners[2], [0.5, 0.75]), "the group moved it a quarter left: {corners:?}");
+    }
+
+    #[test]
+    fn the_picture_of_a_clip_lies_in_the_frame_of_its_layer_through_a_skewed_group() {
+        let (p, id) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("a.mp4", 0, 90_000), None).unwrap();
+        let mut frame = edit::find_layer(&p, id).unwrap().frame.clone();
+        frame.width = 0.5;
+        let p = edit::set_layer_frame(&p, id, frame).unwrap();
+        let (p, group) = edit::group_layers(&p, &[id]).unwrap();
+        let mut motion = edit::find_layer(&p, group).unwrap().motion.clone();
+        (motion.x, motion.skew_x) = (0.25, 20.0);
+        let p = edit::set_layer_motion(&p, group, motion).unwrap();
+        let frame = layer_corners(&p, id, Time::ZERO).unwrap();
+        assert!(!close(frame[0], [0.0, 0.25]), "the skew of the group shears the frame: {frame:?}");
+        // No follow or lock: the frame the picture shows is the frame the overlay edits.
+        let tracked = tracked_layer_corners(&p, id, Time::ZERO, false).unwrap();
+        assert!(tracked.iter().zip(&frame).all(|(a, b)| close(*a, *b)), "{tracked:?}");
+        // A source of the frame's shape covers the frame exactly.
+        let picture = clip_picture_corners(&p, edit::ClipKey { layer: id, clip: 0 }, Time::ZERO, 16.0 / 9.0, false).unwrap();
+        assert!(picture.iter().zip(&frame).all(|(a, b)| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6), "{picture:?} {frame:?}");
     }
 
     fn close(a: [f64; 2], b: [f64; 2]) -> bool {

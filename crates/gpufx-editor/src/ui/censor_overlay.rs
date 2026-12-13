@@ -196,6 +196,12 @@ fn polygon_target(state: &EditorState) -> Option<(ClipKey, engine::CensorContent
     if track.locked || track.hidden || at < clip.start || at >= clip.start.saturating_add(clip.duration) {
         return None;
     }
+    // In a layer, the region fills the frame of the layer on the output, through its groups, skew,
+    // follow and lock, as the picture draws it.
+    if let Some(layer) = state.layer_clip_key(key) {
+        let quad = crate::editor::tracked_layer_corners(&state.layers_shown(), layer.layer, at, false)?;
+        return Some((key, censor.clone(), bounds(&quad), 0.0, Some(quad)));
+    }
     let mut transform = clip.transform_at(at.saturating_sub(clip.start));
     if let Some(follow) = &clip.follow {
         engine::follow_transform(state.project(), follow, &mut transform, at);
@@ -206,6 +212,15 @@ fn polygon_target(state: &EditorState) -> Option<(ClipKey, engine::CensorContent
     // As [`engine::CensorRegion::of`] gives the compositor: the shape is drawn into these corners.
     let quad = transform.pinned_corners(transform.unfollowed_rect(output_aspect, censor.aspect), output_aspect);
     Some((key, censor.clone(), rect, transform.rotation, quad))
+}
+
+/// The upright box around `quad`.
+fn bounds(quad: &[[f64; 2]; 4]) -> engine::PlacedRect {
+    let (mut left, mut top, mut right, mut bottom) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for [x, y] in quad {
+        (left, top, right, bottom) = (left.min(*x), top.min(*y), right.max(*x), bottom.max(*y));
+    }
+    engine::PlacedRect { x: left, y: top, width: right - left, height: bottom - top }
 }
 
 /// Where the box of a region (its frame on screen, turned `rotation` clockwise degrees, or warped
