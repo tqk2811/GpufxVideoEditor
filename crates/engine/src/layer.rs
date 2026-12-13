@@ -1194,6 +1194,10 @@ pub(crate) fn layer_of_flat_clip(id: LayerId, kind: LayerKind, clip: &Clip, refe
     let motion = std::mem::take(&mut inner.motion);
     layer.motion.rotation = motion.rotation;
     layer.motion.path = motion.path;
+    // A censor region is the frame of its layer (decision 5): the shape of its box goes there.
+    if let Some(censor) = &inner.censor {
+        layer.frame.aspect = Some(censor.aspect);
+    }
     let mut content = ClipContent { fit: ContentFit::Contain, opacity: motion.opacity, ..ClipContent::default() };
     for (property, keys) in motion.keyframes {
         let shifted = |offset: f64, factor: f64| keys.iter().map(|key| Keyframe { value: key.value * factor + offset, ..key.clone() }).collect::<Vec<_>>();
@@ -1275,5 +1279,8 @@ fn flat_clip_of_layer(layer: &Layer, held: &LayerClip, offset: Time) -> Clip {
         clip.crop = Some(ClipCrop { x: crop.left, y: crop.top, width: crop.right - crop.left, height: crop.bottom - crop.top });
     }
     clip.lock = motion.lock;
+    if let (Some(censor), Some(aspect)) = (clip.censor.as_mut(), frame.aspect) {
+        censor.aspect = aspect;
+    }
     clip
 }

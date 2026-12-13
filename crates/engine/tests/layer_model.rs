@@ -277,3 +277,17 @@ fn a_group_opens_and_an_unchanged_view_saves_it_back_whole() {
     assert_eq!(view.layer_project().into_owned(), layers);
     assert_eq!(LayerProject::from_json(&view.to_json()).unwrap(), layers);
 }
+
+#[test]
+fn a_censor_keeps_its_shape_in_the_frame_of_its_layer_not_in_the_file() {
+    let censor = engine::CensorContent { aspect: 0.5, ..engine::CensorContent::default() };
+    let mut flat = engine::Project::from_flat_json(r#"{"version":1,"output":{"width":1920,"height":1080,"frame_rate":{"num":30,"den":1}},"tracks":[{"kind":"sticker","clips":[]}]}"#).expect("a project");
+    flat.tracks[0].clips.push(engine::censor_clip(engine::Time::ZERO, engine::Time::from_ticks(90_000), censor, None));
+    let layers = engine::layer::LayerProject::from_flat(&flat);
+    // from_flat puts the track of the censor in a group of the output frame.
+    let layer = &layers.tracks[0].layers[0].tracks[0].layers[0];
+    assert_eq!(layer.frame.aspect, Some(0.5), "the region is the frame (decision 5)");
+    let json = serde_json::to_string(&layers).unwrap();
+    assert!(!json.split("\"censor\":").nth(1).unwrap().split('}').next().unwrap().contains("aspect"), "no aspect in the censor: {json}");
+    assert_eq!(layers.to_flat().tracks.iter().flat_map(|track| &track.clips).find_map(|clip| clip.censor.as_ref()).unwrap().aspect, 0.5, "the view shows the frame's shape");
+}
