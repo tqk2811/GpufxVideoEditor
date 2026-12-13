@@ -325,7 +325,7 @@ Lựa chọn tạm của giai đoạn 1 (tạm, chờ user duyệt), chi tiết 
 - `ClipContent` nằm cạnh clip trong `LayerClip { clip, content }` (serde flatten) thay vì là trường của `Clip`, để không đụng mô hình phẳng; giai đoạn 3 gộp vào `Clip`. (tạm, chờ user duyệt)
 - Opacity tĩnh của clip nằm trong `ClipContent.opacity`; opacity tĩnh của layer trong `LayerMotion.opacity`. (tạm, chờ user duyệt)
 - `LayerFrame.auto_size` mặc định false trong file (editor bật khi tạo layer chữ ở giai đoạn sau); `fit` mặc định `cover` trong file, layer video mới do editor đặt `contain` (quyết định bổ sung 1). (tạm, chờ user duyệt)
-- `ContentCrop` ghi `left/top/right/bottom` trong 0..1 của nguồn. `ClipSlot.aspect` và `CensorContent.aspect` chưa bỏ (giai đoạn 7 và 2). (tạm, chờ user duyệt)
+- `ContentCrop` ghi `left/top/right/bottom` trong 0..1 của nguồn. `ClipSlot.aspect` chưa bỏ (giai đoạn 7); `CensorContent.aspect` đã ra khỏi file ở giai đoạn 8a (xem dưới). (tạm, chờ user duyệt)
 
 Lựa chọn tạm của giai đoạn 3 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Thao tác sửa":
 
@@ -344,10 +344,7 @@ Lựa chọn tạm của giai đoạn 2 (tạm, chờ user duyệt), chi tiết 
 - `to_flat` không còn từ chối: thứ khung nhìn phẳng không có chỉ vắng khỏi khung nhìn, vẫn được vẽ; track con của nhóm thừa hưởng `hidden`/`locked`. (tạm, chờ user duyệt)
 - `from_flat` bọc các track từ dưới lên tới track cao nhất có censor/adjustment vào một nhóm bằng khung xuất, để censor/adjustment của mô hình phẳng vẫn tác động mọi track bên dưới. (tạm, chờ user duyệt)
 - Thứ tự biến đổi khung: scale, rồi skew, rồi xoay, quanh tâm xoay. (tạm, chờ user duyệt)
-- Adjustment tác động cả canvas nhóm, không giới hạn trong khung layer của nó. (tạm, chờ user duyệt)
-- Layer chữ `auto_size` và layer phụ đề tạm lấy khung bằng khung cha (chưa đo hộp chữ lớn nhất, quyết định 23, 24); chữ chưa vẽ sắc theo scale layer. (tạm, chờ user duyệt)
 - Lock trên nhóm bị từ chối (nhóm không có clip để đọc vật thể). (tạm, chờ user duyệt)
-- `CensorContent.aspect` chưa bỏ (render layer không dùng nó; bỏ cùng editor ở giai đoạn 5). (tạm, chờ user duyệt)
 
 Lựa chọn tạm của giai đoạn 6 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Khung nhìn phẳng của editor" và [McpRules-vi.md](../designs/McpRules-vi.md):
 
@@ -372,7 +369,6 @@ Lựa chọn tạm của giai đoạn 5 (tạm, chờ user duyệt), chi tiết 
 - Tab Nội dung hiện cho mọi clip có layer (kể cả chữ); overlay pan/zoom nội dung bỏ qua clip chữ (khung chữ theo chữ). (tạm, chờ user duyệt)
 - Dán thuộc tính trên layer: nhóm Animation chỉ còn animation vào/ra/lặp (keyframe và path là của nhóm "Chuyển động layer"); dòng trạng thái liệt kê 4 mục bỏ qua đầu rồi "+n". (tạm, chờ user duyệt)
 - Overlay: khung chưa tính follow/lock; lăn chuột trên khung zoom nội dung mỗi nấc 1.1 lần, mỗi nấc một bước undo; phần nội dung bị cắt chỉ tô mờ hình, không vẽ điểm ảnh. Overlay censor/tracking chưa qua khung layer. (tạm, chờ user duyệt)
-- Khoảng trống render của giai đoạn 2 (quyết định 23, 24, chữ sắc theo scale, adjustment trong khung) chưa làm ở giai đoạn 5; các test liên quan vẫn `#[ignore]`. (tạm, chờ user duyệt)
 
 Lựa chọn tạm của giai đoạn 7 (tạm, chờ user duyệt), chi tiết ở [TemplateRules-vi.md](../designs/TemplateRules-vi.md):
 
@@ -383,3 +379,12 @@ Lựa chọn tạm của giai đoạn 7 (tạm, chờ user duyệt), chi tiết 
 - MCP `template_save` nhận `slots: [{layer, index?, label?} | {audio_track, clip, index?, label?}]`; ghi lẫn hai dạng là `invalid_params`. (tạm, chờ user duyệt)
 - Khung chờ ở ảnh xem trước của gói tô hộp đứng thẳng bao quanh khung layer (khung xoay thì to hơn khung). (tạm, chờ user duyệt)
 - Template mẫu: các cảnh, ô collage và adjustment lấp lánh gom vào một nhóm bằng khung xuất để adjustment vẫn tác động mọi thứ bên dưới (quyết định 5). (tạm, chờ user duyệt)
+
+Lựa chọn tạm của giai đoạn 8a (render, MCP còn lại; tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Render" và [McpRules-vi.md](../designs/McpRules-vi.md):
+
+- Hộp chữ của khung `auto_size` đo theo chiều cao khung cha (trong nhóm là khung nhóm), bằng font chữ ghi trong clip (font gói/tệp tương đối đo bằng font mặc định); animation chỉ tính độ phình (scale), không tính phần bay ra ngoài; chưa có hàm đo (không có backend) thì khung bằng khung cha. (tạm, chờ user duyệt)
+- Chữ của layer `auto_size` và layer phụ đề vẽ đúng cỡ tự nhiên trong khung, nằm giữa khung. (tạm, chờ user duyệt)
+- Khung layer phụ đề đặt một lần lúc tạo (nhập SRT, `subtitle_add_words`): rộng 1, cao `max_lines` dòng (dòng cao nhất của các câu), tâm `y` = `anchor_y`; đổi style sau đó chưa đặt lại khung. (tạm, chờ user duyệt)
+- Chữ raster sắc theo bề rộng lớn nhất trên khung xuất: khung (hoặc cỡ tự nhiên) × zoom nội dung lớn nhất × scale lớn nhất của layer và các nhóm cha (tĩnh và keyframe; chưa tính hệ số scale của path). (tạm, chờ user duyệt)
+- `CensorContent.aspect` không còn ghi vào file: vùng censor là khung layer; trường còn trong bộ nhớ làm bản phản chiếu `frame.aspect` cho khung nhìn phẳng (overlay, inspector), và clip censor mới của khung nhìn phẳng đưa nó vào `frame.aspect` của layer mới. Khung censor có `aspect` trống hiện là 16:9 trên khung nhìn phẳng. (tạm, chờ user duyệt)
+- MCP: keyframe tham số effect layer không kiểm tên tham số có trong gói (như keyframe effect của clip). (tạm, chờ user duyệt)

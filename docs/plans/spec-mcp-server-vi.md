@@ -72,6 +72,8 @@ Thời gian luôn là số nguyên tick 1/90000 giây, giống project JSON.
 | `layer_group`, `layer_ungroup` | Gom các layer cùng cha thành nhóm (trả id nhóm), bỏ nhóm (opacity nhóm nhân vào con; khung/chuyển động/effect không gộp được thì `group_refused`) |
 | `layer_set_frame`, `layer_set_transform` | Khung (`width`, `aspect` — `null` theo khung cha, `auto_size`, `padding`) và chuyển động tĩnh (`x`, `y`, `scale`, `rotation`, `skew_x`, `skew_y`, `anchor`, `opacity`) của layer; trường vắng giữ nguyên |
 | `layer_keyframe_set`, `layer_keyframe_remove` | Keyframe `x`/`y`/`scale`/`rotation`/`skew_x`/`skew_y`/`opacity` của layer, `at` tính từ đầu layer |
+| `layer_effect_add`, `layer_effect_remove`, `layer_effect_move`, `layer_effect_set_params` | Thêm effect vào layer (`package`, `params`, `index` vắng thì cuối, trả `effect`), xoá, dời effect `effect` tới `to`, đặt tham số (tham số không gửi giữ nguyên); effect layer chạy trên hình đã ghép của layer |
+| `layer_effect_keyframe_set`, `layer_effect_keyframe_remove` | Keyframe tham số `param` của effect `effect` của layer, `at` tính từ đầu layer (quyết định 25); ngoài layer là `outside_layer` |
 | `layer_set_path` | Phương trình path của khung (`x`, `y`, `rotation`, `anchor_x`, `anchor_y`, `scale_x`, `scale_y`, `skew_x`, `skew_y`) hoặc `remove` |
 | `layer_follow_set`, `layer_follow_clear` | Khung bám motion track `track_id` nhìn qua clip `ref_clip` của layer `ref_layer` |
 | `clip_set_content` | Nội dung clip trong khung: `fit` (cover/contain/stretch), `pan`, `zoom`, `rotation`, `opacity`, `crop` |
