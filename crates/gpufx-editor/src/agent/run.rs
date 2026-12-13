@@ -1515,7 +1515,10 @@ fn project_open<H: AgentHost>(host: &mut H, path: &Path, discard_changes: bool, 
     if !state.claim_project_lock(&file) {
         return Err(locked_error(&file));
     }
-    state.replace_project(project, Some(file));
+    if let Err(message) = state.try_replace_project(project, Some(file)) {
+        state.release_project_lock();
+        return Err(AgentError::new("invalid_project", message));
+    }
     host.project_replaced();
     Ok(json!({}))
 }

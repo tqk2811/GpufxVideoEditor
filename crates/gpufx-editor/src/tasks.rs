@@ -782,10 +782,13 @@ impl Tasks {
                     state.report_refused(Message::OpenCancelled);
                     Action::Nothing
                 }
-                Ok(project) => {
-                    state.replace_project(project, Some(file));
-                    Action::ProjectReplaced
-                }
+                Ok(project) => match state.try_replace_project(project, Some(file)) {
+                    Ok(()) => Action::ProjectReplaced,
+                    Err(message) => {
+                        state.report_error(Message::OpenFailed(message));
+                        Action::Nothing
+                    }
+                },
                 Err(message) => {
                     state.report_error(Message::OpenFailed(message));
                     Action::Nothing

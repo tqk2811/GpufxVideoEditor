@@ -15,8 +15,24 @@ impl EditorState {
         match &self.live {
             // The view of a preview is made from its layers (`DocHistory::preview`), so they come back
             // whole; one that cannot (edited since) shows the committed layers and refuses to commit.
-            Some(live) => live.shown.layer_project().unwrap_or(Cow::Borrowed(self.history.layers())),
-            None => Cow::Borrowed(self.history.layers()),
+            Some(live) => match live.shown.layer_project() {
+                Ok(layers) => {
+                    self.layers_fault.replace(None);
+                    layers
+                }
+                Err(error) => {
+                    // Shown in the status line while it lasts, once, not on every call.
+                    let text = error.to_string();
+                    if self.layers_fault.borrow().as_deref() != Some(text.as_str()) {
+                        self.layers_fault.replace(Some(text));
+                    }
+                    Cow::Borrowed(self.history.layers())
+                }
+            },
+            None => {
+                self.layers_fault.replace(None);
+                Cow::Borrowed(self.history.layers())
+            }
         }
     }
 
@@ -964,5 +980,20 @@ mod tests {
     fn the_wheel_zooms_the_content_by_steps() {
         assert!((wheel_zoomed(1.0, 1.0) - WHEEL_ZOOM_STEP).abs() < 1e-12);
         assert!((wheel_zoomed(1.0, -2.0) - 1.0 / (WHEEL_ZOOM_STEP * WHEEL_ZOOM_STEP)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_live_view_that_cannot_be_shown_says_why_and_falls_back_to_the_committed_layers() {
+        let mut state = EditorState::default();
+        state.add_track(engine::TrackKind::Video);
+        state.add_clip_from_file(0, std::path::Path::new("C:/media/a.mp4"));
+        assert_eq!(state.layers_fault(), None);
+        crate::editor::tests::unwritable_live_view(&mut state);
+        let shown = state.layers_shown().into_owned();
+        assert_eq!(&shown, state.layers(), "the committed layers are shown");
+        assert!(state.layers_fault().is_some(), "and the reason is kept for the status line");
+        state.cancel_live();
+        let _ = state.layers_shown();
+        assert_eq!(state.layers_fault(), None, "gone with the live edit");
     }
 }

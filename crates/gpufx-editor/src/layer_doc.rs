@@ -26,20 +26,11 @@ impl DocHistory {
     /// A history starting at the layer project behind `project` (the one it was read from, or
     /// [`LayerProject::from_flat`] of a project made in memory). A `depth` of 0 keeps no undo steps.
     /// A view edited in a way its layers cannot take (which no caller hands over: they pass views
-    /// fresh from [`LayerProject::view`] or a file) starts from [`LayerProject::from_flat`] and says
-    /// so on stderr.
-    pub fn new(project: Project, depth: usize) -> Self {
-        let layers = match project.layer_project() {
-            Ok(layers) => layers.into_owned(),
-            Err(error) => {
-                eprintln!("the layers behind the project are lost, it starts from its flat view: {error}");
-                LayerProject::from_flat(&project).unwrap_or_else(|error| {
-                    eprintln!("and the flat view has no layers either, it starts empty: {error}");
-                    LayerProject::from_flat(&Project { tracks: Vec::new(), ..project.clone() }).expect("a project without tracks has layers")
-                })
-            }
-        };
-        Self::from_layers(layers, depth)
+    /// fresh from [`LayerProject::view`] or a file) is an error, never a quiet start from a flat
+    /// view or an empty project (that would drop groups, skew and ids, or the whole project).
+    pub fn new(project: Project, depth: usize) -> Result<Self, String> {
+        let layers = project.layer_project().map_err(|error| format!("the layers behind the project cannot be made: {error}"))?;
+        Ok(Self::from_layers(layers.into_owned(), depth))
     }
 
     /// A history starting at `layers`.
@@ -343,5 +334,14 @@ mod tests {
         assert!(history.current().tracks.iter().flat_map(|t| &t.clips).any(|clip| clip.origin.0.is_some_and(|(id, _)| id == b)));
         assert!(history.undo());
         assert!(edit::find_layer(history.layers(), group).is_some());
+    }
+
+    #[test]
+    fn a_view_whose_layers_cannot_be_made_is_an_error_not_an_empty_project() {
+        let (layers, ..) = grouped();
+        let mut view = layers.view();
+        view.tracks[0].clips[0].duration = Time::ZERO;
+        let error = DocHistory::new(view, 10).err().expect("refused");
+        assert!(error.contains("layers"), "{error}");
     }
 }

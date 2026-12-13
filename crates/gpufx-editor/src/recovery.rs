@@ -472,6 +472,11 @@ pub struct Autosave {
     /// The entry this window last wrote, which it removes once the project is clean.
     written: Option<String>,
     writer: Option<Writer>,
+    /// Why the project could not be turned into a recovery copy, while that is so: reported once,
+    /// and again only for another reason or after a copy was written in between.
+    serialize_failure: Option<String>,
+    /// A failure not yet taken by [`Self::take_failure`].
+    pending_failure: Option<String>,
 }
 
 impl Autosave {
@@ -491,7 +496,7 @@ impl Autosave {
             }
         });
         let writer = store.clone().and_then(Writer::spawn);
-        let mut autosave = Self { store, me, timer: AutosaveTimer::new(interval_secs, now), untitled: String::new(), untitled_serial: 0, adopted: None, claims: 0, written: None, writer };
+        let mut autosave = Self { store, me, timer: AutosaveTimer::new(interval_secs, now), untitled: String::new(), untitled_serial: 0, adopted: None, claims: 0, written: None, writer, serialize_failure: None, pending_failure: None };
         autosave.untitled = autosave.next_untitled();
         autosave
     }
@@ -583,10 +588,15 @@ impl Autosave {
         let text = match state.project().to_json() {
             Ok(text) => text,
             Err(error) => {
-                eprintln!("the recovery copy cannot be written: {error}");
+                let reason = format!("the recovery copy stopped being written: {error}");
+                if self.serialize_failure.as_deref() != Some(reason.as_str()) {
+                    self.pending_failure = Some(reason.clone());
+                    self.serialize_failure = Some(reason);
+                }
                 return;
             }
         };
+        self.serialize_failure = None;
         let meta = Meta { original: state.project_file().map(Path::to_path_buf), revision: state.revision(), saved_at: unix_now(), pid: self.me.pid, process_started: self.me.started, app_version: env!("CARGO_PKG_VERSION").to_owned() };
         self.send(Job::Write { id: id.clone(), text, meta });
         self.written = Some(id);
@@ -616,8 +626,8 @@ impl Autosave {
     }
 
     /// A failure of the writer thread, to show once.
-    pub fn take_failure(&self) -> Option<String> {
-        self.writer.as_ref().and_then(|writer| writer.failures.try_recv().ok())
+    pub fn take_failure(&mut self) -> Option<String> {
+        self.pending_failure.take().or_else(|| self.writer.as_ref().and_then(|writer| writer.failures.try_recv().ok()))
     }
 
     /// The app is closing on purpose: the entry of this window and its session marker go.
@@ -1006,5 +1016,26 @@ mod tests {
         assert_eq!(owner_of("p-ab.2a-1234-c2"), Some(owner));
         assert_eq!(owner_of("p-ab.2a-1234.tmp"), Some(owner));
         assert_eq!(owner_of("p-ab"), None);
+    }
+
+    #[test]
+    fn a_project_that_cannot_be_serialised_is_reported_once_not_on_every_tick() {
+        let dir = folder("unwritable");
+        let mut state = dirty_state();
+        state.add_clip_from_file(0, Path::new("C:/media/a.mp4"));
+        crate::editor::tests::unwritable_live_view(&mut state);
+        let me = ProcessInfo { pid: 79, started: 9 };
+        let start = Instant::now();
+        let mut autosave = Autosave::start(Some(RecoveryStore::new(dir.join("recovery"))), me, 60, start);
+        autosave.tick(&state, false, start + Duration::from_secs(61));
+        let first = autosave.take_failure().expect("reported");
+        assert!(first.contains("recovery copy"), "{first}");
+        autosave.tick(&state, false, start + Duration::from_secs(62));
+        assert_eq!(autosave.take_failure(), None, "the same reason is not repeated");
+        state.cancel_live();
+        autosave.tick(&state, false, start + Duration::from_secs(63));
+        assert_eq!(autosave.take_failure(), None);
+        assert_eq!(autosave.serialize_failure, None, "a written copy clears it");
+        autosave.finish_clean();
     }
 }

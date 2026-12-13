@@ -576,6 +576,8 @@ mod tests {
         stickers.clips = vec![sticker];
         stickers.transitions.clear();
         project.tracks.push(stickers);
+        // A track added by hand has no place on the layers the view came from: start from the view.
+        project.layer_origin = Default::default();
         state.replace_project(project, None);
         state
     }
@@ -742,6 +744,7 @@ mod tests {
         state.visuals.borrow_mut().set_video_for_test("a.mp4", 16.0 / 9.0, (24, 1));
         let mut project = state.project().clone();
         project.output.frame_rate = engine::FrameRate::whole(60);
+        project.layer_origin = Default::default();
         state.replace_project(project, None);
         state
     }

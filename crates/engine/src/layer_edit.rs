@@ -292,6 +292,21 @@ fn finish(mut project: LayerProject) -> Result<LayerProject, EditError> {
     }
 }
 
+/// The latest end of the layers of `tracks`. A layer whose end overflows is refused here, as the
+/// validation does, instead of being skipped (which would leave its group too short for it).
+fn latest_end(tracks: &[Track]) -> Result<Time, EditError> {
+    let mut latest = Time::ZERO;
+    for layer in tracks.iter().flat_map(|track| &track.layers) {
+        let end = layer.end().ok_or_else(|| EditError::BadValue {
+            id: layer.id,
+            field: "duration".to_owned(),
+            problem: "the end of the layer overflows".to_owned(),
+        })?;
+        latest = latest.max(end);
+    }
+    Ok(latest)
+}
+
 /// Grows every group whose layers now end past it (a layer moved or put into it late, a clip
 /// grown inside), deepest first, with the ripple of [`fit_layer_to_clips`], so a layer always
 /// lies inside its group (tạm, chờ user duyệt).
@@ -305,7 +320,7 @@ fn grow_groups(project: &mut LayerProject) -> Result<(), EditError> {
     let mut ids = Vec::new();
     groups(&project.tracks, &mut ids);
     for id in ids {
-        let needed = layer_ref(project, id)?.tracks.iter().flat_map(|track| &track.layers).filter_map(Layer::end).max().unwrap_or(Time::ZERO);
+        let needed = latest_end(&layer_ref(project, id)?.tracks)?;
         grow_layer_to(project, id, needed)?;
     }
     Ok(())
@@ -484,7 +499,7 @@ fn grow_layer_to(project: &mut LayerProject, id: LayerId, end: Time) -> Result<(
         }
     }
     let Some(group) = place.parent else { return Ok(()) };
-    let needed = tracks_of(project, Some(group))?.iter().flat_map(|track| &track.layers).filter_map(Layer::end).max().unwrap_or(Time::ZERO);
+    let needed = latest_end(tracks_of(project, Some(group))?)?;
     grow_layer_to(project, group, needed)
 }
 

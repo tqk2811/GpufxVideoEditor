@@ -93,6 +93,8 @@ pub struct EditorState {
     /// Counts the projects opened or started, so work begun for one is not applied to the next.
     project_generation: u64,
     preview_error: Option<String>,
+    /// Why the preview of a live edit shows the committed layers instead (set while it does).
+    layers_fault: RefCell<Option<String>>,
     playing: bool,
     transport: Vec<TransportCommand>,
     /// Where a held ruler press last sought to, so holding it does not seek every frame.
@@ -736,9 +738,16 @@ impl Default for EditorState {
 }
 
 impl EditorState {
+    /// A state on `project`. Panics when the layers of the project cannot be made, which only a
+    /// view edited by hand can cause: code that holds a project from a file uses [`Self::try_new`].
     pub fn new(project: Project) -> Self {
-        Self {
-            history: crate::layer_doc::DocHistory::new(project, UNDO_DEPTH),
+        Self::try_new(project).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// A state on `project`, or why its layers cannot be made.
+    pub fn try_new(project: Project) -> Result<Self, String> {
+        Ok(Self {
+            history: crate::layer_doc::DocHistory::new(project, UNDO_DEPTH)?,
             selection: None,
             transition_selection: None,
             playhead: Time::ZERO,
@@ -799,7 +808,8 @@ impl EditorState {
             copied_attributes: None,
             layer_selection: Vec::new(),
             layer_drag: None,
-        }
+            layers_fault: RefCell::new(None),
+        })
     }
 
     /// The project as shown: during a live edit, its preview.
@@ -829,6 +839,11 @@ impl EditorState {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Why the live preview of the layers cannot be shown, while that is so.
+    pub fn layers_fault(&self) -> Option<String> {
+        self.layers_fault.borrow().clone()
     }
 
     pub fn preview_error(&self) -> Option<&str> {
@@ -864,19 +879,26 @@ impl EditorState {
 
     /// Points every path of the project, in every undo step too, at the files that moved there (old
     /// path to new path), as no edit of its own. A new revision rebuilds preview and audio from the
-    /// new paths; whether the project counts as saved is left as it was.
+    /// new paths; whether the project counts as saved is left as it was, except that a step the
+    /// change was refused on leaves it unsaved (the file on disk and the project then differ).
     pub fn relocate_files(&mut self, relocated: &std::collections::BTreeMap<String, String>) {
         if relocated.is_empty() {
             return;
         }
-        let clean = !self.is_dirty();
-        if let Err(error) = self.history.rewrite_all(|project| crate::project_bundle::relocate(project, relocated)) {
+        self.rewrite_everywhere(|project| crate::project_bundle::relocate(project, relocated));
+        self.library.relocate(relocated);
+    }
+
+    /// Writes `change` onto every undo step and the live view ([`Self::relocate_files`]).
+    fn rewrite_everywhere(&mut self, mut change: impl FnMut(&mut Project)) {
+        let mut clean = !self.is_dirty();
+        if let Err(error) = self.history.rewrite_all(&mut change) {
             self.refuse(&error);
+            clean = false;
         }
         if let Some(live) = self.live.as_mut() {
-            crate::project_bundle::relocate(&mut live.shown, relocated);
+            change(&mut live.shown);
         }
-        self.library.relocate(relocated);
         self.revision += 1;
         self.audio_revision = self.revision;
         if clean {
@@ -933,7 +955,19 @@ impl EditorState {
 
     /// Replaces the project with a new or opened one: a fresh history, and a new revision so preview
     /// and audio rebuild. The new project counts as saved.
+    ///
+    /// A project whose layers cannot be made is not put in place: the open one stays and the status
+    /// says why (see [`Self::try_replace_project`] to handle that instead).
     pub fn replace_project(&mut self, project: Project, file: Option<PathBuf>) {
+        if let Err(error) = self.try_replace_project(project, file) {
+            self.status = Status::Error(Message::EditLayerRefused(error));
+        }
+    }
+
+    /// [`Self::replace_project`], or why the layers of `project` cannot be made, with nothing
+    /// changed.
+    pub fn try_replace_project(&mut self, project: Project, file: Option<PathBuf>) -> Result<(), String> {
+        let history = crate::layer_doc::DocHistory::new(project.clone(), UNDO_DEPTH)?;
         self.ui.drop_batches.clear();
         if self.playing {
             self.transport.push(TransportCommand::Stop);
@@ -946,7 +980,7 @@ impl EditorState {
             self.beats.cancel(&request.path);
         }
         self.cancel_scenes();
-        self.history = crate::layer_doc::DocHistory::new(project, UNDO_DEPTH);
+        self.history = history;
         self.project_generation += 1;
         self.revision += 1;
         self.audio_revision = self.revision;
@@ -971,6 +1005,7 @@ impl EditorState {
         self.view = TimelineView::default();
         self.view.set_track_height(track_height);
         self.drag = None;
+        Ok(())
     }
 
     /// A project restored from an autosave of `file` (`None`: never saved). It stays unsaved, since
@@ -3670,7 +3705,7 @@ fn missing_texture(paths: &ProjectPaths, text: &TextContent) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn a_texture_that_cannot_be_read_is_named_for_the_warning() {
         let dir = std::env::temp_dir().join(format!("gpufx-editor-missing-texture-{}", std::process::id()));
@@ -6472,5 +6507,31 @@ lines"));
         }
         assert_eq!(state.track_reports.len(), MAX_TRACK_REPORTS);
         assert_eq!(state.track_reports.keys().next(), Some(&7));
+    }
+
+    /// A live view whose layers cannot be made (a clip with no length), as a drag would never give.
+    pub(crate) fn unwritable_live_view(state: &mut EditorState) {
+        let mut shown = state.project().clone();
+        shown.tracks[0].clips[0].duration = Time::ZERO;
+        state.live = Some(LiveEdit { shown, was_clean: !state.is_dirty() });
+    }
+
+    #[test]
+    fn a_failed_relocation_leaves_a_clean_project_unsaved() {
+        let mut state = state_with_clip();
+        state.mark_saved(PathBuf::from("p.json"));
+        assert!(!state.is_dirty());
+        // A clip with no length is refused when written onto the layers.
+        state.rewrite_everywhere(|project| {
+            if let Some(clip) = project.tracks.first_mut().and_then(|track| track.clips.first_mut()) {
+                clip.duration = Time::ZERO;
+            }
+        });
+        assert!(matches!(state.status(), Status::Refused(_)), "{:?}", state.status());
+        assert!(state.is_dirty(), "the project and its file differ now");
+        let moved = std::collections::BTreeMap::from([("C:/media/a.mp4".to_owned(), "D:/media/a.mp4".to_owned())]);
+        state.mark_saved(PathBuf::from("p.json"));
+        state.relocate_files(&moved);
+        assert!(!state.is_dirty(), "a relocation that held keeps a clean project clean");
     }
 }

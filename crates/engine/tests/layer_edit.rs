@@ -427,3 +427,18 @@ fn audio_tracks_take_clips_apart_from_layers() {
     let project = edit::remove_audio_clip(&project, edit::AudioClipKey { track, clip: 0 }).unwrap();
     assert!(project.audio_tracks[track].clips.is_empty());
 }
+
+/// A layer whose end overflows is refused the same way whether it sits in a group (growing the
+/// group) or is checked by the validation: it is named, not skipped.
+#[test]
+fn a_layer_whose_end_overflows_in_a_group_is_refused_by_name() {
+    let (project, id) = one_video();
+    let (mut broken, group) = edit::group_layers(&project, &[id]).unwrap();
+    let place = edit::layer_place(&broken, group).unwrap();
+    let child = &mut broken.tracks[place.track].layers[place.index].tracks[0].layers[0];
+    (child.start, child.duration) = (t(S), Time::MAX);
+    match edit::add_track(&broken, None) {
+        Err(EditError::BadValue { id: bad, field, .. }) => assert_eq!((bad, field.as_str()), (id, "duration")),
+        other => panic!("expected the overflowing layer to be named, got {other:?}"),
+    }
+}

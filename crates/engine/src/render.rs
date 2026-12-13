@@ -625,8 +625,9 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
 /// ([`Project::layer_project`], the one boundary between the two models in layer model phase 2).
 pub struct FrameRenderer<C: Compositor> {
     decoders: ClipCache<DecoderSpec, C::Decoder>,
-    /// The last project drawn and its scene, made again only when the project changes.
-    scene: Option<(Project, Arc<LayerScene>)>,
+    /// The last project drawn and its scene (or why it has none), made again only when the project
+    /// changes: a project whose layers cannot be made is not retried every frame.
+    scene: Option<(Project, Result<Arc<LayerScene>, RenderError>)>,
 }
 
 impl<C: Compositor> Default for FrameRenderer<C> {
@@ -665,13 +666,15 @@ impl<C: Compositor> FrameRenderer<C> {
     fn scene_of(&mut self, project: &Project) -> Result<Arc<LayerScene>, RenderError> {
         if let Some((seen, scene)) = &self.scene {
             if seen == project {
-                return Ok(scene.clone());
+                return scene.clone();
             }
         }
-        let layers = project.layer_project().map_err(|e| RenderError(format!("the layers of the project: {e}")))?;
-        let scene = Arc::new(LayerScene::new(layers.into_owned()));
+        let scene = project
+            .layer_project()
+            .map(|layers| Arc::new(LayerScene::new(layers.into_owned())))
+            .map_err(|e| RenderError(format!("the layers of the project: {e}")));
         self.scene = Some((project.clone(), scene.clone()));
-        Ok(scene)
+        scene
     }
 
     /// The picture of frame `index` of `project`, or `None` when nothing shows.
