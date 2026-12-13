@@ -404,6 +404,10 @@ impl Session {
         session.state.ui.mcp.load(&mcp);
         session.apply_mcp(&mcp);
         session.reload_recent();
+        // A project file double-clicked in Explorer opens in this editor.
+        if let Err(message) = crate::file_association::register() {
+            session.state.report_error(Message::Technical(message));
+        }
         // A smoke check goes straight to its project.
         #[cfg(debug_assertions)]
         let startup = if session.smoke.enabled { Startup::Launcher } else { startup };
