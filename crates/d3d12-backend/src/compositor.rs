@@ -58,6 +58,34 @@ const STILL_UPLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 const STILL_CACHE_BYTES: u64 = 1 << 30;
 /// How many text sizes are remembered before the list starts over; each is a few dozen bytes.
 const MAX_TEXT_SIZES: usize = 4096;
+
+/// The output height the boxes of [`measure_text_box`] are measured for.
+const MEASURE_HEIGHT: u32 = 1080;
+
+/// The box of `text` at scale 1 in parts of the height it is laid out for (see
+/// [`engine::layer_render::TextMeasure`]), kept by the text. The font is the one the text names,
+/// not resolved from the project folder or a font pack (tạm, chờ user duyệt: such a text is
+/// measured with the default font).
+pub fn measure_text_box(text: &TextContent) -> Option<[f64; 2]> {
+    static BOXES: std::sync::OnceLock<Mutex<HashMap<String, [f64; 2]>>> = std::sync::OnceLock::new();
+    let key = serde_json::to_string(text).ok()?;
+    let boxes = BOXES.get_or_init(Mutex::default);
+    if let Some(found) = boxes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+        return Some(*found);
+    }
+    let rasterizer = gpufx_text::shared();
+    let (width, height) = rasterizer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).measure(text, MEASURE_HEIGHT, 1.0);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let found = [f64::from(width) / f64::from(MEASURE_HEIGHT), f64::from(height) / f64::from(MEASURE_HEIGHT)];
+    let mut boxes = boxes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if boxes.len() >= MAX_TEXT_SIZES {
+        boxes.clear();
+    }
+    boxes.insert(key, found);
+    Some(found)
+}
 /// The side of the images a graph is tried on, to see what it does with alpha.
 const ALPHA_PROBE_SIDE: u32 = 16;
 
@@ -955,6 +983,7 @@ impl D3d12Compositor {
 
     /// A compositor writing images of `width` x `height`.
     pub fn new(gpu: Arc<Gpu>, paths: Arc<ProjectPaths>, width: u32, height: u32) -> Result<Self, String> {
+        engine::layer_render::set_text_measure(measure_text_box);
         let overlay = load_overlay(&gpu.context, &paths)?;
         let placer = load_overlay(&gpu.context, &paths)?;
         Ok(Self { gpu, paths, width, height, images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, cropper: None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: None, stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), fast_preview: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
@@ -1704,6 +1733,12 @@ impl D3d12Compositor {
     /// pixel is across, the picture's pixels counted at the frame's height (see
     /// [`picture_stretch`]); 1 for a region of the frame itself.
     fn hide(&mut self, base: ImageId, region: &CensorRegion, stretch: f64, info: &FrameInfo) -> Result<ImageId, String> {
+        self.hide_with(base, region, stretch, info, None)
+    }
+
+    /// [`Self::hide`], or with `given`: `given` shows inside the region instead of a hidden copy
+    /// of `base` (the caller still releases `given`; the mode of the region is not read).
+    fn hide_with(&mut self, base: ImageId, region: &CensorRegion, stretch: f64, info: &FrameInfo, given: Option<ImageId>) -> Result<ImageId, String> {
         let stretch = if stretch.is_finite() && stretch > 0.0 { stretch } else { 1.0 };
         if region.shape == RegionShape::Polygon && engine::polygon::polygon_problem(&region.points).is_some() {
             // Validation keeps such polygons out of a project, so this is no case to log each
@@ -1713,19 +1748,20 @@ impl D3d12Compositor {
                 return Ok(BLANK_IMAGE);
             }
             let nothing = CensorRegion { shape: RegionShape::Rect, points: Vec::new(), opacity: 0.0, mode: CensorMode::Solid { color: [0, 0, 0, 0] }, ..region.clone() };
-            return self.hide(base, &nothing, stretch, info);
+            return self.hide_with(base, &nothing, stretch, info, None);
         }
         let (width, height) = (self.width, self.height);
         // Strengths are in pixels of a 1080-line frame.
         let scale = f64::from(height) / 1080.0;
         let blank = base == BLANK_IMAGE;
-        if blank && !matches!(region.mode, CensorMode::Solid { .. }) {
+        if blank && given.is_none() && !matches!(region.mode, CensorMode::Solid { .. }) {
             return Ok(BLANK_IMAGE);
         }
         let picture = if blank { self.transparent_image()? } else { base };
         let premultiplied = !blank && self.images[picture.0].premultiplied;
         let mut color = [0.0; 4];
         let (mode, block, hidden) = match region.mode {
+            _ if given.is_some() => (0.0, 1.0, None),
             CensorMode::Blur { radius } => {
                 let pixels = radius * scale;
                 let hidden = if pixels >= MIN_BLUR_PIXELS { Some(self.blurred_copy(picture, pixels, info)?) } else { None };
@@ -1810,7 +1846,7 @@ impl D3d12Compositor {
                 return Err(message);
             }
         };
-        let second = hidden.unwrap_or(picture);
+        let second = given.or(hidden).unwrap_or(picture);
         let mixer = self.censor_mixer.as_mut().expect("built above");
         // A shape that is no polygon reads no points; the picture stands in for the row.
         let third = match points {
@@ -2392,7 +2428,8 @@ impl D3d12Compositor {
     /// a still clip, the result is placed with the clip's opacity and drawn over `base`.
     fn adjust_impl(&mut self, key: ClipKey, base: ImageId, effects: &[ProjectEffect], transform: ClipTransform, clock: ClipClock, at: FrameContext) -> Result<ImageId, RenderError> {
         let mut frame = SourceFrame::Canvas(self.images[base.0].frame(self.width, self.height));
-        let top = self.prepare_picture(key, &mut frame, effects, None, transform, clock, Self::info(at));
+        // The quad of the layout limits the change below; the picture itself stays where it is.
+        let top = self.prepare_picture(key, &mut frame, effects, None, ClipTransform { layout: None, ..transform }, clock, Self::info(at));
         if let SourceFrame::Canvas(read) = &frame {
             let image = &mut self.images[base.0];
             image.fence_value = image.fence_value.max(read.fence_value);
@@ -2400,7 +2437,18 @@ impl D3d12Compositor {
         let top = top?;
         let result = self.composite_impl(base, top, at);
         self.release_image(top);
-        result
+        let Some(engine::layer_render::PictureLayout::Quad(quad)) = transform.layout else { return result };
+        // The adjustment layer's frame is smaller than the canvas: the change shows inside it
+        // only (spec, "Render" step 3).
+        let changed = result?;
+        let xs = quad.map(|c| c[0]);
+        let ys = quad.map(|c| c[1]);
+        let (left, top) = (xs.iter().copied().fold(f64::INFINITY, f64::min), ys.iter().copied().fold(f64::INFINITY, f64::min));
+        let (right, bottom) = (xs.iter().copied().fold(f64::NEG_INFINITY, f64::max), ys.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+        let region = CensorRegion { rect: PlacedRect { x: left, y: top, width: right - left, height: bottom - top }, rotation: 0.0, shape: RegionShape::Rect, points: Vec::new(), feather: 0.0, mode: CensorMode::Blur { radius: 0.0 }, opacity: 1.0, quad: Some(quad) };
+        let limited = self.hide_with(base, &region, 1.0, &Self::info(at), Some(changed)).map_err(RenderError);
+        self.release_image(changed);
+        limited
     }
 
     /// [`Compositor::prepare_clip`] once the matte, if any, is done: `matted` is the cut-out
