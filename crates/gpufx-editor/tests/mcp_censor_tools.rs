@@ -134,14 +134,27 @@ fn track_create_takes_four_corners_and_clip_follow_set_pins_in_perspective() {
 /// A 2 s, 30 fps, 320x180 clip of a 64x64 textured square on gray whose left edge is at
 /// x = 40 + 2n in frame n and top at y = 60.
 fn moving_square_clip() -> String {
-    let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tracking-moving-square.mp4");
-    if !path.is_file() {
-        let ffmpeg = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/ffmpeg/bin/ffmpeg.exe"));
-        let graph = "color=c=0x808080:s=320x180:r=30:d=2[bg];color=s=64x64:r=30:d=2,format=gray,geq=lum='128+60*sin(X/3)*cos(Y/4)+40*sin((X+Y)/5)'[fg];[bg][fg]overlay=x='40+2*n':y=60:shortest=1,format=yuv420p";
-        let status = std::process::Command::new(ffmpeg).args(["-hide_banner", "-y", "-v", "error", "-f", "lavfi", "-i", graph, "-c:v", "libopenh264", "-b:v", "4M", "-g", "30"]).arg(&path).status().expect("ffmpeg runs");
-        assert!(status.success(), "making {} failed", path.display());
-    }
-    path.to_string_lossy().into_owned()
+    // Made once per test process, under a lock: the tests run in parallel, and one used to open
+    // the file while another was still writing it ("Invalid data"). It is written under another
+    // name and renamed into place, so a reader never sees half a file.
+    static MADE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        let path = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tracking-moving-square.mp4");
+        if !path.is_file() {
+            let partial = path.with_file_name(format!("tracking-moving-square.{}.partial.mp4", std::process::id()));
+            let ffmpeg = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/ffmpeg/bin/ffmpeg.exe"));
+            let graph = "color=c=0x808080:s=320x180:r=30:d=2[bg];color=s=64x64:r=30:d=2,format=gray,geq=lum='128+60*sin(X/3)*cos(Y/4)+40*sin((X+Y)/5)'[fg];[bg][fg]overlay=x='40+2*n':y=60:shortest=1,format=yuv420p";
+            let status = std::process::Command::new(ffmpeg).args(["-hide_banner", "-y", "-v", "error", "-f", "lavfi", "-i", graph, "-c:v", "libopenh264", "-b:v", "4M", "-g", "30"]).arg(&partial).status().expect("ffmpeg runs");
+            assert!(status.success(), "making {} failed", partial.display());
+            if let Err(error) = std::fs::rename(&partial, &path) {
+                // Another process put the same clip there first and may be reading it.
+                let _ = std::fs::remove_file(&partial);
+                assert!(path.is_file(), "moving {} into place failed: {error}", partial.display());
+            }
+        }
+        path.to_string_lossy().into_owned()
+    })
+    .clone()
 }
 
 #[test]
@@ -227,16 +240,22 @@ fn censor_faces_refuses_what_is_not_a_video_and_finds_the_faces_of_one() {
     let added = call_ok(&mut session, "censor_add", json!({"expected_revision": now, "start": 0, "duration": 180_000}));
     let now = revision(&added);
     let region = json!({"track": 1, "clip": 0});
-    assert_eq!(call_err(&mut session, "censor_faces", json!({"expected_revision": now, "clip": region})).code, "invalid_params", "a censor region is not a video");
+    // Each refusal must name its own reason, so a clip address the tool cannot read does not pass
+    // for one.
+    let refused = call_err(&mut session, "censor_faces", json!({"expected_revision": now, "clip": region}));
+    assert!(refused.code == "invalid_params" && refused.message.contains("is not a video"), "a censor region is not a video: {refused:?}");
     let video = json!({"track": 0, "clip": 0});
-    assert_eq!(call_err(&mut session, "censor_faces", json!({"expected_revision": now, "clip": video, "mode": "smear"})).code, "invalid_params");
-    assert_eq!(call_err(&mut session, "censor_faces", json!({"expected_revision": now, "clip": video, "feather": 3.0})).code, "invalid_params");
+    let refused = call_err(&mut session, "censor_faces", json!({"expected_revision": now, "clip": video, "mode": "smear"}));
+    assert!(refused.code == "invalid_params" && refused.message.contains("smear"), "{refused:?}");
+    let refused = call_err(&mut session, "censor_faces", json!({"expected_revision": now, "clip": video, "feather": 3.0}));
+    assert!(refused.code == "invalid_params" && refused.message.contains("feather"), "{refused:?}");
     if gpufx_editor::tracking_models::installed(gpufx_editor::tracking_models::TrackingModel::FaceDetector, &gpufx_editor::project_file::package_roots()).is_none() {
         assert_eq!(call_err(&mut session, "censor_faces", json!({"expected_revision": now, "clip": video})).code, "invalid_params", "no model");
         eprintln!("skipping the face detector: yunet-2023mar.zip is not built");
         return;
     }
-    let answer = call(&mut session, "censor_faces", json!({"expected_revision": now, "clip": video, "shape": "rect", "mode": "pixelate"}));
+    // call_flat: the raw call does not turn the flat {track, clip} into a layer address.
+    let answer = call_flat(&mut session, "censor_faces", json!({"expected_revision": now, "clip": video, "shape": "rect", "mode": "pixelate"}));
     match answer {
         // a machine without a GPU
         Ok(failed) if failed["state"] == "failed" => assert!(std::env::var_os("GPUFX_REQUIRE_GPU").is_none() && failed["message"].as_str().unwrap_or("").contains("GPU"), "{failed}"),
