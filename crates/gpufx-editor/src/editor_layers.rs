@@ -50,6 +50,26 @@ impl EditorState {
         ids
     }
 
+    /// Adds `item`, dropped at `at` on picture row `row`, into the layer whose block body is there:
+    /// the clip starts at `start` (the nearest free place of the row) and the layer grows to take
+    /// it. `None` when no such layer is under the drop (a group, empty space, a sound row), so the
+    /// drop makes a layer of its own; `Some(None)` when the layer refused it, with a status.
+    pub(super) fn drop_into_layer(&mut self, item: &crate::media::MediaItem, row: usize, at: Time, start: Time, duration: Time) -> Option<Option<engine::ClipKey>> {
+        let block = layer_blocks(self.history.layers(), self.project()).into_iter().filter(|block| block.row == row && block.contains(at) && !block.is_group()).max_by_key(|block| block.depth)?;
+        let clip = self.new_library_clip(item, start.saturating_sub(block.start), duration);
+        if !self.run_layers(|layers| layer_edit::add_clip(layers, block.id, clip)) {
+            return Some(None);
+        }
+        let key = self.project().tracks.iter().enumerate().find_map(|(t, track)| {
+            let c = track.clips.iter().position(|clip| clip.origin.0.is_some_and(|(id, _)| id == block.id) && clip.start == start && clip.source == item.source)?;
+            Some(engine::ClipKey { track: t, clip: c })
+        });
+        if let Some(key) = key {
+            self.select(Some(key));
+        }
+        Some(key)
+    }
+
     /// Drops the selected layers the project no longer has.
     pub(super) fn keep_existing_layers(&mut self) {
         let layers = self.history.layers();
@@ -314,6 +334,27 @@ mod tests {
         let layer = layer_edit::find_layer(state.layers(), a).unwrap();
         assert_eq!((layer.duration, layer_edit::find_layer(state.layers(), b).unwrap().start), (seconds(10), seconds(2)), "four steps undo all four commands");
         assert!(!state.can_undo());
+    }
+
+    #[test]
+    fn media_dropped_on_a_block_body_joins_that_layer_and_on_empty_space_makes_one() {
+        let (mut state, a, b) = state_with_two_layers();
+        let item = |name: &str| crate::media::MediaItem { source: name.to_owned(), name: name.to_owned(), kind: crate::media::MediaKind::Video, duration: Some(seconds(3)), estimated: false };
+        let row = state.layer_blocks().into_iter().find(|block| block.id == b).unwrap().row;
+        let layers_before = state.layer_blocks().len();
+        let key = state.drop_media(&item("c.mp4"), Some(row), seconds(3)).unwrap();
+        let layer = layer_edit::find_layer(state.layers(), b).unwrap();
+        assert_eq!(layer.clips.len(), 2, "the clip joins the layer under the drop");
+        assert_eq!((layer.start, layer.duration), (seconds(2), seconds(7)), "the layer grows to take it, after its own clip");
+        assert_eq!(state.layer_blocks().len(), layers_before);
+        assert_eq!(state.project().tracks[key.track].clips[key.clip].source, "c.mp4");
+        assert_eq!(state.selection(), Some(key));
+        state.undo();
+        assert_eq!(layer_edit::find_layer(state.layers(), b).unwrap().clips.len(), 1, "one undo step");
+        // Empty space of the same row: a layer of its own.
+        state.drop_media(&item("d.mp4"), Some(row), seconds(30)).unwrap();
+        assert_eq!(state.layer_blocks().len(), layers_before + 1);
+        assert_eq!(layer_edit::find_layer(state.layers(), a).unwrap().clips.len(), 1);
     }
 
     #[test]

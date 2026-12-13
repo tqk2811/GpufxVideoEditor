@@ -3106,7 +3106,8 @@ impl EditorState {
     /// Adds `item` where it was dropped: on `track`, as near `at` as the other clips allow, or on a
     /// new track of its own kind ([`MediaItem::home_track`]) when `track` is `None`, which is one
     /// undo step. A track that does not take it ([`MediaItem::fits_track`]) or a locked one refuses
-    /// it. A video file dropped on an audio track gives a clip that only plays its sound. The key
+    /// it. A video file dropped on an audio track gives a clip that only plays its sound. Dropped
+    /// on the body of a layer block, the clip joins that layer ([`Self::drop_into_layer`]). The key
     /// of the new clip when it was added.
     pub fn drop_media(&mut self, item: &MediaItem, track: Option<usize>, at: Time) -> Option<ClipKey> {
         if self.edits_blocked() {
@@ -3124,6 +3125,9 @@ impl EditorState {
                     Some((to, _, _)) if !fits => EditError::TrackKindMismatch { from: kind, to },
                     Some((_, true, _)) => EditError::TrackLocked { track: index },
                     Some((to, false, Some(start))) => {
+                        if let Some(added) = self.drop_into_layer(item, index, at, start, duration) {
+                            return added;
+                        }
                         return self.add_dropped(item, index, start, false, to, duration);
                     }
                     Some((_, false, None)) => EditError::NoRoom { track: index },
