@@ -323,7 +323,7 @@ mod tests {
         state.set_group_collapsed(group, true);
         assert!(state.revision() > revision, "a fold is a change to save");
         assert!(state.timeline_rows().iter().any(|row| row.folded));
-        let saved = state.project().to_json();
+        let saved = state.project().to_json().unwrap();
         let read = LayerProject::from_json(&saved).unwrap();
         assert!(layer_edit::find_layer(&read, group).unwrap().collapsed, "the file keeps the fold");
         assert_eq!(state.can_undo(), steps_before);

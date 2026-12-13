@@ -233,7 +233,7 @@ pub fn save<H: AgentHost>(host: &mut H, request: &AgentRequest) -> Result<Pendin
         }
     }
     let project = state.project().clone();
-    let mut choices = crate::template_save::slot_choices(&project, |slot| slot.label_key.clone());
+    let mut choices = crate::template_save::slot_choices(&project, |slot| slot.label_key.clone()).map_err(|message| AgentError::new("internal", message))?;
     let mut errors = Vec::new();
     if let Some(marks) = slots {
         choices.iter_mut().for_each(|choice| choice.marked = false);

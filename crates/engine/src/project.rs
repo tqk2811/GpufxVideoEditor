@@ -1811,8 +1811,10 @@ impl Project {
     }
 
     /// The project as file text: the layer model, version 2 (see [`Project::layer_project`]).
-    pub fn to_json(&self) -> String {
-        self.layer_project().to_json()
+    /// Fails when the view was edited in a way its layer project cannot take (see
+    /// [`Project::layer_project`]).
+    pub fn to_json(&self) -> Result<String, crate::EditError> {
+        Ok(self.layer_project()?.to_json())
     }
 
     /// The layer project behind this flat view: THE one boundary between the flat model (editor,
@@ -1823,19 +1825,18 @@ impl Project {
     /// since gives the layer project it came from, whole (groups, skew, layer effects… which the
     /// view leaves out). An edited view of one gives that layer project with the edit written onto
     /// it ([`crate::layer::LayerProject::apply_flat`]), so a flat change such as making the sources
-    /// of a saved or a template project relative keeps the layers. Any other view, or an edit
-    /// `apply_flat` refuses, is turned into a layer project by
-    /// [`crate::layer::LayerProject::from_flat`], which loses what the view left out.
-    pub fn layer_project(&self) -> std::borrow::Cow<'_, crate::layer::LayerProject> {
+    /// of a saved or a template project relative keeps the layers. An edit `apply_flat` refuses is
+    /// an error, never the lossy fallback (it would drop groups, skew and ids without a word). A
+    /// view with no layer project behind it (made in memory) is turned into one by
+    /// [`crate::layer::LayerProject::from_flat`].
+    pub fn layer_project(&self) -> Result<std::borrow::Cow<'_, crate::layer::LayerProject>, crate::EditError> {
         if let Some(origin) = &self.layer_origin.0 {
             if origin.0 == *self {
-                return std::borrow::Cow::Borrowed(&origin.1);
+                return Ok(std::borrow::Cow::Borrowed(&origin.1));
             }
-            if let Ok(layers) = origin.1.apply_flat(&origin.0, self) {
-                return std::borrow::Cow::Owned(layers);
-            }
+            return origin.1.apply_flat(&origin.0, self).map(std::borrow::Cow::Owned).map_err(Into::into);
         }
-        std::borrow::Cow::Owned(crate::layer::LayerProject::from_flat(self))
+        Ok(std::borrow::Cow::Owned(crate::layer::LayerProject::from_flat(self)))
     }
 
     /// Reads the flat model itself from JSON in its own shape (tracks of clips), whatever version

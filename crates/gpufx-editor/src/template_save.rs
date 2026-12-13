@@ -64,8 +64,8 @@ pub struct SlotChoice {
 /// A layer of several clips (a subtitle, a layer of cut clips) or a group is no slot. Marked at first: a clip that already is a slot (keeping its
 /// number, kind and label), and a picture the user brought in (a file, not a pack's `asset:`).
 /// Clips playing one file share a number; numbers run from 1 in the order the files first show.
-pub fn slot_choices(project: &Project, english_label: impl Fn(&ClipSlot) -> Option<String>) -> Vec<SlotChoice> {
-    let layers = project.layer_project();
+pub fn slot_choices(project: &Project, english_label: impl Fn(&ClipSlot) -> Option<String>) -> Result<Vec<SlotChoice>, String> {
+    let layers = project.layer_project().map_err(|e| format!("the layers of the project: {e}"))?;
     let mut found: Vec<(Time, SlotChoice, Option<String>)> = Vec::new();
     for (t, track) in project.tracks.iter().enumerate() {
         for (c, clip) in track.clips.iter().enumerate() {
@@ -124,7 +124,7 @@ pub fn slot_choices(project: &Project, english_label: impl Fn(&ClipSlot) -> Opti
             None => take_next(&mut used),
         };
     }
-    found.into_iter().map(|(_, choice, _)| choice).collect()
+    Ok(found.into_iter().map(|(_, choice, _)| choice).collect())
 }
 
 /// The label key of slot `index`.
@@ -157,7 +157,7 @@ pub fn template_project(project: &Project, choices: &[SlotChoice]) -> Result<Pro
         }
         clip.slot = Some(slot);
     }
-    let bytes = made.to_json().into_bytes();
+    let bytes = made.to_json().map_err(|e| format!("the template cannot be written: {e}"))?.into_bytes();
     crate::template_install::check_project(&bytes).map_err(|problem| format!("{problem:?}"))?;
     Ok(made)
 }
@@ -244,7 +244,7 @@ pub fn build_folder(project: &Project, paths: &ProjectPaths, info: &TemplateInfo
     let mut stored = project.clone();
     crate::project_bundle::relocate(&mut stored, &relocated);
     let stored = crate::project_file::with_relative_sources(&stored, &folder.join(PROJECT_FILE));
-    let text = stored.to_json();
+    let text = stored.to_json().map_err(|e| format!("the project cannot be written: {e}"))?;
     fs::write(folder.join(PROJECT_FILE), text).map_err(|e| io(PROJECT_FILE, e))?;
     if let Some(preview) = preview {
         fs::write(folder.join(PREVIEW_FILE), preview).map_err(|e| io(PREVIEW_FILE, e))?;
@@ -583,7 +583,7 @@ mod tests {
     #[test]
     fn the_user_s_pictures_are_marked_and_one_file_is_one_slot() {
         let dir = scratch("choices");
-        let choices = slot_choices(&project(&dir), |_| None);
+        let choices = slot_choices(&project(&dir), |_| None).unwrap();
         let summary: Vec<(usize, SlotKind, bool, u32)> = choices.iter().map(|choice| (choice.key.track, choice.kind, choice.marked, choice.index)).collect();
         // In timeline order; at time 0 the video, the picture and the song.
         assert_eq!(summary, vec![(0, SlotKind::Media, true, 1), (1, SlotKind::Media, true, 2), (2, SlotKind::Audio, false, 3), (0, SlotKind::Media, true, 4), (0, SlotKind::Media, true, 4)]);
@@ -594,7 +594,7 @@ mod tests {
     fn a_saved_template_installs_and_fills_back_into_a_project() {
         let dir = scratch("round-trip");
         let source = project(&dir);
-        let mut choices = slot_choices(&source, |_| None);
+        let mut choices = slot_choices(&source, |_| None).unwrap();
         choices[0].label = "Opening".to_owned();
         // The song becomes an audio slot and keeps its media.
         choices[2].marked = true;
@@ -628,9 +628,9 @@ mod tests {
         let corner = &template.project.tracks[1].clips[0];
         assert!(corner.is_empty_slot() && corner.placement == source.tracks[1].clips[0].placement, "{corner:?}");
         // The slot is on the layer of the corner picture, which keeps its frame.
-        let layers = template.project.layer_project();
+        let layers = template.project.layer_project().unwrap();
         let saved = layers.tracks[1].layers.iter().find(|layer| layer.slot.as_ref().is_some_and(|slot| slot.index == 2)).expect("slot 2 is a layer");
-        let before = source.layer_project();
+        let before = source.layer_project().unwrap();
         assert_eq!(saved.frame, before.tracks[1].layers[0].frame, "the frame is the box of the slot");
         assert!(saved.clips.iter().all(|held| held.clip.slot.is_none()), "no slot on the clip");
         assert!(template.project.tracks[2].clips[0].source.ends_with("song.mp3") && Path::new(&template.project.tracks[2].clips[0].source).is_file(), "the song plays from the template");
@@ -641,7 +641,7 @@ mod tests {
         let made = apply(&template.project, &fills);
         let corner = &made.tracks[1].clips[0];
         assert!(corner.source.ends_with("mine.png"));
-        let filled = made.layer_project();
+        let filled = made.layer_project().unwrap();
         assert_eq!(filled.tracks[1].layers[0].clips[0].content.fit, engine::layer::ContentFit::Cover, "the picture covers the corner frame, cut by it");
         assert_eq!(filled.tracks[1].layers[0].frame, before.tracks[1].layers[0].frame);
         assert!(made.tracks[0].clips[0].is_empty_slot(), "a slot left empty stays empty");
@@ -672,13 +672,13 @@ mod tests {
         }
         let (p, group) = group_layers(&p, &[back, cell]).unwrap();
         let view = p.view();
-        let choices = slot_choices(&view, |_| None);
+        let choices = slot_choices(&view, |_| None).unwrap();
         let marked: Vec<Option<engine::layer::LayerId>> = choices.iter().filter(|choice| choice.marked).map(|choice| choice.layer).collect();
         assert_eq!(marked, [Some(back), Some(cell)], "both layers are offered as slots, by layer");
         let made = template_project(&view, &choices).unwrap();
 
-        let read = Project::from_json(&made.to_json()).unwrap();
-        let layers = read.layer_project();
+        let read = Project::from_json(&made.to_json().unwrap()).unwrap();
+        let layers = read.layer_project().unwrap();
         let saved = find_layer(&layers, cell).expect("the layer keeps its id");
         let before = find_layer(&p, cell).unwrap();
         assert_eq!((&saved.frame, &saved.motion), (&before.frame, &before.motion), "the frame is the box of the slot");
@@ -706,7 +706,7 @@ mod tests {
             return;
         }
         let dir = scratch("preview");
-        let mut choices = slot_choices(&project(&dir), |_| None);
+        let mut choices = slot_choices(&project(&dir), |_| None).unwrap();
         choices.iter_mut().for_each(|choice| choice.marked = choice.kind != SlotKind::Audio);
         let mut made = template_project(&project(&dir), &choices).unwrap();
         made.tracks.truncate(2);
@@ -720,7 +720,7 @@ mod tests {
     #[test]
     fn the_preview_renders_on_the_cpu_too() {
         let dir = scratch("preview-cpu");
-        let mut choices = slot_choices(&project(&dir), |_| None);
+        let mut choices = slot_choices(&project(&dir), |_| None).unwrap();
         choices.iter_mut().for_each(|choice| choice.marked = choice.kind != SlotKind::Audio);
         let mut made = template_project(&project(&dir), &choices).unwrap();
         made.tracks.truncate(2);
@@ -735,7 +735,7 @@ mod tests {
     #[test]
     fn placeholders_show_their_number() {
         let dir = scratch("placeholders");
-        let mut choices = slot_choices(&project(&dir), |_| None);
+        let mut choices = slot_choices(&project(&dir), |_| None).unwrap();
         choices.iter_mut().for_each(|choice| choice.marked = choice.kind != SlotKind::Audio);
         let mut made = template_project(&project(&dir), &choices).unwrap();
         made.output.width = 90;

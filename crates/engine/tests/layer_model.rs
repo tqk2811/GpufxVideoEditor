@@ -250,7 +250,7 @@ fn the_flat_model_goes_through_the_file_unchanged() {
         template: None,
         layer_origin: Default::default(),
     };
-    let text = flat.to_json();
+    let text = flat.to_json().unwrap();
     let layers = LayerProject::from_json(&text).expect("a valid version 2 file");
     assert_eq!(layers.tracks.len(), 2, "the sound track is apart");
     assert_eq!(layers.audio_tracks.len(), 1);
@@ -274,8 +274,8 @@ fn a_group_opens_and_an_unchanged_view_saves_it_back_whole() {
     let layers = project(vec![track(vec![nested(1)])]);
     let text = layers.to_json();
     let view = Project::from_json(&text).expect("a group opens");
-    assert_eq!(view.layer_project().into_owned(), layers);
-    assert_eq!(LayerProject::from_json(&view.to_json()).unwrap(), layers);
+    assert_eq!(view.layer_project().unwrap().into_owned(), layers);
+    assert_eq!(LayerProject::from_json(&view.to_json().unwrap()).unwrap(), layers);
 }
 
 #[test]

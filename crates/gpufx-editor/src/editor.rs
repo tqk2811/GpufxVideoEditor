@@ -870,7 +870,9 @@ impl EditorState {
             return;
         }
         let clean = !self.is_dirty();
-        self.history.rewrite_all(|project| crate::project_bundle::relocate(project, relocated));
+        if let Err(error) = self.history.rewrite_all(|project| crate::project_bundle::relocate(project, relocated)) {
+            self.refuse(&error);
+        }
         if let Some(live) = self.live.as_mut() {
             crate::project_bundle::relocate(&mut live.shown, relocated);
         }
@@ -1000,7 +1002,13 @@ impl EditorState {
     /// marked as [`crate::template_save::slot_choices`] says, and a name from the project file.
     pub fn open_template_save(&mut self) {
         let name = self.project_file().and_then(|file| file.file_stem()).map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
-        let choices = crate::template_save::slot_choices(self.project(), |slot| slot.label_key.clone());
+        let choices = match crate::template_save::slot_choices(self.project(), |slot| slot.label_key.clone()) {
+            Ok(choices) => choices,
+            Err(message) => {
+                self.status = Status::Error(Message::EditLayerRefused(message));
+                return;
+            }
+        };
         if self.playing {
             self.toggle_playback();
         }
@@ -1721,7 +1729,11 @@ impl EditorState {
     pub fn commit_live(&mut self) {
         let Some(live) = self.live.take() else { return };
         let unchanged = live.shown == *self.history.current();
-        self.history.commit_view(&live.shown);
+        if let Err(error) = self.history.commit_view(&live.shown) {
+            self.revision += 1;
+            self.refuse(&error);
+            return;
+        }
         self.revision += 1;
         self.audio_revision = self.revision;
         if unchanged && live.was_clean {

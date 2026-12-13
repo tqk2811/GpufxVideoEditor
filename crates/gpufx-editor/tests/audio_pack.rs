@@ -76,7 +76,7 @@ fn project_text(source: &str) -> String {
 
 /// The file text (layer model, version 2) of a project written in the flat shape.
 fn flat_to_file(json: &str) -> String {
-    engine::Project::from_flat_json(json).expect("a flat test project").to_json()
+    engine::Project::from_flat_json(json).expect("a flat test project").to_json().unwrap()
 }
 
 fn install(scratch: &Scratch, root: &Path) -> ImportOutcome {

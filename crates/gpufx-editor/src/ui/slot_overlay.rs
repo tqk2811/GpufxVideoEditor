@@ -15,7 +15,8 @@ const LINE: Color32 = Color32::from_rgb(150, 150, 150);
 /// The empty picture slots shown at `t`, bottom track first: the number of each and the corners of
 /// the frame of its layer on the output (0..1), through its groups, at `t`.
 pub fn placeholders(project: &Project, t: Time) -> Vec<(u32, [[f64; 2]; 4])> {
-    layer_placeholders(&project.layer_project(), t)
+    // Drawing only: a view whose layers cannot be had shows no placeholder (saving it reports why).
+    project.layer_project().map(|layers| layer_placeholders(&layers, t)).unwrap_or_default()
 }
 
 /// [`placeholders`] of the layer project itself.
@@ -115,7 +116,7 @@ mod tests {
 
     #[test]
     fn the_placeholder_is_the_frame_of_the_slot_layer() {
-        let mut layers = project().layer_project().into_owned();
+        let mut layers = project().layer_project().unwrap().into_owned();
         let layer = &mut layers.tracks[0].layers[0];
         layer.frame.width = 0.5;
         layer.frame.aspect = Some(1.0);

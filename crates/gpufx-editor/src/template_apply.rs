@@ -57,6 +57,7 @@ pub fn load_template(folder: &Path) -> Result<LoadedTemplate, String> {
     let project = check_project(&read(PROJECT_FILE)?).map_err(|e| format!("{e:?}"))?;
     let mut project = crate::project_file::with_absolute_sources(project, &folder.join(PROJECT_FILE));
     project.template = Some(manifest.id.clone());
+    project.layer_project().map_err(|e| format!("the layers of the template: {e}"))?;
     Ok(LoadedTemplate { folder: folder.to_path_buf(), manifest, project, translations: PackTranslations::read_folder(folder) })
 }
 
@@ -155,8 +156,12 @@ pub enum SlotFill {
 /// (`fit: cover`); a text slot given a text shows it; an audio slot given a sound plays it; a media
 /// slot with no fill is left empty (its packed media dropped). Everything else stays. Works on the
 /// layer project behind `template` ([`Project::layer_project`]) and gives its view.
+///
+/// Panics when the layers behind `template` cannot be had: [`load_template`] refuses such a
+/// template, and one made in memory has none (it goes through [`LayerProject::from_flat`]).
 pub fn apply(template: &Project, fills: &BTreeMap<u32, SlotFill>) -> Project {
-    apply_layers(&template.layer_project(), fills).view()
+    let layers = template.layer_project().expect("load_template checked the layers of the template");
+    apply_layers(&layers, fills).view()
 }
 
 /// [`apply`] on the layer project itself.
@@ -470,7 +475,7 @@ mod tests {
     /// frame, its motion and its keyframes stay as the template made them.
     #[test]
     fn a_picture_fills_the_frame_of_its_layer_which_keeps_its_motion() {
-        let mut layers = template().layer_project().into_owned();
+        let mut layers = template().layer_project().unwrap().into_owned();
         let key = |at: i64, value: f64| engine::Keyframe { at: Time::from_ticks(at), value, easing: Default::default() };
         let id = {
             let layer = layers.tracks[0].layers.iter_mut().find(|layer| layer.slot.as_ref().is_some_and(|slot| slot.index == 1)).expect("slot 1 is a layer");
@@ -559,7 +564,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("i18n")).unwrap();
         std::fs::write(dir.join("manifest.json"), r#"{"format":1,"type":"template","id":"t","name":"Vlog","version":"1","aspect":"9:16","duration_ms":7000,"labels":{"opening":"Opening shot"}}"#).unwrap();
-        std::fs::write(dir.join("project.json"), engine::Project::from_flat_json(&PROJECT).expect("a flat test project").to_json()).unwrap();
+        std::fs::write(dir.join("project.json"), engine::Project::from_flat_json(&PROJECT).expect("a flat test project").to_json().unwrap()).unwrap();
         std::fs::write(dir.join("i18n/vi.json"), r#"{"name":"Nhật ký","items":{"opening":{"name":"Cảnh mở"}}}"#).unwrap();
         let loaded = load_template(&dir).unwrap();
         assert_eq!((loaded.name("vi"), loaded.name("en")), ("Nhật ký".to_owned(), "Vlog".to_owned()));

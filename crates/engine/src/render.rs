@@ -658,15 +658,16 @@ impl<C: Compositor> FrameRenderer<C> {
     }
 
     /// The scene of `project`, kept while the project does not change.
-    fn scene_of(&mut self, project: &Project) -> Arc<LayerScene> {
+    fn scene_of(&mut self, project: &Project) -> Result<Arc<LayerScene>, RenderError> {
         if let Some((seen, scene)) = &self.scene {
             if seen == project {
-                return scene.clone();
+                return Ok(scene.clone());
             }
         }
-        let scene = Arc::new(LayerScene::new(project.layer_project().into_owned()));
+        let layers = project.layer_project().map_err(|e| RenderError(format!("the layers of the project: {e}")))?;
+        let scene = Arc::new(LayerScene::new(layers.into_owned()));
         self.scene = Some((project.clone(), scene.clone()));
-        scene
+        Ok(scene)
     }
 
     /// The picture of frame `index` of `project`, or `None` when nothing shows.
@@ -684,7 +685,7 @@ impl<C: Compositor> FrameRenderer<C> {
         let time = frame_time(project, index)
             .ok_or_else(|| RenderError(format!("frame {index}: time overflows")))?;
         let at = FrameContext { index, time };
-        let scene = self.scene_of(project);
+        let scene = self.scene_of(project)?;
         let output = [f64::from(project.output.width), f64::from(project.output.height.max(1))];
         let mut draw = Draw { compositor, decoders: &mut self.decoders, kept, used, scene: &scene, at };
         draw.tracks(&scene.project().tracks, time, output, &Homography::IDENTITY, false)

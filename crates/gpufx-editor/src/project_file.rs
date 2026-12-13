@@ -178,7 +178,7 @@ pub fn with_absolute_sources(mut project: Project, file: &Path) -> Project {
 /// Writes `project` to `file` through a temporary file, so a failure leaves any earlier save intact.
 /// The previous save, if any, is first copied to `<file>.bak`; a failed copy does not stop the save.
 pub fn save_project_file(project: &Project, file: &Path) -> Result<(), String> {
-    let text = with_relative_sources(project, file).to_json();
+    let text = with_relative_sources(project, file).to_json().map_err(|e| format!("the project cannot be written: {e}"))?;
     if file.is_file() {
         if let Err(error) = std::fs::copy(file, backup_path(file)) {
             eprintln!("keeping the previous save of {} as .bak failed: {error}", file.display());
@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn a_project_missing_two_packs_names_each_once_in_one_message() {
         let sources = ["asset:sfx/zeta-pack/audio/a.flac", "asset:music/alpha-pack/audio/b.mp3", "asset:sfx/zeta-pack/audio/c.flac"];
-        let text = project(sources.iter().map(|source| (*source).to_owned()).collect()).to_json();
+        let text = project(sources.iter().map(|source| (*source).to_owned()).collect()).to_json().unwrap();
         let file = Path::new(r"D:\Work\p.json");
         let error = parse_project(&text, file, &ProjectPaths::roots_only(file, Vec::new())).unwrap_err();
         let (alpha, zeta) = (error.find("'alpha-pack'"), error.find("'zeta-pack'"));
@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn other_errors_still_name_the_first_problem_only() {
-        let text = project(vec![r"D:\Work\gone.mp4".to_owned()]).to_json();
+        let text = project(vec![r"D:\Work\gone.mp4".to_owned()]).to_json().unwrap();
         struct NothingExists;
         impl Resolver for NothingExists {
             fn source_exists(&self, _: &str) -> bool {

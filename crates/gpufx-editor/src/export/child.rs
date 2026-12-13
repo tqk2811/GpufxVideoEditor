@@ -79,7 +79,7 @@ struct TemporaryProject(PathBuf);
 
 impl TemporaryProject {
     fn write(project: &Project, paths: &ProjectPaths) -> Result<Self, String> {
-        let text = absolute_project(project, paths).to_json();
+        let text = absolute_project(project, paths).to_json().map_err(|e| format!("the project cannot be written: {e}"))?;
         let target = std::env::temp_dir().join("gpufx-export.json");
         let path = reserve_temporary(&target).map_err(|e| format!("creating the temporary project failed: {e}"))?;
         let file = Self(path);

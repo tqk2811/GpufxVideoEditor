@@ -580,7 +580,13 @@ impl Autosave {
         if let Some(old) = self.written.take().filter(|old| *old != id) {
             self.send(Job::Remove(old));
         }
-        let text = state.project().to_json();
+        let text = match state.project().to_json() {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("the recovery copy cannot be written: {error}");
+                return;
+            }
+        };
         let meta = Meta { original: state.project_file().map(Path::to_path_buf), revision: state.revision(), saved_at: unix_now(), pid: self.me.pid, process_started: self.me.started, app_version: env!("CARGO_PKG_VERSION").to_owned() };
         self.send(Job::Write { id: id.clone(), text, meta });
         self.written = Some(id);

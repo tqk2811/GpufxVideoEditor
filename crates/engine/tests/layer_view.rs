@@ -46,8 +46,19 @@ fn key_of(view: &engine::Project, id: LayerId) -> ClipKey {
 fn an_unchanged_view_gives_the_project_back_whole() {
     let (p, ..) = project();
     let view = p.view();
-    assert_eq!(&*view.layer_project(), &p, "the view keeps its layer project");
+    assert_eq!(&*view.layer_project().unwrap(), &p, "the view keeps its layer project");
     assert_eq!(p.apply_flat(&view, &view).unwrap(), p);
+}
+
+/// A view edited in a way its layers cannot take is an error when saved or rendered, never the
+/// lossy flat model that would drop the group, the skew and the ids.
+#[test]
+fn an_edit_the_layers_cannot_take_fails_to_save_instead_of_losing_the_group() {
+    let (p, ..) = project();
+    let mut view = p.view();
+    view.tracks.retain(|track| track.origin.0 != Some(engine::TrackRef::Picture { parent: None, index: 1 }));
+    assert!(view.layer_project().is_err(), "removing the track of the group is refused");
+    assert!(view.to_json().is_err(), "and so is saving it");
 }
 
 #[test]

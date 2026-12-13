@@ -28,7 +28,7 @@ fn root_with_template(name: &str) -> PathBuf {
     let folder = root.join("packages/template/t-mcp");
     std::fs::create_dir_all(folder.join("media")).unwrap();
     std::fs::write(folder.join("manifest.json"), MANIFEST).unwrap();
-    std::fs::write(folder.join("project.json"), engine::Project::from_flat_json(&PROJECT).expect("a flat test project").to_json()).unwrap();
+    std::fs::write(folder.join("project.json"), engine::Project::from_flat_json(&PROJECT).expect("a flat test project").to_json().unwrap()).unwrap();
     root
 }
 
@@ -72,7 +72,7 @@ fn template_apply_fills_every_slot_and_leaves_an_unsaved_project() {
     assert_eq!((Path::new(&clips[0].source), Path::new(&clips[2].source)), (Path::new(&video), Path::new(&video)));
     assert_eq!(Path::new(&clips[1].source), picture.as_path());
     let layer = clips[1].origin.0.expect("a clip of a layer").0;
-    let layers = project.layer_project();
+    let layers = project.layer_project().unwrap();
     let filled = engine::layer_edit::find_layer(&layers, layer).unwrap();
     assert_eq!(filled.clips[0].content.fit, engine::layer::ContentFit::Cover, "the picture fills the frame of the slot's layer");
     assert!(project.tracks[1].clips[0].source.ends_with("song.mp3"), "the music of the template stays");

@@ -89,7 +89,10 @@ fn flat_clip_of(view: &engine::Project, layer: u64, clip: usize) -> Option<(usiz
 
 /// The refusal for a clip address that names nothing.
 fn missing_clip(view: &engine::Project, layer: u64, clip: usize) -> AgentError {
-    let exists = view.layer_project().into_owned();
+    let exists = match view.layer_project() {
+        Ok(layers) => layers,
+        Err(error) => return AgentError::new("internal", format!("the layers of the project: {error}")),
+    };
     if engine::layer_edit::find_layer(&exists, engine::layer::LayerId(layer)).is_none() {
         AgentError::new("layer_not_found", format!("layer {layer}: no such layer"))
     } else {

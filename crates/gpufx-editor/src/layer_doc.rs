@@ -25,8 +25,18 @@ pub struct DocHistory {
 impl DocHistory {
     /// A history starting at the layer project behind `project` (the one it was read from, or
     /// [`LayerProject::from_flat`] of a project made in memory). A `depth` of 0 keeps no undo steps.
+    /// A view edited in a way its layers cannot take (which no caller hands over: they pass views
+    /// fresh from [`LayerProject::view`] or a file) starts from [`LayerProject::from_flat`] and says
+    /// so on stderr.
     pub fn new(project: Project, depth: usize) -> Self {
-        Self::from_layers(project.layer_project().into_owned(), depth)
+        let layers = match project.layer_project() {
+            Ok(layers) => layers.into_owned(),
+            Err(error) => {
+                eprintln!("the layers behind the project are lost, it starts from its flat view: {error}");
+                LayerProject::from_flat(&project)
+            }
+        };
+        Self::from_layers(layers, depth)
     }
 
     /// A history starting at `layers`.
@@ -95,10 +105,13 @@ impl DocHistory {
         Ok(&self.view)
     }
 
-    /// Records a view made by [`DocHistory::preview`] as one step.
-    pub fn commit_view(&mut self, shown: &Project) {
-        let next = shown.layer_project().into_owned();
+    /// Records a view made by [`DocHistory::preview`] as one step: the layer project the preview
+    /// computed (the view's origin), or, for a view changed since, that change written onto it. A
+    /// change the layers cannot take is refused and records nothing.
+    pub fn commit_view(&mut self, shown: &Project) -> Result<(), EditError> {
+        let next = shown.layer_project()?.into_owned();
         self.push(next);
+        Ok(())
     }
 
     fn push(&mut self, next: LayerProject) {
@@ -118,20 +131,26 @@ impl DocHistory {
 
     /// Applies `change` to the view of the current project and of every undo and redo step alike,
     /// as no step of its own: for a change that must hold whatever is undone, such as files that
-    /// moved. A step the change cannot be written onto is left as it was.
-    pub fn rewrite_all(&mut self, mut change: impl FnMut(&mut Project)) {
+    /// moved. A step the change cannot be written onto is left as it was, and the first such
+    /// refusal is returned (the others are still rewritten).
+    pub fn rewrite_all(&mut self, mut change: impl FnMut(&mut Project)) -> Result<(), EditError> {
+        let mut refused = None;
         let mut rewrite = |layers: &mut LayerProject| {
             let before = layers.view();
             let mut after = before.clone();
             change(&mut after);
-            if let Ok(next) = layers.apply_flat(&before, &after) {
-                *layers = next;
+            match layers.apply_flat(&before, &after) {
+                Ok(next) => *layers = next,
+                Err(error) => {
+                    refused.get_or_insert(error);
+                }
             }
         };
         rewrite(&mut self.current);
         self.undo.iter_mut().for_each(&mut rewrite);
         self.redo.iter_mut().for_each(&mut rewrite);
         self.view = self.current.view();
+        refused.map_or(Ok(()), |error| Err(error.into()))
     }
 
     /// Locks or unlocks track `track` of the view without an undo step, in every snapshot that has
@@ -237,7 +256,7 @@ mod tests {
         let mut history = DocHistory::from_layers(layers.clone(), 10);
         let key = history.current().tracks.iter().enumerate().find_map(|(track, flat)| flat.clips.iter().position(|clip| clip.source == "b.mp4").map(|clip| engine::ClipKey { track, clip })).unwrap();
         history.apply(|view| engine::set_gain(view, key, -3.0)).unwrap();
-        let saved = history.current().to_json();
+        let saved = history.current().to_json().unwrap();
         let read = LayerProject::from_json(&saved).unwrap();
         assert_eq!(&read, history.layers(), "save and load give the same layers");
         let layer = edit::find_layer(&read, b).expect("the layer keeps its id");
@@ -245,6 +264,31 @@ mod tests {
         assert!(edit::find_layer(&read, group).is_some_and(|g| g.is_group()));
         assert!(history.undo());
         assert_eq!(history.layers(), &layers, "one undo step");
+    }
+
+    /// Drops the track that holds the group from a view: an edit the layers cannot take.
+    fn drop_group_track(view: &mut Project) {
+        view.tracks.retain(|track| track.origin.0 != Some(TrackRef::Picture { parent: None, index: 1 }));
+    }
+
+    #[test]
+    fn committing_a_preview_the_layers_cannot_take_is_refused_and_keeps_the_group() {
+        let (layers, _, group) = grouped();
+        let mut history = DocHistory::from_layers(layers.clone(), 10);
+        let mut shown = history.preview(|view| Ok(view.clone())).unwrap();
+        drop_group_track(&mut shown);
+        assert!(history.commit_view(&shown).is_err(), "refused");
+        assert_eq!(history.layers(), &layers, "nothing recorded");
+        assert!(edit::find_layer(history.layers(), group).is_some());
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn a_rewrite_the_layers_cannot_take_is_reported() {
+        let (layers, ..) = grouped();
+        let mut history = DocHistory::from_layers(layers.clone(), 10);
+        assert!(history.rewrite_all(drop_group_track).is_err(), "the refusal is reported");
+        assert_eq!(history.layers(), &layers, "the step is left as it was");
     }
 
     #[test]

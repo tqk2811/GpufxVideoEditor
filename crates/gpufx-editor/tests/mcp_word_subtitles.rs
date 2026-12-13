@@ -74,7 +74,7 @@ fn words_become_clips_with_their_real_times_in_the_karaoke_of_the_style() {
     let times: Vec<(i64, i64)> = karaoke.words.iter().map(|word| (word.start.ticks(), word.end.ticks())).collect();
     assert_eq!(times, vec![(0, 30_000), (40_000, SECOND), (SECOND, 2 * SECOND)], "uneven, as said, not shared by characters");
     // The subtitle layer is placed by the style's layout (decision 24), the cues not.
-    let layers = project.layer_project();
+    let layers = project.layer_project().unwrap();
     let layer = layers.tracks.iter().flat_map(|track| &track.layers).find(|layer| layer.kind == engine::layer::LayerKind::Subtitle).expect("a subtitle layer");
     assert!(layer.motion.y > 0.7 && layer.frame.width == 1.0 && layer.frame.aspect.is_some(), "{:?} {:?}", layer.motion, layer.frame);
     // The second clip starts where its word does, not where the first clip ends.

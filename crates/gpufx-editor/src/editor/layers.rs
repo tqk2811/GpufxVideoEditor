@@ -13,7 +13,9 @@ impl EditorState {
     /// The layer project as shown: during a live edit, its preview.
     pub fn layers_shown(&self) -> Cow<'_, LayerProject> {
         match &self.live {
-            Some(live) => live.shown.layer_project(),
+            // The view of a preview is made from its layers (`DocHistory::preview`), so they come back
+            // whole; one that cannot (edited since) shows the committed layers and refuses to commit.
+            Some(live) => live.shown.layer_project().unwrap_or(Cow::Borrowed(self.history.layers())),
             None => Cow::Borrowed(self.history.layers()),
         }
     }
