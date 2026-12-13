@@ -813,8 +813,9 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 }
                 None => {
                     let track = state.project().tracks.len();
+                    let layout = style.as_ref().and_then(|style| style.layout).unwrap_or(crate::subtitle_track::DEFAULT_SUBTITLE_LAYOUT);
                     let subtitle = engine::SubtitleTrack { style: style.map(|style| style.reference) };
-                    state.apply_agent_command(|project| engine::add_subtitle_track(project, subtitle, clips)).map_err(refused)?;
+                    state.add_agent_subtitle_layer(subtitle, clips, &layout).map_err(refused)?;
                     track
                 }
             };
