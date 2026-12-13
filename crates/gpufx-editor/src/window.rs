@@ -195,6 +195,12 @@ struct Session {
     arrival_sender: Sender<Arrival>,
     /// Set when a finished prompt decided the app should close.
     exit_accepted: bool,
+    /// The project given on the command line (a double-clicked file), until the first project
+    /// opens: the window then knows whether it started on that file.
+    startup_file: Option<PathBuf>,
+    /// Closing the project closes the app instead of going back to the launcher: the window
+    /// started on a project file, not on the launcher.
+    close_exits: bool,
     /// Copies of the unsaved project for recovery after a crash.
     autosave: Autosave,
     /// Smaller copies of large videos that the preview decodes instead of the originals.
@@ -372,6 +378,8 @@ impl Session {
             arrivals,
             arrival_sender,
             exit_accepted: false,
+            startup_file: None,
+            close_exits: false,
             autosave,
             proxies,
             proxy_revision: 0,
@@ -409,6 +417,7 @@ impl Session {
         }
         match startup {
             Startup::Open(file) => {
+                session.startup_file = Some(file.clone());
                 let action = session.tasks.open_file(&mut session.state, file);
                 session.perform(action);
             }
@@ -2023,9 +2032,15 @@ impl Session {
                 self.playback = None;
                 self.audio_preview.stop();
                 self.state.ui.launcher = None;
+                // The first project opened decides: the file given on the command line closes the
+                // app with it; if that file failed, the user went on from the launcher.
+                if let Some(file) = self.startup_file.take() {
+                    self.close_exits = self.state.project_file().is_some_and(|open| same_file(open, &file));
+                }
                 self.record_recent();
             }
             Action::RelocateRecent { index, path } => self.relocate_recent(index, path),
+            Action::ProjectClosed if self.close_exits => self.perform(Action::Exit),
             Action::ProjectClosed => {
                 self.playback = None;
                 self.audio_preview.stop();
@@ -3266,4 +3281,9 @@ fn undecorated(attributes: winit::window::WindowAttributes) -> winit::window::Wi
     #[cfg(windows)]
     let attributes = winit::platform::windows::WindowAttributesExtWindows::with_undecorated_shadow(attributes, true);
     attributes
+}
+
+/// Whether `a` and `b` name the same file, as written or once resolved.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
