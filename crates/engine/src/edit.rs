@@ -1080,14 +1080,6 @@ pub fn set_reverse(project: &Project, key: ClipKey, reverse: bool) -> Result<Pro
     finish(project, next)
 }
 
-/// Sets the crop rectangle of a clip (see [`crate::Clip::crop`]); `None` removes it.
-pub fn set_crop(project: &Project, key: ClipKey, crop: Option<crate::ClipCrop>) -> Result<Project, EditError> {
-    unlocked(project, key.track)?;
-    let mut next = project.clone();
-    clip_mut(&mut next, key)?.crop = crop;
-    finish(project, next)
-}
-
 /// Sets whether a clip is left out of the mix.
 pub fn set_muted(project: &Project, key: ClipKey, muted: bool) -> Result<Project, EditError> {
     unlocked(project, key.track)?;
@@ -1425,41 +1417,6 @@ pub fn set_motion_value(project: &Project, key: ClipKey, property: ClipProperty,
             }
         }
     }
-    finish(project, next)
-}
-
-/// Puts the clip at `placement` at `at`: each number with keyframes gets a keyframe there, the
-/// others change the static place. The drag of the frame on the player. `placement` is the picture
-/// as shown, so a position without keyframes beside a width with them is stored to give it back:
-/// see [`set_motion_value`] for the aspects. A keyframe within half a frame of `at` is set at its
-/// own tick.
-pub fn set_placement_at(project: &Project, key: ClipKey, at: Time, placement: ClipPlacement, output_aspect: f64, source_aspect: f64) -> Result<Project, EditError> {
-    unlocked(project, key.track)?;
-    let mut next = project.clone();
-    let tolerance = keyframe_tolerance(project.output.frame_rate.frame_duration());
-    let clip = clip_mut(&mut next, key)?;
-    let fit = PlacedRect::of(clip.placement, output_aspect, source_aspect);
-    let mut base = clip.placement.unwrap_or(ClipPlacement { x: fit.x, y: fit.y, width: fit.width });
-    let grown = if clip.motion.has_keyframes(ClipProperty::Width) { base.width - placement.width } else { 0.0 };
-    let shifts = [grown / 2.0, grown * fit.height / fit.width / 2.0, 0.0];
-    for ((property, value, stored), shift) in [(ClipProperty::X, placement.x, &mut base.x), (ClipProperty::Y, placement.y, &mut base.y), (ClipProperty::Width, placement.width, &mut base.width)].into_iter().zip(shifts) {
-        if clip.motion.has_keyframes(property) {
-            let keys = clip.keyframes_of(&KeyframeTarget::Property(property)).unwrap_or_default();
-            let near = snap_to_keyframe(clip, keys, at, tolerance);
-            // Snapped to a keyframe the picture was not shown at: a value that is what is shown at
-            // `at` was not changed by this edit, and must not move that keyframe.
-            if near != at && sample_keyframes(keys, at).is_some_and(|shown| (shown - value).abs() <= 1e-9) {
-                continue;
-            }
-            if !inside_clip(clip, near) {
-                return Err(EditError::KeyframeOutsideClip { key, at: near });
-            }
-            upsert_keyframe(clip.motion.keyframes.entry(property).or_default(), near, value, None);
-        } else {
-            *stored = value - shift;
-        }
-    }
-    clip.placement = Some(base);
     finish(project, next)
 }
 

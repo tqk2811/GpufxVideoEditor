@@ -1862,11 +1862,6 @@ impl Project {
         clip.beat_times(self.clip_beats(clip).map_or(&[][..], |beats| &beats.beats[..]))
     }
 
-    /// Every clip of the project.
-    pub fn all_clips(&self) -> impl Iterator<Item = &Clip> + '_ {
-        self.tracks.iter().flat_map(|track| &track.clips)
-    }
-
     /// Every clip of the project, to change.
     pub fn all_clips_mut(&mut self) -> impl Iterator<Item = &mut Clip> + '_ {
         self.tracks.iter_mut().flat_map(|track| &mut track.clips)

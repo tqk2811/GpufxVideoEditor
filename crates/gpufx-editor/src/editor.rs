@@ -30,7 +30,7 @@ use crate::text_shapes::TextShapes;
 use crate::text_clip::{default_text, natural_placement, rescaled_placement};
 use crate::beats::{BeatDetector, BeatStatus};
 use engine::{
-    keyframe_neighbors, keyframe_tolerance, nearest_keyframe_inside, sample_keyframes, Keyframe, remove_keyframe, set_effect_params_at, set_keyframe, set_motion_value, set_placement_at, ClipPlacement, ClipProperty, Easing, KeyframeTarget, PlacedRect,
+    keyframe_neighbors, keyframe_tolerance, nearest_keyframe_inside, sample_keyframes, Keyframe, remove_keyframe, set_effect_params_at, set_keyframe, set_motion_value, ClipPlacement, ClipProperty, Easing, KeyframeTarget, PlacedRect,
     add_clip, add_effect, add_track, remove_track, add_transition_report, audio_sample_count, clip_at, delete_clip, move_clip, nearest_free_start, remove_effect, remove_transition, set_effect_params, set_fades, set_gain, set_frame_rate, set_muted, set_output_size, set_placement, set_speed,
     add_text_clip, set_text, TextContent, set_track_hidden, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, AudioOutput, Clip, ClipKey, EditError, Effect, FrameRate, Output, Project, Time, TrackKind, Transition, SUPPORTED_VERSION,
 };
@@ -2089,13 +2089,6 @@ impl EditorState {
         });
     }
 
-    /// Puts clip `key` at `placement` at the playhead, see [`engine::set_placement_at`].
-    pub fn live_placement(&mut self, key: ClipKey, placement: ClipPlacement) {
-        let Some(at) = self.playhead_offset(key) else { return };
-        let (output_aspect, source_aspect) = self.aspects_of(key);
-        self.live_edit(|project| set_placement_at(project, key, at, placement, output_aspect, source_aspect));
-    }
-
     /// Sets effect `effect` of the selected clip from the parameters shown at the playhead.
     pub fn live_effect_params_shown(&mut self, effect: usize, params: Map<String, Value>) {
         let Some(key) = self.selection else { return };
@@ -2146,12 +2139,6 @@ impl EditorState {
     pub fn set_reverse(&mut self, reverse: bool) {
         let Some(key) = self.selected_for(ClipAction::Change) else { return };
         self.run(|project| engine::set_reverse(project, key, reverse));
-    }
-
-    /// Sets the crop rectangle of the selected clip while a field is dragged; `None` removes it.
-    pub fn live_crop(&mut self, crop: Option<engine::ClipCrop>) {
-        let Some(key) = self.selection else { return };
-        self.live_edit(|project| engine::set_crop(project, key, crop));
     }
 
     pub fn live_gain(&mut self, gain_db: f64) {

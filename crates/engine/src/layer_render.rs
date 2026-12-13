@@ -19,7 +19,7 @@ use crate::keyframe::{sample_keyframes, ClipTransform};
 use crate::layer::{ClipContent, ContentCrop, ContentFit, ContentProperty, Layer, LayerClip, LayerId, LayerKind, LayerProject, LayerProperty, Track};
 use crate::project::{Clip, ClipPlacement, Project, TextContent, Track as FlatTrack};
 use crate::render::RenderError;
-use crate::schedule::{content_at, sample_at, transition_window, without_empty_slots, LayerContent, Progress};
+use crate::schedule::{content_at, sample_at, without_empty_slots, LayerContent, Progress};
 use crate::time::{Time, TICKS_PER_SECOND};
 use crate::tracker::homography::Homography;
 use crate::tracking::{Follow, FollowPose};
@@ -492,12 +492,6 @@ fn posed(corners: [[f64; 2]; 4], pose: &FollowPose, aspect: f64) -> [[f64; 2]; 4
 /// The map from the 0..1 space of a frame on `corners` to the space `corners` are in.
 pub fn frame_map(corners: &[[f64; 2]; 4]) -> Option<Homography> {
     Homography::from_quads(&UNIT_CORNERS, corners)
-}
-
-/// The time window of a transition between clips of a lane (re-exported for the tests).
-#[doc(hidden)]
-pub fn clip_transition_window(transition: &crate::project::Transition, next: &Clip) -> (Time, Time) {
-    transition_window(transition, next)
 }
 
 #[cfg(test)]

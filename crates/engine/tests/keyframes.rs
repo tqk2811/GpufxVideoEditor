@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use engine::{
-    add_effect, keyframe_neighbors, layers_at_frame, nearest_keyframe, nearest_keyframe_inside, remove_keyframe, PlacedRect, sample_keyframes, set_effect_params_at, set_keyframe, set_motion_value, set_opacity, set_placement, set_placement_at, set_rotation, set_speed, split_clip, trim_end, trim_source_in, trim_start, validate, AcceptAll, Clip, ClipKey, ClipPlacement, ClipProperty, Easing, EditError, EditHistory, Keyframe, KeyframeTarget, LayerContent, Project, Time,
+    add_effect, keyframe_neighbors, layers_at_frame, nearest_keyframe, nearest_keyframe_inside, remove_keyframe, PlacedRect, sample_keyframes, set_effect_params_at, set_keyframe, set_motion_value, set_opacity, set_placement, set_rotation, set_speed, split_clip, trim_end, trim_source_in, trim_start, validate, AcceptAll, Clip, ClipKey, ClipPlacement, ClipProperty, Easing, EditError, EditHistory, Keyframe, KeyframeTarget, LayerContent, Project, Time,
     ValidationError, MAX_ROTATION,
 };
 use serde_json::{json, Map};
@@ -234,16 +234,6 @@ fn a_number_of_the_place_needs_a_place_unless_it_has_keyframes() {
 }
 
 #[test]
-fn a_drag_on_the_player_sets_keyframes_only_on_keyed_numbers() {
-    let placed = set_placement(&one_clip(3_000), key(0), Some(ClipPlacement { x: 0.1, y: 0.2, width: 0.5 })).unwrap();
-    let keyed = set_keyframe(&placed, key(0), &KeyframeTarget::Property(ClipProperty::X), t(0), 0.1, None).unwrap();
-    let dragged = set_placement_at(&keyed, key(0), t(2_000), ClipPlacement { x: 0.4, y: 0.6, width: 0.7 }, 1.0, 1.0).unwrap();
-    let clip = clip_of(&dragged, 0);
-    assert_eq!(clip.placement, Some(ClipPlacement { x: 0.1, y: 0.6, width: 0.7 }), "x only moved through its keyframes");
-    assert_eq!(clip.motion.keyframes[&ClipProperty::X].iter().map(|keyframe| (keyframe.at, keyframe.value)).collect::<Vec<_>>(), vec![(t(0), 0.1), (t(2_000), 0.4)]);
-}
-
-#[test]
 fn going_back_to_the_fit_drops_the_keyframes_of_the_place_only() {
     let placed = set_placement(&one_clip(3_000), key(0), Some(ClipPlacement { x: 0.1, y: 0.2, width: 0.5 })).unwrap();
     let keyed = set_keyframe(&placed, key(0), &KeyframeTarget::Property(ClipProperty::X), t(0), 0.1, None).unwrap();
@@ -330,31 +320,6 @@ fn a_keyframe_exactly_at_the_end_is_outside_the_clip() {
 }
 
 #[test]
-fn a_value_set_near_a_keyframe_changes_that_keyframe_and_makes_no_second() {
-    let base = set_keyframe(&one_clip(9_000), key(0), &OPACITY, t(3_003), 0.5, None).unwrap();
-    // The frame is 3000 ticks, so the playhead is on the keyframe within 1500.
-    let edited = set_motion_value(&base, key(0), ClipProperty::Opacity, t(3_004), 0.25, 1.0, 1.0).unwrap();
-    let keys = &clip_of(&edited, 0).motion.keyframes[&ClipProperty::Opacity];
-    assert_eq!(keys.iter().map(|keyframe| (keyframe.at, keyframe.value)).collect::<Vec<_>>(), vec![(t(3_003), 0.25)]);
-    let far = set_motion_value(&base, key(0), ClipProperty::Opacity, t(6_000), 0.25, 1.0, 1.0).unwrap();
-    assert_eq!(clip_of(&far, 0).motion.keyframes[&ClipProperty::Opacity].len(), 2, "beyond half a frame it is a new one");
-
-    let mut with_effect = add_effect(&one_clip(9_000), key(0), effect("blur")).unwrap();
-    let param = KeyframeTarget::EffectParam { effect: 0, param: "radius".into() };
-    with_effect = set_keyframe(&with_effect, key(0), &param, t(3_003), 4.0, None).unwrap();
-    let mut shown = Map::new();
-    shown.insert("radius".into(), json!(8.0));
-    let edited = set_effect_params_at(&with_effect, key(0), 0, shown, t(3_004)).unwrap();
-    let keys = &clip_of(&edited, 0).effects[0].keyframes["radius"];
-    assert_eq!(keys.iter().map(|keyframe| (keyframe.at, keyframe.value)).collect::<Vec<_>>(), vec![(t(3_003), 8.0)]);
-
-    let placed = set_placement(&one_clip(9_000), key(0), Some(ClipPlacement { x: 0.1, y: 0.2, width: 0.5 })).unwrap();
-    let keyed = set_keyframe(&placed, key(0), &KeyframeTarget::Property(ClipProperty::X), t(3_003), 0.1, None).unwrap();
-    let dragged = set_placement_at(&keyed, key(0), t(3_001), ClipPlacement { x: 0.4, y: 0.2, width: 0.5 }, 1.0, 1.0).unwrap();
-    assert_eq!(clip_of(&dragged, 0).motion.keyframes[&ClipProperty::X].iter().map(|keyframe| (keyframe.at, keyframe.value)).collect::<Vec<_>>(), vec![(t(3_003), 0.4)]);
-}
-
-#[test]
 fn the_nearest_keyframe_within_the_tolerance_is_found_at_its_own_tick() {
     let keys = [Keyframe { at: t(0), value: 0.0, easing: Easing::Linear }, Keyframe { at: t(3_003), value: 1.0, easing: Easing::Linear }];
     assert_eq!(nearest_keyframe(&keys, t(3_004), t(1_500)), Some(t(3_003)));
@@ -378,33 +343,6 @@ fn a_width_with_keyframes_alone_grows_the_picture_around_its_middle() {
         assert_close(y, 0.5, "y of the middle");
     }
     assert_close(clip_of(&keyed, 0).transform_at(t(6_000)).rect(1.0, 1.0).x, 0.0, "the left edge of the full width");
-}
-
-#[test]
-fn a_frame_dragged_amid_a_changing_width_stays_where_it_was_dragged() {
-    let placed = set_placement(&one_clip(9_000), key(0), Some(ClipPlacement { x: 0.25, y: 0.25, width: 0.5 })).unwrap();
-    let keyed = set_keyframe(&placed, key(0), &WIDTH, t(0), 0.5, None).unwrap();
-    let keyed = set_keyframe(&keyed, key(0), &WIDTH, t(6_000), 1.0, None).unwrap();
-    // Output 2:1 over a source 1:1: the picture is twice as wide as high on screen.
-    let (output, source) = (2.0, 1.0);
-    let dropped = ClipPlacement { x: 0.1, y: 0.2, width: 0.7 };
-    let dragged = set_placement_at(&keyed, key(0), t(3_000), dropped, output, source).unwrap();
-    let shown = clip_of(&dragged, 0).transform_at(t(3_000)).rect(output, source);
-    assert_close(shown.x, 0.1, "x");
-    assert_close(shown.y, 0.2, "y");
-    assert_close(shown.width, 0.7, "width");
-    // Setting one number reads back the same, here the vertical one.
-    let moved = set_motion_value(&dragged, key(0), ClipProperty::Y, t(4_000), 0.6, output, source).unwrap();
-    assert_close(clip_of(&moved, 0).transform_at(t(4_000)).rect(output, source).y, 0.6, "y after set_motion_value");
-    let moved = set_motion_value(&dragged, key(0), ClipProperty::X, t(4_000), 0.3, output, source).unwrap();
-    assert_close(clip_of(&moved, 0).transform_at(t(4_000)).rect(output, source).x, 0.3, "x after set_motion_value");
-    // Without a place the fit is the static one, and the drag still reads back.
-    let fit = set_keyframe(&one_clip(9_000), key(0), &WIDTH, t(0), 0.5, None).unwrap();
-    let fit = set_keyframe(&fit, key(0), &WIDTH, t(6_000), 1.0, None).unwrap();
-    let dragged = set_placement_at(&fit, key(0), t(3_000), dropped, output, source).unwrap();
-    let shown = clip_of(&dragged, 0).transform_at(t(3_000)).rect(output, source);
-    assert_close(shown.x, 0.1, "x without a place");
-    assert_close(shown.y, 0.2, "y without a place");
 }
 
 #[test]
@@ -466,16 +404,3 @@ fn changing_one_effect_number_leaves_the_keyframes_of_another_where_they_are() {
     assert_eq!(keys_of(&edited, "b"), keys_of(&keyed, "b"));
 }
 
-#[test]
-fn dragging_the_frame_a_few_ticks_off_a_keyframe_leaves_a_keyed_width_alone() {
-    let placed = set_placement(&one_clip(9_000), key(0), Some(ClipPlacement { x: 0.1, y: 0.2, width: 0.5 })).unwrap();
-    let width = KeyframeTarget::Property(ClipProperty::Width);
-    let keyed = set_keyframe(&placed, key(0), &width, t(3_003), 0.5, None).unwrap();
-    let keyed = set_keyframe(&keyed, key(0), &width, t(6_003), 0.9, None).unwrap();
-    let keys = clip_of(&keyed, 0).motion.keyframes[&ClipProperty::Width].clone();
-    let shown_width = sample_keyframes(&keys, t(3_004)).unwrap();
-    let dragged = set_placement_at(&keyed, key(0), t(3_004), ClipPlacement { x: 0.4, y: 0.2, width: shown_width }, 1.0, 1.0).unwrap();
-    assert_eq!(clip_of(&dragged, 0).motion.keyframes[&ClipProperty::Width], keys, "only the position moved");
-    let resized = set_placement_at(&keyed, key(0), t(3_004), ClipPlacement { x: 0.1, y: 0.2, width: 0.7 }, 1.0, 1.0).unwrap();
-    assert_eq!(clip_of(&resized, 0).motion.keyframes[&ClipProperty::Width][0].value, 0.7, "a real change still moves the keyframe");
-}
