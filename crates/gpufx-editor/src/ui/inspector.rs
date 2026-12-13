@@ -240,7 +240,7 @@ fn clip_header(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey) -> Clip
                 state.select_layer_of_selection();
             }
             if ui.small_button(language.t(Message::GroupLayers)).clicked() {
-                state.group_selection();
+                state.group_selected();
             }
         }));
     }

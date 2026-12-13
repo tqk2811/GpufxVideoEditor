@@ -355,9 +355,17 @@ Lựa chọn tạm của giai đoạn 6 (tạm, chờ user duyệt), chi tiết 
 - Câu phụ đề không có chỗ đặt riêng: sửa placement một câu trong khung nhìn không được ghi. (tạm, chờ user duyệt)
 - MCP: clip âm thanh `{audio_track, clip}`; giữ `track_add` cho track hình rỗng bên cạnh `audio_track_add`; `clip_set_path`/`clip_follow_set`/`clip_lock_set` tác động layer chứa clip; `template_save` giữ `slots` theo `{track, clip}` tới giai đoạn 7; thêm mã lỗi `group_refused`, `transition_in_the_way`, `outside_layer`, `no_pose`, `layer_view_refused`. (tạm, chờ user duyệt)
 
+Lựa chọn tạm của giai đoạn 4 (tạm, chờ user duyệt), chi tiết ở [TimelineRules-vi.md](../designs/TimelineRules-vi.md):
+
+- Hàng của timeline vẫn là track của khung nhìn phẳng (mỗi hàng một track layer); khối layer, nhóm và lệnh thời gian đọc/sửa thẳng `LayerProject`. Track con của nhóm đứng ngay trên hàng của nhóm (thứ tự khung nhìn), không phải phía dưới. (tạm, chờ user duyệt)
+- Vùng âm thanh mới có đường chia; hàng âm thanh giữ vị trí của khung nhìn, chưa cố định phía dưới. (tạm, chờ user duyệt)
+- Thu gọn/mở nhóm lưu trong project nhưng không là bước undo (như khoá track). (tạm, chờ user duyệt)
+- Bấm/kéo thanh trên cao 5 điểm ảnh của khối là thao tác layer (mép 6 điểm ảnh là trim); thân khối là clip; khối nhóm bấm đâu cũng là nhóm. (tạm, chờ user duyệt)
+- Có layer được chọn thì S tách layer tại đầu đọc, Delete xoá layer; Nhóm không có layer chọn thì gom layer của các clip đang chọn. (tạm, chờ user duyệt)
+
 Lựa chọn tạm của giai đoạn 5 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Inspector" và "Overlay player":
 
-- Chọn layer là trạng thái riêng của editor (`select_layer`), loại trừ với chọn clip; nút "Layer chứa clip" ở đầu thẻ clip là lối tắt. Timeline giai đoạn 4 gọi cùng hàm khi bấm header layer. (tạm, chờ user duyệt)
+- Chọn layer là trạng thái riêng của editor (`select_layer`), loại trừ với chọn clip; nút "Layer chứa clip" ở đầu thẻ clip là lối tắt. Timeline giai đoạn 4 gọi cùng hàm khi bấm khối layer; Ctrl + bấm khối chọn nhiều layer (một danh sách chung), khi đó inspector/overlay không hiện layer nào (`selected_layer` chỉ trả về khi chọn đúng một). Nút Nhóm của tab Layer và lệnh Nhóm của timeline cùng gọi `group_selected`; bỏ nhóm chọn các layer con. (tạm, chờ user duyệt)
 - Effect của layer: tab Layer chỉ liệt kê và xoá; chưa có chỗ thêm/sửa tham số. (tạm, chờ user duyệt)
 - Bám/khoá trên tab Layer chỉ hiện trạng thái và nút "Bỏ bám"; đặt bám vẫn từ hàng tracking của clip ở tab Hình. (tạm, chờ user duyệt)
 - Tab Nội dung hiện cho mọi clip có layer (kể cả chữ); overlay pan/zoom nội dung bỏ qua clip chữ (khung chữ theo chữ). (tạm, chờ user duyệt)

@@ -4,7 +4,6 @@
 //! drags. See `docs/designs/LayerRules-vi.md`, sections "Inspector" and "Overlay player".
 
 use super::{EditorState, LiveEdit, Status};
-use crate::i18n::Message;
 use engine::layer::{ClipContent, ContentProperty, Layer, LayerFrame, LayerId, LayerKind, LayerProject, LayerProperty};
 use engine::layer_edit::{self as edit, EditError as LayerError};
 use engine::{ClipKey, Time};
@@ -19,16 +18,21 @@ impl EditorState {
         }
     }
 
-    /// The selected layer, while it is still in the project. Selecting a layer drops the clip
-    /// selection and the other way round.
+    /// The selected layer when exactly one layer is selected and it is still in the project: the
+    /// inspector shows its Layer tab and the player its frame. Selecting a layer drops the clip
+    /// selection and the other way round. Ctrl + click on timeline blocks selects several
+    /// ([`Self::toggle_layer_in_selection`]); then no single layer is shown.
     pub fn selected_layer(&self) -> Option<LayerId> {
-        self.layer_selection.filter(|id| edit::find_layer(self.history.layers(), *id).is_some())
+        match self.layer_selection[..] {
+            [id] => Some(id).filter(|id| edit::find_layer(self.history.layers(), *id).is_some()),
+            _ => None,
+        }
     }
 
-    /// Selects layer `id` (the inspector shows its Layer tab, the player its frame).
+    /// Selects layer `id` alone, or no layer. A layer selection drops the clip selection.
     pub fn select_layer(&mut self, id: Option<LayerId>) {
         self.select(None);
-        self.layer_selection = id;
+        self.layer_selection = id.into_iter().collect();
     }
 
     /// Whether layer `id` sits on a locked track (its own or one of a group above it).
@@ -60,13 +64,23 @@ impl EditorState {
             return false;
         }
         let before = self.history.layers().clone();
+        let origins: Vec<_> = self.selected_clips().into_iter().map(|key| self.layer_of(key)).collect();
         match self.history.apply_layers(command) {
             Ok(_) => {
                 if *self.history.layers() != before {
                     self.revision += 1;
                     self.audio_revision = self.revision;
+                    // Clip keys name clips of one view: a layer edit may move them, so the clip
+                    // selection stays only when every key still shows the same clip.
+                    let kept = self.selected_clips().into_iter().zip(&origins).all(|(key, origin)| origin.is_some() && self.layer_of(key) == *origin);
+                    if !kept {
+                        self.selection = None;
+                        self.extra_selection.clear();
+                        self.transition_selection = None;
+                    }
                 }
                 self.status = Status::Idle;
+                self.keep_existing_layers();
                 true
             }
             Err(error) => {
@@ -211,30 +225,13 @@ impl EditorState {
         self.run_layers(|p| edit::set_content_ken_burns(p, key, preset, strength, seed, source_aspect));
     }
 
-    /// Groups the selected layer (or the layer of the selected clips) into a new group, which
-    /// becomes the selection.
-    pub fn group_selection(&mut self) {
-        let mut ids: Vec<LayerId> = self.selected_layer().into_iter().collect();
-        ids.extend(self.selected_clips().into_iter().filter_map(|key| self.layer_of(key)).map(|(id, _)| id));
-        ids.dedup();
-        if ids.is_empty() {
-            self.status = Status::Info(Message::SelectLayerFirst);
-            return;
-        }
-        let mut group = None;
-        if self.run_layers(|p| {
-            let (next, id) = edit::group_layers(p, &ids)?;
-            group = Some(id);
-            Ok(next)
-        }) {
-            self.select_layer(group);
-        }
-    }
-
-    /// Takes group `id` apart (decision 10: its opacity goes into its layers; what cannot is refused).
+    /// Takes group `id` apart (decision 10: its opacity goes into its layers; what cannot is
+    /// refused) and selects what it held.
     pub fn ungroup(&mut self, id: LayerId) {
+        let children: Vec<LayerId> = edit::find_layer(self.history.layers(), id).map(|layer| layer.tracks.iter().flat_map(|track| &track.layers).map(|child| child.id).collect()).unwrap_or_default();
         if self.run_layers(|p| edit::ungroup(p, id)) {
-            self.select_layer(None);
+            self.select(None);
+            self.layer_selection = children;
         }
     }
 }
@@ -558,9 +555,25 @@ mod tests {
     }
 
     #[test]
+    fn the_timeline_and_the_inspector_share_one_layer_selection() {
+        let (mut state, a) = state();
+        let (p, b) = edit::add_clip_layer(state.layers(), LayerKind::Video, None, 0, clip("b.mp4", 6 * engine::TICKS_PER_SECOND, engine::TICKS_PER_SECOND), None).unwrap();
+        state.history = crate::layer_doc::DocHistory::from_layers(p, 10);
+        state.select_layer(Some(a));
+        assert_eq!(state.selected_layer(), Some(a));
+        state.toggle_layer_in_selection(b);
+        assert_eq!(state.selected_layers(), &[a, b]);
+        assert_eq!(state.selected_layer(), None, "several layers show no Layer tab");
+        state.group_selected();
+        let group = state.selected_layer().expect("the group is selected");
+        state.ungroup(group);
+        assert_eq!(state.selected_layers(), &[a, b], "ungrouping selects what the group held");
+    }
+
+    #[test]
     fn grouping_selects_the_group_and_ungrouping_takes_it_apart() {
         let (mut state, id) = state();
-        state.group_selection();
+        state.group_selected();
         let group = state.selected_layer().expect("the group is selected");
         assert_ne!(group, id);
         assert!(edit::find_layer(state.layers(), group).unwrap().is_group());

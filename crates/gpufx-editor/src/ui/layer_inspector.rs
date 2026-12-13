@@ -94,7 +94,7 @@ fn acts_on_nothing_warning(ui: &mut egui::Ui, state: &mut EditorState) {
     let language = state.language();
     ui.add(egui::Label::new(egui::RichText::new(language.t(Message::ActsOnNoLayer)).color(theme::refused())).wrap());
     if ui.button(language.t(Message::GroupLayers)).clicked() {
-        state.group_selection();
+        state.group_selected();
     }
     ui.separator();
 }
@@ -118,7 +118,7 @@ fn layer_body(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
     }
     ui.horizontal(|ui| {
         if ui.button(language.t(Message::GroupLayers)).clicked() {
-            state.group_selection();
+            state.group_selected();
         }
         if layer.is_group() && ui.button(language.t(Message::UngroupLayer)).clicked() {
             state.ungroup(id);

@@ -8,7 +8,8 @@ use crate::media::MediaItem;
 use crate::timeline::drag::DragKind;
 use crate::timeline::hit::{hit_test, transition_hit_test, transition_span, ClipZone, TransitionKey, MIN_CLIP_WIDTH};
 use crate::timeline::ruler::{format_time, major_step, marker_at, ruler_ticks};
-use crate::timeline::view::{content_end, ViewArea, Wheel};
+use crate::timeline::layers::{block_at, layer_zone, row_of, LayerBlock, LayerCommand, LayerZone};
+use crate::timeline::view::{content_end, Row, RowShape, ViewArea, Wheel};
 use crate::visuals::levels::{bar_fraction, peak_bucket};
 use crate::visuals::plan::{bar_span, bucket_step, bucket_time, split_body, tile_source_ticks, tile_ticks, visible_cells, BAR_GAP, BAR_WIDTH};
 use crate::visuals::{ClipVisuals, SourceView};
@@ -54,6 +55,12 @@ const MIN_BEAT_SPACING: f32 = 4.0;
 /// The picture shape used until a source says its own.
 const DEFAULT_ASPECT: f32 = 16.0 / 9.0;
 const DRAGGED_OPACITY: f32 = 0.5;
+/// The bar along the top of a layer block: pressing it selects (and drags) the layer, not a clip.
+const LAYER_BAR_HEIGHT: f32 = 5.0;
+/// The square of the expand button and of the warning badge on a block.
+const LAYER_BUTTON: f32 = 14.0;
+/// How far each group level indents the header of its tracks.
+const GROUP_INDENT: f32 = 8.0;
 const HIDDEN_OPACITY: f32 = 0.35;
 
 pub fn show(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiRequest>) {
@@ -153,6 +160,7 @@ fn timeline(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
 
     let tracks_response = ui.interact(tracks_rect, ui.scope_id().with("tracks"), Sense::click_and_drag());
     handle_tracks(ui, state, &tracks_response, tracks_rect);
+    layer_buttons(ui, state, tracks_rect);
     let media_preview = handle_media_drop(ui, state, rect, tracks_rect);
     resolve_file_drops(ui, state, rect, tracks_rect);
     // A drop can shrink the content, so the limits are measured again.
@@ -448,8 +456,17 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
     let height = f64::from(tracks_rect.height());
     let local = |pos: Pos2| (f64::from(pos.x - tracks_rect.left()), f64::from(pos.y - tracks_rect.top()));
 
+    let blocks = state.layer_blocks();
+    let layer_hit = |state: &EditorState, pointer: Pos2| layer_hit(state, &blocks, &kinds, tracks_rect, pointer);
+
     if response.clicked() {
-        if let Some(pointer) = response.interact_pointer_pos() {
+        if let Some((block, _)) = response.interact_pointer_pos().and_then(|pointer| layer_hit(state, pointer)) {
+            if ui.input(|input| input.modifiers.command) {
+                state.toggle_layer_in_selection(block.id);
+            } else {
+                state.select_layer(Some(block.id));
+            }
+        } else if let Some(pointer) = response.interact_pointer_pos() {
             let (x, y) = local(pointer);
             let track = state.view.track_at_y(y, &kinds, height);
             if let Some(transition) = track.and_then(|track| transition_hit_test(state.project(), &state.view, track, x)) {
@@ -478,6 +495,17 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
         }
     }
 
+    // A right click on a layer bar selects the layer and opens the layer menu.
+    if response.secondary_clicked() {
+        state.ui.layer_menu = response.interact_pointer_pos().and_then(|pointer| layer_hit(state, pointer)).map(|(block, _)| block.id);
+        if let Some(id) = state.ui.layer_menu.filter(|id| !state.is_layer_selected(*id)) {
+            state.select_layer(Some(id));
+        }
+    }
+    if state.ui.layer_menu.is_some() {
+        layer_menu(state, response);
+        return;
+    }
     // A right click selects the clip under it and opens its menu; elsewhere it opens nothing.
     if response.secondary_clicked() {
         state.ui.clip_menu = response.interact_pointer_pos().and_then(|pointer| {
@@ -613,7 +641,12 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
 
     if response.drag_started_by(egui::PointerButton::Primary) {
         let press = ui.ctx().input(|input| input.pointer.press_origin());
-        if let Some(press) = press {
+        if let Some((block, zone)) = press.and_then(|press| layer_hit(state, press)) {
+            let (x, _) = local(press.unwrap_or_default());
+            if !state.is_track_locked(block.row) {
+                state.begin_layer_drag(&block, zone, state.view.x_to_time(x));
+            }
+        } else if let Some(press) = press {
             let (x, y) = local(press);
             let track = state.view.track_at_y(y, &kinds, height);
             if let Some(transition) = track.and_then(|track| transition_hit_test(state.project(), &state.view, track, x)) {
@@ -625,6 +658,16 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
         }
     }
 
+    if response.drag_stopped_by(egui::PointerButton::Primary) && state.layer_drag.is_some() {
+        match response.interact_pointer_pos() {
+            Some(pointer) => {
+                let (x, y) = local(pointer);
+                let free = ui.input(|input| input.modifiers.shift);
+                state.finish_layer_drag(state.view.x_to_time(x).max(Time::ZERO), state.view.track_at_y(y, &kinds, height), free);
+            }
+            None => state.layer_drag = None,
+        }
+    }
     if response.drag_stopped_by(egui::PointerButton::Primary) {
         if let (Some(drag), Some(pointer)) = (state.drag, response.interact_pointer_pos()) {
             let (x, y) = local(pointer);
@@ -639,10 +682,18 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
         state.drag = None;
     }
 
-    let cursor = if state.drag.is_some() {
+    let cursor = if state.drag.is_some() || state.layer_drag.is_some_and(|drag| drag.zone == LayerZone::Move) {
         Some(CursorIcon::Grabbing)
+    } else if state.layer_drag.is_some() {
+        Some(CursorIcon::ResizeHorizontal)
     } else {
         response.hover_pos().and_then(|pointer| {
+            if let Some((block, zone)) = layer_hit(state, pointer) {
+                if state.is_track_locked(block.row) {
+                    return None;
+                }
+                return Some(if zone == LayerZone::Move { CursorIcon::Grab } else { CursorIcon::ResizeHorizontal });
+            }
             let (x, y) = local(pointer);
             let track = state.view.track_at_y(y, &kinds, height)?;
             if transition_hit_test(state.project(), &state.view, track, x).is_some() {
@@ -663,15 +714,16 @@ fn handle_tracks(ui: &egui::Ui, state: &mut EditorState, response: &egui::Respon
     }
 }
 
-fn row_rect(state: &EditorState, tracks_rect: Rect, track: usize, kinds: &[TrackKind]) -> Rect {
+fn row_rect(state: &EditorState, tracks_rect: Rect, track: usize, kinds: &[Row]) -> Rect {
     let top = tracks_rect.top() + state.view.track_top(track, kinds) as f32;
-    let height = kinds.get(track).map_or(0.0, |&kind| state.view.row_height(kind));
+    let height = kinds.get(track).map_or(0.0, |row| row.height(&state.view));
     Rect::from_min_size(Pos2::new(tracks_rect.left(), top), Vec2::new(tracks_rect.width(), height as f32))
 }
 
-/// The kind of every track, bottom first, which sets the row heights.
-fn track_kinds(state: &EditorState) -> Vec<TrackKind> {
-    state.project().tracks.iter().map(|track| track.kind).collect()
+/// The row of every track, bottom first, which sets the row heights: the kind of the track, and
+/// whether a collapsed group folds it away.
+fn track_kinds(state: &EditorState) -> Vec<Row> {
+    state.timeline_rows()
 }
 
 fn draw_rows(ui: &egui::Ui, state: &EditorState, tracks_rect: Rect) {
@@ -679,6 +731,9 @@ fn draw_rows(ui: &egui::Ui, state: &EditorState, tracks_rect: Rect) {
     let project = state.project();
     let kinds = track_kinds(state);
     for (t, track) in project.tracks.iter().enumerate() {
+        if kinds.get(t).is_some_and(|row| row.folded) {
+            continue;
+        }
         let row = row_rect(state, tracks_rect, t, &kinds);
         painter.rect_filled(row, CornerRadius::ZERO, if t % 2 == 0 { theme::row_even() } else { theme::row_odd() });
         for (c, clip) in track.clips.iter().enumerate() {
@@ -691,7 +746,223 @@ fn draw_rows(ui: &egui::Ui, state: &EditorState, tracks_rect: Rect) {
         }
         draw_transitions(&painter, state, tracks_rect, row, t, track);
     }
+    draw_audio_divider(&painter, state, tracks_rect, &kinds);
+    draw_layer_blocks(&painter, state, tracks_rect, &kinds);
     draw_drag_preview(ui, state, tracks_rect);
+    draw_layer_drag_preview(ui, state, tracks_rect, &kinds);
+}
+
+/// The block of a layer: its span on the row of its track.
+fn block_rect(state: &EditorState, tracks_rect: Rect, kinds: &[Row], block: &LayerBlock) -> Rect {
+    let row = row_rect(state, tracks_rect, block.row, kinds);
+    let left = tracks_rect.left() + state.view.time_to_x(block.start) as f32;
+    let right = (tracks_rect.left() + state.view.time_to_x(block.end) as f32).max(left + MIN_CLIP_WIDTH as f32);
+    Rect::from_min_max(Pos2::new(left, row.top() + 1.0), Pos2::new(right, row.bottom() - 1.0))
+}
+
+/// The bar along the top of a block, which selects the layer.
+fn layer_bar(block: Rect) -> Rect {
+    block.with_max_y(block.top() + LAYER_BAR_HEIGHT)
+}
+
+/// The expand button of a group block, at the left of its bar.
+fn expand_button(block: Rect) -> Rect {
+    Rect::from_min_size(Pos2::new(block.left() + 2.0, block.top() + LAYER_BAR_HEIGHT + 1.0), Vec2::splat(LAYER_BUTTON))
+}
+
+/// The warning badge of a layer whose censor or adjustment acts on nothing, at the right of the block.
+fn warning_badge(block: Rect) -> Rect {
+    Rect::from_min_size(Pos2::new(block.right() - LAYER_BUTTON - 2.0, block.top() + LAYER_BAR_HEIGHT + 1.0), Vec2::splat(LAYER_BUTTON))
+}
+
+/// The layer under `pointer` when it is on a layer's bar, or anywhere on a group block (which holds
+/// no clips on its row), with the zone of the block it is on.
+fn layer_hit(state: &EditorState, blocks: &[LayerBlock], kinds: &[Row], tracks_rect: Rect, pointer: Pos2) -> Option<(LayerBlock, LayerZone)> {
+    let y = f64::from(pointer.y - tracks_rect.top());
+    let row = state.view.track_at_y(y, kinds, f64::from(tracks_rect.height()))?;
+    let x = f64::from(pointer.x - tracks_rect.left());
+    let block = block_at(blocks, row, state.view.x_to_time(x))?;
+    let rect = block_rect(state, tracks_rect, kinds, block);
+    if !block.is_group() && pointer.y > layer_bar(rect).bottom() + 1.0 {
+        return None;
+    }
+    let zone = layer_zone(f64::from(pointer.x), f64::from(rect.left()), f64::from(rect.right()));
+    Some((block.clone(), zone))
+}
+
+/// Every layer block over its row: a bar along the top (the accent colour when selected), an
+/// outline around a layer of several clips (a one-clip layer has the outline of its clip), and a
+/// group as a tinted block with its name, its expand button, and when collapsed a strip of what
+/// it holds.
+fn draw_layer_blocks(painter: &egui::Painter, state: &EditorState, tracks_rect: Rect, kinds: &[Row]) {
+    let blocks = state.layer_blocks();
+    let language = state.language();
+    let dragged = state.layer_drag.map(|drag| drag.id);
+    for block in &blocks {
+        if kinds.get(block.row).is_none_or(|row| row.folded) {
+            continue;
+        }
+        let rect = block_rect(state, tracks_rect, kinds, block);
+        if !rect.intersects(tracks_rect) {
+            continue;
+        }
+        let selected = state.is_layer_selected(block.id);
+        let fade = if dragged == Some(block.id) { DRAGGED_OPACITY } else { 1.0 };
+        let bar_color = if selected { theme::selected() } else { theme::text_dim() };
+        if block.is_group() {
+            painter.rect_filled(rect, CornerRadius::same(CLIP_RADIUS), theme::accent_soft().gamma_multiply(0.45 * fade));
+            painter.rect_stroke(rect, CornerRadius::same(CLIP_RADIUS), Stroke::new(if selected { 2.0 } else { 1.0 }, bar_color.gamma_multiply(fade)), StrokeKind::Inside);
+            let button = expand_button(rect);
+            let arrow = if block.collapsed { "\u{25B8}" } else { "\u{25BE}" };
+            painter.text(button.center(), Align2::CENTER_CENTER, arrow, FontId::proportional(12.0), theme::text());
+            let name = block.name.clone().unwrap_or_else(|| language.t(Message::GroupLayer));
+            painter.with_clip_rect(rect.intersect(tracks_rect)).text(Pos2::new(button.right() + 3.0, button.center().y), Align2::LEFT_CENTER, name, FontId::proportional(11.0), theme::text());
+            if block.collapsed {
+                // The summary strip: the spans of every layer inside, along the bottom of the block.
+                let strip = rect.with_min_y((rect.bottom() - 6.0).max(button.bottom() + 1.0)).shrink2(Vec2::new(2.0, 1.0));
+                for inner in blocks.iter().filter(|inner| inner.depth > block.depth && inner.start >= block.start && inner.end <= block.end && is_inside(&blocks, inner, block.id)) {
+                    let left = tracks_rect.left() + state.view.time_to_x(inner.start) as f32;
+                    let right = (tracks_rect.left() + state.view.time_to_x(inner.end) as f32).max(left + 2.0);
+                    painter.rect_filled(Rect::from_min_max(Pos2::new(left, strip.top()), Pos2::new(right, strip.bottom())), CornerRadius::ZERO, theme::text_dim().gamma_multiply(0.6));
+                }
+            }
+        } else if block.clips > 1 || selected {
+            painter.rect_stroke(rect, CornerRadius::same(CLIP_RADIUS), Stroke::new(if selected { 2.0 } else { 1.0 }, bar_color.gamma_multiply(fade)), StrokeKind::Inside);
+        }
+        painter.rect_filled(layer_bar(rect), CornerRadius { nw: CLIP_RADIUS, ne: CLIP_RADIUS, sw: 0, se: 0 }, bar_color.gamma_multiply(fade));
+        if block.no_effect {
+            let badge = warning_badge(rect);
+            painter.circle_filled(badge.center(), LAYER_BUTTON / 2.0, theme::refused());
+            painter.text(badge.center(), Align2::CENTER_CENTER, "!", FontId::proportional(11.0), theme::on_accent());
+        }
+    }
+}
+
+/// Whether `inner` sits, at any depth, in group `group`.
+fn is_inside(blocks: &[LayerBlock], inner: &LayerBlock, group: engine::layer::LayerId) -> bool {
+    let mut parent = inner.parent;
+    while let Some(id) = parent {
+        if id == group {
+            return true;
+        }
+        parent = blocks.iter().find(|block| block.id == id).and_then(|block| block.parent);
+    }
+    false
+}
+
+/// A line between the picture rows and the sound rows, where they meet.
+fn draw_audio_divider(painter: &egui::Painter, state: &EditorState, tracks_rect: Rect, kinds: &[Row]) {
+    for t in 1..kinds.len() {
+        let (below, above) = (kinds[t - 1].kind == TrackKind::Audio, kinds[t].kind == TrackKind::Audio);
+        if below != above {
+            // Track `t` sits above track `t - 1`: the line is at the bottom of row `t`.
+            let y = tracks_rect.top() + (state.view.track_top(t, kinds) + kinds[t].height(&state.view)) as f32;
+            if tracks_rect.y_range().contains(y) {
+                painter.hline(tracks_rect.x_range(), y, Stroke::new(2.0, theme::border()));
+            }
+        }
+    }
+}
+
+/// The outline of where the dragged layer block would land, and of a trim's new edge.
+fn draw_layer_drag_preview(ui: &egui::Ui, state: &EditorState, tracks_rect: Rect, kinds: &[Row]) {
+    let Some(drag) = state.layer_drag else { return };
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else { return };
+    let x = f64::from(pointer.x - tracks_rect.left());
+    let y = f64::from(pointer.y - tracks_rect.top());
+    let free = ui.input(|input| input.modifiers.shift);
+    let row = state.view.track_at_y(y, kinds, f64::from(tracks_rect.height()));
+    let Some(command) = state.layer_drag_command(state.view.x_to_time(x).max(Time::ZERO), row, free) else { return };
+    let layers = state.layers();
+    let (row, start, end) = match command {
+        LayerCommand::Move { parent, track, start, .. } => {
+            let start = crate::timeline::layers::parent_start(layers, parent).saturating_add(start);
+            (row_of(state.project(), parent, track), start, start.saturating_add(drag.end.saturating_sub(drag.start)))
+        }
+        LayerCommand::Trim { id, edge, at } => {
+            let place = engine::layer_edit::layer_place(layers, id);
+            let at = crate::timeline::layers::parent_start(layers, place.and_then(|place| place.parent)).saturating_add(at);
+            let row = state.layer_blocks().into_iter().find(|block| block.id == id).map(|block| block.row);
+            match edge {
+                engine::layer_edit::Edge::Start => (row, at, drag.end),
+                engine::layer_edit::Edge::End => (row, drag.start, at),
+            }
+        }
+    };
+    let Some(row) = row else { return };
+    let block = LayerBlock { id: drag.id, kind: engine::layer::LayerKind::Video, row, start, end, parent: None, depth: 0, collapsed: false, clips: 0, no_effect: false, name: None };
+    let rect = block_rect(state, tracks_rect, kinds, &block);
+    ui.painter_at(tracks_rect).rect_stroke(rect, CornerRadius::same(CLIP_RADIUS), Stroke::new(2.0, theme::drop_outline()), StrokeKind::Inside);
+}
+
+/// The buttons on the blocks: the expand button of a group and the Group button of a layer whose
+/// censor or adjustment acts on nothing. Made after the track area, so they take the pointer.
+fn layer_buttons(ui: &egui::Ui, state: &mut EditorState, tracks_rect: Rect) {
+    let kinds = track_kinds(state);
+    let language = state.language();
+    let mut toggle = None;
+    let mut group = None;
+    for block in state.layer_blocks() {
+        if kinds.get(block.row).is_none_or(|row| row.folded) {
+            continue;
+        }
+        let rect = block_rect(state, tracks_rect, &kinds, &block);
+        if !rect.intersects(tracks_rect) {
+            continue;
+        }
+        if block.is_group() {
+            let button = expand_button(rect).intersect(tracks_rect);
+            let tip = if block.collapsed { Message::ExpandGroup } else { Message::CollapseGroup };
+            if button.is_positive() && ui.interact(button, ui.scope_id().with(("layer-expand", block.id)), Sense::click()).on_hover_text(language.t(tip)).clicked() {
+                toggle = Some((block.id, !block.collapsed));
+            }
+        }
+        if block.no_effect {
+            let badge = warning_badge(rect).intersect(tracks_rect);
+            if badge.is_positive() {
+                let tip = format!("{}\n{}", language.t(Message::LayerNoEffect), language.t(Message::GroupShortcut));
+                if ui.interact(badge, ui.scope_id().with(("layer-warning", block.id)), Sense::click()).on_hover_text(tip).clicked() {
+                    group = Some(block.id);
+                }
+            }
+        }
+    }
+    if let Some((id, collapsed)) = toggle {
+        state.set_group_collapsed(id, collapsed);
+    }
+    if let Some(id) = group {
+        state.group_layers(&[id]);
+    }
+}
+
+/// The menu of a right-clicked layer block: group, ungroup, split at the playhead, delete.
+fn layer_menu(state: &mut EditorState, response: &egui::Response) {
+    let language = state.language();
+    let Some(id) = state.ui.layer_menu else { return };
+    let is_group = engine::layer_edit::find_layer(state.layers(), id).is_some_and(|layer| layer.is_group());
+    let mut action = None;
+    response.context_menu(|ui| {
+        for (message, which) in [(Message::GroupShortcut, 0), (Message::UngroupShortcut, 1), (Message::SplitShortcut, 2), (Message::DeleteShortcut, 3)] {
+            if which == 1 && !is_group {
+                continue;
+            }
+            if ui.button(language.t(message)).clicked() {
+                action = Some(which);
+                ui.close();
+            }
+        }
+    });
+    if response.context_menu_opened() && action.is_none() {
+        return;
+    }
+    state.ui.layer_menu = None;
+    match action {
+        Some(0) => state.group_selected(),
+        Some(1) => state.ungroup_selected(),
+        Some(2) => state.split_selected(),
+        Some(3) => state.delete_selected(),
+        _ => {}
+    }
 }
 
 /// One clip to draw. Lock or hide marks belong in [`draw_clip`].
@@ -977,7 +1248,8 @@ fn draw_transitions(painter: &egui::Painter, state: &EditorState, tracks_rect: R
 fn span_rect(state: &EditorState, tracks_rect: Rect, row: Rect, start: Time, end: Time) -> Rect {
     let left = tracks_rect.left() + state.view.time_to_x(start) as f32;
     let right = (tracks_rect.left() + state.view.time_to_x(end) as f32).max(left + MIN_CLIP_WIDTH as f32);
-    Rect::from_min_max(Pos2::new(left, row.top() + 3.0), Pos2::new(right, row.bottom() - 3.0))
+    // The top leaves room for the bar of the layer around the clip.
+    Rect::from_min_max(Pos2::new(left, row.top() + LAYER_BAR_HEIGHT + 2.0), Pos2::new(right, row.bottom() - 3.0))
 }
 
 fn draw_drag_preview(ui: &egui::Ui, state: &EditorState, tracks_rect: Rect) {
@@ -1084,9 +1356,14 @@ fn headers(ui: &mut egui::Ui, state: &mut EditorState, header_rect: Rect, reques
     let mut delete = None;
     ui.scope_builder(UiBuilder::new().max_rect(header_rect), |ui| {
         ui.set_clip_rect(header_rect);
-        for (t, &kind) in kinds.iter().enumerate() {
+        let plain: Vec<TrackKind> = kinds.iter().map(|row| row.kind).collect();
+        for (t, shape) in kinds.iter().enumerate() {
+            let kind = shape.kind;
+            if shape.folded {
+                continue;
+            }
             let top = header_rect.top() + state.view.track_top(t, &kinds) as f32;
-            let row = Rect::from_min_size(Pos2::new(header_rect.left(), top), Vec2::new(header_rect.width(), state.view.row_height(kind) as f32));
+            let row = Rect::from_min_size(Pos2::new(header_rect.left(), top), Vec2::new(header_rect.width(), shape.height(&state.view) as f32));
             if !row.intersects(header_rect) {
                 continue;
             }
@@ -1107,8 +1384,17 @@ fn headers(ui: &mut egui::Ui, state: &mut EditorState, header_rect: Rect, reques
                 TrackKind::Sticker => Icon::Sticker,
                 TrackKind::Text => Icon::Text,
             };
-            let (label, tip) = track_label(language, &kinds, t);
-            let icon_rect = Rect::from_center_size(Pos2::new(row.left() + 14.0, row.center().y), Vec2::splat(14.0));
+            let (label, tip) = track_label(language, &plain, t);
+            // The tracks of a group are indented by how deep the group is.
+            let depth = match state.project().tracks.get(t).and_then(|track| track.origin.0) {
+                Some(engine::TrackRef::Picture { parent, .. }) => crate::timeline::layers::depth_of(state.layers(), parent),
+                _ => 0,
+            };
+            let indent = (depth as f32 * GROUP_INDENT).min(HEADER_WIDTH / 4.0);
+            if depth > 0 {
+                ui.painter().vline(row.left() + indent - 2.0, row.y_range().shrink(2.0), Stroke::new(2.0, theme::accent_soft()));
+            }
+            let icon_rect = Rect::from_center_size(Pos2::new(row.left() + 14.0 + indent, row.center().y), Vec2::splat(14.0));
             icons::paint(ui.painter(), icon_rect, icon, tint);
             let label_pos = Pos2::new(icon_rect.right() + 6.0, row.center().y);
             let label_rect = ui.painter().text(label_pos, Align2::LEFT_CENTER, label, FontId::proportional(12.0), tint);
@@ -1158,7 +1444,7 @@ pub(super) fn header_button_center(panel: Rect, state: &EditorState, t: usize, f
     let origin = tracks_origin(panel);
     let kinds = track_kinds(state);
     let top = origin.y + state.view.track_top(t, &kinds) as f32;
-    let row = Rect::from_min_size(Pos2::new(panel.left() + 1.0, top), Vec2::new(HEADER_WIDTH, state.view.row_height(kinds[t]) as f32));
+    let row = Rect::from_min_size(Pos2::new(panel.left() + 1.0, top), Vec2::new(HEADER_WIDTH, kinds[t].height(&state.view) as f32));
     header_button_rect(row, from_right).center()
 }
 
