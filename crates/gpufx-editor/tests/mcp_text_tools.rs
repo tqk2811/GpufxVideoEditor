@@ -374,7 +374,7 @@ fn a_hold_and_a_transition_on_one_cut_say_what_they_took_away() {
     let transition = call_ok(&mut session, "transition_add", json!({"expected_revision": revision(&added), "track": 0, "after_clip": 0, "package": package}));
     assert_eq!(transition["released_holds"], json!([]));
     let held = call_ok(&mut session, "clip_animation_set", json!({"expected_revision": revision(&transition), "clip": {"track": 0, "clip": 0}, "out": {"preset": "fade", "duration": -SECOND / 4}}));
-    assert_eq!(held["removed_transitions"], json!([{"track": 0, "after_clip": 0, "package": package}]));
+    assert_eq!(held["removed_transitions"], json!([{"after": {"track": 0, "clip": 0}, "package": package}]));
     let again = call_ok(&mut session, "transition_add", json!({"expected_revision": revision(&held), "track": 0, "after_clip": 0, "package": package}));
     assert_eq!(again["released_holds"], json!([{"clip": {"track": 0, "clip": 0}, "group": "out"}]));
 }

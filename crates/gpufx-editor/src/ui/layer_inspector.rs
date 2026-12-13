@@ -159,8 +159,9 @@ fn frame_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
     }
     let mut of_parent = frame.aspect.is_none();
     if ui.checkbox(&mut of_parent, language.t(Message::FrameAspectOfParent)).changed() {
+        // Unticked, the frame keeps the shape the parent gave it (a group's frame, not the output).
         let output = &state.project().output;
-        let aspect = (!of_parent).then(|| f64::from(output.width) / f64::from(output.height));
+        let aspect = (!of_parent).then(|| crate::editor::parent_frame_aspect(state.layers(), layer.id).unwrap_or(f64::from(output.width) / f64::from(output.height)));
         state.live_layer_frame(layer.id, crate::editor::sized_by_hand(frame, frame.width, aspect));
         state.commit_live();
     }

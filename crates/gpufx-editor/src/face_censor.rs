@@ -62,6 +62,9 @@ pub struct FaceRequest {
     pub tracks: FaceTrackOptions,
     /// The face detector model.
     pub model: PathBuf,
+    /// The layer clip behind `clip` when the job started: by it the job finds its clip again once
+    /// edits have moved the flat view's indexes, and the report names it.
+    pub layer: Option<(engine::layer::LayerId, usize)>,
 }
 
 /// What of a clip decides where its faces land on the timeline.
@@ -162,6 +165,8 @@ pub struct FaceResult {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FaceReport {
     pub clip: ClipKey,
+    /// The layer clip of the job, as the agent names clips (see [`FaceRequest::layer`]).
+    pub layer: Option<(engine::layer::LayerId, usize)>,
     /// `done`, `cancelled` (nothing written), `stale` (the clip changed while it ran, nothing
     /// written) or `failed`.
     pub outcome: &'static str,
@@ -197,6 +202,7 @@ impl Shared {
 
 struct Job {
     clip: ClipKey,
+    layer: Option<(engine::layer::LayerId, usize)>,
     shared: Arc<Shared>,
 }
 
@@ -251,6 +257,7 @@ impl FaceCensorJobs {
         let thread_shared = shared.clone();
         let waker = self.waker.clone();
         let clip = request.clip;
+        let layer = request.layer;
         std::thread::Builder::new()
             .name("face censor".to_owned())
             .spawn(move || {
@@ -267,7 +274,7 @@ impl FaceCensorJobs {
                 }
             })
             .map_err(|error| error.to_string())?;
-        self.jobs.insert(id, Job { clip, shared });
+        self.jobs.insert(id, Job { clip, layer, shared });
         self.last_job = Some(id);
         Ok(id)
     }
@@ -310,9 +317,9 @@ impl FaceCensorJobs {
     }
 
     /// The finished jobs and their outcomes, which this runner forgets.
-    pub fn take_finished(&mut self) -> Vec<(u64, ClipKey, Result<FaceResult, String>)> {
+    pub fn take_finished(&mut self) -> Vec<(u64, ClipKey, Option<(engine::layer::LayerId, usize)>, Result<FaceResult, String>)> {
         let ids: Vec<u64> = self.jobs.iter().filter(|(_, job)| job.shared.result().is_some()).map(|(id, _)| *id).collect();
-        ids.into_iter().filter_map(|id| self.jobs.remove(&id).and_then(|job| job.shared.result().map(|result| (id, job.clip, result)))).collect()
+        ids.into_iter().filter_map(|id| self.jobs.remove(&id).and_then(|job| job.shared.result().map(|result| (id, job.clip, job.layer, result)))).collect()
     }
 
     fn keep_report(&mut self, id: u64, report: FaceReport) {
@@ -447,7 +454,7 @@ impl EditorState {
             .ok_or_else(|| "the face censor needs the face detector model: download it or import its zip in the Tracking section of the inspector".to_owned())?;
         let from = clip.source_in.max(Time::ZERO);
         let to = from.saturating_add(clip.source_span());
-        Ok(FaceRequest { clip: key, media_path: clip.source.clone(), shown: ClipShown::of(clip), from, to, style, tracks: FaceTrackOptions::default(), model })
+        Ok(FaceRequest { clip: key, media_path: clip.source.clone(), shown: ClipShown::of(clip), from, to, style, tracks: FaceTrackOptions::default(), model, layer: clip.origin.0 })
     }
 
     /// Starts `request`, reading `decode_path` (the file of the clip, or its proxy). Answers the job id.
@@ -465,33 +472,35 @@ impl EditorState {
         if self.agent_busy_reason().is_some() {
             return self.faces.running();
         }
-        for (id, clip, result) in self.faces.take_finished() {
+        for (id, clip, layer, result) in self.faces.take_finished() {
+            // The flat place of the clip now: edits since the start may have moved it.
+            let clip = layer.and_then(|origin| self.project().tracks.iter().enumerate().find_map(|(track, row)| row.clips.iter().position(|shown| shown.origin.0 == Some(origin)).map(|c| ClipKey { track, clip: c }))).unwrap_or(clip);
             let report = match result {
                 Err(message) => {
                     self.report_error(Message::FaceCensorFailed(message.clone()));
-                    FaceReport { clip, outcome: "failed", faces: 0, track_ids: Vec::new(), message: Some(message) }
+                    FaceReport { clip, layer, outcome: "failed", faces: 0, track_ids: Vec::new(), message: Some(message) }
                 }
                 Ok(result) if result.cancelled => {
                     self.report_info(Message::FaceCensorCancelled);
-                    FaceReport { clip, outcome: "cancelled", faces: 0, track_ids: Vec::new(), message: None }
+                    FaceReport { clip, layer, outcome: "cancelled", faces: 0, track_ids: Vec::new(), message: None }
                 }
-                Ok(result) => self.write_face_censors(clip, &result),
+                Ok(result) => self.write_face_censors(clip, layer, &result),
             };
             self.faces.keep_report(id, report);
         }
         self.faces.running()
     }
 
-    fn write_face_censors(&mut self, clip: ClipKey, result: &FaceResult) -> FaceReport {
+    fn write_face_censors(&mut self, clip: ClipKey, layer: Option<(engine::layer::LayerId, usize)>, result: &FaceResult) -> FaceReport {
         let current = self.project().tracks.get(clip.track).and_then(|lane| lane.clips.get(clip.clip)).is_some_and(|found| ClipShown::of(found) == result.request.shown);
         if !current {
             self.report_error(Message::FaceCensorStale);
-            return FaceReport { clip, outcome: "stale", faces: 0, track_ids: Vec::new(), message: Some("the clip changed while its faces were found".to_owned()) };
+            return FaceReport { clip, layer, outcome: "stale", faces: 0, track_ids: Vec::new(), message: Some("the clip changed while its faces were found".to_owned()) };
         }
         let tracks = face_tracks(&result.frames, result.request.tracks);
         if tracks.is_empty() {
             self.report_info(Message::FaceCensorNone);
-            return FaceReport { clip, outcome: "done", faces: 0, track_ids: Vec::new(), message: None };
+            return FaceReport { clip, layer, outcome: "done", faces: 0, track_ids: Vec::new(), message: None };
         }
         let pixels = self.output_pixels();
         let mut made = Vec::new();
@@ -503,11 +512,11 @@ impl EditorState {
             Ok(added.project)
         });
         if !written {
-            return FaceReport { clip, outcome: "failed", faces: 0, track_ids: Vec::new(), message: Some("the censor regions could not be added".to_owned()) };
+            return FaceReport { clip, layer, outcome: "failed", faces: 0, track_ids: Vec::new(), message: Some("the censor regions could not be added".to_owned()) };
         }
         self.report_info(Message::FaceCensorDone { count: made.len() });
         let message = (skipped > 0).then(|| format!("{skipped} of {} faces found could not be placed on the clip and were not written", tracks.len()));
-        FaceReport { clip, outcome: "done", faces: made.len(), track_ids: made, message }
+        FaceReport { clip, layer, outcome: "done", faces: made.len(), track_ids: made, message }
     }
 }
 
@@ -558,7 +567,7 @@ mod tests {
 
     fn request(clip: ClipKey) -> FaceRequest {
         let shown = ClipShown { source: "a.mp4".into(), source_in: Time::ZERO, source_span: Time::from_ticks(4 * TICKS_PER_SECOND), start: Time::ZERO, duration: Time::from_ticks(4 * TICKS_PER_SECOND), speed: 1.0, reverse: false };
-        FaceRequest { clip, media_path: "a.mp4".into(), shown, from: Time::ZERO, to: Time::from_ticks(TICKS_PER_SECOND * 2), style: FaceCensorStyle::default(), tracks: FaceTrackOptions::default(), model: PathBuf::new() }
+        FaceRequest { clip, media_path: "a.mp4".into(), shown, from: Time::ZERO, to: Time::from_ticks(TICKS_PER_SECOND * 2), style: FaceCensorStyle::default(), tracks: FaceTrackOptions::default(), model: PathBuf::new(), layer: None }
     }
 
     /// A video clip of `a.mp4` over 4 s on track 0.
@@ -629,6 +638,30 @@ mod tests {
         state.poll_face_censor();
         assert_eq!(state.faces.reports[&id].outcome, "stale");
         assert_eq!(*state.project(), before);
+    }
+
+    /// A job finds its clip by its layer clip when edits moved the flat index it started on, and
+    /// its report names the layer clip.
+    #[test]
+    fn a_job_finds_its_clip_by_its_layer_after_the_flat_index_moved() {
+        struct Two;
+        impl FaceFinder for Two {
+            fn find(&mut self, frame: &TrackFrame) -> Result<Vec<FaceDetection>, String> {
+                let index = (frame.gray.data[0] * 1000.0).round() as i64;
+                let (cx, cy) = face_at(index);
+                Ok(vec![FaceDetection { cx, cy, w: 0.1, h: 0.2, score: 0.9 }])
+            }
+        }
+        let (mut state, key) = rigged();
+        let origin = state.project().tracks[key.track].clips[key.clip].origin.0;
+        assert!(origin.is_some(), "the rigged clip has a layer");
+        // The flat index the job started on now names nothing.
+        let moved = FaceRequest { clip: ClipKey { track: key.track, clip: key.clip + 7 }, layer: origin, ..request(key) };
+        let id = state.faces.start(moved, || Ok(Box::new(Moving) as Box<dyn FrameSource>), || Ok(Box::new(Two) as Box<dyn FaceFinder>)).unwrap();
+        state.faces.wait(id);
+        state.poll_face_censor();
+        let report = &state.faces.reports[&id];
+        assert_eq!((report.outcome, report.faces, report.layer), ("done", 1, origin));
     }
 
     #[test]
@@ -715,7 +748,7 @@ mod tests {
         jobs.wait(id);
         let finished = jobs.take_finished();
         assert_eq!(finished.len(), 1);
-        let (_, clip, result) = &finished[0];
+        let (_, clip, _, result) = &finished[0];
         assert_eq!(*clip, key);
         let result = result.as_ref().unwrap();
         assert!(result.cancelled || result.frames.len() == 20);

@@ -538,6 +538,19 @@ pub fn tracked_layer_corners(project: &LayerProject, id: LayerId, at: Time, with
     tracked_layer_place(project, id, at, without_lock).map(|(corners, _)| corners)
 }
 
+/// The shape (width / height) of the frame of the parent of layer `id`, in pixels: what a frame
+/// with no aspect of its own takes, so unticking "aspect of parent" keeps the frame's shape.
+/// `None` when the layer is not in the project or its frame has an aspect of its own.
+pub fn parent_frame_aspect(project: &LayerProject, id: LayerId) -> Option<f64> {
+    let layer = edit::find_layer(project, id)?;
+    if layer.frame.aspect.is_some() {
+        return None;
+    }
+    let (_, [w, h]) = layer_place_on_output(project, None, id, layer_start(project, id)?)?;
+    let aspect = w / h;
+    (aspect.is_finite() && aspect > 0.0).then_some(aspect)
+}
+
 /// [`tracked_layer_corners`] with the size of the frame in pixels at scale 1.
 pub fn tracked_layer_place(project: &LayerProject, id: LayerId, at: Time, without_lock: bool) -> Option<([[f64; 2]; 4], [f64; 2])> {
     let tracked = ancestry(project, id)?.iter().any(|layer| layer.motion.follow.is_some() || layer.motion.lock.is_some());
@@ -691,6 +704,18 @@ mod tests {
         state.history = crate::layer_doc::DocHistory::from_layers(p, 10);
         state.select_layer(Some(id));
         (state, id)
+    }
+
+    /// A layer in a square group takes the group's shape, not the output's.
+    #[test]
+    fn the_aspect_of_the_parent_is_that_of_the_group_frame() {
+        let (p, id) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("a.mp4", 0, engine::TICKS_PER_SECOND), None).unwrap();
+        assert!((parent_frame_aspect(&p, id).unwrap() - 16.0 / 9.0).abs() < 1e-9, "a top layer takes the output's");
+        let (p, group) = edit::group_layers(&p, &[id]).unwrap();
+        let p = edit::set_layer_frame(&p, group, engine::layer::LayerFrame { width: 0.5, aspect: Some(1.0), ..engine::layer::LayerFrame::default() }).unwrap();
+        let aspect = parent_frame_aspect(&p, id).unwrap();
+        assert!((aspect - 1.0).abs() < 1e-9, "{aspect}");
+        assert_eq!(parent_frame_aspect(&p, group), None, "a frame with an aspect of its own");
     }
 
     fn motion(state: &EditorState, id: LayerId) -> engine::layer::LayerMotion {

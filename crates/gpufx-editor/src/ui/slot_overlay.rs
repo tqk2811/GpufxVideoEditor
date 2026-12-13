@@ -3,7 +3,7 @@
 //! `docs/designs/TemplateRules-vi.md`). The engine draws nothing for such a slot (see
 //! [`engine::Clip::is_empty_slot`]), so an export leaves it out; the box is only drawn here.
 
-use crate::editor::{layer_corners, EditorState};
+use crate::editor::{tracked_layer_corners, EditorState};
 use crate::i18n::Message;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Shape, Stroke};
 use engine::layer::{LayerProject, Track};
@@ -36,7 +36,8 @@ pub fn layer_placeholders(project: &LayerProject, t: Time) -> Vec<(u32, [[f64; 2
                 if !layer.clips.iter().all(|held| held.clip.source.is_empty()) {
                     continue;
                 }
-                if let Some(corners) = layer_corners(project, layer.id, t) {
+                // As the picture shows it: a follow or lock of the layer or its groups moves it.
+                if let Some(corners) = tracked_layer_corners(project, layer.id, t, false) {
                     out.push((slot.index, corners));
                 }
             }

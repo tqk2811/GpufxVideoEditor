@@ -807,7 +807,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 .map_err(refused)?;
             result.insert("clip".to_owned(), json!(clip));
             // A hold takes the transition of its cut away; say which.
-            let removed: Vec<Value> = removed.iter().map(|tr| json!({"track": clip.track(), "after_clip": tr.after_clip, "package": tr.package})).collect();
+            let removed: Vec<Value> = removed.iter().map(|tr| json!({"after": {"track": clip.track(), "clip": tr.after_clip}, "package": tr.package})).collect();
             result.insert("removed_transitions".to_owned(), Value::Array(removed));
         }
         AgentEdit::ClipMove { clip, track, start } => {
@@ -848,7 +848,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let (track, cues) = (state.project().tracks.len(), clips.len());
             let subtitle = engine::SubtitleTrack { style: style.map(|style| style.reference) };
             state.apply_agent_command(|project| engine::add_subtitle_track(project, subtitle, clips)).map_err(refused)?;
-            result.insert("track".to_owned(), json!(track));
+            result.insert("track".to_owned(), super::protocol::track_address(state.project(), track));
             result.insert("cues".to_owned(), json!(cues));
             result.insert("warnings".to_owned(), Value::Array(warnings));
         }
@@ -894,7 +894,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 }
             };
             let refs: Vec<Value> = starts.iter().filter_map(|start| state.project().tracks[target].clips.iter().position(|clip| clip.start == *start)).map(|clip| json!({"track": target, "clip": clip})).collect();
-            result.insert("track".to_owned(), json!(target));
+            result.insert("track".to_owned(), super::protocol::track_address(state.project(), target));
             result.insert("cues".to_owned(), json!(refs.len()));
             result.insert("clips".to_owned(), Value::Array(refs));
             result.insert("adjusted".to_owned(), json!(made.adjusted));
@@ -910,7 +910,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let count = restyled.len();
             let subtitle = Some(engine::SubtitleTrack { style: Some(style.reference.clone()) });
             state.apply_agent_command(|project| engine::restyle_track(project, track, subtitle, restyled)).map_err(refused)?;
-            result.insert("track".to_owned(), json!(track));
+            result.insert("track".to_owned(), super::protocol::track_address(state.project(), track));
             result.insert("restyled".to_owned(), json!(count));
         }
         AgentEdit::EffectAdd { clip, package, params } => {
@@ -1445,7 +1445,12 @@ fn censor_faces_status(state: &mut EditorState, job: Option<u64>) -> Result<Valu
     let Some(report) = state.faces.reports.get(&job) else {
         return Err(AgentError::new("job_not_found", format!("no face censor job {job}")));
     };
-    let mut answer = json!({"job": job, "state": report.outcome, "clip": {"track": report.clip.track, "clip": report.clip.clip}, "faces": report.faces, "track_ids": report.track_ids});
+    // By its layer clip: the flat index the job started on may name another clip since.
+    let clip = match report.layer {
+        Some((layer, clip)) => json!({"layer": layer, "clip": clip}),
+        None => json!({"track": report.clip.track, "clip": report.clip.clip}),
+    };
+    let mut answer = json!({"job": job, "state": report.outcome, "clip": clip, "faces": report.faces, "track_ids": report.track_ids});
     if let Some(message) = &report.message {
         answer["message"] = Value::from(message.clone());
     }
@@ -1608,7 +1613,7 @@ fn subtitle_export<H: AgentHost>(host: &mut H, track: usize, path: Option<&Path>
         }
         None => None,
     };
-    Ok(json!({"track": track, "cues": cues, "srt": srt, "path": file}))
+    Ok(json!({"track": super::protocol::track_address(state.project(), track), "cues": cues, "srt": srt, "path": file}))
 }
 
 /// The file a `subtitle_export_srt` writes: a `.srt` path, a relative one resolved against the
@@ -1759,7 +1764,8 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
     let Prepared { request, loaded, probe, animation, packages_problem, package_list, template } = prepared;
     // The agent names clips and tracks by layer (see `ClipRef`, `TrackAddr`); the commands work on
     // their places in the flat view.
-    let request = match super::protocol::resolve_request(host.state().project(), request) {
+    let revision = host.state().revision();
+    let request = match super::protocol::resolve_request(host.state().project(), revision, request) {
         Ok(request) => request,
         Err(error) => return Step::Done(with_revision(Err(error), host.state().revision())),
     };

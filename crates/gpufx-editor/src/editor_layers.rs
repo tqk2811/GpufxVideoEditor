@@ -105,10 +105,11 @@ impl EditorState {
             moved = Some(new_id);
             layer_edit::set_clip_content(&next, layer_edit::ClipKey { layer: new_id, clip: 0 }, held.content.clone())
         });
-        if done {
-            self.selection = engine::clip_at(self.project(), span.track, span.start);
+        // The view is rebuilt after the edit, so its track indexes may have moved: select the
+        // clip by its new layer.
+        if let Some(new_id) = moved.filter(|_| done) {
+            self.selection = self.project().tracks.iter().enumerate().find_map(|(track, row)| row.clips.iter().position(|clip| clip.origin.0 == Some((new_id, 0))).map(|clip| engine::ClipKey { track, clip }));
         }
-        let _ = moved;
         true
     }
 
@@ -223,7 +224,9 @@ impl EditorState {
         if ids.is_empty() {
             return false;
         }
-        if self.run_layers(|layers| ids.iter().try_fold(layers.clone(), |project, id| layer_edit::remove_layer(&project, *id))) {
+        // A layer selected with its group went with the group already.
+        let gone_with_group = |project: &engine::layer::LayerProject, id: LayerId| layer_edit::find_layer(project, id).is_none();
+        if self.run_layers(|layers| ids.iter().try_fold(layers.clone(), |project, id| if gone_with_group(&project, *id) && !gone_with_group(layers, *id) { Ok(project) } else { layer_edit::remove_layer(&project, *id) })) {
             self.layer_selection.clear();
         }
         true
@@ -300,6 +303,20 @@ mod tests {
         state.select(Some(key));
         state.group_selected();
         assert!(layer_edit::layer_place(state.layers(), a).unwrap().parent.is_some());
+    }
+
+    /// Deleting a group selected with one of its layers deletes both, not "no such layer".
+    #[test]
+    fn deleting_a_group_selected_with_its_layer_deletes_both() {
+        let (mut state, a, b) = state_with_two_layers();
+        state.select_layer(Some(b));
+        state.group_selected();
+        let group = state.selected_layers()[0];
+        state.select_layer(Some(group));
+        state.toggle_layer_in_selection(b);
+        assert!(state.delete_selected_layers());
+        assert!(layer_edit::find_layer(state.layers(), group).is_none() && layer_edit::find_layer(state.layers(), b).is_none(), "{:?}", state.status());
+        assert!(layer_edit::find_layer(state.layers(), a).is_some());
     }
 
     #[test]

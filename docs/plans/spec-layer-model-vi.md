@@ -293,7 +293,7 @@ Các chỗ spec chưa rõ, tìm ra khi khảo sát code trước lúc làm (user
 17. Template mẫu trong submodule `external/GpufxVideoEditor-Assets`: sửa trên nhánh local của submodule, không push.
 18. Git: nhánh `feat/layer-model` từ master; mỗi giai đoạn một nhánh con, push nhánh phụ, không đụng master.
 19. Giữa các giai đoạn app được phép chạy sai, chỉ cần build và test xanh; test cũ không còn đúng thì `#[ignore]` kèm lý do và ghi backlog, giai đoạn sau bật lại.
-20. MCP/agent: track lồng đánh địa chỉ `{parent: layer_id | null, index}`; transition giữa layer dùng `after_layer: LayerId`, giữa clip dùng `{layer, after_clip}`.
+20. MCP/agent: track lồng đánh địa chỉ `{parent: layer_id | null, index}`; transition giữa layer dùng `after_layer: LayerId`, giữa clip dùng `after: {layer, clip}` (clip đứng trước transition), như code và [McpRules-vi.md](../designs/McpRules-vi.md).
 21. Layer bản đầu chưa có `hidden`/`locked` riêng; dùng track hoặc track con.
 22. Dán thuộc tính: thêm nhóm "Chuyển động layer" (motion, frame, effect layer) dán giữa các layer; nhóm Transform của clip thành `ClipContent`; mục bị bỏ qua thì báo rõ.
 23. Layer chữ `auto_size`: khung theo hộp lớn nhất của mọi clip trong layer, cố định suốt layer.
@@ -383,6 +383,8 @@ Overlay player:
 
 MCP:
 
+- Kết quả MCP trả `track` theo `{parent, index}`/`{audio_track}`, `removed_transitions` theo `after: {layer, clip}`; địa chỉ trộn hai dạng bị từ chối ([McpRules-vi.md:11](../designs/McpRules-vi.md#L11)). (tạm, chờ user duyệt)
+- Bỏ chọn "tỉ lệ theo khung cha" giữ tỉ lệ thật của khung cha (nhóm), không lấy tỉ lệ khung xuất. (tạm, chờ user duyệt)
 - Clip âm thanh `{audio_track, clip}`; giữ `track_add` cho track hình rỗng bên cạnh `audio_track_add` ([McpRules-vi.md:8](../designs/McpRules-vi.md#L8), [McpRules-vi.md:17](../designs/McpRules-vi.md#L17)). (tạm, chờ user duyệt)
 - `clip_set_path`/`clip_follow_set`/`clip_lock_set`/`track_bake_keyframes` tác động layer chứa clip ([McpRules-vi.md:21](../designs/McpRules-vi.md#L21)). (tạm, chờ user duyệt)
 - `layer_effect_*`: keyframe tham số không kiểm tên tham số có trong gói ([McpRules-vi.md:22](../designs/McpRules-vi.md#L22)). (tạm, chờ user duyệt)

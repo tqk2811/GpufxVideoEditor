@@ -8,6 +8,9 @@ Nơi DUY NHẤT ghi luật nghiệp vụ về MCP/agent trên mô hình layer: c
 - Clip âm thanh đánh địa chỉ `{audio_track, clip}`. (tạm, chờ user duyệt)
 - Transition giữa clip trong layer: `after: {layer, clip}`; giữa hai layer kề: `after_layer` (quyết định 20, user chốt 2026-12-13).
 - Mọi địa chỉ đổi sang chỗ trong khung nhìn phẳng của editor ngay khi nhận yêu cầu (`resolve_request`, [protocol.rs:151](../../crates/gpufx-editor/src/agent/protocol.rs#L151), gọi ở [run.rs:1686](../../crates/gpufx-editor/src/agent/run.rs#L1686)) và đổi ngược trong kết quả (`to_layer_addresses`, [protocol.rs:160](../../crates/gpufx-editor/src/agent/protocol.rs#L160)); địa chỉ không có trả `layer_not_found`, `clip_not_found` hoặc `track_not_found`. (tạm, chờ user duyệt)
+- Kết quả cũng đánh địa chỉ như đầu vào: `track` của `subtitle_add`/`subtitle_add_words`/`subtitle_restyle`/`subtitle_export` là `{parent, index}` hoặc `{audio_track}` (`track_address`, [protocol.rs:168](../../crates/gpufx-editor/src/agent/protocol.rs#L168)); `removed_transitions` của `clip_animation_set` là `{after: {layer, clip}, package}`; báo cáo `censor_faces_status` nêu clip theo `{layer, clip}` lúc bắt đầu job, job tìm lại clip theo layer khi chỉ số phẳng đã đổi. (tạm, chờ user duyệt)
+- `expected_revision` cũ thì trả `stale_revision` TRƯỚC khi đổi địa chỉ, nên agent có địa chỉ đã cũ biết là phải đọc lại chứ không nhận `layer_not_found` ([protocol.rs:157](../../crates/gpufx-editor/src/agent/protocol.rs#L157)).
+- Địa chỉ clip/track trộn hai dạng (vd `{layer, clip, audio_track}`) hoặc có khoá lạ bị từ chối `invalid_params`, không đọc theo dạng nào khớp trước. (tạm, chờ user duyệt)
 - `project_get` trả cây layer version 2 ([run.rs:1701](../../crates/gpufx-editor/src/agent/run.rs#L1701)) (user chốt 2026-12-12).
 - `template_save` nhận `slots` theo `{layer}` (ô hình/chữ) hoặc `{audio_track, clip}` (ô âm thanh) từ giai đoạn 7; xem [TemplateRules-vi.md](TemplateRules-vi.md).
 

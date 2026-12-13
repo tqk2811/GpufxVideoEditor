@@ -201,6 +201,16 @@ fn undo_and_redo_refuse_a_stale_revision() {
     assert_eq!(call_err(&mut session, "redo", json!({"expected_revision": undone - 1})).code, "stale_revision");
 }
 
+/// A stale agent is told its revision is stale, not that a layer it names is gone.
+#[test]
+fn a_stale_revision_is_reported_before_a_missing_layer() {
+    let mut session = FileSession::with_roots(vec![packages_root()]);
+    let current = two_clips(&mut session);
+    let gone = json!({"layer": 999, "clip": 0});
+    assert_eq!(call_err(&mut session, "clip_set_path", json!({"expected_revision": current - 1, "clip": gone, "x": "t"})).code, "stale_revision");
+    assert_eq!(call_err(&mut session, "clip_set_path", json!({"expected_revision": current, "clip": gone, "x": "t"})).code, "layer_not_found");
+}
+
 #[test]
 fn denoise_and_voice_tools_check_their_ranges_and_keep_what_is_absent() {
     let mut session = FileSession::with_roots(vec![packages_root()]);

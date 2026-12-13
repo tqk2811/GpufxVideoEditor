@@ -151,10 +151,35 @@ fn resolve_value(view: &engine::Project, value: &mut Value) -> Result<(), AgentE
 /// `request` with every clip and track address in it ([`ClipRef`], [`TrackAddr`]) turned into
 /// its place in the flat view `view`. Refused with `layer_not_found`, `clip_not_found` or
 /// `track_not_found` when one names nothing.
-pub fn resolve_request(view: &engine::Project, request: AgentRequest) -> Result<AgentRequest, AgentError> {
+///
+/// A request naming an `expected_revision` other than `revision` is refused as stale first, so an
+/// agent whose addresses are out of date learns that, not that a layer is missing.
+pub fn resolve_request(view: &engine::Project, revision: u64, request: AgentRequest) -> Result<AgentRequest, AgentError> {
     let mut value = serde_json::to_value(&request).map_err(|error| AgentError::new("invalid_params", error.to_string()))?;
+    if let Some(expected) = expected_revision_in(&value).filter(|expected| *expected != revision) {
+        return Err(AgentError::stale(revision, expected));
+    }
     resolve_value(view, &mut value)?;
     serde_json::from_value(value).map_err(|error| AgentError::new("invalid_params", error.to_string()))
+}
+
+/// Track `t` of the flat view as the agent names tracks ([`TrackAddr`]): `{parent, index}` for a
+/// picture track, `{audio_track}` for a sound track, the bare index for a view with no layers.
+pub fn track_address(view: &engine::Project, t: usize) -> Value {
+    match view.tracks.get(t).and_then(|track| track.origin.0) {
+        Some(engine::TrackRef::Picture { parent, index }) => json!({"parent": parent, "index": index}),
+        Some(engine::TrackRef::Audio(a)) => json!({"audio_track": a}),
+        None => json!(t),
+    }
+}
+
+/// The `expected_revision` a serialized request names, wherever it sits in it.
+fn expected_revision_in(value: &Value) -> Option<u64> {
+    match value {
+        Value::Object(object) => object.get("expected_revision").and_then(Value::as_u64).or_else(|| object.values().find_map(expected_revision_in)),
+        Value::Array(items) => items.iter().find_map(expected_revision_in),
+        _ => None,
+    }
 }
 
 /// `value` (a result) with every flat clip address in it (an object with `track` and `clip`)
@@ -699,5 +724,25 @@ pub fn layer_error_code(error: &engine::layer_edit::EditError) -> &'static str {
         E::ViewEdit { .. } => "layer_view_refused",
         E::Invalid(errors) if errors.iter().any(|e| matches!(e, engine::layer::LayerError::GroupTooDeep { .. })) => "group_too_deep",
         E::Invalid(_) => "invalid_project",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A track in a result is named the way the agent names tracks, not by its flat index.
+    #[test]
+    fn a_track_of_a_layered_view_is_named_by_parent_and_index() {
+        let empty = engine::layer::LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default(), engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let clip = crate::editor::new_clip("b.mp4", engine::Time::ZERO, engine::Time::from_ticks(90_000));
+        let (p, b) = engine::layer_edit::add_clip_layer(&empty, engine::layer::LayerKind::Video, None, 1, clip, None).unwrap();
+        let (p, group) = engine::layer_edit::group_layers(&p, &[b]).unwrap();
+        let view = p.view();
+        let t = view.tracks.iter().position(|track| track.clips.iter().any(|clip| clip.origin.0.is_some_and(|(id, _)| id == b))).unwrap();
+        assert_eq!(track_address(&view, t), json!({"parent": group, "index": 0}));
+        let mut flat = view.clone();
+        flat.tracks[t].origin = Default::default();
+        assert_eq!(track_address(&flat, t), json!(t), "a view with no layers keeps the index");
     }
 }
