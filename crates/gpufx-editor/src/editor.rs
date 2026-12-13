@@ -1804,6 +1804,9 @@ impl EditorState {
     pub fn finish_drag(&mut self, command: EditCommand) {
         self.drag = None;
         let landing = command.landing(self.project());
+        if self.move_clip_out_of_its_layer(command, landing) {
+            return;
+        }
         if self.run(|project| command.apply(project)) {
             self.selection = landing.and_then(|span| clip_at(self.project(), span.track, span.start));
         }

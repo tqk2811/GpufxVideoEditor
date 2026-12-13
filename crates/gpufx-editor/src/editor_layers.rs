@@ -70,6 +70,48 @@ impl EditorState {
         Some(key)
     }
 
+    /// A clip dragged from a layer of several clips onto another picture row leaves its layer for
+    /// a layer of its own there, at `landing`, through the layer commands: the flat bridge refuses
+    /// the clips of one layer on two tracks. The new layer takes the frame and the still motion of
+    /// the old one (its keyframes, path, follow and lock stay behind) and the clip keeps its
+    /// content. One undo step. False when the command is not such a move, so the flat one runs.
+    pub(super) fn move_clip_out_of_its_layer(&mut self, command: crate::timeline::drag::EditCommand, landing: Option<crate::timeline::drag::ClipSpan>) -> bool {
+        let crate::timeline::drag::EditCommand::Move { key, track, .. } = command else { return false };
+        if track == key.track {
+            return false;
+        }
+        let Some((id, index)) = self.layer_of(key) else { return false };
+        let Some(old) = layer_edit::find_layer(self.history.layers(), id).cloned() else { return false };
+        if old.clips.len() < 2 {
+            return false;
+        }
+        let Some(engine::TrackRef::Picture { parent, index: target }) = self.project().tracks.get(track).and_then(|row| row.origin.0) else { return false };
+        let Some(span) = landing else {
+            // The flat command says why it cannot land.
+            return false;
+        };
+        let held = old.clips[index].clone();
+        let mut clip = held.clip.clone();
+        clip.start = span.start.saturating_sub(crate::timeline::layers::parent_start(self.history.layers(), parent));
+        let mut motion = old.motion.clone();
+        motion.keyframes.clear();
+        (motion.path, motion.follow, motion.lock) = (None, None, None);
+        let mut moved = None;
+        let done = self.run_layers(|layers| {
+            let next = layer_edit::remove_clip(layers, layer_edit::ClipKey { layer: id, clip: index })?;
+            let (next, new_id) = layer_edit::add_clip_layer(&next, old.kind, parent, target, clip, None)?;
+            let next = layer_edit::set_layer_frame(&next, new_id, old.frame.clone())?;
+            let next = layer_edit::set_layer_motion(&next, new_id, motion)?;
+            moved = Some(new_id);
+            layer_edit::set_clip_content(&next, layer_edit::ClipKey { layer: new_id, clip: 0 }, held.content.clone())
+        });
+        if done {
+            self.selection = engine::clip_at(self.project(), span.track, span.start);
+        }
+        let _ = moved;
+        true
+    }
+
     /// Drops the selected layers the project no longer has.
     pub(super) fn keep_existing_layers(&mut self) {
         let layers = self.history.layers();
@@ -355,6 +397,25 @@ mod tests {
         state.drop_media(&item("d.mp4"), Some(row), seconds(30)).unwrap();
         assert_eq!(state.layer_blocks().len(), layers_before + 1);
         assert_eq!(layer_edit::find_layer(state.layers(), a).unwrap().clips.len(), 1);
+    }
+
+    #[test]
+    fn a_clip_dragged_out_of_a_layer_of_several_clips_gets_a_layer_of_its_own() {
+        let (mut state, a, b) = state_with_two_layers();
+        // `a` holds two clips: 0-10 s and 12-14 s.
+        assert!(state.run_layers(|p| layer_edit::add_clip(p, a, clip("c.mp4", 12, 2))));
+        let row_a = state.layer_blocks().into_iter().find(|block| block.id == a).unwrap().row;
+        let row_b = state.layer_blocks().into_iter().find(|block| block.id == b).unwrap().row;
+        let key = state.project().tracks[row_a].clips.iter().position(|clip| clip.source == "c.mp4").map(|clip| engine::ClipKey { track: row_a, clip }).unwrap();
+        state.finish_drag(crate::timeline::drag::EditCommand::Move { key, track: row_b, desired_start: seconds(20) });
+        assert!(!matches!(state.status(), Status::Refused(_)), "{:?}", state.status());
+        assert_eq!(layer_edit::find_layer(state.layers(), a).unwrap().clips.len(), 1, "the clip left its layer");
+        let moved = state.layer_blocks().into_iter().find(|block| block.row == row_b && block.id != b).expect("a layer of its own on the other row");
+        assert_eq!((moved.start, moved.clips), (seconds(20), 1));
+        let selected = state.selection().unwrap();
+        assert_eq!(state.project().tracks[selected.track].clips[selected.clip].source, "c.mp4");
+        state.undo();
+        assert_eq!(layer_edit::find_layer(state.layers(), a).unwrap().clips.len(), 2, "one undo step");
     }
 
     #[test]
