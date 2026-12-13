@@ -338,6 +338,7 @@ Render:
 - Lock trên nhóm bị từ chối (nhóm không có clip để đọc vật thể) ([LayerRules-vi.md:76](../designs/LayerRules-vi.md#L76)). (tạm, chờ user duyệt)
 - Hộp chữ `auto_size` đo theo chiều cao khung cha, font của clip (font gói/tệp tương đối đo bằng font mặc định), animation chỉ tính độ phình; không có hàm đo thì khung bằng khung cha ([LayerRules-vi.md:77](../designs/LayerRules-vi.md#L77)). (tạm, chờ user duyệt)
 - Chữ layer `auto_size`/phụ đề vẽ cỡ tự nhiên, giữa khung; khung phụ đề đặt một lần lúc tạo, đổi style sau đó không đặt lại ([LayerRules-vi.md:78](../designs/LayerRules-vi.md#L78)). (tạm, chờ user duyệt)
+- Khung lật vẽ như gương; khung dẹt không vẽ gì; layer censor/adjustment không nhận transition ([LayerRules-vi.md:85](../designs/LayerRules-vi.md#L85)). (tạm, chờ user duyệt)
 - Chữ raster sắc theo bề rộng lớn nhất trên khung xuất, chưa tính hệ số scale của path ([LayerRules-vi.md:79](../designs/LayerRules-vi.md#L79)). (tạm, chờ user duyệt)
 
 Thao tác sửa (engine):

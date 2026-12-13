@@ -511,3 +511,29 @@ fn a_karaoke_text_reds_the_word_being_spoken_with_one_picture_per_step() {
     assert!(first.iter().max() < second.iter().min(), "the red moves right: {first:?} {second:?}");
     assert!(compositor.text_rasterizations() <= 4, "one picture per step: {}", compositor.text_rasterizations());
 }
+
+/// A path scale below 0 mirrors the frame: it is drawn mirrored, not refused as "no convex shape".
+#[test]
+fn a_mirrored_frame_is_drawn_mirrored() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let scratch = Scratch::new("mirror");
+    let halves = scratch.png("halves.png", (WIDTH, HEIGHT), |x, _| if x < WIDTH / 2 { [255, 255, 255, 255] } else { [255, 0, 0, 255] });
+    let layer = sticker_layer(1, &halves, 1, r#""motion":{"path":{"x":"0","y":"0","scale_x":"-1"}}"#);
+    let frames = run(&gpu, &parse_layers(&layer_project_json(&format!(r#"{{"layers":[{layer}]}}"#))), None);
+    assert_near(pixel(frames.frame(0), 4, HEIGHT / 2), [255, 0, 0], 8, "the red right half shows on the left");
+    assert_near(pixel(frames.frame(0), WIDTH - 4, HEIGHT / 2), [255; 3], 8, "the white left half on the right");
+}
+
+/// A group scaled to nothing (its frame flat) draws nothing, rather than failing the frame.
+#[test]
+fn a_group_scaled_to_nothing_draws_nothing() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let scratch = Scratch::new("flat-group");
+    let white = white(&scratch);
+    let inner = sticker_layer(2, &white, 1, "");
+    let group = format!(r#"{{"id":1,"kind":"group","start":0,"duration":{FRAME},"motion":{{"path":{{"x":"0","y":"0","scale_x":"0"}}}},"tracks":[{{"layers":[{inner}]}}]}}"#);
+    let frames = run(&gpu, &parse_layers(&layer_project_json(&format!(r#"{{"layers":[{group}]}}"#))), None);
+    assert_near(pixel(frames.frame(0), WIDTH / 2, HEIGHT / 2), [0; 3], 8, "nothing shows");
+}

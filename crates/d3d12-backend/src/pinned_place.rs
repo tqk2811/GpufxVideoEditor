@@ -95,12 +95,12 @@ pub(crate) fn pinned_place_effect(context: &Arc<GpuContext>) -> Result<Effect, S
 
 /// The parameters `h0`..`h8` that pin the picture's corners (top-left, top-right, bottom-right,
 /// bottom-left) to `corners`, in parts of the frame: the map from the frame back to the picture,
-/// scaled so its third coordinate is positive inside the picture. `None` when the corners do not
-/// make a convex quadrilateral.
+/// scaled so its third coordinate is positive inside the picture. Corners the other way round
+/// draw the picture mirrored. `None` when the corners do not make a convex quadrilateral.
 pub(crate) fn pin_params(corners: &[[f64; 2]; 4], frame_aspect: f64) -> Option<[f64; 9]> {
     // Convexity is a matter of shape, so it is checked in a frame of square pixels.
     let square = corners.map(|[x, y]| [x * frame_aspect, y]);
-    if !engine::tracker::homography::is_convex(&square) || !corners.iter().flatten().all(|v| v.is_finite()) {
+    if !engine::tracker::homography::is_convex_either_way(&square) || !corners.iter().flatten().all(|v| v.is_finite()) {
         return None;
     }
     let forward = Homography::from_quads(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], corners)?;
@@ -129,9 +129,17 @@ mod tests {
         assert!(pin_params(&[corners[0], corners[2], corners[1], corners[3]], 1.0).is_none());
     }
 
+    /// A mirrored frame (a path scale below 0) goes round the other way: it is drawn mirrored,
+    /// each corner still taken back to its own picture corner.
     #[test]
-    fn corners_the_wrong_way_round_are_refused_rather_than_mirrored() {
-        let corners = [[0.35, 0.2], [0.7, 0.3], [0.7, 0.6], [0.3, 0.75]];
-        assert!(pin_params(&[corners[0], corners[3], corners[2], corners[1]], 16.0 / 9.0).is_none());
+    fn corners_the_other_way_round_draw_the_picture_mirrored() {
+        let corners = [[0.7, 0.2], [0.35, 0.3], [0.3, 0.75], [0.7, 0.6]];
+        let m = pin_params(&corners, 16.0 / 9.0).expect("a mirrored frame is drawn");
+        for (corner, uv) in corners.iter().zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]) {
+            let w = m[6] * corner[0] + m[7] * corner[1] + m[8];
+            assert!(w > 0.0);
+            let (u, v) = ((m[0] * corner[0] + m[1] * corner[1] + m[2]) / w, (m[3] * corner[0] + m[4] * corner[1] + m[5]) / w);
+            assert!((u - uv[0]).abs() < 1e-9 && (v - uv[1]).abs() < 1e-9);
+        }
     }
 }

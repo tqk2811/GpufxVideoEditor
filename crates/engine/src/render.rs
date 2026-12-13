@@ -545,7 +545,8 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
         let mut place = layer_place(layer, local, parent)?;
         let content = if layer.is_group() {
             place.corners = self.scene.tracked_corners(layer, None, place.corners, to_output, self.at.time)?;
-            let map = frame_map(&place.corners).ok_or_else(|| RenderError(format!("layer {}: its frame is flat", layer.id)))?;
+            // A frame scaled to nothing (flat) draws nothing, as at scale 0 nothing shows.
+            let Some(map) = frame_map(&place.corners) else { return Ok(None) };
             self.tracks(&layer.tracks, local, place.frame, &to_output.after(&map), true)?
         } else {
             let Some(content) = self.scene.layer_content(layer, local, held) else { return Ok(None) };
@@ -554,6 +555,9 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
                 LayerContent::Transition { from, .. } => from.clip,
             };
             place.corners = self.scene.tracked_corners(layer, Some(shown), place.corners, to_output, self.at.time)?;
+            if frame_map(&place.corners).is_none() {
+                return Ok(None);
+            }
             Some(self.clips(layer, content, place.frame, parent[1])?)
         };
         let Some(content) = content else { return Ok(None) };

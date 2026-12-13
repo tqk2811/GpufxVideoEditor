@@ -180,7 +180,10 @@ fn auto_frame(layer: &Layer, parent: [f64; 2]) -> Option<[f64; 2]> {
     let boxes = layer.clips.iter().filter_map(|held| {
         let text = held.clip.text.as_ref()?;
         let [w, h] = text_box(text, parent[1])?;
-        let grow = crate::clip_animation::animation_max_scale(&held.clip.animation).max(1.0) * held.content.zoom.abs().max(f64::MIN_POSITIVE);
+        let content = &held.content;
+        let zooms = content.keyframes.get(&ContentProperty::Zoom).map_or(&[][..], Vec::as_slice);
+        let zoom = zooms.iter().map(|key| key.value.abs()).filter(|value| value.is_finite()).fold(content.zoom.abs(), f64::max);
+        let grow = crate::clip_animation::animation_max_scale(&held.clip.animation).max(1.0) * zoom.max(f64::MIN_POSITIVE);
         Some([w * grow, h * grow])
     });
     let [w, h] = boxes.reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])])?;
@@ -544,6 +547,11 @@ mod tests {
         let grown = crate::clip_animation::animation_max_scale(&layer.clips[1].clip.animation);
         let [w, _] = frame_size(&layer, [1920.0, 1080.0]);
         assert!((w - (270.0 * grown.max(1.0) + 38.4)).abs() < 1e-3, "{w} {grown}");
+        // A zoom keyframe grows the frame as the static zoom does, as widest_text counts it.
+        layer.clips[1].clip.animation.enter = None;
+        layer.clips[1].content.keyframes.insert(ContentProperty::Zoom, vec![crate::Keyframe { at: Time::ZERO, value: 2.0, easing: Default::default() }]);
+        let [w, _] = frame_size(&layer, [1920.0, 1080.0]);
+        assert!((w - (540.0 + 38.4)).abs() < 1e-3, "{w}");
         // A frame set by hand ignores the text.
         layer.frame.auto_size = false;
         assert_eq!(frame_size(&layer, [1920.0, 1080.0]), [1920.0, 1080.0]);

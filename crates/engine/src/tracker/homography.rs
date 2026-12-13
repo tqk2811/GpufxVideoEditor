@@ -161,6 +161,12 @@ pub fn is_convex(quad: &[[f64; 2]; 4]) -> bool {
     })
 }
 
+/// Whether the four corners make a convex quadrilateral with some area, either way round: a frame
+/// drawn mirrored (a path scale below 0, a skew past 90 degrees) goes round the other way.
+pub fn is_convex_either_way(quad: &[[f64; 2]; 4]) -> bool {
+    is_convex(quad) || is_convex(&[quad[0], quad[3], quad[2], quad[1]])
+}
+
 /// The area of the quadrilateral (shoelace), positive whichever way round.
 pub fn quad_area(quad: &[[f64; 2]; 4]) -> f64 {
     let mut twice = 0.0;

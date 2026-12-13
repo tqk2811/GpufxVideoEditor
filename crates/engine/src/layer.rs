@@ -727,6 +727,7 @@ fn validate_tracks(tracks: &[Track], parent: Option<LayerId>, within: Option<Tim
             let problem = match at {
                 None => Some(format!("a transition names layer {}, which is not on the track", transition.after_layer)),
                 Some(i) if i + 1 >= track.layers.len() => Some(format!("a transition after layer {} has no layer after it", transition.after_layer)),
+                Some(i) if changes_below(&track.layers[i]) || changes_below(&track.layers[i + 1]) => Some(format!("the transition after layer {} joins a censor or adjustment layer, which takes no transition", transition.after_layer)),
                 Some(i) if track.layers[i].end() != Some(track.layers[i + 1].start) => Some(format!("the layers around the transition after layer {} do not touch", transition.after_layer)),
                 Some(_) if transition.duration <= Time::ZERO => Some(format!("the transition after layer {} must last more than 0", transition.after_layer)),
                 Some(_) if transition.package.trim().is_empty() => Some(format!("the transition after layer {} names no package", transition.after_layer)),
@@ -867,6 +868,9 @@ fn validate_layer(layer: &Layer, path: &mut Vec<LayerId>, ids: &mut HashSet<Laye
     if let Some(problem) = clips_overlap(layer.clips.iter().map(|held| &held.clip)) {
         push_layer_error(errors, id, "clips", &problem);
     }
+    if !layer.transitions.is_empty() && changes_below(layer) {
+        push_layer_error(errors, id, "transitions", "a layer of censor or adjustment clips takes no transition");
+    }
     for transition in &layer.transitions {
         if transition.after_clip + 1 >= layer.clips.len() {
             errors.push(LayerError::Layer { id, field: "transitions".to_owned(), problem: format!("a transition after clip {} has no clip after it", transition.after_clip) });
@@ -874,6 +878,12 @@ fn validate_layer(layer: &Layer, path: &mut Vec<LayerId>, ids: &mut HashSet<Laye
             errors.push(LayerError::Layer { id, field: "transitions".to_owned(), problem: format!("the clips around the transition after clip {} do not touch", transition.after_clip) });
         }
     }
+}
+
+/// Whether `layer` holds a censor or an adjustment clip: it changes what is below it rather than
+/// showing a picture, so no transition goes into or out of it (tạm, chờ user duyệt).
+fn changes_below(layer: &Layer) -> bool {
+    layer.clips.iter().any(|held| held.clip.is_censor() || held.clip.is_adjustment())
 }
 
 fn push_layer_error(errors: &mut Vec<LayerError>, id: LayerId, field: &str, problem: &str) {

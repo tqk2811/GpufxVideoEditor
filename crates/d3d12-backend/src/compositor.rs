@@ -1750,6 +1750,14 @@ impl D3d12Compositor {
             let nothing = CensorRegion { shape: RegionShape::Rect, points: Vec::new(), opacity: 0.0, mode: CensorMode::Solid { color: [0, 0, 0, 0] }, ..region.clone() };
             return self.hide_with(base, &nothing, stretch, info, None);
         }
+        // A region scaled to nothing (its quad flat) hides nothing, as a layer at scale 0 draws nothing.
+        if region.quad.is_some_and(|quad| engine::tracker::homography::quad_area(&quad.map(|[x, y]| [x * f64::from(self.width) * stretch, y * f64::from(self.height)])) < 1.0e-6) {
+            if base == BLANK_IMAGE {
+                return Ok(BLANK_IMAGE);
+            }
+            let nothing = CensorRegion { quad: None, shape: RegionShape::Rect, points: Vec::new(), opacity: 0.0, mode: CensorMode::Solid { color: [0, 0, 0, 0] }, ..region.clone() };
+            return self.hide_with(base, &nothing, stretch, info, None);
+        }
         let (width, height) = (self.width, self.height);
         // Strengths are in pixels of a 1080-line frame.
         let scale = f64::from(height) / 1080.0;
@@ -1793,6 +1801,17 @@ impl D3d12Compositor {
             None
         };
         let point_count = if polygon { region.points.len() as f64 } else { 0.0 };
+        // A quad with no convex shape is an error, never the bounding box in its place.
+        let warp = match region.quad {
+            None => None,
+            Some(quad) => match pin_params(&quad, f64::from(width) * stretch / f64::from(height)) {
+                Some(h) => Some((quad, h)),
+                None => {
+                    release_hidden(self);
+                    return Err(format!("the censor region lands on corners that make no convex shape: {quad:?}"));
+                }
+            },
+        };
         let mixer = match &mut self.censor_mixer {
             Some(mixer) => mixer,
             empty => match load_censor_mixer(&self.gpu.context) {
@@ -1807,7 +1826,6 @@ impl D3d12Compositor {
         // pixel back into the box through the inverse homography, and measures the edge in pixels
         // of a box the mean size of the quadrilateral's sides. The bounding box of the corners
         // stands for the box where only a middle is wanted (the grid of the blocks).
-        let warp = region.quad.and_then(|quad| Some((quad, pin_params(&quad, f64::from(width) * stretch / f64::from(height))?)));
         let (rect, rotation, box_size) = match warp {
             Some((quad, _)) => {
                 let side = |a: [f64; 2], b: [f64; 2]| ((b[0] - a[0]) * f64::from(width) * stretch).hypot((b[1] - a[1]) * f64::from(height));

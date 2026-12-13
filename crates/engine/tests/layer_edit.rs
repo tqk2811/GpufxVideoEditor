@@ -324,6 +324,24 @@ fn trimming_a_group_refuses_a_transition_inside_in_the_way() {
     assert!(LayerProject::from_json(&apart.to_json()).is_err());
 }
 
+/// A censor or adjustment layer changes what is below it, so no transition joins it.
+#[test]
+fn a_transition_never_joins_a_censor_or_adjustment_layer() {
+    let (project, first) = one_video();
+    let (mut project, adjust) = edit::add_clip_layer(&project, LayerKind::Sticker, None, 0, engine::edit::adjustment_clip(t(5 * S), t(S)), None).unwrap();
+    project.tracks[0].transitions.push(LayerTransition { after_layer: first, package: "fade".into(), duration: t(S / 2), params: Default::default() });
+    assert!(LayerProject::from_json(&project.to_json()).is_err(), "between layers");
+    project.tracks[0].transitions.clear();
+    let place = edit::layer_place(&project, adjust).unwrap();
+    let mut second = engine::edit::adjustment_clip(t(S), t(S));
+    second.start = t(S);
+    let layer = &mut project.tracks[0].layers[place.index];
+    layer.duration = t(2 * S);
+    layer.clips.push(engine::layer::LayerClip::new(second));
+    layer.transitions.push(engine::Transition { after_clip: 0, package: "fade".into(), duration: t(S / 2), params: Default::default() });
+    assert!(LayerProject::from_json(&project.to_json()).is_err(), "between clips of the layer");
+}
+
 #[test]
 fn face_censors_come_in_a_group_with_their_video() {
     let (project, video) = one_video();
