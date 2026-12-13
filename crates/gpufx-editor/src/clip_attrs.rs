@@ -1,9 +1,12 @@
 //! Copying the attributes of one clip and pasting them onto others.
 //!
-//! The attributes come in four groups, see [`AttrGroup`]. A paste replaces the chosen groups of
+//! The attributes come in five groups, see [`AttrGroup`]. A paste replaces the chosen groups of
 //! every target, as one edit. A group that does not apply to a target (a picture group on an audio
-//! track, effects on a censor region) and a target on a locked track are skipped quietly.
+//! track, effects on a censor region) and a target on a locked track are left out and reported
+//! ([`Pasted::skipped`]), never silently (user decision 22 of 2026-12-13).
 
+use engine::layer::LayerProject;
+use engine::layer_edit::EditError as LayerError;
 use engine::{edit::EditError, Clip, ClipAnimation, ClipKey, ClipPlacement, ClipProperty, Effect, Keyframe, MotionPath, Project, TrackKind};
 use std::collections::BTreeMap;
 
@@ -14,15 +17,19 @@ pub enum AttrGroup {
     Effects,
     /// The colour adjustment effects (see [`is_color_effect`]), with their parameters and keyframes.
     Color,
-    /// The static place, opacity and rotation.
+    /// The static place, opacity and rotation; on layers, the content of the clip (fit, pan, zoom,
+    /// turn, crop, opacity and their keyframes, user decision 22 of 2026-12-13).
     Transform,
     /// The in, out and loop animations, the keyframes of the place, opacity and rotation, and the
-    /// motion path.
+    /// motion path (on layers only the animations: the rest is the layer's motion).
     Animation,
+    /// "Layer motion": the frame, motion and effects of the layer holding the clip, pasted onto
+    /// the layers of the targets (user decision 22 of 2026-12-13).
+    LayerMotion,
 }
 
 impl AttrGroup {
-    pub const ALL: [AttrGroup; 4] = [AttrGroup::Effects, AttrGroup::Color, AttrGroup::Transform, AttrGroup::Animation];
+    pub const ALL: [AttrGroup; 5] = [AttrGroup::Effects, AttrGroup::Color, AttrGroup::Transform, AttrGroup::Animation, AttrGroup::LayerMotion];
 
     /// The name an agent gives.
     pub fn name(self) -> &'static str {
@@ -31,6 +38,7 @@ impl AttrGroup {
             AttrGroup::Color => "color",
             AttrGroup::Transform => "transform",
             AttrGroup::Animation => "animation",
+            AttrGroup::LayerMotion => "layer_motion",
         }
     }
 
@@ -46,6 +54,7 @@ pub struct AttrGroups {
     pub color: bool,
     pub transform: bool,
     pub animation: bool,
+    pub layer_motion: bool,
 }
 
 impl Default for AttrGroups {
@@ -56,11 +65,11 @@ impl Default for AttrGroups {
 
 impl AttrGroups {
     pub const fn all() -> Self {
-        Self { effects: true, color: true, transform: true, animation: true }
+        Self { effects: true, color: true, transform: true, animation: true, layer_motion: true }
     }
 
     pub const fn none() -> Self {
-        Self { effects: false, color: false, transform: false, animation: false }
+        Self { effects: false, color: false, transform: false, animation: false, layer_motion: false }
     }
 
     pub fn of(groups: impl IntoIterator<Item = AttrGroup>) -> Self {
@@ -77,6 +86,7 @@ impl AttrGroups {
             AttrGroup::Color => self.color,
             AttrGroup::Transform => self.transform,
             AttrGroup::Animation => self.animation,
+            AttrGroup::LayerMotion => self.layer_motion,
         }
     }
 
@@ -86,6 +96,7 @@ impl AttrGroups {
             AttrGroup::Color => &mut self.color,
             AttrGroup::Transform => &mut self.transform,
             AttrGroup::Animation => &mut self.animation,
+            AttrGroup::LayerMotion => &mut self.layer_motion,
         }
     }
 
@@ -120,6 +131,9 @@ pub struct CopiedAttributes {
     pub keyframes: BTreeMap<ClipProperty, Vec<Keyframe>>,
     pub path: Option<MotionPath>,
     pub animation: ClipAnimation,
+    /// The layer holding the clip and the content of the clip in it, when it was copied from a
+    /// layer project: what the Transform and Layer motion groups paste there.
+    pub layer: Option<(engine::layer::Layer, engine::layer::ClipContent)>,
 }
 
 impl CopiedAttributes {
@@ -133,7 +147,17 @@ impl CopiedAttributes {
             keyframes: clip.motion.keyframes.clone(),
             path: clip.motion.path.clone(),
             animation: clip.animation.clone(),
+            layer: None,
         }
+    }
+
+    /// The attributes of `clip` of the view, with its layer and content in `layers`.
+    pub fn of_layered(clip: &Clip, layers: &LayerProject) -> Self {
+        let layer = clip.origin.0.and_then(|(id, index)| {
+            let layer = engine::layer_edit::find_layer(layers, id)?;
+            Some((layer.clone(), layer.clips.get(index)?.content.clone()))
+        });
+        Self { layer, ..Self::of(clip) }
     }
 }
 
@@ -145,14 +169,23 @@ pub fn group_applies(group: AttrGroup, kind: TrackKind, clip: &Clip) -> bool {
     match group {
         AttrGroup::Effects | AttrGroup::Color => !clip.is_censor(),
         AttrGroup::Transform | AttrGroup::Animation => true,
+        // Pasted by [`paste_onto_layers`].
+        AttrGroup::LayerMotion => false,
     }
 }
 
-/// The outcome of a paste: the new project and how many targets took at least one group.
+/// The outcome of a paste: the new project, how many targets took at least one group, and what
+/// was left out and why.
 #[derive(Debug, Clone)]
 pub struct Pasted {
     pub project: Project,
     pub changed: usize,
+    pub skipped: Vec<String>,
+}
+
+/// How a target of the view is named in a skip report.
+fn target_name(key: ClipKey) -> String {
+    format!("track {} clip {}", key.track + 1, key.clip + 1)
 }
 
 /// Pastes the `groups` of `copied` onto every clip of `targets`, replacing what they had in those
@@ -161,18 +194,30 @@ pub struct Pasted {
 pub fn paste_attributes(project: &Project, copied: &CopiedAttributes, targets: &[ClipKey], groups: AttrGroups) -> Result<Pasted, EditError> {
     let mut next = project.clone();
     let mut changed = 0;
+    let mut skipped = Vec::new();
     let mut seen = Vec::new();
     for &key in targets {
         if seen.contains(&key) {
             continue;
         }
         seen.push(key);
-        let Some(track) = next.tracks.get(key.track) else { continue };
+        let Some(track) = next.tracks.get(key.track) else {
+            skipped.push(format!("{}: not found", target_name(key)));
+            continue;
+        };
         if track.locked {
+            skipped.push(format!("{}: its track is locked", target_name(key)));
             continue;
         }
         let kind = track.kind;
-        let Some(clip) = track.clips.get(key.clip) else { continue };
+        let Some(clip) = track.clips.get(key.clip) else {
+            skipped.push(format!("{}: not found", target_name(key)));
+            continue;
+        };
+        for group in AttrGroup::ALL.into_iter().filter(|&group| group != AttrGroup::LayerMotion && groups.has(group) && !group_applies(group, kind, clip)) {
+            let why = if kind == TrackKind::Audio { "a sound clip has no picture" } else { "a censor region takes no effects" };
+            skipped.push(format!("{}: {} ({why})", target_name(key), group.name()));
+        }
         let applies = |group: AttrGroup| groups.has(group) && group_applies(group, kind, clip);
         let chosen = AttrGroups::of(AttrGroup::ALL.into_iter().filter(|&group| applies(group)));
         if chosen.is_empty() {
@@ -211,7 +256,8 @@ pub fn paste_attributes(project: &Project, copied: &CopiedAttributes, targets: &
                 clip.motion.keyframes.retain(|property, _| !property.is_placement());
             }
         }
-        if chosen.animation {
+        // On layers the keyframes and the path are the layer's motion (the Layer motion group).
+        if chosen.animation && copied.layer.is_none() {
             clip.motion.keyframes = copied.keyframes.clone();
             clip.motion.path = copied.path.as_ref().map(|path| path.clone().fresh());
         }
@@ -221,7 +267,74 @@ pub fn paste_attributes(project: &Project, copied: &CopiedAttributes, targets: &
     if !errors.is_empty() {
         return Err(EditError::Invalid(errors));
     }
-    Ok(Pasted { project: next, changed })
+    Ok(Pasted { project: next, changed, skipped })
+}
+
+/// Pastes `copied` onto the clips `targets` of `view` (the flat view of `layers`), in one step on
+/// the layer project (user decision 22 of 2026-12-13): effects, colour and animations through the
+/// view; Transform as the content of each target clip; Layer motion as the frame, motion and
+/// effects of each target's layer ([`engine::layer_edit::paste_layer_attributes`] rules: no
+/// `auto_size` on a layer that is no text layer, no follow of the layer itself). Everything left
+/// out is reported.
+pub fn paste_onto_layers(layers: &LayerProject, view: &Project, copied: &CopiedAttributes, targets: &[ClipKey], groups: AttrGroups) -> Result<(LayerProject, Pasted), LayerError> {
+    use engine::layer_edit as edit;
+    let flat_groups = AttrGroups { transform: groups.transform && copied.layer.is_none(), layer_motion: false, ..groups };
+    let mut pasted = if flat_groups.is_empty() { Pasted { project: view.clone(), changed: 0, skipped: Vec::new() } } else { paste_attributes(view, copied, targets, flat_groups).map_err(layer_error)? };
+    let mut next = layers.apply_flat(view, &pasted.project)?;
+    let Some((source, content)) = &copied.layer else {
+        if groups.layer_motion {
+            pasted.skipped.push("layer_motion: the clip copied is in no layer".to_owned());
+        }
+        return Ok((next, pasted));
+    };
+    let mut touched: Vec<ClipKey> = Vec::new();
+    let mut done_layers = Vec::new();
+    for &key in targets {
+        let Some((id, index)) = view.tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).and_then(|clip| clip.origin.0) else { continue };
+        if view.tracks[key.track].locked {
+            continue;
+        }
+        if groups.transform {
+            next = edit::set_clip_content(&next, edit::ClipKey { layer: id, clip: index }, content.clone())?;
+            touched.push(key);
+        }
+        if groups.layer_motion && !done_layers.contains(&id) {
+            done_layers.push(id);
+            if id == source.id {
+                pasted.skipped.push(format!("{}: layer_motion (its layer is the one copied from)", target_name(key)));
+                continue;
+            }
+            let kind = edit::find_layer(&next, id).ok_or(LayerError::LayerNotFound { id })?.kind;
+            let mut frame = source.frame.clone();
+            if frame.auto_size && kind != engine::layer::LayerKind::Text {
+                frame.auto_size = false;
+                pasted.skipped.push(format!("{}: frame.auto_size (only a text layer fits its frame to its text)", target_name(key)));
+            }
+            let mut motion = source.motion.clone();
+            if motion.follow.is_some_and(|follow| follow.ref_layer == id) {
+                motion.follow = None;
+                pasted.skipped.push(format!("{}: motion.follow (a layer cannot follow an object of its own clip)", target_name(key)));
+            }
+            next = edit::set_layer_frame(&next, id, frame)?;
+            next = edit::set_layer_motion(&next, id, motion)?;
+            next = edit::set_layer_effects(&next, id, source.effects.clone())?;
+            touched.push(key);
+        }
+    }
+    touched.dedup();
+    if pasted.changed == 0 {
+        pasted.changed = touched.len();
+    } else {
+        pasted.changed = pasted.changed.max(touched.len());
+    }
+    Ok((next, pasted))
+}
+
+fn layer_error(error: EditError) -> LayerError {
+    match error {
+        EditError::Layer(error) => *error,
+        other => LayerError::ViewEdit { problem: other.to_string() },
+    }
 }
 
 #[cfg(test)]
@@ -325,6 +438,61 @@ mod tests {
         assert!(censor.effects.is_empty(), "a censor region takes no effects");
         assert_eq!(censor.motion.rotation, 30.0, "but takes the transform");
         assert_eq!(pasted.project.tracks[3], p.tracks[3], "a locked track is left alone");
+        let skipped = pasted.skipped.join("\n");
+        assert!(skipped.contains("track 2 clip 1: effects (a sound clip has no picture)"), "{skipped}");
+        assert!(skipped.contains("track 3 clip 1: effects (a censor region takes no effects)"), "{skipped}");
+        assert!(skipped.contains("track 4 clip 1: its track is locked"), "{skipped}");
+        assert!(skipped.contains("track 10 clip 10: not found"), "{skipped}");
+        assert_eq!(pasted.skipped.iter().filter(|line| line.starts_with("track 1 ")).count(), 0, "the video clip takes everything; its repeat is no skip");
+    }
+
+    /// A layer project of a text layer (the source, its frame fitted to its text, turned) and a
+    /// video layer, with the view of it and the keys of the two clips in the view.
+    fn layered() -> (LayerProject, Project, ClipKey, ClipKey) {
+        use engine::layer::{LayerKind, Track as LayerTrack};
+        use engine::layer_edit as edit;
+        let empty = LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![LayerTrack::default(), LayerTrack::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let mut text = clip(engine::TEXT_SOURCE, 0);
+        text.text = Some(crate::text_clip::default_text("Hi"));
+        let (p, a) = edit::add_clip_layer(&empty, LayerKind::Text, None, 1, text, None).unwrap();
+        let (p, b) = edit::add_clip_layer(&p, LayerKind::Video, None, 0, clip("b.mp4", 0), None).unwrap();
+        let layer = edit::find_layer(&p, a).unwrap();
+        let p = edit::set_layer_frame(&p, a, engine::layer::LayerFrame { auto_size: true, padding: 0.02, ..layer.frame.clone() }).unwrap();
+        let mut motion = edit::find_layer(&p, a).unwrap().motion.clone();
+        motion.rotation = 15.0;
+        motion.skew_x = 5.0;
+        let p = edit::set_layer_motion(&p, a, motion).unwrap();
+        let content = engine::layer::ClipContent { zoom: 1.5, pan: [0.4, 0.5], ..Default::default() };
+        let p = edit::set_clip_content(&p, edit::ClipKey { layer: a, clip: 0 }, content).unwrap();
+        let view = p.view();
+        let find = |id| view.tracks.iter().enumerate().find_map(|(track, t)| t.clips.iter().position(|c| c.origin.0.is_some_and(|(l, _)| l == id)).map(|clip| ClipKey { track, clip })).unwrap();
+        let (ka, kb) = (find(a), find(b));
+        (p, view, ka, kb)
+    }
+
+    #[test]
+    fn a_layered_paste_copies_the_content_and_the_layer_motion_and_reports_what_it_left_out() {
+        use engine::layer_edit as edit;
+        let (layers, view, source, target) = layered();
+        let copied = CopiedAttributes::of_layered(&view.tracks[source.track].clips[source.clip], &layers);
+        let (next, pasted) = paste_onto_layers(&layers, &view, &copied, &[target, source], AttrGroups::of([AttrGroup::Transform, AttrGroup::LayerMotion])).unwrap();
+        let b = view.tracks[target.track].clips[target.clip].origin.0.unwrap().0;
+        let layer = edit::find_layer(&next, b).unwrap();
+        assert_eq!((layer.clips[0].content.zoom, layer.clips[0].content.pan), (1.5, [0.4, 0.5]), "Transform is the content");
+        assert_eq!((layer.motion.rotation, layer.motion.skew_x), (15.0, 5.0), "the layer motion with its skew");
+        assert!(!layer.frame.auto_size && layer.frame.padding == 0.02, "the frame without auto_size");
+        let skipped = pasted.skipped.join("\n");
+        assert!(skipped.contains("frame.auto_size (only a text layer fits its frame to its text)"), "{skipped}");
+        assert!(skipped.contains("layer_motion (its layer is the one copied from)"), "{skipped}");
+        assert_eq!(pasted.changed, 2);
+        assert_eq!(crate::editor::paste_report(pasted.changed, &pasted.skipped), crate::i18n::Message::AttributesPastedSkipped { changed: 2, skipped: pasted.skipped.join("; ") });
+    }
+
+    #[test]
+    fn a_paste_with_nothing_left_out_says_only_how_many() {
+        assert_eq!(crate::editor::paste_report(3, &[]), crate::i18n::Message::AttributesPasted(3));
+        let many: Vec<String> = (0..6).map(|i| format!("s{i}")).collect();
+        assert_eq!(crate::editor::paste_report(1, &many), crate::i18n::Message::AttributesPastedSkipped { changed: 1, skipped: "s0; s1; s2; s3; +2".to_owned() });
     }
 
     #[test]

@@ -572,10 +572,12 @@ mod tests {
         press(&mut state, Key::V, Modifiers::COMMAND | Modifiers::ALT);
         let mut groups = state.ui.paste_attributes.expect("the dialog opened");
         groups.transform = false;
+        // The turn of the clip is the motion of its layer (user decision 22 of 2026-12-13).
+        groups.layer_motion = false;
         state.paste_attributes(groups);
         for clip in &state.project().tracks[0].clips[1..] {
             assert_eq!(clip.effects.len(), 1, "{:?}", state.status());
-            assert_eq!(clip.motion.rotation, 0.0, "transform was not ticked");
+            assert_eq!(clip.motion.rotation, 0.0, "neither transform nor layer motion was ticked");
         }
         assert_eq!(state.selected_clips().len(), 2, "the selection stays after the paste");
         state.undo();

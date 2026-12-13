@@ -271,6 +271,20 @@ struct LiveEdit {
     was_clean: bool,
 }
 
+/// The status after a paste: how many clips took something and, never left out silently, what
+/// was skipped and why (the first few, then how many more).
+pub(crate) fn paste_report(changed: usize, skipped: &[String]) -> Message {
+    const SHOWN: usize = 4;
+    if skipped.is_empty() {
+        return Message::AttributesPasted(changed);
+    }
+    let mut text = skipped.iter().take(SHOWN).cloned().collect::<Vec<_>>().join("; ");
+    if skipped.len() > SHOWN {
+        text.push_str(&format!("; +{}", skipped.len() - SHOWN));
+    }
+    Message::AttributesPastedSkipped { changed, skipped: text }
+}
+
 /// Track `index` as the timeline labels it, numbered within its kind from 1.
 fn track_label(project: &Project, index: usize) -> TrackLabel {
     let Some(track) = project.tracks.get(index) else { return TrackLabel::Position(index + 1) };
@@ -1199,7 +1213,7 @@ impl EditorState {
             self.status = Status::Info(Message::SelectClip(ClipAction::CopyAttributes));
             return;
         };
-        self.copied_attributes = Some(crate::clip_attrs::CopiedAttributes::of(clip));
+        self.copied_attributes = Some(crate::clip_attrs::CopiedAttributes::of_layered(clip, self.history.layers()));
         self.status = Status::Info(Message::AttributesCopied);
     }
 
@@ -1226,15 +1240,18 @@ impl EditorState {
             self.status = Status::Info(Message::SelectClip(ClipAction::PasteAttributes));
             return;
         }
-        let mut changed = 0;
+        let mut outcome = None;
         let extra = self.extra_selection.clone();
-        if self.run(|project| crate::clip_attrs::paste_attributes(project, &copied, &targets, groups).map(|pasted| {
-            changed = pasted.changed;
-            pasted.project
-        })) {
+        let view = self.history.current().clone();
+        if self.run_layers(|layers| {
+            let (next, pasted) = crate::clip_attrs::paste_onto_layers(layers, &view, &copied, &targets, groups)?;
+            outcome = Some((pasted.changed, pasted.skipped));
+            Ok(next)
+        }) {
             // A paste moves no clip but a hold; the keys still name the same clips.
             self.extra_selection = extra;
-            self.status = Status::Info(Message::AttributesPasted(changed));
+            let (changed, skipped) = outcome.unwrap_or_default();
+            self.status = Status::Info(paste_report(changed, &skipped));
         }
     }
 

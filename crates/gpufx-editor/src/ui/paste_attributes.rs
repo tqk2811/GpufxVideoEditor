@@ -19,7 +19,8 @@ pub fn show(ctx: &egui::Context, state: &mut EditorState) {
             let label = match group {
                 AttrGroup::Effects => Message::AttrGroupEffects,
                 AttrGroup::Color => Message::AttrGroupColor,
-                AttrGroup::Transform => Message::AttrGroupTransform,
+                AttrGroup::Transform => Message::AttrGroupContent,
+                AttrGroup::LayerMotion => Message::AttrGroupLayerMotion,
                 AttrGroup::Animation => Message::AttrGroupAnimation,
             };
             ui.checkbox(groups.flag_mut(group), language.t(label));
