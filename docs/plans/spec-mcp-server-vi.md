@@ -35,6 +35,17 @@ Lệnh sửa là các hàm thuần đã có trong `engine::edit`, xuất file ch
 
 Ở chế độ live, lệnh đi cùng đường với thao tác tay qua `EditorState`, nên preview, audio và undo tự cập nhật, và user thấy thay đổi ngay.
 
+## Địa chỉ layer, clip và track (mô hình layer)
+
+Project là mô hình layer (version 2, [spec-layer-model-vi.md](spec-layer-model-vi.md)); luật đã chốt của MCP ở [McpRules-vi.md](../designs/McpRules-vi.md).
+
+- Layer gọi bằng `id` bền (không đổi khi sửa, lưu, mở lại).
+- Clip hình: `{layer, clip}` (chỉ số clip trong layer). Clip âm thanh: `{audio_track, clip}`.
+- Track hình: `{parent, index}`, `parent` là `null` (project) hoặc id layer nhóm (quyết định 20 của mô hình layer). Track âm thanh: `{audio_track}`.
+- Transition giữa hai clip trong một layer: `after: {layer, clip}`; giữa hai layer kề trên một track: `after_layer`.
+- `project_get` trả cây layer (`tracks[].layers[]`, nhóm có `tracks` riêng, `audio_tracks`).
+- Trong editor các tool cũ vẫn chạy lệnh trên khung nhìn phẳng; địa chỉ đổi sang chỗ của clip trong khung nhìn khi nhận yêu cầu và đổi ngược khi trả kết quả. Riêng `template_save` vẫn nhận `slots` theo `{track, clip}` của khung nhìn tới giai đoạn template (7).
+
 ## Chống sửa nhầm clip
 
 `ClipKey` là chỉ số và đổi sau khi sửa. Ở chế độ live, user có thể sửa xen giữa hai lần gọi của agent.
@@ -51,11 +62,19 @@ Thời gian luôn là số nguyên tick 1/90000 giây, giống project JSON.
 |---|---|
 | `session_status` | Chế độ, đường dẫn project, revision, có đang xuất hoặc đang kéo không |
 | `project_new`, `project_open`, `project_save` | Tạo, mở, lưu project |
-| `project_get` | Trả project JSON, thời lượng và số khung |
+| `project_get` | Trả project JSON (cây layer, version 2), thời lượng và số khung |
 | `project_recent` | Lịch sử project đã mở/lưu gần đây (danh sách của launcher, đọc `%LOCALAPPDATA%\gpufx-editor\recent.json`, tối đa 100), mới nhất trước. Nhận `limit` tuỳ chọn. Trả `{"projects": [...], "total"}`; mỗi mục có `path`, `name`, `last_opened` (giây Unix), `exists` (false khi file không còn), và khi đã biết thì `width`, `height`, `duration_seconds`, `size_bytes` (gồm bundle và bản đóng gói). Chỉ đọc, không có tool xoá; mở bằng `project_open` |
 | `project_set_output` | Đổi kích thước khung xuất (2 đến 7680 mỗi cạnh, cạnh lẻ làm tròn xuống số chẵn) và `frame_rate` (phân số `{num, den}` khung mỗi giây, 1 đến 60 fps, vd `{num: 30000, den: 1001}` là 29,97); trường vắng giữ nguyên, phải có ít nhất một trường. Một bước undo, trả `output` đang dùng |
 | `packages_list` | Danh sách effect và transition, lọc theo `filter` (tên, nhóm, gói, mô tả) |
-| `track_add` | Thêm track |
+| `track_add` | Thêm track hình rỗng trên cùng của `parent` (project hoặc nhóm), trả `track: {parent, index}`; `kind` (video/sticker/text) chỉ là cách timeline phẳng hiện track rỗng. Track âm thanh dùng `audio_track_add` |
+| `audio_track_add` | Thêm track âm thanh rỗng, trả `audio_track` |
+| `layer_add`, `layer_remove`, `layer_move` | Thêm layer rỗng (`kind` video/sticker/text/subtitle/group, `parent`, `track` vắng thì track mới trên cùng), xoá layer (nhóm xoá cả bên trong), dời layer sang `track` của `parent` và/hoặc tới `start` |
+| `layer_group`, `layer_ungroup` | Gom các layer cùng cha thành nhóm (trả id nhóm), bỏ nhóm (opacity nhóm nhân vào con; khung/chuyển động/effect không gộp được thì `group_refused`) |
+| `layer_set_frame`, `layer_set_transform` | Khung (`width`, `aspect` — `null` theo khung cha, `auto_size`, `padding`) và chuyển động tĩnh (`x`, `y`, `scale`, `rotation`, `skew_x`, `skew_y`, `anchor`, `opacity`) của layer; trường vắng giữ nguyên |
+| `layer_keyframe_set`, `layer_keyframe_remove` | Keyframe `x`/`y`/`scale`/`rotation`/`skew_x`/`skew_y`/`opacity` của layer, `at` tính từ đầu layer |
+| `layer_set_path` | Phương trình path của khung (`x`, `y`, `rotation`, `anchor_x`, `anchor_y`, `scale_x`, `scale_y`, `skew_x`, `skew_y`) hoặc `remove` |
+| `layer_follow_set`, `layer_follow_clear` | Khung bám motion track `track_id` nhìn qua clip `ref_clip` của layer `ref_layer` |
+| `clip_set_content` | Nội dung clip trong khung: `fit` (cover/contain/stretch), `pan`, `zoom`, `rotation`, `opacity`, `crop` |
 | `track_set_locked`, `track_set_hidden` | Khoá hoặc ẩn track. Sửa track đang khoá bị từ chối với lỗi `track_locked` |
 | `clip_add`, `clip_move`, `clip_trim_start`, `clip_trim_end`, `clip_split`, `clip_delete` | Sửa clip |
 | `effect_add`, `effect_remove`, `transition_add`, `transition_remove` | Hiệu ứng và transition |
@@ -78,8 +97,11 @@ Thời gian luôn là số nguyên tick 1/90000 giây, giống project JSON.
 | `scenes_detect` | Dò điểm chuyển cảnh của một clip video rồi cắt clip tại đó, hoặc chỉ thêm marker, xem mục dưới |
 | `clips_arrange_on_beats` | Xếp các clip của một track (từ clip chỉ định trở đi) lên nhịp của các track khác, xem mục dưới |
 | `marker_add`, `marker_remove`, `marker_move`, `markers_list` | Điểm đánh dấu trên thước thời gian, và liệt kê chúng cùng nhịp của mọi clip, xem mục dưới |
-| `clip_set_transform` | Vị trí, độ mờ, xoay tĩnh của clip |
-| `keyframe_set`, `keyframe_remove` | Keyframe cho x, y, width, opacity, rotation và tham số float của effect, thời điểm tính bằng tick từ đầu clip |
+| `clip_set_transform` | Nội dung clip trong khung layer: `pan`, `zoom`, `rotation`, `opacity` (vị trí/kích thước/xoay của khung là `layer_set_transform`) |
+| `keyframe_set`, `keyframe_remove` | Keyframe nội dung clip (`pan_x`, `pan_y`, `zoom`, `rotation`, `opacity`) và tham số float của effect, thời điểm tính bằng tick từ đầu clip |
+| `clip_set_path`, `clip_follow_set`, `clip_lock_set`, `track_bake_keyframes` | Tác động lên layer chứa clip (path, bám, khoá của khung) |
+| `clip_ken_burns`, `clip_auto_reframe` | Ghi keyframe nội dung (zoom/pan, `fit: cover`) của clip, không đụng chuyển động layer |
+| `censor_add`, `adjustment_add` | Thêm layer sticker chứa vùng censor/adjustment vào `track` của `parent` (nhóm hoặc project; vắng `track` thì track mới), không tự bọc nhóm; vùng censor là khung layer. Ở cấp ngoài cùng kết quả kèm `warnings: ["no_effect"]` vì censor/adjustment chỉ tác động phần bên dưới trong cùng nhóm |
 | `undo`, `redo` | Hoàn tác, mỗi tool sửa là một bước; `track_set_locked` không phải một bước, giống nút khoá |
 | `frame_capture` | Chụp khung đã ghép |
 | `transition_preview`, `asset_preview` | Xem trước một transition hoặc một sticker trước khi dùng, bằng ảnh PNG hoặc file MP4, xem mục dưới |
@@ -133,7 +155,7 @@ Mã lỗi của hai tool: `invalid_params`, `package_unreadable`, `preview_unava
 
 `clip_set_speed` nhận `clip`, `speed` (từ 0,1 đến 10, ví dụ 2 là nhanh gấp đôi) và `expected_revision`. Nó giữ nguyên đoạn nguồn đang phát nên thời lượng trên timeline thành `đoạn nguồn / speed`, tính từ điểm đầu cũ. Lỗi: `speed_overlap` khi clip sẽ chồng lên clip kế tiếp (không tự đẩy clip khác), `transition_on_edge` khi đuôi clip đang có transition, `out_of_range` khi tốc độ ngoài khoảng, `invalid_project` khi fade hoặc transition đầu clip không còn vừa, `track_locked` trên track khoá. `clip_add` nhận thêm `speed` tuỳ chọn; thời lượng mặc định là phần nguồn còn lại chia cho `speed`. `duration` truyền tay cùng `speed` bị từ chối bằng `out_of_range` khi `source_in + duration * speed` vượt quá độ dài của stream đã biết (áp dụng cả khi `speed` là 1). `project_get` trả `speed` khi khác 1.
 
-`keyframe_set` và `keyframe_remove` nhận `clip`, `at`, `expected_revision`, và hoặc `property` (`x`, `y`, `width`, `opacity`, `rotation`) hoặc `effect` (chỉ số) cùng `param` (tham số float của effect đó). `at` là số tick từ `clip.start`, KHÁC với `clip_time` mà gói effect đọc, vốn đếm từ đầu cửa sổ transition đi vào. Phạm vi hợp lệ khi đặt là [0, `duration`): đúng `duration` bị từ chối vì không có khung hình nào ở đó. `keyframe_set` thay keyframe cùng tick, `easing` vắng thì giữ easing cũ; giá trị ngoài giới hạn của thuộc tính hoặc ngoài `min`/`max` của tham số bị từ chối. Mã lỗi: `keyframe_outside_clip` khi `at` ngoài [0, `duration`) lúc đặt, `keyframe_not_found` khi `keyframe_remove` không có keyframe đúng tick `at`. `keyframe_remove` xoá được cả keyframe nằm ngoài clip (do cắt đầu hoặc đuôi clip để lại); khi xoá xong mà thuộc tính không còn keyframe nào trong [0, `duration`), các keyframe còn lại của nó bị xoá theo và thuộc tính về giá trị tĩnh. `project_get` trả `motion` của mỗi clip (`opacity`, `rotation` tĩnh và `keyframes` theo thuộc tính) cùng `keyframes` của từng effect; clip không dùng thì hai trường này vắng.
+`keyframe_set` và `keyframe_remove` nhận `clip`, `at`, `expected_revision`, và hoặc `property` (nội dung clip: `pan_x`, `pan_y`, `zoom`, `rotation`, `opacity`; keyframe của khung là `layer_keyframe_set`) hoặc `effect` (chỉ số) cùng `param` (tham số float của effect đó). `at` là số tick từ `clip.start`, KHÁC với `clip_time` mà gói effect đọc, vốn đếm từ đầu cửa sổ transition đi vào. Phạm vi hợp lệ khi đặt là [0, `duration`): đúng `duration` bị từ chối vì không có khung hình nào ở đó. `keyframe_set` thay keyframe cùng tick, `easing` vắng thì giữ easing cũ; giá trị ngoài giới hạn của thuộc tính hoặc ngoài `min`/`max` của tham số bị từ chối. Mã lỗi: `keyframe_outside_clip` khi `at` ngoài [0, `duration`) lúc đặt, `keyframe_not_found` khi `keyframe_remove` không có keyframe đúng tick `at`. `keyframe_remove` xoá được cả keyframe nằm ngoài clip (do cắt đầu hoặc đuôi clip để lại); khi xoá xong mà thuộc tính không còn keyframe nào trong [0, `duration`), các keyframe còn lại của nó bị xoá theo và thuộc tính về giá trị tĩnh. `project_get` trả `motion` của mỗi clip (`opacity`, `rotation` tĩnh và `keyframes` theo thuộc tính) cùng `keyframes` của từng effect; clip không dùng thì hai trường này vắng.
 
 ### `clip_set_reverse`
 
@@ -244,7 +266,7 @@ Project có ô chờ template chưa có media (`slot` với `source` rỗng, xem
 
 ## Lỗi
 
-Kết quả lỗi có `code`, `message` và dữ liệu kèm theo. `EditError` đổi sang code ổn định, ví dụ `overlap`, `clip_not_found`, `no_room`, `invalid_project`. Thêm `stale_revision`, `busy` (đang kéo hoặc đang xuất), `no_app` (chế độ live không tìm thấy app), `gpu_unavailable`, `invalid_params`, `out_of_range`, `unsaved_changes` (`project_new`, `project_open` trên project chưa lưu mà thiếu `discard_changes`; ở chế độ live luôn trả lỗi này, vì agent không được bỏ việc chưa lưu của user), `project_locked`, `source_not_found`, `invalid_source`, `package_not_found`, `file_exists`, `job_not_found`, `capture_failed`, `not_text` (`text_set` trên clip không phải chữ), `marker_not_found`, `detect_failed` (`beats_detect` không đọc được âm thanh). Lỗi không làm chết server. GPU hỏng thì báo lỗi rõ và phải khởi động lại phiên.
+Kết quả lỗi có `code`, `message` và dữ liệu kèm theo. `EditError` đổi sang code ổn định, ví dụ `overlap`, `clip_not_found`, `no_room`, `invalid_project`. Thêm `stale_revision`, `busy` (đang kéo hoặc đang xuất), `no_app` (chế độ live không tìm thấy app), `gpu_unavailable`, `invalid_params`, `out_of_range`, `unsaved_changes` (`project_new`, `project_open` trên project chưa lưu mà thiếu `discard_changes`; ở chế độ live luôn trả lỗi này, vì agent không được bỏ việc chưa lưu của user), `project_locked`, `source_not_found`, `invalid_source`, `package_not_found`, `file_exists`, `job_not_found`, `capture_failed`, `not_text` (`text_set` trên clip không phải chữ), `marker_not_found`, `detect_failed` (`beats_detect` không đọc được âm thanh). Mô hình layer thêm `layer_not_found`, `wrong_layer_kind` (layer không nhận loại clip/không phải nhóm), `group_too_deep` (nhóm lồng quá 8 cấp), `group_refused` (gom/bỏ nhóm không giữ được hình), `transition_in_the_way`, `outside_layer`, `track_not_found` (địa chỉ track không có), `layer_view_refused` (thao tác trên khung nhìn phẳng không ghi trung thực được vào layer). Lỗi không làm chết server. GPU hỏng thì báo lỗi rõ và phải khởi động lại phiên.
 
 ## An toàn
 

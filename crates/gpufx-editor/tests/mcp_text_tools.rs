@@ -15,8 +15,8 @@ use serde_json::{json, Value};
 const SECOND: i64 = 90_000;
 
 fn project_of(session: &mut FileSession) -> Project {
-    let value = call_ok(session, "project_get", json!({}));
-    serde_json::from_value(value["project"].clone()).expect("a project")
+    // The editor's flat view of the layer project, which these tests count clips by.
+    view_of(session)
 }
 
 fn text_of(session: &mut FileSession, track: usize, clip: usize) -> TextContent {
@@ -206,7 +206,8 @@ fn a_text_no_text_can_be_is_refused_with_a_clear_code_and_changes_nothing() {
     assert!(error.message.contains("bounce") && error.message.contains("'in'") && error.message.contains("fade"), "names the preset, the group and the choices: {}", error.message);
 
     assert_eq!(call_err(&mut session, "text_set", set(json!({"clip": {"track": 0, "clip": 7}, "size": 0.1}))).code, "clip_not_found");
-    assert_eq!(call_err(&mut session, "text_set", set(json!({"clip": {"track": 9, "clip": 0}, "size": 0.1}))).code, "track_not_found");
+    // A clip is named by its layer: a layer that is not there.
+    assert_eq!(call_err(&mut session, "text_set", set(json!({"clip": {"track": 9, "clip": 0}, "size": 0.1}))).code, "layer_not_found");
     assert_eq!(call_err(&mut session, "text_set", set(json!({"expected_revision": current - 1, "size": 0.1}))).code, "stale_revision");
     assert_eq!(call_err(&mut session, "text_add", add(json!({"track": 0, "start": 0}))).code, "overlap");
     assert_eq!(project_of(&mut session), known, "a refusal changes nothing");

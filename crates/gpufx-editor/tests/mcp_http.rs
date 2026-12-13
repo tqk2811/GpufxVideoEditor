@@ -104,8 +104,8 @@ fn opens_a_project_edits_it_and_captures_by_time_and_by_frame() {
 
     let (opened, _) = client.ok("project_open", json!({"path": file}));
     // An edit: the second clip after the first, starting 20 frames into its source.
-    let (added, _) = client.ok("clip_add", json!({"expected_revision": opened["revision"], "track": 0, "source": b, "start": 60 * FRAME, "source_in": 20 * FRAME, "duration": 30 * FRAME}));
-    assert_eq!(added["clip"], json!({"track": 0, "clip": 1}));
+    let (added, _) = client.ok("clip_add", json!({"expected_revision": opened["revision"], "track": {"parent": null, "index": 0}, "source": b, "start": 60 * FRAME, "source_in": 20 * FRAME, "duration": 30 * FRAME}));
+    assert_eq!(added["clip"], json!({"layer": 2, "clip": 0}));
 
     // Frame 70 is 10 frames into the added clip, so 30 frames into its source.
     let (by_frame, content) = client.ok("frame_capture", json!({"frame": 70}));
@@ -130,7 +130,7 @@ fn opens_a_project_edits_it_and_captures_by_time_and_by_frame() {
         let body: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["code"], code, "{arguments}");
     }
-    let (content, error) = client.tool("clip_delete", json!({"expected_revision": 0, "clip": {"track": 0, "clip": 0}}));
+    let (content, error) = client.tool("clip_delete", json!({"expected_revision": 0, "clip": {"layer": 1, "clip": 0}}));
     assert!(error && content[0]["text"].as_str().unwrap().contains("stale_revision"), "the server lives on after a refusal");
     client.ok("session_status", json!({}));
 }
@@ -151,7 +151,7 @@ fn clip_set_speed_changes_what_a_capture_shows() {
     let tools = client.mcp.rpc("tools/list", json!({}));
     assert!(tools["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == "clip_set_speed"));
     let (opened, _) = client.ok("project_open", json!({"path": file}));
-    let (set, _) = client.ok("clip_set_speed", json!({"expected_revision": opened["revision"], "clip": {"track": 0, "clip": 0}, "speed": 2.0}));
+    let (set, _) = client.ok("clip_set_speed", json!({"expected_revision": opened["revision"], "clip": {"layer": 1, "clip": 0}, "speed": 2.0}));
 
     // The 60 source frames now last 30 timeline frames: frame 10 shows source frame 20.
     let (by_frame, content) = client.ok("frame_capture", json!({"frame": 10}));
@@ -159,38 +159,38 @@ fn clip_set_speed_changes_what_a_capture_shows() {
     let (width, _, pixels) = decode_png(&content[1]);
     assert_eq!(read_frame_number(&pixels, width), 20, "source frame of 2x");
     let (read, _) = client.ok("project_get", json!({}));
-    assert_eq!(read["project"]["tracks"][0]["clips"][0]["speed"], json!(2.0), "{read}");
+    assert_eq!(read["project"]["tracks"][0]["layers"][0]["clips"][0]["speed"], json!(2.0), "{read}");
     assert_eq!(read["frames"], json!(30));
     let (content, error) = client.tool("frame_capture", json!({"frame": 45}));
     assert!(error && content[0]["text"].as_str().unwrap().contains("out_of_range"), "the timeline got shorter");
 
     // A stale revision and an out of range speed are refused without changing anything.
-    let (content, error) = client.tool("clip_set_speed", json!({"expected_revision": 0, "clip": {"track": 0, "clip": 0}, "speed": 0.5}));
+    let (content, error) = client.tool("clip_set_speed", json!({"expected_revision": 0, "clip": {"layer": 1, "clip": 0}, "speed": 0.5}));
     assert!(error && content[0]["text"].as_str().unwrap().contains("stale_revision"));
-    let (content, error) = client.tool("clip_set_speed", json!({"expected_revision": set["revision"], "clip": {"track": 0, "clip": 0}, "speed": 20.0}));
+    let (content, error) = client.tool("clip_set_speed", json!({"expected_revision": set["revision"], "clip": {"layer": 1, "clip": 0}, "speed": 20.0}));
     assert!(error && content[0]["text"].as_str().unwrap().contains("out_of_range"), "{content:?}");
     let length = d3d12_backend::probe_media(std::path::Path::new(&a)).unwrap().video_duration.unwrap().ticks();
     // clip_add takes a speed, and the default length follows it.
-    let (added, _) = client.ok("clip_add", json!({"expected_revision": set["revision"], "track": 0, "source": a, "start": 90 * FRAME, "speed": 2.0}));
+    let (added, _) = client.ok("clip_add", json!({"expected_revision": set["revision"], "track": {"parent": null, "index": 0}, "source": a, "start": 90 * FRAME, "speed": 2.0}));
     let (read, _) = client.ok("project_get", json!({}));
-    let clips = read["project"]["tracks"][0]["clips"].as_array().unwrap();
+    let clips: Vec<Value> = read["project"]["tracks"][0]["layers"].as_array().unwrap().iter().map(|layer| layer["clips"][0].clone()).collect();
     assert_eq!(clips.len(), 2);
     assert_eq!(clips[1]["speed"], json!(2.0));
     assert_eq!(clips[1]["duration"], json!(length / 2), "the default length follows the speed");
-    assert_eq!(added["clip"], json!({"track": 0, "clip": 1}));
+    assert_eq!(added["clip"], json!({"layer": 2, "clip": 0}));
     // With a source_in, what is left of the source lasts half as long.
     let from = 10 * FRAME;
-    let (later, _) = client.ok("clip_add", json!({"expected_revision": added["revision"], "track": 0, "source": a, "start": 900 * FRAME, "source_in": from, "speed": 2.0}));
+    let (later, _) = client.ok("clip_add", json!({"expected_revision": added["revision"], "track": {"parent": null, "index": 0}, "source": a, "start": 900 * FRAME, "source_in": from, "speed": 2.0}));
     // An explicit duration is the timeline length, and may not read past the source.
     let fits = (length - from) / 2;
-    let (content, error) = client.tool("clip_add", json!({"expected_revision": later["revision"], "track": 0, "source": a, "start": 1800 * FRAME, "source_in": from, "duration": fits + FRAME, "speed": 2.0}));
+    let (content, error) = client.tool("clip_add", json!({"expected_revision": later["revision"], "track": {"parent": null, "index": 0}, "source": a, "start": 1800 * FRAME, "source_in": from, "duration": fits + FRAME, "speed": 2.0}));
     assert!(error && content[0]["text"].as_str().unwrap().contains("out_of_range"), "{content:?}");
-    let (exact, _) = client.ok("clip_add", json!({"expected_revision": later["revision"], "track": 0, "source": a, "start": 1800 * FRAME, "source_in": from, "duration": fits, "speed": 2.0}));
+    let (exact, _) = client.ok("clip_add", json!({"expected_revision": later["revision"], "track": {"parent": null, "index": 0}, "source": a, "start": 1800 * FRAME, "source_in": from, "duration": fits, "speed": 2.0}));
     let (read, _) = client.ok("project_get", json!({}));
-    let clips = read["project"]["tracks"][0]["clips"].as_array().unwrap();
+    let clips: Vec<Value> = read["project"]["tracks"][0]["layers"].as_array().unwrap().iter().map(|layer| layer["clips"][0].clone()).collect();
     assert_eq!(clips[2]["duration"], json!((length - from) / 2), "source_in and speed");
     assert_eq!((clips[3]["source_in"].clone(), clips[3]["duration"].clone()), (json!(from), json!(fits)), "duration and speed");
-    assert_eq!(exact["clip"], json!({"track": 0, "clip": 3}));
+    assert_eq!(exact["clip"], json!({"layer": 4, "clip": 0}));
 }
 
 fn render_tool() -> std::path::PathBuf {
@@ -238,7 +238,7 @@ fn exports_refuses_to_overwrite_and_its_frames_hash_like_the_cli() {
     let (opened, _) = client.ok("project_open", json!({"path": file}));
     let (started, _) = client.ok("export_start", json!({"out": out}));
     let job = started["job"].clone();
-    let (content, error) = client.tool("clip_delete", json!({"expected_revision": opened["revision"], "clip": {"track": 0, "clip": 0}}));
+    let (content, error) = client.tool("clip_delete", json!({"expected_revision": opened["revision"], "clip": {"layer": 1, "clip": 0}}));
     assert!(error && content[0]["text"].as_str().unwrap().contains("busy"), "no edits during an export");
     let mut last = Value::Null;
     assert!(wait_for(120, || {

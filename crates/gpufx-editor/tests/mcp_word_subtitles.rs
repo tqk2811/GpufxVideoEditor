@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 const SECOND: i64 = 90_000;
 
 fn project_of(session: &mut FileSession) -> Project {
-    let value = call_ok(session, "project_get", json!({}));
-    serde_json::from_value(value["project"].clone()).expect("a project")
+    // The editor's flat view of the layer project, which these tests count clips by.
+    view_of(session)
 }
 
 /// A root with a subtitle style `karaoke` that colours the spoken word, and a text style `plain`.

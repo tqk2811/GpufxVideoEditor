@@ -33,7 +33,8 @@ fn root_with_template(name: &str) -> PathBuf {
 }
 
 fn project_of(session: &mut FileSession) -> Project {
-    serde_json::from_value(call_ok(session, "project_get", json!({}))["project"].clone()).expect("a project")
+    // The editor's flat view of the layer project, which these tests count clips by.
+    view_of(session)
 }
 
 #[test]

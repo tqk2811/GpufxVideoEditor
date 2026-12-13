@@ -10,17 +10,22 @@ use gpufx_editor::mcp::session::FileSession;
 use serde_json::json;
 
 fn project_of(session: &mut FileSession) -> Project {
-    serde_json::from_value(call_ok(session, "project_get", json!({}))["project"].clone()).expect("a project")
+    // The editor's flat view of the layer project, which these tests count clips by.
+    view_of(session)
 }
 
 #[test]
-fn censor_add_makes_a_sticker_track_and_refuses_an_unknown_mode() {
+fn censor_add_makes_a_sticker_layer_framed_as_the_region_and_refuses_an_unknown_mode() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
-    let added = call_ok(&mut session, "censor_add", json!({"expected_revision": 0, "start": 0, "duration": 90_000, "shape": "ellipse", "mode": "solid", "color": [255, 0, 0, 255]}));
-    assert_eq!(added["clip"], json!({"track": 0, "clip": 0}));
-    let project = project_of(&mut session);
-    assert_eq!(project.tracks[0].kind, engine::TrackKind::Sticker);
-    let censor = project.tracks[0].clips[0].censor.clone().expect("a censor region");
+    let added = call(&mut session, "censor_add", json!({"expected_revision": 0, "start": 0, "duration": 90_000, "shape": "ellipse", "mode": "solid", "color": [255, 0, 0, 255], "placement": {"x": 0.1, "y": 0.2, "width": 0.4}})).unwrap();
+    let id = added["layer"].as_u64().expect("the layer of the region");
+    assert_eq!(added["clip"], json!({"layer": id, "clip": 0}));
+    assert_eq!(added["warnings"], json!(["no_effect"]), "at the top level a censor hides nothing");
+    let layers = layers_of(&mut session);
+    let layer = engine::layer_edit::find_layer(&layers, engine::layer::LayerId(id)).expect("the layer");
+    assert_eq!(layer.kind, engine::layer::LayerKind::Sticker);
+    assert!((layer.frame.width - 0.4).abs() < 1e-9 && (layer.motion.x - 0.3).abs() < 1e-9, "the frame is the region: {:?} {:?}", layer.frame, layer.motion);
+    let censor = layer.clips[0].clip.censor.clone().expect("a censor region");
     assert_eq!((censor.shape, censor.mode), (engine::RegionShape::Ellipse, engine::CensorMode::Solid { color: [255, 0, 0, 255] }));
     let now = revision(&added);
     assert_eq!(call_err(&mut session, "censor_add", json!({"expected_revision": now, "start": 0, "duration": 90_000, "mode": "smear"})).code, "invalid_params");
@@ -28,21 +33,24 @@ fn censor_add_makes_a_sticker_track_and_refuses_an_unknown_mode() {
 }
 
 #[test]
-fn adjustment_add_puts_the_clip_on_top_and_takes_effects() {
+fn adjustment_add_goes_into_the_group_named_and_warns_at_the_top_level() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
-    let added = call_ok(&mut session, "adjustment_add", json!({"expected_revision": 0, "start": 0, "duration": 90_000}));
-    assert_eq!(added["clip"], json!({"track": 0, "clip": 0}));
-    // The top track is a video track with room, so the next one goes beside the first.
-    let next = call_ok(&mut session, "adjustment_add", json!({"expected_revision": revision(&added), "start": 90_000, "duration": 90_000}));
-    assert_eq!(next["clip"], json!({"track": 0, "clip": 1}));
-    let sticker = call_ok(&mut session, "track_add", json!({"expected_revision": revision(&next), "kind": "sticker"}));
-    // A sticker track on top: a new video track goes above it.
-    let above = call_ok(&mut session, "adjustment_add", json!({"expected_revision": revision(&sticker), "start": 0, "duration": 90_000}));
-    assert_eq!(above["clip"], json!({"track": 2, "clip": 0}));
-    let project = project_of(&mut session);
-    assert_eq!(project.tracks[2].kind, engine::TrackKind::Video);
-    assert!(project.tracks[2].clips[0].is_adjustment());
-    assert_eq!(call_err(&mut session, "adjustment_add", json!({"expected_revision": revision(&above), "track": 1, "start": 0, "duration": 90_000})).code, "invalid_project", "not on a sticker track");
+    let top = call(&mut session, "adjustment_add", json!({"expected_revision": 0, "start": 0, "duration": 90_000})).unwrap();
+    assert_eq!(top["warnings"], json!(["no_effect"]));
+    let group = call(&mut session, "layer_add", json!({"expected_revision": revision(&top), "kind": "group", "start": 0, "duration": 180_000})).unwrap();
+    let group_id = group["layer"].as_u64().unwrap();
+    let inside = call(&mut session, "adjustment_add", json!({"expected_revision": revision(&group), "parent": group_id, "start": 0, "duration": 90_000})).unwrap();
+    assert!(inside.get("warnings").is_none(), "inside a group it changes what is below it: {inside}");
+    let layers = layers_of(&mut session);
+    let held = engine::layer_edit::find_layer(&layers, engine::layer::LayerId(group_id)).expect("the group");
+    let adjustment = &held.tracks[0].layers[0];
+    assert!(adjustment.clips[0].clip.is_adjustment());
+    assert_eq!(engine::layer_edit::layer_place(&layers, adjustment.id).unwrap().parent, Some(engine::layer::LayerId(group_id)), "no group is made around it");
+    // On a track of the group that is taken there: overlap.
+    let error = call(&mut session, "adjustment_add", json!({"expected_revision": revision(&inside), "parent": group_id, "track": 0, "start": 0, "duration": 90_000})).unwrap_err();
+    assert_eq!(error.code, "overlap");
+    let error = call(&mut session, "adjustment_add", json!({"expected_revision": revision(&inside), "parent": 999, "start": 0, "duration": 90_000})).unwrap_err();
+    assert_eq!(error.code, "layer_not_found");
 }
 
 #[test]
@@ -50,8 +58,8 @@ fn censor_add_takes_a_polygon_with_its_points() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let points = json!([[0.0, 0.0], [1.0, 0.2], [0.5, 1.0]]);
     let added = call_ok(&mut session, "censor_add", json!({"expected_revision": 0, "start": 0, "duration": 90_000, "shape": "polygon", "points": points}));
-    let project = project_of(&mut session);
-    let censor = project.tracks[0].clips[0].censor.clone().expect("a censor region");
+    let layers = layers_of(&mut session);
+    let censor = layers.tracks[0].layers[0].clips[0].clip.censor.clone().expect("a censor region");
     assert_eq!((censor.shape, censor.points), (engine::RegionShape::Polygon, vec![[0.0, 0.0], [1.0, 0.2], [0.5, 1.0]]));
     let now = revision(&added);
     let refused = |session: &mut FileSession, params: serde_json::Value| call_err(session, "censor_add", params).code;

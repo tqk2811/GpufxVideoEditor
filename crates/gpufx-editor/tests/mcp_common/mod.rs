@@ -49,12 +49,150 @@ pub fn call(session: &mut dyn EditorSession, tool: &str, arguments: Value) -> Re
     session.call(definition.request(arguments)?)
 }
 
+/// The layer project of the session, as project_get gives it.
+pub fn layers_of(session: &mut dyn EditorSession) -> engine::layer::LayerProject {
+    let value = call(session, "project_get", json!({})).expect("project_get");
+    engine::layer::LayerProject::from_json(&value["project"].to_string()).expect("a layer project")
+}
+
+/// The editor's flat view of the session's project: the tracks of clips the tests written before
+/// the layer model (phase 6) count by.
+pub fn view_of(session: &mut dyn EditorSession) -> engine::Project {
+    layers_of(session).view()
+}
+
+/// The tools whose `track` names an existing track.
+const TRACK_TOOLS: [&str; 8] = ["clip_add", "clip_move", "track_set_locked", "track_set_hidden", "text_add", "subtitle_add_words", "subtitle_set_style", "subtitle_export_srt"];
+
+/// `{layer, clip}` or `{audio_track, clip}` of clip `clip` of track `track` of the flat view.
+pub fn clip_address(view: &engine::Project, track: usize, clip: usize) -> Value {
+    let Some(flat) = view.tracks.get(track) else {
+        return json!({"layer": u32::MAX, "clip": clip});
+    };
+    match (flat.origin.0, flat.clips.get(clip).and_then(|shown| shown.origin.0)) {
+        (_, Some((layer, index))) => json!({"layer": layer, "clip": index}),
+        (Some(engine::TrackRef::Audio(a)), None) => json!({"audio_track": a, "clip": clip}),
+        // A clip the view does not have: past the clips of a layer of that track, or a layer id
+        // no project has, so the tool says which.
+        _ => match flat.clips.last().and_then(|shown| shown.origin.0) {
+            Some((layer, index)) => json!({"layer": layer, "clip": index + 1 + clip}),
+            None => json!({"layer": u32::MAX, "clip": clip}),
+        },
+    }
+}
+
+/// `{parent, index}` or `{audio_track}` of track `track` of the flat view.
+pub fn track_address(view: &engine::Project, track: usize) -> Value {
+    match view.tracks.get(track).and_then(|flat| flat.origin.0) {
+        Some(engine::TrackRef::Picture { parent, index }) => json!({"parent": parent, "index": index}),
+        Some(engine::TrackRef::Audio(a)) => json!({"audio_track": a}),
+        None => json!({"parent": null, "index": u32::MAX}),
+    }
+}
+
+fn flat_clips_to_layers(view: &engine::Project, value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|item| flat_clips_to_layers(view, item)),
+        Value::Object(object) => {
+            let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            if keys == ["clip", "track"] {
+                if let (Some(t), Some(c)) = (object["track"].as_u64(), object["clip"].as_u64()) {
+                    *value = clip_address(view, t as usize, c as usize);
+                    return;
+                }
+            }
+            object.values_mut().for_each(|item| flat_clips_to_layers(view, item));
+        }
+        _ => {}
+    }
+}
+
+fn layer_clips_to_flat(view: &engine::Project, value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|item| layer_clips_to_flat(view, item)),
+        Value::Object(object) => {
+            let found = match (object.get("layer").and_then(Value::as_u64), object.get("audio_track").and_then(Value::as_u64), object.get("clip").and_then(Value::as_u64)) {
+                (Some(layer), None, Some(clip)) => view.tracks.iter().enumerate().find_map(|(t, track)| track.clips.iter().position(|shown| shown.origin.0 == Some((engine::layer::LayerId(layer), clip as usize))).map(|c| (t, c))),
+                (None, Some(a), Some(clip)) => view.tracks.iter().position(|track| track.origin.0 == Some(engine::TrackRef::Audio(a as usize))).map(|t| (t, clip as usize)),
+                _ => None,
+            };
+            if let Some((t, c)) = found {
+                object.remove("layer");
+                object.remove("audio_track");
+                object.insert("track".to_owned(), json!(t));
+                object.insert("clip".to_owned(), json!(c));
+            }
+            if let Some(track) = object.get("track").filter(|track| track.is_object()) {
+                let flat = view.tracks.iter().position(|shown| match (shown.origin.0, track.get("index").and_then(Value::as_u64), track.get("audio_track").and_then(Value::as_u64)) {
+                    (Some(engine::TrackRef::Picture { parent, index }), Some(i), None) => index == i as usize && parent.map(|id| id.0) == track["parent"].as_u64(),
+                    (Some(engine::TrackRef::Audio(a)), None, Some(i)) => a == i as usize,
+                    _ => false,
+                });
+                if let Some(flat) = flat {
+                    object.insert("track".to_owned(), json!(flat));
+                }
+            }
+            object.values_mut().for_each(|item| layer_clips_to_flat(view, item));
+        }
+        _ => {}
+    }
+}
+
+/// [`call`] for tests written before the layer model with flat addresses (`{track, clip}` and
+/// track indexes of the editor's flat view): it turns them into the layer addresses the tools take
+/// (`{layer, clip}`, `{audio_track, clip}`, `{parent, index}`, `after`), as an agent reading
+/// project_get would, and the addresses of the answer back. Tests of the layer tools call [`call`].
+pub fn call_flat(session: &mut dyn EditorSession, tool: &str, mut arguments: Value) -> Result<Value, AgentError> {
+    // A sound track has a tool of its own.
+    let mut tool = tool;
+    if tool == "track_add" && arguments["kind"] == json!("audio") {
+        tool = "audio_track_add";
+        if let Some(object) = arguments.as_object_mut() {
+            object.remove("kind");
+        }
+    }
+    let needs_view = arguments.to_string().contains("\"track\"");
+    // template_save names its slots by flat place until the template phase of the layer model.
+    if needs_view && tool != "project_get" && tool != "template_save" {
+        let view = view_of(session);
+        if let Some(object) = arguments.as_object_mut() {
+            if tool.starts_with("transition_") {
+                if let (Some(t), Some(c)) = (object.get("track").and_then(Value::as_u64), object.get("after_clip").and_then(Value::as_u64)) {
+                    object.remove("track");
+                    object.remove("after_clip");
+                    object.insert("after".to_owned(), clip_address(&view, t as usize, c as usize));
+                }
+            }
+            if TRACK_TOOLS.contains(&tool) {
+                if let Some(t) = object.get("track").and_then(Value::as_u64) {
+                    object.insert("track".to_owned(), track_address(&view, t as usize));
+                }
+            }
+        }
+        flat_clips_to_layers(&view, &mut arguments);
+    }
+    let mut result = call(session, tool, arguments)?;
+    let view = view_of(session);
+    if tool == "project_get" {
+        // The flat view, in the shape these tests read.
+        result["project"] = serde_json::to_value(&view).expect("a flat view");
+    } else {
+        if tool == "audio_track_add" {
+            let a = result["audio_track"].as_u64().expect("an audio track") as usize;
+            result["track"] = json!(view.tracks.iter().position(|track| track.origin.0 == Some(engine::TrackRef::Audio(a))).expect("in the view"));
+        }
+        layer_clips_to_flat(&view, &mut result);
+    }
+    Ok(result)
+}
+
 pub fn call_ok(session: &mut dyn EditorSession, tool: &str, arguments: Value) -> Value {
-    call(session, tool, arguments.clone()).unwrap_or_else(|error| panic!("{tool} {arguments}: {error:?}"))
+    call_flat(session, tool, arguments.clone()).unwrap_or_else(|error| panic!("{tool} {arguments}: {error:?}"))
 }
 
 pub fn call_err(session: &mut dyn EditorSession, tool: &str, arguments: Value) -> AgentError {
-    call(session, tool, arguments.clone()).expect_err(&format!("{tool} {arguments} must fail"))
+    call_flat(session, tool, arguments.clone()).expect_err(&format!("{tool} {arguments} must fail"))
 }
 
 pub fn revision(value: &Value) -> u64 {

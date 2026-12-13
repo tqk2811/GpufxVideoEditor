@@ -347,3 +347,10 @@ Lựa chọn tạm của giai đoạn 2 (tạm, chờ user duyệt), chi tiết 
 - Layer chữ `auto_size` và layer phụ đề tạm lấy khung bằng khung cha (chưa đo hộp chữ lớn nhất, quyết định 23, 24); chữ chưa vẽ sắc theo scale layer. (tạm, chờ user duyệt)
 - Lock trên nhóm bị từ chối (nhóm không có clip để đọc vật thể). (tạm, chờ user duyệt)
 - `CensorContent.aspect` chưa bỏ (render layer không dùng nó; bỏ cùng editor ở giai đoạn 5). (tạm, chờ user duyệt)
+
+Lựa chọn tạm của giai đoạn 6 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Khung nhìn phẳng của editor" và [McpRules-vi.md](../designs/McpRules-vi.md):
+
+- Editor giữ `LayerProject` trong lịch sử undo; timeline/inspector/overlay và lệnh phẳng cũ vẫn chạy trên khung nhìn phẳng dẫn xuất, mỗi clip/track của khung nhìn nhớ nó hiện gì (`ClipOrigin`, `TrackOrigin`), và `LayerProject::apply_flat` ghi đúng phần đã sửa vào layer gốc (không còn lưu qua `from_flat`). Sửa không ghi trung thực được thì từ chối (`layer_view_refused`). Trộn âm thanh vẫn chạy trên khung nhìn phẳng. (tạm, chờ user duyệt)
+- Track rỗng nhớ kiểu và vị trí trong khung nhìn chỉ trong phiên (`ViewHint`, không lưu file). (tạm, chờ user duyệt)
+- Câu phụ đề không có chỗ đặt riêng: sửa placement một câu trong khung nhìn không được ghi. (tạm, chờ user duyệt)
+- MCP: clip âm thanh `{audio_track, clip}`; giữ `track_add` cho track hình rỗng bên cạnh `audio_track_add`; `clip_set_path`/`clip_follow_set`/`clip_lock_set` tác động layer chứa clip; `template_save` giữ `slots` theo `{track, clip}` tới giai đoạn 7; thêm mã lỗi `group_refused`, `transition_in_the_way`, `outside_layer`, `no_pose`, `layer_view_refused`. (tạm, chờ user duyệt)

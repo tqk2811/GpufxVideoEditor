@@ -12,7 +12,7 @@ use engine::{clip_at, frame_count, frame_time, nearest_free_start, Clip, ClipKey
 use serde_json::{json, Map, Value};
 
 use super::image::encode_png;
-use super::protocol::{AgentEdit, AgentError, AgentRequest, AgentResult, CaptureTarget, ClipRef};
+use super::protocol::{AgentEdit, AgentError, AgentRequest, AgentResult, CaptureTarget, ClipRef, TrackAddr};
 use super::text::{animation_list, apply_animation_patch, apply_patch, check_font_pack, font_list, patched_animation, styled_base, subtitle_style};
 use crate::beats::BeatStatus;
 use crate::editor::read_subtitle_file;
@@ -338,9 +338,9 @@ fn clip_json(key: Option<ClipKey>) -> Value {
 
 /// The start a move lands on, as [`engine::move_clip`] works it out.
 fn landing_start(project: &Project, clip: ClipRef, track: usize, start: Time) -> Option<Time> {
-    let moved = project.tracks.get(clip.track)?.clips.get(clip.clip)?;
+    let moved = project.tracks.get(clip.track())?.clips.get(clip.clip())?;
     let target = project.tracks.get(track)?;
-    nearest_free_start(target, (track == clip.track).then_some(clip.clip), moved.duration, start)
+    nearest_free_start(target, (track == clip.track()).then_some(clip.clip()), moved.duration, start)
 }
 
 /// The clip of a `clip_add`, checked against what the track plays.
@@ -412,7 +412,7 @@ fn current_clip(project: &Project, clip: ClipRef) -> Result<&Clip, engine::EditE
 /// outside the limits the package states for it.
 fn check_keyframe_target(state: &EditorState, clip: ClipRef, target: &KeyframeTarget, value: Option<f64>) -> Result<(), AgentError> {
     let KeyframeTarget::EffectParam { effect, param } = target else { return Ok(()) };
-    let package = state.project().tracks.get(clip.track).and_then(|track| track.clips.get(clip.clip)).and_then(|found| found.effects.get(*effect)).map(|found| found.package.as_str());
+    let package = state.project().tracks.get(clip.track()).and_then(|track| track.clips.get(clip.clip())).and_then(|found| found.effects.get(*effect)).map(|found| found.package.as_str());
     let Some(infos) = package.and_then(|package| state.catalog.params_of(package)) else { return Ok(()) };
     match infos.iter().find(|info| info.name == *param) {
         Some(info) if info.kind == ParamKind::Float && !crate::params::is_clip_clock(param) => match value {
@@ -426,16 +426,191 @@ fn check_keyframe_target(state: &EditorState, clip: ClipRef, target: &KeyframeTa
     }
 }
 
+/// The layer clip `clip` (a flat place after [`super::protocol::resolve_request`]) shows.
+fn layer_key(state: &EditorState, clip: ClipRef) -> Result<engine::layer_edit::ClipKey, AgentError> {
+    let key: ClipKey = clip.into();
+    let shown = state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).ok_or_else(|| AgentError::from_edit(&engine::EditError::ClipNotFound { key }))?;
+    let (layer, clip) = shown.origin.0.ok_or_else(|| AgentError::new("wrong_layer_kind", "a sound clip has no layer and no content"))?;
+    Ok(engine::layer_edit::ClipKey { layer, clip })
+}
+
+/// The new sticker layer of a censor or adjustment clip: on track `track` of `parent`, or on a
+/// new track on top of `parent`; framed by `placement` (with the width over height `aspect`, in
+/// pixels) when given. Answers its id and whether it is at the top level, where it changes nothing.
+fn add_sticker_layer(state: &mut EditorState, parent: Option<engine::layer::LayerId>, track: Option<usize>, clip: Clip, placement: Option<(engine::ClipPlacement, f64)>) -> Result<engine::layer::LayerId, AgentError> {
+    let output_aspect = state.project().output_aspect();
+    // The layer model checks the layer; the clip itself (its censor or effects) is checked as
+    // the flat model checks a clip, alone on a track that takes it.
+    let mut alone = state.project().clone();
+    alone.tracks = vec![engine::Track { origin: Default::default(), kind: if clip.is_adjustment() { TrackKind::Video } else { TrackKind::Sticker }, clips: vec![clip.clone()], transitions: Vec::new(), locked: false, hidden: false, subtitle: None }];
+    let errors = engine::validate(&alone, &engine::AcceptAll);
+    if !errors.is_empty() {
+        return Err(AgentError::from_edit(&engine::EditError::Invalid(errors)));
+    }
+    let mut id = None;
+    state
+        .apply_agent_layers(|layers| {
+            let (with_track, track) = match track {
+                Some(track) => (layers.clone(), track),
+                None => engine::layer_edit::add_track(layers, parent)?,
+            };
+            let (mut next, added) = engine::layer_edit::add_clip_layer(&with_track, engine::layer::LayerKind::Sticker, parent, track, clip, None)?;
+            if let Some((placement, aspect)) = placement {
+                let layer = engine::layer_edit::find_layer(&next, added).expect("just added").clone();
+                let height = placement.width * output_aspect / aspect.max(f64::MIN_POSITIVE);
+                let frame = engine::layer::LayerFrame { width: placement.width, aspect: Some(aspect), ..layer.frame };
+                let motion = engine::layer::LayerMotion { x: placement.x + placement.width / 2.0, y: placement.y + height / 2.0, ..layer.motion };
+                next = engine::layer_edit::set_layer_frame(&next, added, frame)?;
+                next = engine::layer_edit::set_layer_motion(&next, added, motion)?;
+            }
+            id = Some(added);
+            Ok(next)
+        })
+        .map_err(|error| AgentError::from_edit(&error))?;
+    Ok(id.expect("set by the command"))
+}
+
+/// Runs a command of the layer model on the layer of `layer` for an agent.
+fn layer_edit_of(state: &mut EditorState, command: impl FnOnce(&engine::layer::LayerProject) -> Result<engine::layer::LayerProject, engine::layer_edit::EditError>) -> Result<(), AgentError> {
+    state.apply_agent_layers(command).map_err(|error| AgentError::from_edit(&error))
+}
+
+fn layer_of(state: &EditorState, id: engine::layer::LayerId) -> Result<engine::layer::Layer, AgentError> {
+    engine::layer_edit::find_layer(state.layers(), id).cloned().ok_or_else(|| AgentError::from_edit(&engine::layer_edit::EditError::LayerNotFound { id }.into()))
+}
+
 fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<MediaProbe, AgentError>>, animation: Option<AnimationTiming>) -> Result<Value, AgentError> {
     let refused = |error: engine::EditError| AgentError::from_edit(&error);
     let mut result = Map::new();
     match edit {
-        AgentEdit::TrackAdd { kind } => {
-            state.apply_agent_command(|project| engine::add_track(project, kind)).map_err(refused)?;
-            result.insert("track".to_owned(), json!(state.project().tracks.len() - 1));
+        AgentEdit::AudioTrackAdd => {
+            let mut added = 0;
+            layer_edit_of(state, |layers| {
+                let (next, index) = engine::layer_edit::add_audio_track(layers)?;
+                added = index;
+                Ok(next)
+            })?;
+            result.insert("audio_track".to_owned(), json!(added));
         }
-        AgentEdit::TrackSetLocked { track, locked } => state.set_track_locked(track, locked).map_err(refused)?,
-        AgentEdit::TrackSetHidden { track, hidden } => state.apply_agent_command(|project| engine::set_track_hidden(project, track, hidden)).map_err(refused)?,
+        AgentEdit::TrackAdd { kind, parent } => {
+            if kind == TrackKind::Audio {
+                return Err(AgentError::new("invalid_params", "a sound track is added with audio_track_add"));
+            }
+            match parent {
+                None => state.apply_agent_command(|project| engine::add_track(project, kind)).map_err(refused)?,
+                Some(_) => layer_edit_of(state, |layers| engine::layer_edit::add_track(layers, parent).map(|(next, _)| next))?,
+            }
+            let tracks = match parent {
+                None => state.layers().tracks.len(),
+                Some(id) => layer_of(state, id)?.tracks.len(),
+            };
+            result.insert("track".to_owned(), json!({"parent": parent, "index": tracks - 1}));
+        }
+        AgentEdit::LayerAdd { kind, parent, track, start, duration, name } => {
+            let mut added = None;
+            layer_edit_of(state, |layers| {
+                let (with_track, track) = match track {
+                    Some(track) => (layers.clone(), track),
+                    None => engine::layer_edit::add_track(layers, parent)?,
+                };
+                let (mut next, id) = engine::layer_edit::add_layer(&with_track, kind, parent, track, start, duration)?;
+                if let Some(name) = name {
+                    if let Some(layer) = engine::layer_edit::walk_mut(&mut next.tracks, id) {
+                        layer.name = Some(name);
+                    }
+                    next = engine::layer_edit::set_layer_frame(&next, id, engine::layer_edit::find_layer(&next, id).expect("just added").frame.clone())?;
+                }
+                added = Some((id, track));
+                Ok(next)
+            })?;
+            let (id, track) = added.expect("set by the command");
+            result.insert("layer".to_owned(), json!(id));
+            result.insert("track".to_owned(), json!({"parent": parent, "index": track}));
+        }
+        AgentEdit::LayerRemove { layer } => layer_edit_of(state, |layers| engine::layer_edit::remove_layer(layers, layer))?,
+        AgentEdit::LayerMove { layer, parent, track, start } => {
+            if track.is_none() && start.is_none() {
+                return Err(AgentError::new("invalid_params", "give track, start or both"));
+            }
+            layer_edit_of(state, |layers| {
+                let moved = match track {
+                    Some(track) => engine::layer_edit::move_layer(layers, layer, parent, track)?,
+                    None => layers.clone(),
+                };
+                match start {
+                    Some(start) => engine::layer_edit::move_layer_time(&moved, layer, start, None),
+                    None => Ok(moved),
+                }
+            })?;
+        }
+        AgentEdit::LayerGroup { layers: ids } => {
+            let mut group = None;
+            layer_edit_of(state, |layers| {
+                let (next, id) = engine::layer_edit::group_layers(layers, &ids)?;
+                group = Some(id);
+                Ok(next)
+            })?;
+            result.insert("layer".to_owned(), json!(group));
+        }
+        AgentEdit::LayerUngroup { layer } => layer_edit_of(state, |layers| engine::layer_edit::ungroup(layers, layer))?,
+        AgentEdit::LayerSetFrame { layer, width, aspect, auto_size, padding } => {
+            let mut frame = layer_of(state, layer)?.frame;
+            frame.width = width.unwrap_or(frame.width);
+            frame.aspect = aspect.unwrap_or(frame.aspect);
+            frame.auto_size = auto_size.unwrap_or(frame.auto_size);
+            frame.padding = padding.unwrap_or(frame.padding);
+            layer_edit_of(state, |layers| engine::layer_edit::set_layer_frame(layers, layer, frame))?;
+        }
+        AgentEdit::LayerSetTransform { layer, x, y, scale, rotation, skew_x, skew_y, anchor, opacity } => {
+            let mut motion = layer_of(state, layer)?.motion;
+            motion.x = x.unwrap_or(motion.x);
+            motion.y = y.unwrap_or(motion.y);
+            motion.scale = scale.unwrap_or(motion.scale);
+            motion.rotation = rotation.unwrap_or(motion.rotation);
+            motion.skew_x = skew_x.unwrap_or(motion.skew_x);
+            motion.skew_y = skew_y.unwrap_or(motion.skew_y);
+            motion.anchor = anchor.unwrap_or(motion.anchor);
+            motion.opacity = opacity.unwrap_or(motion.opacity);
+            layer_edit_of(state, |layers| engine::layer_edit::set_layer_motion(layers, layer, motion))?;
+        }
+        AgentEdit::LayerKeyframeSet { layer, property, at, value, easing } => layer_edit_of(state, |layers| engine::layer_edit::set_layer_keyframe(layers, layer, property, at, value, easing))?,
+        AgentEdit::LayerKeyframeRemove { layer, property, at } => layer_edit_of(state, |layers| engine::layer_edit::remove_layer_keyframe(layers, layer, property, at))?,
+        AgentEdit::LayerSetPath { layer, path } => {
+            // Every equation of a layer path, the frame ones too.
+            if let Some((field, problem)) = path.as_ref().and_then(|path| path.problems().into_iter().next()) {
+                return Err(AgentError::new("invalid_expression", format!("path {}: {problem}", field.name())));
+            }
+            layer_edit_of(state, |layers| engine::layer_edit::set_layer_path(layers, layer, path))?
+        }
+        AgentEdit::LayerFollowSet { layer, link, ref_layer, ref_clip, offset, follow_distance_scale, perspective } => {
+            let follow = engine::layer::LayerFollow { link, ref_layer, ref_clip, offset, follow_distance_scale, perspective };
+            layer_edit_of(state, |layers| engine::layer_edit::set_layer_follow(layers, layer, Some(follow)))?
+        }
+        AgentEdit::LayerFollowClear { layer } => layer_edit_of(state, |layers| engine::layer_edit::set_layer_follow(layers, layer, None))?,
+        AgentEdit::ClipSetContent { clip, fit, pan, zoom, rotation, opacity, crop } => {
+            let key = layer_key(state, clip)?;
+            let mut content = layer_of(state, key.layer)?.clips.get(key.clip).map(|held| held.content.clone()).unwrap_or_default();
+            content.fit = fit.unwrap_or(content.fit);
+            content.pan = pan.unwrap_or(content.pan);
+            content.zoom = zoom.unwrap_or(content.zoom);
+            content.rotation = rotation.unwrap_or(content.rotation);
+            content.opacity = opacity.unwrap_or(content.opacity);
+            content.crop = crop.unwrap_or(content.crop);
+            layer_edit_of(state, |layers| engine::layer_edit::set_clip_content(layers, key, content))?;
+        }
+        AgentEdit::ContentKeyframeSet { clip, property, at, value, easing } => {
+            let key = layer_key(state, clip)?;
+            layer_edit_of(state, |layers| engine::layer_edit::set_content_keyframe(layers, key, property, at, value, easing))?
+        }
+        AgentEdit::ContentKeyframeRemove { clip, property, at } => {
+            let key = layer_key(state, clip)?;
+            layer_edit_of(state, |layers| engine::layer_edit::remove_content_keyframe(layers, key, property, at))?
+        }
+        AgentEdit::TrackSetLocked { track, locked } => state.set_track_locked(track.flat(), locked).map_err(refused)?,
+        AgentEdit::TrackSetHidden { track, hidden } => {
+            let track = track.flat();
+            state.apply_agent_command(|project| engine::set_track_hidden(project, track, hidden)).map_err(refused)?
+        }
         AgentEdit::ProjectSetOutput { width, height, frame_rate } => {
             if width.is_none() && height.is_none() && frame_rate.is_none() {
                 return Err(AgentError::new("invalid_params", "give at least one of width, height and frame_rate"));
@@ -461,11 +636,13 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             result.insert("output".to_owned(), json!({"width": output.width, "height": output.height, "frame_rate": output.frame_rate}));
         }
         AgentEdit::ClipAdd { track, source, start, source_in, duration, speed } => {
+            let track = track.flat();
             let clip = added_clip(state, track, &source, start, source_in, duration, speed, probe, animation)?;
             state.apply_agent_command(|project| engine::add_clip(project, track, clip)).map_err(refused)?;
             result.insert("clip".to_owned(), clip_json(clip_at(state.project(), track, start)));
         }
         AgentEdit::TextAdd { track, start, duration, content, style } => {
+            let track = track.map(TrackAddr::flat);
             if duration <= Time::ZERO {
                 return Err(AgentError::new("invalid_params", "duration must be above 0"));
             }
@@ -508,15 +685,15 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 return Err(AgentError::new("invalid_params", "give at least one field to change"));
             }
             let key = ClipKey::from(clip);
-            let found = state.project().tracks.get(clip.track).ok_or(engine::EditError::TrackNotFound { track: clip.track }).and_then(|track| track.clips.get(clip.clip).ok_or(engine::EditError::ClipNotFound { key })).map_err(|error| AgentError::from_edit(&error))?;
+            let found = state.project().tracks.get(clip.track()).ok_or(engine::EditError::TrackNotFound { track: clip.track() }).and_then(|track| track.clips.get(clip.clip()).ok_or(engine::EditError::ClipNotFound { key })).map_err(|error| AgentError::from_edit(&error))?;
             let Some(old) = found.text.as_ref() else { return Err(AgentError::from_edit(&engine::EditError::NotText { key })) };
             let styled = styled_base(&state.text_style_library, &available_families(), &state.font_library.fonts, patch.style_id.as_deref(), old, &found.animation)?;
             check_font_pack(&state.font_paths, patch.font.as_ref())?;
             let mut text = apply_patch(&styled.text, &patch)?;
             // A cue of a subtitle track given a style of its own keeps it when the track's changes.
             // The track's own style is not a style of its own.
-            if let Some(style_id) = patch.style_id.as_deref().filter(|_| state.project().tracks[clip.track].is_subtitle()) {
-                let track_style = state.project().tracks[clip.track].subtitle.as_ref().and_then(|subtitle| subtitle.style.as_deref());
+            if let Some(style_id) = patch.style_id.as_deref().filter(|_| state.project().tracks[clip.track()].is_subtitle()) {
+                let track_style = state.project().tracks[clip.track()].subtitle.as_ref().and_then(|subtitle| subtitle.style.as_deref());
                 text.own_style = !track_style.is_some_and(|own| own.eq_ignore_ascii_case(style_id));
             }
             let animation = apply_animation_patch(&state.clip_animation_library, AnimatedClipKind::of(found), &styled.animation, &patch)?.unwrap_or(styled.animation);
@@ -539,10 +716,10 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         }
         AgentEdit::ClipSetAnimation { clip, animation } => {
             let key = ClipKey::from(clip);
-            let track = state.project().tracks.get(clip.track).ok_or(engine::EditError::TrackNotFound { track: clip.track }).map_err(|error| AgentError::from_edit(&error))?;
-            let found = track.clips.get(clip.clip).ok_or(engine::EditError::ClipNotFound { key }).map_err(|error| AgentError::from_edit(&error))?;
+            let track = state.project().tracks.get(clip.track()).ok_or(engine::EditError::TrackNotFound { track: clip.track() }).map_err(|error| AgentError::from_edit(&error))?;
+            let found = track.clips.get(clip.clip()).ok_or(engine::EditError::ClipNotFound { key }).map_err(|error| AgentError::from_edit(&error))?;
             if track.is_audio() {
-                return Err(AgentError::new("invalid_params", format!("track {} is an audio track: its clips have no picture to animate", clip.track)));
+                return Err(AgentError::new("invalid_params", format!("track {} is an audio track: its clips have no picture to animate", clip.track())));
             }
             let next = patched_animation(&state.clip_animation_library, AnimatedClipKind::of(found), &found.animation, &animation)?;
             let mut removed = Vec::new();
@@ -556,10 +733,11 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 .map_err(refused)?;
             result.insert("clip".to_owned(), json!(clip));
             // A hold takes the transition of its cut away; say which.
-            let removed: Vec<Value> = removed.iter().map(|tr| json!({"track": clip.track, "after_clip": tr.after_clip, "package": tr.package})).collect();
+            let removed: Vec<Value> = removed.iter().map(|tr| json!({"track": clip.track(), "after_clip": tr.after_clip, "package": tr.package})).collect();
             result.insert("removed_transitions".to_owned(), Value::Array(removed));
         }
         AgentEdit::ClipMove { clip, track, start } => {
+            let track = track.flat();
             let landing = landing_start(state.project(), clip, track, start);
             state.apply_agent_command(|project| engine::move_clip(project, clip.into(), track, start)).map_err(refused)?;
             result.insert("clip".to_owned(), clip_json(landing.and_then(|start| clip_at(state.project(), track, start))));
@@ -575,7 +753,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         }
         AgentEdit::ClipSplit { clip, at } => {
             state.apply_agent_command(|project| engine::split_clip(project, clip.into(), at)).map_err(refused)?;
-            result.insert("clip".to_owned(), json!(ClipRef { track: clip.track, clip: clip.clip + 1 }));
+            result.insert("clip".to_owned(), json!(ClipRef::Flat { track: clip.track(), clip: clip.clip() + 1 }));
         }
         AgentEdit::ClipDelete { clip } => state.apply_agent_command(|project| engine::delete_clip(project, clip.into())).map_err(refused)?,
         AgentEdit::SubtitleImport { path, content, style_id } => {
@@ -601,6 +779,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             result.insert("warnings".to_owned(), Value::Array(warnings));
         }
         AgentEdit::SubtitleAddWords { track, style_id, segments, max_chars_per_line, max_words_per_clip } => {
+            let track = track.map(TrackAddr::flat);
             let style = match (style_id.as_deref(), track) {
                 (Some(style_id), _) => Some(subtitle_style(&state.text_style_library, &available_families(), style_id)?),
                 (None, Some(track)) => state.project().tracks.get(track).and_then(|target| target.subtitle.as_ref()).and_then(|subtitle| subtitle.style.as_deref()).and_then(|reference| state.text_style_library.find(reference)).cloned(),
@@ -646,6 +825,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             result.insert("adjusted".to_owned(), json!(made.adjusted));
         }
         AgentEdit::SubtitleSetStyle { track, style_id, all } => {
+            let track = track.flat();
             let style = subtitle_style(&state.text_style_library, &available_families(), &style_id)?;
             let target = state.project().tracks.get(track).ok_or(engine::EditError::TrackNotFound { track }).map_err(|error| AgentError::from_edit(&error))?;
             if !target.is_subtitle() {
@@ -663,33 +843,24 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             state.apply_agent_command(|project| engine::add_effect(project, clip.into(), Effect { package, params, keyframes: Default::default(), region: None })).map_err(refused)?
         }
         AgentEdit::EffectRemove { clip, effect } => state.apply_agent_command(|project| engine::remove_effect(project, clip.into(), effect)).map_err(refused)?,
-        AgentEdit::CensorAdd { track, start, duration, placement, censor } => {
+        AgentEdit::CensorAdd { parent, track, start, duration, placement, censor } => {
             let placement = placement.unwrap_or_else(|| crate::editor::censor_placement(state.output_pixels(), &censor));
-            let (track, new_track) = match track {
-                Some(track) => (track, false),
-                None => match choose_track(state.project(), TrackKind::Sticker, duration, start) {
-                    TrackChoice::Existing(track) => (track, false),
-                    TrackChoice::New => (state.project().tracks.len(), true),
-                },
-            };
-            state
-                .apply_agent_command(|project| {
-                    let with_track = if new_track { engine::add_track(project, TrackKind::Sticker)? } else { project.clone() };
-                    engine::add_censor_clip(&with_track, track, start, duration, censor, Some(placement))
-                })
-                .map_err(refused)?;
-            result.insert("clip".to_owned(), clip_json(clip_at(state.project(), track, start)));
+            let aspect = censor.aspect;
+            let clip = engine::censor_clip(start, duration, censor, None);
+            let id = add_sticker_layer(state, parent, track, clip, Some((placement, aspect)))?;
+            result.insert("layer".to_owned(), json!(id));
+            result.insert("clip".to_owned(), json!({"layer": id, "clip": 0}));
+            if parent.is_none() {
+                result.insert("warnings".to_owned(), json!(["no_effect"]));
+            }
         }
-        AgentEdit::AdjustmentAdd { track, start, duration } => {
-            let named = track.or_else(|| crate::editor::adjustment_track(state.project(), start, duration));
-            let track = named.unwrap_or(state.project().tracks.len());
-            state
-                .apply_agent_command(|project| {
-                    let with_track = if named.is_none() { engine::add_track(project, TrackKind::Video)? } else { project.clone() };
-                    engine::add_adjustment_clip(&with_track, track, start, duration)
-                })
-                .map_err(refused)?;
-            result.insert("clip".to_owned(), clip_json(clip_at(state.project(), track, start)));
+        AgentEdit::AdjustmentAdd { parent, track, start, duration } => {
+            let id = add_sticker_layer(state, parent, track, engine::adjustment_clip(start, duration), None)?;
+            result.insert("layer".to_owned(), json!(id));
+            result.insert("clip".to_owned(), json!({"layer": id, "clip": 0}));
+            if parent.is_none() {
+                result.insert("warnings".to_owned(), json!(["no_effect"]));
+            }
         }
         AgentEdit::ClipFollowSet { clip, track_id, reference, at, follow_scale, follow_distance_scale, follow_rotation, smooth, perspective } => state
             .apply_agent_command(|project| {
@@ -697,7 +868,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 let at = at.unwrap_or(shown.start);
                 let anchor_source_time = shown.source_time_at(at.saturating_sub(shown.start)).max(Time::ZERO);
                 let link = engine::TrackLink { track_id, anchor_source_time, follow_scale, follow_rotation, smooth };
-                engine::set_follow(project, clip.into(), Some(engine::Follow { link, ref_track: reference.track, ref_clip: reference.clip, offset: [0.0, 0.0], perspective, follow_distance_scale }))
+                engine::set_follow(project, clip.into(), Some(engine::Follow { link, ref_track: reference.track(), ref_clip: reference.clip(), offset: [0.0, 0.0], perspective, follow_distance_scale }))
             })
             .map_err(refused)?,
         AgentEdit::ClipFollowClear { clip } => state.apply_agent_command(|project| engine::set_follow(project, clip.into(), None)).map_err(refused)?,
@@ -777,9 +948,12 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let options = engine::ReframeOptions::new(aspect.ratio());
             let output = &state.project().output;
             let size = set_output.unwrap_or_else(|| crate::track_edit::reframe_sets_output_by_default(state.project())).then(|| engine::reframe::output_size_for(output.width, output.height, aspect.ratio()));
-            state.apply_agent_command(|project| engine::auto_reframe(project, clip.into(), track_id, &options, size)).map_err(refused)?
+            // The crop window moves the content inside the frame of the layer (layer model).
+            let key = layer_key(state, clip)?;
+            layer_edit_of(state, |layers| engine::layer_edit::auto_reframe_content(layers, key, track_id, &options, size))?
         }
-        AgentEdit::TransitionAdd { track, after_clip, package, duration, params } => {
+        AgentEdit::TransitionAdd { after, package, duration, params } => {
+            let ClipKey { track, clip: after_clip } = after.into();
             let transition = Transition { after_clip, package, duration: duration.unwrap_or(DEFAULT_TRANSITION_DURATION), params };
             let mut released = Vec::new();
             state
@@ -797,7 +971,10 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 .collect();
             result.insert("released_holds".to_owned(), Value::Array(released));
         }
-        AgentEdit::TransitionRemove { track, after_clip } => state.apply_agent_command(|project| engine::remove_transition(project, track, after_clip)).map_err(refused)?,
+        AgentEdit::TransitionRemove { after } => {
+            let ClipKey { track, clip: after_clip } = after.into();
+            state.apply_agent_command(|project| engine::remove_transition(project, track, after_clip)).map_err(refused)?
+        }
         AgentEdit::ClipSetSpeed { clip, speed } => {
             check_speed(speed)?;
             state.apply_agent_command(|project| engine::set_speed(project, clip.into(), speed)).map_err(refused)?;
@@ -850,8 +1027,8 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 .map_err(refused)?;
         }
         AgentEdit::ClipSetMatte { clip, model, threshold, feather, edge, invert, temporal } => {
-            if state.project().tracks.get(clip.track).is_some_and(|track| !track.kind.shows_picture()) {
-                return Err(AgentError::new("no_picture", format!("track {} shows no picture, so its clips have no background to remove", clip.track)));
+            if state.project().tracks.get(clip.track()).is_some_and(|track| !track.kind.shows_picture()) {
+                return Err(AgentError::new("no_picture", format!("track {} shows no picture, so its clips have no background to remove", clip.track())));
             }
             let max = engine::MAX_MATTE_PIXELS;
             for (name, value, range) in [("threshold", threshold, 0.0..=1.0), ("feather", feather, 0.0..=max), ("edge", edge, -max..=max), ("temporal", temporal.map(f64::from), 0.0..=f64::from(engine::MAX_MATTE_TEMPORAL))] {
@@ -881,16 +1058,18 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             state.apply_agent_command(|project| engine::set_motion_path(project, clip.into(), path)).map_err(refused)?;
         }
         AgentEdit::ClipKenBurns { clip, preset, strength, seed } => {
-            let key: ClipKey = clip.into();
-            let (output_aspect, source_aspect, own_seed) = {
+            let flat: ClipKey = clip.into();
+            let (source_aspect, own_seed) = {
                 let project = state.project();
-                let found = project.tracks.get(key.track).and_then(|track| track.clips.get(key.clip));
+                let found = project.tracks.get(flat.track).and_then(|track| track.clips.get(flat.clip));
                 match found {
-                    Some(found) => (f64::from(project.output.width) / f64::from(project.output.height), state.clip_aspect(found), engine::ken_burns_clip_seed(&found.source, found.start.ticks())),
-                    None => return Err(refused(engine::EditError::ClipNotFound { key })),
+                    Some(found) => (state.clip_aspect(found), engine::ken_burns_clip_seed(&found.source, found.start.ticks())),
+                    None => return Err(refused(engine::EditError::ClipNotFound { key: flat })),
                 }
             };
-            state.apply_agent_command(|project| engine::set_ken_burns(project, key, preset, strength, seed.unwrap_or(own_seed), output_aspect, source_aspect)).map_err(refused)?;
+            // Ken Burns moves the content inside the frame of the layer (layer model).
+            let key = layer_key(state, clip)?;
+            layer_edit_of(state, |layers| engine::layer_edit::set_content_ken_burns(layers, key, preset, strength, seed.unwrap_or(own_seed), source_aspect))?;
         }
         AgentEdit::ClipSetVoice { clip, semitones, audio_filter } => {
             if let Some(semitones) = semitones.filter(|semitones| !(-engine::MAX_PITCH_SEMITONES..=engine::MAX_PITCH_SEMITONES).contains(semitones)) {
@@ -920,21 +1099,6 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let table = state.audio_filter_library.table();
             state.apply_agent_command(|project| engine::set_audio_filter_params(project, clip.into(), params.clone(), &table)).map_err(refused)?;
         }
-        AgentEdit::ClipSetTransform { clip, placement, opacity, rotation } => state
-            .apply_agent_command(|project| {
-                let mut next = project.clone();
-                if let Some(placement) = placement {
-                    next = engine::set_placement(&next, clip.into(), Some(placement))?;
-                }
-                if let Some(opacity) = opacity {
-                    next = engine::set_opacity(&next, clip.into(), opacity)?;
-                }
-                if let Some(rotation) = rotation {
-                    next = engine::set_rotation(&next, clip.into(), rotation)?;
-                }
-                Ok(next)
-            })
-            .map_err(refused)?,
         AgentEdit::KeyframeSet { clip, target, at, value, easing } => {
             check_keyframe_target(state, clip, &target, Some(value))?;
             state.apply_agent_command(|project| engine::set_keyframe(project, clip.into(), &target, at, value, easing)).map_err(refused)?
@@ -973,12 +1137,12 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         }
         AgentEdit::ClipBeatsClear { clip } => state.apply_agent_command(|project| engine::set_beats(project, clip.into(), engine::ClipBeats::default())).map_err(refused)?,
         AgentEdit::ClipsArrangeOnBeats { clip, every } => {
-            let beats = crate::beats::timeline_beats(state.project(), clip.track);
+            let beats = crate::beats::timeline_beats(state.project(), clip.track());
             if beats.is_empty() {
                 return Err(AgentError::new("invalid_params", "no clip of another track has beats: run beats_detect on a music clip first"));
             }
-            let count = state.project().tracks.get(clip.track).map_or(0, |track| track.clips.len().saturating_sub(clip.clip));
-            state.apply_agent_command(|project| engine::arrange_on_beats(project, clip.track, clip.clip, &beats, every.unwrap_or(1))).map_err(refused)?;
+            let count = state.project().tracks.get(clip.track()).map_or(0, |track| track.clips.len().saturating_sub(clip.clip()));
+            state.apply_agent_command(|project| engine::arrange_on_beats(project, clip.track(), clip.clip(), &beats, every.unwrap_or(1))).map_err(refused)?;
             result.insert("count".to_owned(), json!(count));
         }
     }
@@ -1024,11 +1188,11 @@ fn scenes_detect<H: AgentHost>(host: &mut H, expected: u64, clip: ClipRef, marke
     let wait = host.mode() == "file";
     let state = host.state();
     let found = current_clip(state.project(), clip).map_err(|error| AgentError::from_edit(&error))?.clone();
-    if found.is_still() || !state.project().tracks[clip.track].kind.shows_picture() {
-        return Err(AgentError::new("invalid_params", format!("track {}, clip {} is not a video clip", clip.track, clip.clip)));
+    if found.is_still() || !state.project().tracks[clip.track()].kind.shows_picture() {
+        return Err(AgentError::new("invalid_params", format!("track {}, clip {} is not a video clip", clip.track(), clip.clip())));
     }
-    if !markers_only && state.is_track_locked(clip.track) {
-        return Err(AgentError::from_edit(&engine::EditError::TrackLocked { track: clip.track }));
+    if !markers_only && state.is_track_locked(clip.track()) {
+        return Err(AgentError::from_edit(&engine::EditError::TrackLocked { track: clip.track() }));
     }
     let range = SceneRange { path: paths.video_decode_path(&found.source), from: found.source_in, to: found.source_end() };
     let begin = match state.scenes.status(&range) {
@@ -1080,10 +1244,10 @@ fn beats_detect<H: AgentHost>(host: &mut H, expected: u64, clip: ClipRef, retry:
     let state = host.state();
     let found = current_clip(state.project(), clip).map_err(|error| AgentError::from_edit(&error))?;
     if found.is_still() {
-        return Err(AgentError::new("invalid_params", format!("track {}, clip {} is a still or text, which has no sound", clip.track, clip.clip)));
+        return Err(AgentError::new("invalid_params", format!("track {}, clip {} is a still or text, which has no sound", clip.track(), clip.clip())));
     }
-    if state.is_track_locked(clip.track) {
-        return Err(AgentError::from_edit(&engine::EditError::TrackLocked { track: clip.track }));
+    if state.is_track_locked(clip.track()) {
+        return Err(AgentError::from_edit(&engine::EditError::TrackLocked { track: clip.track() }));
     }
     let source = found.source.clone();
     let path = paths.source_path(&source);
@@ -1169,8 +1333,8 @@ fn censor_faces<H: AgentHost>(host: &mut H, expected: u64, clip: ClipRef, shape:
     let wait = host.mode() == "file";
     let state = host.state();
     current_clip(state.project(), clip).map_err(|error| AgentError::from_edit(&error))?;
-    if state.is_track_locked(clip.track) {
-        return Err(AgentError::from_edit(&engine::EditError::TrackLocked { track: clip.track }));
+    if state.is_track_locked(clip.track()) {
+        return Err(AgentError::from_edit(&engine::EditError::TrackLocked { track: clip.track() }));
     }
     let defaults = crate::face_censor::FaceCensorStyle::default();
     let style = crate::face_censor::FaceCensorStyle { shape: shape.unwrap_or(defaults.shape), feather: feather.unwrap_or(defaults.feather), mode: mode.unwrap_or(defaults.mode) };
@@ -1179,7 +1343,7 @@ fn censor_faces<H: AgentHost>(host: &mut H, expected: u64, clip: ClipRef, shape:
     }
     let key: ClipKey = clip.into();
     if let Some(job) = state.faces.running_on(key) {
-        return Err(AgentError::new("busy", format!("the faces of track {}, clip {} are being found by job {job}", clip.track, clip.clip)));
+        return Err(AgentError::new("busy", format!("the faces of track {}, clip {} are being found by job {job}", clip.track(), clip.clip())));
     }
     let request = state.face_request(key, style).map_err(|message| AgentError::new("invalid_params", message))?;
     let path = paths.video_decode_path(&request.media_path);
@@ -1408,7 +1572,7 @@ pub fn recent_projects(file: Option<&Path>, limit: Option<usize>) -> Value {
     json!({"projects": projects, "total": list.entries().len()})
 }
 
-fn project_summary(project: &Project) -> Value {
+fn project_summary(project: &Project, layers: &engine::layer::LayerProject) -> Value {
     let frames = frame_count(project);
     let duration = project.tracks.iter().flat_map(|track| &track.clips).filter_map(Clip::end).max().unwrap_or(Time::ZERO);
     // Clips whose audio filter cannot play: silent, and an export refuses them.
@@ -1416,7 +1580,7 @@ fn project_summary(project: &Project) -> Value {
         .into_iter()
         .map(|problem| json!({"track": problem.track, "clip": problem.clip, "filter": problem.filter, "reason": problem.reason}))
         .collect();
-    json!({"project": project, "duration": duration, "frames": frames, "audio_filter_problems": audio_filter_problems})
+    json!({"project": layers, "duration": duration, "frames": frames, "audio_filter_problems": audio_filter_problems})
 }
 
 fn session_status<H: AgentHost>(host: &mut H) -> Value {
@@ -1517,6 +1681,12 @@ fn frame_capture<H: AgentHost>(host: &mut H, target: CaptureTarget, max_width: u
 /// Runs a prepared request against the host's state. `revision` is added to every object it answers.
 pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
     let Prepared { request, loaded, probe, animation, packages_problem, package_list, template } = prepared;
+    // The agent names clips and tracks by layer (see `ClipRef`, `TrackAddr`); the commands work on
+    // their places in the flat view.
+    let request = match super::protocol::resolve_request(host.state().project(), request) {
+        Ok(request) => request,
+        Err(error) => return Step::Done(with_revision(Err(error), host.state().revision())),
+    };
     let result = match request {
         AgentRequest::SessionStatus => Ok(session_status(host)),
         AgentRequest::ProjectNew { discard_changes } => replaceable(host, discard_changes).map(|()| {
@@ -1528,7 +1698,10 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
         }),
         AgentRequest::ProjectOpen { path, discard_changes } => project_open(host, &path, discard_changes, loaded),
         AgentRequest::ProjectSave { path, overwrite } => project_save(host, path.as_deref(), overwrite),
-        AgentRequest::ProjectGet => Ok(project_summary(host.state().project())),
+        AgentRequest::ProjectGet => {
+            let state = &*host.state();
+            Ok(project_summary(state.project(), state.layers()))
+        }
         AgentRequest::ProjectRecent { limit } => Ok(recent_projects(host.recent_file().as_deref(), limit)),
         AgentRequest::PackagesList { .. } => Ok(localized_list(package_list, host.state().language().code())),
         AgentRequest::InstalledPacks { kind } => match kind.as_deref().filter(|kind| PackTab::from_code(kind).is_none()) {
@@ -1549,7 +1722,7 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
             super::text::text_style_list(&state.text_style_library, kind.as_deref(), filter.as_deref().unwrap_or(""), limit, state.language().code())
         }
         AgentRequest::AssetList { kind, filter, limit } => asset_list(host.state(), kind.as_deref(), filter.as_deref().unwrap_or(""), limit),
-        AgentRequest::SubtitleExport { track, path, overwrite } => subtitle_export(host, track, path.as_deref(), overwrite),
+        AgentRequest::SubtitleExport { track, path, overwrite } => subtitle_export(host, track.flat(), path.as_deref(), overwrite),
         AgentRequest::MarkersList => Ok(markers_list(host.state().project())),
         AgentRequest::BeatsDetect { expected_revision, clip, retry } => beats_detect(host, expected_revision, clip, retry),
         AgentRequest::ScenesDetect { expected_revision, clip, markers_only, retry } => scenes_detect(host, expected_revision, clip, markers_only, retry),
@@ -1603,6 +1776,10 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
             Err(error) => Err(error),
         },
     };
+    let result = result.map(|mut value| {
+        super::protocol::to_layer_addresses(host.state().project(), &mut value);
+        value
+    });
     Step::Done(with_revision(result, host.state().revision()))
 }
 
@@ -1808,7 +1985,7 @@ mod tests {
         host.state.add_track(TrackKind::Audio);
         let project = engine::add_clip(host.state.project(), 0, new_clip(&path.to_string_lossy(), Time::ZERO, Time::from_ticks(8 * 90_000))).unwrap();
         host.state.replace_project(project, None);
-        let clip = ClipRef { track: 0, clip: 0 };
+        let clip = ClipRef::Flat { track: 0, clip: 0 };
         let first = host.run(AgentRequest::BeatsDetect { expected_revision: host.state.revision(), clip, retry: false }).expect("started");
         assert_eq!(first["state"], "running", "{first}");
         assert!(host.state.project().beats.is_empty(), "no edit while it runs");
@@ -1837,7 +2014,7 @@ mod tests {
         host.state.add_track(TrackKind::Audio);
         let project = engine::add_clip(host.state.project(), 0, new_clip(&path.to_string_lossy(), Time::ZERO, Time::from_ticks(90_000))).unwrap();
         host.state.replace_project(project, None);
-        let clip = ClipRef { track: 0, clip: 0 };
+        let clip = ClipRef::Flat { track: 0, clip: 0 };
         let started = std::time::Instant::now();
         let failed = loop {
             match host.run(AgentRequest::BeatsDetect { expected_revision: host.state.revision(), clip, retry: false }) {
@@ -1870,7 +2047,7 @@ mod tests {
         host.state.add_track(TrackKind::Audio);
         let project = engine::add_clip(host.state.project(), 0, new_clip(&path.to_string_lossy(), Time::ZERO, Time::from_ticks(8 * 90_000))).unwrap();
         host.state.replace_project(project, None);
-        let clip = ClipRef { track: 0, clip: 0 };
+        let clip = ClipRef::Flat { track: 0, clip: 0 };
         let started = std::time::Instant::now();
         while host.run(AgentRequest::BeatsDetect { expected_revision: host.state.revision(), clip, retry: false }).expect("polled")["state"] != "done" {
             assert!(started.elapsed() < std::time::Duration::from_secs(60), "detection hangs");
@@ -1899,7 +2076,7 @@ mod tests {
         let listed = host.run(AgentRequest::MarkersList).expect("list");
         // The clip plays source 1 to 3 s from 5 s: the beats at source 1 and 2 s.
         assert_eq!(listed["beats"][0]["beats"], json!([{"at": 450_000, "downbeat": false}, {"at": 540_000, "downbeat": true}]));
-        let clip = ClipRef { track: 0, clip: 0 };
+        let clip = ClipRef::Flat { track: 0, clip: 0 };
         let now = host.state.revision();
         host.run(AgentRequest::Edit { expected_revision: now, edit: AgentEdit::ClipBeatsClear { clip } }).expect("clear");
         assert!(host.state.project().beats.is_empty());
@@ -1983,7 +2160,7 @@ mod tests {
         host.state.toggle_keyframe(key, KeyframeTarget::Property(engine::ClipProperty::X), 0.2);
         let before = host.state.project().tracks[key.track].clips[key.clip].placement;
         let patch = super::super::protocol::TextPatch { style_id: Some("s/low".to_owned()), ..Default::default() };
-        let edit = AgentEdit::TextSet { clip: ClipRef { track: key.track, clip: key.clip }, patch };
+        let edit = AgentEdit::TextSet { clip: ClipRef::Flat { track: key.track, clip: key.clip }, patch };
         let revision = host.state.revision();
         host.run(AgentRequest::Edit { expected_revision: revision, edit }).expect("text_set");
         let clip = &host.state.project().tracks[key.track].clips[key.clip];
@@ -2005,7 +2182,7 @@ mod tests {
         let mut host = FakeHost::new("live");
         let (clips, _) = host.state.subtitle_clips("1\n00:00:01,000 --> 00:00:02,000\nOne\n", None);
         host.state.apply_agent_command(|project| engine::add_subtitle_track(project, engine::SubtitleTrack { style: None }, clips)).unwrap();
-        assert_eq!(code(host.run(AgentRequest::SubtitleExport { track: 0, path: Some(PathBuf::from("out.srt")), overwrite: false })), "invalid_params");
+        assert_eq!(code(host.run(AgentRequest::SubtitleExport { track: TrackAddr::Flat(0), path: Some(PathBuf::from("out.srt")), overwrite: false })), "invalid_params");
     }
 
     #[test]
@@ -2108,12 +2285,13 @@ mod tests {
             host.run(AgentRequest::Edit { expected_revision: revision, edit })
         };
         let censor = engine::CensorContent { mode: engine::CensorMode::Pixelate { block: 20.0 }, ..Default::default() };
-        let added = edit(&mut host, AgentEdit::CensorAdd { track: None, start: Time::ZERO, duration: Time::from_ticks(90_000), placement: None, censor }).expect("censor");
-        let censor_clip = ClipRef { track: added["clip"]["track"].as_u64().unwrap() as usize, clip: added["clip"]["clip"].as_u64().unwrap() as usize };
-        assert_eq!(host.state.project().tracks[censor_clip.track].kind, TrackKind::Sticker);
-        assert!(host.state.project().tracks[censor_clip.track].clips[0].placement.is_some(), "placed in the middle");
+        let added = edit(&mut host, AgentEdit::CensorAdd { parent: None, track: None, start: Time::ZERO, duration: Time::from_ticks(90_000), placement: None, censor }).expect("censor");
+        let censor_clip: ClipRef = serde_json::from_value(added["clip"].clone()).unwrap();
+        let censor_track = host.state.project().tracks.iter().position(|track| track.clips.iter().any(Clip::is_censor)).expect("a censor track");
+        assert_eq!(host.state.project().tracks[censor_track].kind, TrackKind::Sticker);
+        assert!(host.state.project().tracks[censor_track].clips[0].placement.is_some(), "placed in the middle");
 
-        let video = ClipRef { track: 0, clip: 0 };
+        let video = ClipRef::Flat { track: 0, clip: 0 };
         let sample = |at: i64, cx: f64| engine::TrackSample { source_time: Time::from_ticks(at), cx, cy: 0.5, w: 0.1, h: 0.1, angle: 0.0, confidence: 1.0, manual: true, quad: None };
         assert_eq!(code(edit(&mut host, AgentEdit::TrackSetSample { track_id: None, clip: None, sample: sample(0, 0.2) })), "invalid_params");
         let started = edit(&mut host, AgentEdit::TrackSetSample { track_id: None, clip: Some(video), sample: sample(0, 0.2) }).expect("new track");
@@ -2125,10 +2303,10 @@ mod tests {
         let follow = |track_id| AgentEdit::ClipFollowSet { clip: censor_clip, track_id, reference: video, at: None, follow_scale: false, follow_distance_scale: false, follow_rotation: false, smooth: 0.0, perspective: false };
         assert_eq!(code(edit(&mut host, follow(id + 5))), "invalid_project");
         edit(&mut host, follow(id)).expect("follow");
-        let followed = host.state.project().tracks[censor_clip.track].clips[0].follow.expect("set");
+        let followed = host.state.project().tracks[censor_track].clips[0].follow.expect("set");
         assert_eq!((followed.ref_track, followed.ref_clip, followed.link.anchor_source_time), (0, 0, Time::ZERO));
         edit(&mut host, AgentEdit::ClipFollowClear { clip: censor_clip }).expect("clear");
-        assert!(host.state.project().tracks[censor_clip.track].clips[0].follow.is_none());
+        assert!(host.state.project().tracks[censor_track].clips[0].follow.is_none());
 
         let lock = |track_id, zoom| AgentEdit::ClipLockSet { clip: video, track_id, at: Some(Time::from_ticks(45_000)), lock_scale: true, lock_rotation: false, zoom, smooth: 0.0, perspective: false };
         assert_eq!(code(edit(&mut host, lock(id + 5, None))), "invalid_project");
@@ -2156,7 +2334,7 @@ mod tests {
         host.state.add_track(TrackKind::Video);
         host.state.add_clip_from_file(0, Path::new("a.mp4"));
         let revision = host.state.revision();
-        let edit = AgentEdit::ClipSetSpeed { clip: ClipRef { track: 0, clip: 0 }, speed: 0.01 };
+        let edit = AgentEdit::ClipSetSpeed { clip: ClipRef::Flat { track: 0, clip: 0 }, speed: 0.01 };
         assert_eq!(code(host.run(AgentRequest::Edit { expected_revision: revision, edit })), "out_of_range");
     }
 
@@ -2169,7 +2347,7 @@ mod tests {
             let revision = host.state.revision();
             host.run(AgentRequest::Edit { expected_revision: revision, edit })
         };
-        let matte = |track| AgentEdit::ClipSetMatte { clip: ClipRef { track, clip: 0 }, model: Some(engine::MatteModel::Fast), threshold: None, feather: Some(3.0), edge: None, invert: None, temporal: None };
+        let matte = |track| AgentEdit::ClipSetMatte { clip: ClipRef::Flat { track, clip: 0 }, model: Some(engine::MatteModel::Fast), threshold: None, feather: Some(3.0), edge: None, invert: None, temporal: None };
         set(&mut host, matte(0)).expect("video clip");
         assert_eq!(host.state.project().tracks[0].clips[0].matte, engine::ClipMatte { model: engine::MatteModel::Fast, feather: 3.0, ..Default::default() });
         host.state.add_track(TrackKind::Audio);
@@ -2202,7 +2380,7 @@ mod tests {
 
         host.state.add_track(TrackKind::Video);
         host.state.add_clip_from_file(0, Path::new("a.mp4"));
-        let clip = ClipRef { track: 0, clip: 0 };
+        let clip = ClipRef::Flat { track: 0, clip: 0 };
         let now = |host: &FakeHost| host.state.project().tracks[0].clips[0].clone();
         let set = |host: &mut FakeHost, edit: AgentEdit| {
             let revision = host.state.revision();
@@ -2214,7 +2392,7 @@ mod tests {
         set(&mut host, AgentEdit::ClipSetAudioFilterParams { clip, params: params(&[("gain", 3.0)]) }).expect("in range");
         assert_eq!(now(&host).audio_filter_params, params(&[("gain", 3.0)]));
         let summary = host.run(AgentRequest::ProjectGet).expect("project_get");
-        assert_eq!(summary["project"]["tracks"][0]["clips"][0]["audio_filter_params"], json!({"gain": 3.0}));
+        assert_eq!(summary["project"]["tracks"][0]["layers"][0]["clips"][0]["audio_filter_params"], json!({"gain": 3.0}));
         // Out of range or unknown: refused with why, nothing clamped or dropped.
         for bad in [params(&[("gain", 9.0)]), params(&[("volume", 1.0)])] {
             let error = set(&mut host, AgentEdit::ClipSetAudioFilterParams { clip, params: bad }).unwrap_err();
@@ -2234,7 +2412,7 @@ mod tests {
         let mut host = FakeHost::new("live");
         host.state.add_track(TrackKind::Video);
         host.state.add_clip_from_file(0, Path::new("a.mp4"));
-        let clip = ClipRef { track: 0, clip: 0 };
+        let clip = ClipRef::Flat { track: 0, clip: 0 };
         let now = |host: &FakeHost| host.state.project().tracks[0].clips[0].clone();
         let set = |host: &mut FakeHost, edit: AgentEdit| {
             let revision = host.state.revision();
@@ -2266,7 +2444,7 @@ mod tests {
         assert_eq!(code(set(&mut host, loud)), "out_of_range");
         let high = AgentEdit::ClipSetVoice { clip, semitones: Some(13.0), audio_filter: None };
         assert_eq!(code(set(&mut host, high)), "out_of_range");
-        let missing = AgentEdit::ClipSetVoice { clip: ClipRef { track: 0, clip: 5 }, semitones: Some(1.0), audio_filter: None };
+        let missing = AgentEdit::ClipSetVoice { clip: ClipRef::Flat { track: 0, clip: 5 }, semitones: Some(1.0), audio_filter: None };
         assert!(set(&mut host, missing).is_err());
         // The wire form names the values as the project file does.
         let wire = serde_json::to_value(AgentEdit::ClipSetVoice { clip, semitones: None, audio_filter: Some("robot".to_owned()) }).unwrap();
@@ -2283,15 +2461,16 @@ mod tests {
             let revision = host.state.revision();
             host.run(AgentRequest::Edit { expected_revision: revision, edit })
         };
-        let image = ClipRef { track: 0, clip: 0 };
+        let image = ClipRef::Flat { track: 0, clip: 0 };
         let before = host.state.project().clone();
         set(&mut host, AgentEdit::ClipKenBurns { clip: image, preset: engine::KenBurnsPreset::ZoomIn, strength: 0.2, seed: None }).expect("image");
-        let keys = &host.state.project().tracks[0].clips[0].motion.keyframes[&engine::ClipProperty::Width];
+        // Ken Burns moves the content inside the frame of its layer.
+        let keys = &host.state.layers().tracks[0].layers[0].clips[0].content.keyframes[&engine::layer::ContentProperty::Zoom];
         assert_eq!(keys.len(), 2);
         assert!((keys[1].value / keys[0].value - 1.2).abs() < 1e-9);
         host.state.undo();
         assert_eq!(host.state.project(), &before);
-        let video = AgentEdit::ClipKenBurns { clip: ClipRef { track: 0, clip: 1 }, preset: engine::KenBurnsPreset::Random, strength: 0.2, seed: Some(3) };
+        let video = AgentEdit::ClipKenBurns { clip: ClipRef::Flat { track: 0, clip: 1 }, preset: engine::KenBurnsPreset::Random, strength: 0.2, seed: Some(3) };
         assert_eq!(code(set(&mut host, video)), "not_image");
         let strong = AgentEdit::ClipKenBurns { clip: image, preset: engine::KenBurnsPreset::PanLeft, strength: 2.0, seed: None };
         assert_eq!(code(set(&mut host, strong)), "out_of_range");
@@ -2302,7 +2481,7 @@ mod tests {
         let mut host = FakeHost::new("live");
         host.state.add_track(TrackKind::Video);
         host.state.add_clip_from_file(0, Path::new("a.mp4"));
-        let clip = ClipRef { track: 0, clip: 0 };
+        let clip = ClipRef::Flat { track: 0, clip: 0 };
         let target = KeyframeTarget::Property(engine::ClipProperty::Opacity);
         let revision = host.state.revision();
         let set = AgentEdit::KeyframeSet { clip, target: target.clone(), at: Time::from_ticks(900), value: 0.5, easing: None };
@@ -2322,7 +2501,7 @@ mod tests {
         let out = std::path::absolute("slots-out.mp4").unwrap();
         host.state.replace_project(crate::export::tests::project_with_empty_slot(), None);
         let started = host.run(AgentRequest::ExportStart { out: out.clone(), overwrite: true, codec: None, encoder: None }).expect("started");
-        let slots = json!([{"index": 3, "label_key": "intro", "track": 0, "clip": 1, "start": 9000, "duration": 9000}]);
+        let slots = json!([{"index": 3, "label_key": "intro", "layer": 2, "clip": 0, "start": 9000, "duration": 9000}]);
         assert_eq!(started["empty_slots"], slots, "{started}");
         let warning = format!("Exported to {}, leaving out 1 template slot with no media.", out.display());
         assert_eq!(started["warning"], warning.as_str());
@@ -2364,7 +2543,7 @@ mod tests {
         host.state.add_track(TrackKind::Video);
         let revision = host.state.revision();
         host.busy = true;
-        assert_eq!(code(host.run(AgentRequest::Edit { expected_revision: revision, edit: AgentEdit::TrackAdd { kind: TrackKind::Audio } })), "busy");
+        assert_eq!(code(host.run(AgentRequest::Edit { expected_revision: revision, edit: AgentEdit::AudioTrackAdd })), "busy");
         assert_eq!(code(host.run(AgentRequest::Undo { expected_revision: revision })), "busy");
         assert_eq!(code(host.run(AgentRequest::Redo { expected_revision: revision })), "busy");
         assert_eq!(host.state.project().tracks.len(), 1, "nothing changed");

@@ -13,7 +13,8 @@ const SECOND: i64 = 90_000;
 const RATE: u32 = 48_000;
 
 fn project_of(session: &mut FileSession) -> Project {
-    serde_json::from_value(call_ok(session, "project_get", json!({}))["project"].clone()).expect("a project")
+    // The editor's flat view of the layer project, which these tests count clips by.
+    view_of(session)
 }
 
 /// Writes `seconds` of stereo 16-bit clicks at `bpm`, the first at `offset` seconds.

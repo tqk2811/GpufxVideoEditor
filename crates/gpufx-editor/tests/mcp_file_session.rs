@@ -10,8 +10,8 @@ use gpufx_editor::mcp::session::FileSession;
 use serde_json::{json, Map, Value};
 
 fn project_of(session: &mut FileSession) -> Project {
-    let value = call_ok(session, "project_get", json!({}));
-    serde_json::from_value(value["project"].clone()).expect("a project")
+    // The editor's flat view of the layer project, which these tests count clips by.
+    view_of(session)
 }
 
 fn key(track: usize, clip: usize) -> ClipKey {
@@ -115,8 +115,12 @@ fn each_edit_tool_gives_what_the_engine_command_gives() {
         step(&mut session, "keyframe_remove", json!({"clip": clip0, "property": "opacity", "at": 9000}), next)
     };
     expected = {
-        let next = engine::set_rotation(&engine::set_opacity(&expected, key(0, 0), 0.5).unwrap(), key(0, 0), 45.0).unwrap();
-        step(&mut session, "clip_set_transform", json!({"clip": clip0, "opacity": 0.5, "rotation": 45.0}), next)
+        // The rotation turns the content inside the frame of its layer, which the flat view
+        // does not show; the opacity is the clip's own.
+        let next = engine::set_opacity(&expected, key(0, 0), 0.5).unwrap();
+        let next = step(&mut session, "clip_set_transform", json!({"clip": clip0, "opacity": 0.5, "rotation": 45.0}), next);
+        assert_eq!(layers_of(&mut session).tracks[0].layers[0].clips[0].content.rotation, 45.0);
+        next
     };
     expected = {
         let next = engine::trim_end(&expected, key(0, 1), t(3.5)).unwrap();

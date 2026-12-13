@@ -4,8 +4,9 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use engine::layer::LayerId;
 use engine::Time;
-use crate::agent::protocol::{double_option, ClipRef, KaraokePatch, SpokenSegment, SpokenWord, TextAnimationPatch, TextPatch};
+use crate::agent::protocol::{double_option, ClipRef, TrackAddr, KaraokePatch, SpokenSegment, SpokenWord, TextAnimationPatch, TextPatch};
 use crate::agent::previews::{self, PreviewFormat};
 use crate::agent::{AgentEdit, AgentError, AgentRequest, CaptureTarget};
 use rmcp::model::{JsonObject, Tool};
@@ -60,19 +61,122 @@ fn ticks(value: i64) -> Time {
     Time::from_ticks(value)
 }
 
-/// `{track, clip}` of an existing clip.
+/// An existing clip: `{layer, clip}` (a layer's id and the clip's index in it) for a picture clip,
+/// `{audio_track, clip}` for a sound clip.
 #[derive(Deserialize, JsonSchema, Clone, Copy)]
 #[schemars(inline)]
-#[serde(deny_unknown_fields)]
-pub struct ClipParam {
-    pub track: usize,
-    pub clip: usize,
+#[serde(untagged)]
+pub enum ClipParam {
+    Layer { layer: u64, clip: usize },
+    Audio { audio_track: usize, clip: usize },
 }
 
 impl From<ClipParam> for ClipRef {
     fn from(clip: ClipParam) -> Self {
-        ClipRef { track: clip.track, clip: clip.clip }
+        match clip {
+            ClipParam::Layer { layer, clip } => ClipRef::Layer { layer: LayerId(layer), clip },
+            ClipParam::Audio { audio_track, clip } => ClipRef::Audio { audio_track, clip },
+        }
     }
+}
+
+/// An existing track: `{parent, index}` for a picture track (parent null for the project, else a
+/// group's layer id), `{audio_track}` for a sound track.
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[schemars(inline)]
+#[serde(untagged)]
+pub enum TrackParam {
+    Picture { parent: Option<u64>, index: usize },
+    Audio { audio_track: usize },
+}
+
+impl From<TrackParam> for TrackAddr {
+    fn from(track: TrackParam) -> Self {
+        match track {
+            TrackParam::Picture { parent, index } => TrackAddr::Picture { parent: parent.map(LayerId), index },
+            TrackParam::Audio { audio_track } => TrackAddr::Audio { audio_track },
+        }
+    }
+}
+
+/// The kind of a new layer.
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum LayerKindParam {
+    Video,
+    Sticker,
+    Text,
+    Subtitle,
+    Group,
+}
+
+impl From<LayerKindParam> for engine::layer::LayerKind {
+    fn from(kind: LayerKindParam) -> Self {
+        match kind {
+            LayerKindParam::Video => Self::Video,
+            LayerKindParam::Sticker => Self::Sticker,
+            LayerKindParam::Text => Self::Text,
+            LayerKindParam::Subtitle => Self::Subtitle,
+            LayerKindParam::Group => Self::Group,
+        }
+    }
+}
+
+/// A property of a layer that can have keyframes.
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerPropertyParam {
+    X,
+    Y,
+    Scale,
+    Rotation,
+    SkewX,
+    SkewY,
+    Opacity,
+}
+
+impl From<LayerPropertyParam> for engine::layer::LayerProperty {
+    fn from(property: LayerPropertyParam) -> Self {
+        match property {
+            LayerPropertyParam::X => Self::X,
+            LayerPropertyParam::Y => Self::Y,
+            LayerPropertyParam::Scale => Self::Scale,
+            LayerPropertyParam::Rotation => Self::Rotation,
+            LayerPropertyParam::SkewX => Self::SkewX,
+            LayerPropertyParam::SkewY => Self::SkewY,
+            LayerPropertyParam::Opacity => Self::Opacity,
+        }
+    }
+}
+
+/// How a clip fills the frame of its layer.
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum ContentFitParam {
+    Cover,
+    Contain,
+    Stretch,
+}
+
+impl From<ContentFitParam> for engine::layer::ContentFit {
+    fn from(fit: ContentFitParam) -> Self {
+        match fit {
+            ContentFitParam::Cover => Self::Cover,
+            ContentFitParam::Contain => Self::Contain,
+            ContentFitParam::Stretch => Self::Stretch,
+        }
+    }
+}
+
+/// A part of the source picture, 0 to 1.
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[schemars(inline)]
+#[serde(deny_unknown_fields)]
+pub struct CropParam {
+    pub left: f64,
+    pub top: f64,
+    pub right: f64,
+    pub bottom: f64,
 }
 
 /// A place in the frame, in parts of the frame.
@@ -91,25 +195,25 @@ impl From<PlacementParam> for engine::ClipPlacement {
     }
 }
 
-/// A property of a clip that can have keyframes.
+/// A property of the content of a clip that can have keyframes.
 #[derive(Deserialize, JsonSchema, Clone, Copy)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ClipPropertyParam {
-    X,
-    Y,
-    Width,
-    Opacity,
+    PanX,
+    PanY,
+    Zoom,
     Rotation,
+    Opacity,
 }
 
-impl From<ClipPropertyParam> for engine::ClipProperty {
+impl From<ClipPropertyParam> for engine::layer::ContentProperty {
     fn from(property: ClipPropertyParam) -> Self {
         match property {
-            ClipPropertyParam::X => Self::X,
-            ClipPropertyParam::Y => Self::Y,
-            ClipPropertyParam::Width => Self::Width,
-            ClipPropertyParam::Opacity => Self::Opacity,
+            ClipPropertyParam::PanX => Self::PanX,
+            ClipPropertyParam::PanY => Self::PanY,
+            ClipPropertyParam::Zoom => Self::Zoom,
             ClipPropertyParam::Rotation => Self::Rotation,
+            ClipPropertyParam::Opacity => Self::Opacity,
         }
     }
 }
@@ -739,12 +843,50 @@ impl TextStyleParam {
 }
 
 /// What a keyframe call animates: exactly a property, or an effect with one of its parameters.
-fn keyframe_target(property: Option<ClipPropertyParam>, effect: Option<usize>, param: Option<String>) -> Result<engine::KeyframeTarget, AgentError> {
-    match (property, effect, param) {
-        (Some(property), None, None) => Ok(engine::KeyframeTarget::Property(property.into())),
-        (None, Some(effect), Some(param)) => Ok(engine::KeyframeTarget::EffectParam { effect, param }),
+fn keyframe_set(p: KeyframeSetParams) -> Result<AgentRequest, AgentError> {
+    let (clip, at, easing) = (p.clip.into(), ticks(p.at), p.easing.map(Into::into));
+    match (p.property, p.effect, p.param) {
+        (Some(property), None, None) => edit(p.expected_revision, AgentEdit::ContentKeyframeSet { clip, property: property.into(), at, value: p.value, easing }),
+        (None, Some(effect), Some(param)) => edit(p.expected_revision, AgentEdit::KeyframeSet { clip, target: engine::KeyframeTarget::EffectParam { effect, param }, at, value: p.value, easing }),
         _ => Err(AgentError::new("invalid_params", "give either property, or both effect and param")),
     }
+}
+
+fn keyframe_remove(p: KeyframeRemoveParams) -> Result<AgentRequest, AgentError> {
+    let (clip, at) = (p.clip.into(), ticks(p.at));
+    match (p.property, p.effect, p.param) {
+        (Some(property), None, None) => edit(p.expected_revision, AgentEdit::ContentKeyframeRemove { clip, property: property.into(), at }),
+        (None, Some(effect), Some(param)) => edit(p.expected_revision, AgentEdit::KeyframeRemove { clip, target: engine::KeyframeTarget::EffectParam { effect, param }, at }),
+        _ => Err(AgentError::new("invalid_params", "give either property, or both effect and param")),
+    }
+}
+
+fn transition_after(after: Option<ClipParam>, after_layer: Option<u64>) -> Result<ClipRef, AgentError> {
+    match (after, after_layer) {
+        (Some(after), None) => Ok(after.into()),
+        (None, Some(layer)) => Ok(ClipRef::LayerEnd { after_layer: LayerId(layer) }),
+        _ => Err(AgentError::new("invalid_params", "give exactly one of after and after_layer")),
+    }
+}
+
+fn layer_set_frame(p: LayerFrameParams) -> Result<AgentRequest, AgentError> {
+    edit(p.expected_revision, AgentEdit::LayerSetFrame { layer: LayerId(p.layer), width: p.width, aspect: p.aspect, auto_size: p.auto_size, padding: p.padding })
+}
+
+fn layer_set_path(p: LayerPathParams) -> Result<AgentRequest, AgentError> {
+    let given = [&p.x, &p.y, &p.rotation, &p.anchor_x, &p.anchor_y, &p.scale_x, &p.scale_y, &p.skew_x, &p.skew_y].iter().any(|field| field.is_some());
+    let path = if p.remove {
+        if given {
+            return Err(AgentError::new("invalid_params", "remove takes no equation"));
+        }
+        None
+    } else {
+        let blank = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
+        let mut path = engine::MotionPath::new(p.x.unwrap_or_default(), p.y.unwrap_or_default(), blank(p.rotation));
+        (path.anchor_x, path.anchor_y, path.scale_x, path.scale_y, path.skew_x, path.skew_y) = (blank(p.anchor_x), blank(p.anchor_y), blank(p.scale_x), blank(p.scale_y), blank(p.skew_x), blank(p.skew_y));
+        Some(path)
+    };
+    edit(p.expected_revision, AgentEdit::LayerSetPath { layer: LayerId(p.layer), path })
 }
 
 macro_rules! params {
@@ -766,9 +908,20 @@ params!(AssetListParams { r#type: Option<String>, #[doc = "Every word must be in
 params!(FontListParams { #[doc = "Every word must be in some field, ignoring case and accents; best matches first."] filter: Option<String>, #[doc = "At most this many items (of each list), after ranking; all when absent."] limit: Option<NonZeroUsize> });
 params!(AudioFilterListParams { #[doc = "Every word must be in some field, ignoring case and accents; best matches first."] filter: Option<String>, #[doc = "At most this many items (of each list), after ranking; all when absent."] limit: Option<NonZeroUsize> });
 params!(ClipAnimationListParams { #[doc = "Every word must be in some field, ignoring case and accents; best matches first."] filter: Option<String>, #[doc = "At most this many items (of each list), after ranking; all when absent."] limit: Option<NonZeroUsize> });
-params!(TrackAddParams { expected_revision: u64, kind: TrackKindParam });
-params!(TrackLockedParams { expected_revision: u64, track: usize, locked: bool });
-params!(TrackHiddenParams { expected_revision: u64, track: usize, hidden: bool });
+params!(TrackAddParams { expected_revision: u64, kind: TrackKindParam, parent: Option<u64> });
+params!(TrackLockedParams { expected_revision: u64, track: TrackParam, locked: bool });
+params!(TrackHiddenParams { expected_revision: u64, track: TrackParam, hidden: bool });
+params!(LayerAddParams { expected_revision: u64, kind: LayerKindParam, parent: Option<u64>, track: Option<usize>, start: i64, duration: i64, name: Option<String> });
+params!(LayerOnlyParams { expected_revision: u64, layer: u64 });
+params!(LayerMoveParams { expected_revision: u64, layer: u64, parent: Option<u64>, track: Option<usize>, start: Option<i64> });
+params!(LayerGroupParams { expected_revision: u64, layers: Vec<u64> });
+params!(LayerFrameParams { expected_revision: u64, layer: u64, width: Option<f64>, #[serde(default, deserialize_with = "crate::agent::protocol::double_option")] aspect: Option<Option<f64>>, auto_size: Option<bool>, padding: Option<f64> });
+params!(LayerTransformParams { expected_revision: u64, layer: u64, x: Option<f64>, y: Option<f64>, scale: Option<f64>, rotation: Option<f64>, skew_x: Option<f64>, skew_y: Option<f64>, anchor: Option<[f64; 2]>, opacity: Option<f64> });
+params!(LayerKeyframeSetParams { expected_revision: u64, layer: u64, property: LayerPropertyParam, at: i64, value: f64, easing: Option<EasingParam> });
+params!(LayerKeyframeRemoveParams { expected_revision: u64, layer: u64, property: LayerPropertyParam, at: i64 });
+params!(LayerPathParams { expected_revision: u64, layer: u64, x: Option<String>, y: Option<String>, rotation: Option<String>, anchor_x: Option<String>, anchor_y: Option<String>, scale_x: Option<String>, scale_y: Option<String>, skew_x: Option<String>, skew_y: Option<String>, #[serde(default)] remove: bool });
+params!(LayerFollowParams { expected_revision: u64, layer: u64, track_id: u32, ref_layer: u64, ref_clip: Option<usize>, anchor_source_time: Option<i64>, #[serde(default)] follow_scale: bool, #[serde(default)] follow_rotation: bool, smooth: Option<f64>, #[serde(default)] follow_distance_scale: bool, #[serde(default)] perspective: bool });
+params!(ContentParams { expected_revision: u64, clip: ClipParam, fit: Option<ContentFitParam>, pan: Option<[f64; 2]>, zoom: Option<f64>, rotation: Option<f64>, opacity: Option<f64>, crop: Option<CropParam> });
 /// Frames per second as the exact fraction `num / den`.
 #[derive(Deserialize, JsonSchema, Clone, Copy)]
 #[serde(deny_unknown_fields)]
@@ -778,8 +931,8 @@ pub struct FrameRateParam {
 }
 
 params!(ProjectOutputParams { expected_revision: u64, width: Option<u32>, height: Option<u32>, frame_rate: Option<FrameRateParam> });
-params!(ClipAddParams { expected_revision: u64, track: usize, source: PathBuf, start: i64, source_in: Option<i64>, duration: Option<i64>, speed: Option<f64> });
-params!(TextAddParams { expected_revision: u64, track: Option<usize>, start: i64, duration: i64, content: String, style: Option<TextStyleParam> });
+params!(ClipAddParams { expected_revision: u64, track: TrackParam, source: PathBuf, start: i64, source_in: Option<i64>, duration: Option<i64>, speed: Option<f64> });
+params!(TextAddParams { expected_revision: u64, track: Option<TrackParam>, start: i64, duration: i64, content: String, style: Option<TextStyleParam> });
 params!(TextSetParams {
     expected_revision: u64,
     clip: ClipParam,
@@ -867,7 +1020,7 @@ pub struct SpokenSegmentParam {
 params!(SubtitleAddWordsParams {
     expected_revision: u64,
     /// A subtitle track to add the clips to; a new subtitle track on top when absent.
-    track: Option<usize>,
+    track: Option<TrackParam>,
     /// A subtitle style text_style_list names; absent: the track's style, or the default text.
     style_id: Option<String>,
     /// The segments in time order, as a speech recogniser gives them.
@@ -879,15 +1032,15 @@ params!(SubtitleAddWordsParams {
 });
 params!(SubtitleSetStyleParams {
     expected_revision: u64,
-    track: usize,
+    track: TrackParam,
     /// A subtitle style text_style_list names.
     style_id: String,
     /// Also restyle the cues that were given a style of their own.
     #[serde(default)]
     all: bool,
 });
-params!(SubtitleExportParams { track: usize, path: Option<PathBuf>, #[serde(default)] overwrite: bool });
-params!(ClipMoveParams { expected_revision: u64, clip: ClipParam, track: usize, start: i64 });
+params!(SubtitleExportParams { track: TrackParam, path: Option<PathBuf>, #[serde(default)] overwrite: bool });
+params!(ClipMoveParams { expected_revision: u64, clip: ClipParam, track: TrackParam, start: i64 });
 params!(ClipTrimStartParams { expected_revision: u64, clip: ClipParam, start: i64 });
 params!(ClipTrimEndParams { expected_revision: u64, clip: ClipParam, end: i64 });
 params!(ClipSplitParams { expected_revision: u64, clip: ClipParam, at: i64 });
@@ -898,8 +1051,8 @@ params!(ArrangeOnBeatsParams { expected_revision: u64, clip: ClipParam, #[serde(
 params!(EffectAddParams { expected_revision: u64, clip: ClipParam, package: String, #[serde(default)] params: Map<String, Value> });
 params!(EffectRemoveParams { expected_revision: u64, clip: ClipParam, effect: usize });
 params!(EffectRegionParams { expected_revision: u64, clip: ClipParam, effect: usize, shape: Option<String>, cx: f64, cy: f64, w: f64, h: f64, angle: Option<f64>, feather: Option<f64>, track_id: Option<u32>, at: Option<i64>, #[serde(default)] follow_scale: bool, #[serde(default)] follow_rotation: bool, #[serde(default)] perspective: bool });
-params!(TransitionAddParams { expected_revision: u64, track: usize, after_clip: usize, package: String, duration: Option<i64>, #[serde(default)] params: Map<String, Value> });
-params!(TransitionRemoveParams { expected_revision: u64, track: usize, after_clip: usize });
+params!(TransitionAddParams { expected_revision: u64, after: Option<ClipParam>, after_layer: Option<u64>, package: String, duration: Option<i64>, #[serde(default)] params: Map<String, Value> });
+params!(TransitionRemoveParams { expected_revision: u64, after: Option<ClipParam>, after_layer: Option<u64> });
 params!(GainParams { expected_revision: u64, clip: ClipParam, gain_db: f64 });
 params!(SpeedParams { expected_revision: u64, clip: ClipParam, speed: f64 });
 /// The clip whose animations clip_animation_set changes, and the groups to change, as in
@@ -1113,11 +1266,11 @@ params!(MarkerAddParams { expected_revision: u64, time: i64, label: Option<Strin
 params!(MarkerParams { expected_revision: u64, marker: usize });
 params!(MarkerMoveParams { expected_revision: u64, marker: usize, time: i64 });
 params!(FadesParams { expected_revision: u64, clip: ClipParam, fade_in: i64, fade_out: i64 });
-params!(TransformParams { expected_revision: u64, clip: ClipParam, placement: Option<PlacementParam>, opacity: Option<f64>, rotation: Option<f64> });
+params!(TransformParams { expected_revision: u64, clip: ClipParam, pan: Option<[f64; 2]>, zoom: Option<f64>, rotation: Option<f64>, opacity: Option<f64> });
 params!(KeyframeSetParams { expected_revision: u64, clip: ClipParam, property: Option<ClipPropertyParam>, effect: Option<usize>, param: Option<String>, at: i64, value: f64, easing: Option<EasingParam> });
 params!(KeyframeRemoveParams { expected_revision: u64, clip: ClipParam, property: Option<ClipPropertyParam>, effect: Option<usize>, param: Option<String>, at: i64 });
 params!(RevisionParams { expected_revision: u64 });
-params!(CensorAddParams { expected_revision: u64, track: Option<usize>, start: i64, duration: i64, placement: Option<PlacementParam>, aspect: Option<f64>, shape: Option<String>, points: Option<Vec<[f64; 2]>>, feather: Option<f64>, mode: Option<String>, strength: Option<f64>, color: Option<[u8; 4]> });
+params!(CensorAddParams { expected_revision: u64, parent: Option<u64>, track: Option<usize>, start: i64, duration: i64, placement: Option<PlacementParam>, aspect: Option<f64>, shape: Option<String>, points: Option<Vec<[f64; 2]>>, feather: Option<f64>, mode: Option<String>, strength: Option<f64>, color: Option<[u8; 4]> });
 params!(LockSetParams { expected_revision: u64, clip: ClipParam, track_id: u32, at: Option<i64>, #[serde(default)] lock_scale: bool, #[serde(default)] lock_rotation: bool, zoom: Option<f64>, smooth: Option<f64>, #[serde(default)] perspective: bool });
 params!(FollowSetParams { expected_revision: u64, clip: ClipParam, track_id: u32, reference: ClipParam, at: Option<i64>, #[serde(default)] follow_scale: bool, #[serde(default)] follow_distance_scale: bool, #[serde(default)] follow_rotation: bool, smooth: Option<f64>, #[serde(default)] perspective: bool });
 params!(TrackSampleParams { expected_revision: u64, track_id: Option<u32>, clip: Option<ClipParam>, source_time: i64, cx: Option<f64>, cy: Option<f64>, w: Option<f64>, h: Option<f64>, angle: Option<f64>, confidence: Option<f64>, quad: Option<[[f64; 2]; 4]> });
@@ -1213,10 +1366,10 @@ fn censor_mode(mode: Option<&str>, strength: Option<f64>, color: Option<[u8; 4]>
     }
 }
 
-params!(AdjustmentAddParams { expected_revision: u64, track: Option<usize>, start: i64, duration: i64 });
+params!(AdjustmentAddParams { expected_revision: u64, parent: Option<u64>, track: Option<usize>, start: i64, duration: i64 });
 
 fn adjustment_add(p: AdjustmentAddParams) -> Result<AgentRequest, AgentError> {
-    edit(p.expected_revision, AgentEdit::AdjustmentAdd { track: p.track, start: ticks(p.start), duration: ticks(p.duration) })
+    edit(p.expected_revision, AgentEdit::AdjustmentAdd { parent: p.parent.map(LayerId), track: p.track, start: ticks(p.start), duration: ticks(p.duration) })
 }
 
 fn censor_add(p: CensorAddParams) -> Result<AgentRequest, AgentError> {
@@ -1236,7 +1389,7 @@ fn censor_add(p: CensorAddParams) -> Result<AgentRequest, AgentError> {
     let mode = censor_mode(p.mode.as_deref(), p.strength, p.color)?.unwrap_or_default();
     let defaults = engine::CensorContent::default();
     let censor = engine::CensorContent { shape, points, aspect: p.aspect.unwrap_or(defaults.aspect), feather: p.feather.unwrap_or(defaults.feather), mode };
-    edit(p.expected_revision, AgentEdit::CensorAdd { track: p.track, start: ticks(p.start), duration: ticks(p.duration), placement: p.placement.map(Into::into), censor })
+    edit(p.expected_revision, AgentEdit::CensorAdd { parent: p.parent.map(LayerId), track: p.track, start: ticks(p.start), duration: ticks(p.duration), placement: p.placement.map(Into::into), censor })
 }
 
 /// A sample placed by hand: its four corners `quad` (the box then comes from them), or the box
@@ -1265,7 +1418,7 @@ fn track_create(p: TrackCreateParams) -> Result<AgentRequest, AgentError> {
 
 fn text_add(p: TextAddParams) -> Result<AgentRequest, AgentError> {
     let style = p.style.unwrap_or_default().patch(None)?;
-    edit(p.expected_revision, AgentEdit::TextAdd { track: p.track, start: ticks(p.start), duration: ticks(p.duration), content: p.content, style })
+    edit(p.expected_revision, AgentEdit::TextAdd { track: p.track.map(Into::into), start: ticks(p.start), duration: ticks(p.duration), content: p.content, style })
 }
 
 fn text_set(p: TextSetParams) -> Result<AgentRequest, AgentError> {
@@ -1313,14 +1466,28 @@ pub fn all_tools() -> Vec<ToolDef> {
         tool!("project_open", "Opens a project file. Refused with unsaved_changes unless discard_changes is true; in the open window (live mode) unsaved work is always kept, whatever discard_changes says.", ProjectOpenParams, |p| Ok(AgentRequest::ProjectOpen { path: p.path, discard_changes: p.discard_changes })),
         tool!("project_save", "Saves the project, to path or to its own file. Another existing file is refused with file_exists unless overwrite is true; a source, package or the running export's output is always refused.", ProjectSaveParams, |p| Ok(AgentRequest::ProjectSave { path: p.path, overwrite: p.overwrite })),
         tool!("project_recent", "The projects opened or saved lately in the editor (the launcher's list, at most 100), newest first: path, name, last_opened (seconds since the Unix epoch), exists (false when the file is gone), and when known width, height, duration_seconds and size_bytes (with the bundle and packed copy). Read only; open one with project_open.", ProjectRecentParams, |p| Ok(AgentRequest::ProjectRecent { limit: p.limit.map(NonZeroUsize::get) })),
-        tool!("project_get", "The project JSON, its duration and frame count. Clips are named by {track, clip} indexes, which change after an edit.", NoParams, |_| Ok(AgentRequest::ProjectGet)),
+        tool!("project_get", "The project JSON (the layer model, version 2: tracks of layers, groups holding tracks, audio_tracks), its duration and frame count. A layer is named by its durable id; a picture clip by {layer, clip} (its index in the layer); a sound clip by {audio_track, clip}; a track by {parent, index} (parent null for the project, else a group's layer id) or {audio_track}.", NoParams, |_| Ok(AgentRequest::ProjectGet)),
         tool!("packages_list", "Effect and transition packages, filtered by a text (name, group, package, description or tag; best first). When the editor shows a language other than English and the pack translates an item into it, the item also has translation: {language, name, description, category, tags}, with only the translated fields; the English fields and the ids stay as they are. A package translation may also have params: {<param name>: {label, description}}. filter also matches the translated names, tags and descriptions.", PackagesListParams, |p| Ok(AgentRequest::PackagesList { filter: p.filter, limit: p.limit.map(NonZeroUsize::get) })),
         tool!("list_packages", "The installed packs, read only, as the package manager lists them: kind (effect, transition, text-style, subtitle-style, clip-animation, audio-filter, sticker, sfx, music, font, template), key, name, version, source (shipped or user), items, bytes, enabled, hidden (an effect kept out of the effect lists), shadowed (another root's pack of the same key is used) and problem (why a broken pack cannot be used). kind limits the list to one kind. A pack turned off is not loaded by the editor, the agent or an export. When the editor shows a language other than English and the pack translates an item into it, the item also has translation: {language, name, description, category, tags}, with only the translated fields; the English fields and the ids stay as they are.", ListPackagesParams, |p| Ok(AgentRequest::InstalledPacks { kind: p.kind })),
-        tool!("track_add", "Adds an empty track on top; returns its index. kind is video (video files and images), audio (sounds, and video files for their sound), sticker (images and stickers) or text (text clips only).", TrackAddParams, |p| edit(p.expected_revision, AgentEdit::TrackAdd { kind: p.kind.into() })),
-        tool!("track_set_locked", "Locks or unlocks a track. Edits of a locked track fail with track_locked.", TrackLockedParams, |p| edit(p.expected_revision, AgentEdit::TrackSetLocked { track: p.track, locked: p.locked })),
+        tool!("track_add", "Adds an empty picture track on top of parent (a group's layer id; the project when absent or null); returns track {parent, index}. kind (video, sticker or text) is only what the editor's timeline shows the empty track as; any layer goes on any track. Sound tracks: audio_track_add.", TrackAddParams, |p| edit(p.expected_revision, AgentEdit::TrackAdd { kind: p.kind.into(), parent: p.parent.map(LayerId) })),
+        tool!("audio_track_add", "Adds an empty sound track under the others; returns audio_track, its index. Sound clips are named {audio_track, clip}.", RevisionParams, |p| edit(p.expected_revision, AgentEdit::AudioTrackAdd)),
+        tool!("layer_add", "Adds an empty layer of kind (video, sticker, text, subtitle or group) from start for duration (ticks) on track (an index) of parent (a group's layer id; the project when absent or null), or on a new track on top of parent when track is absent. Returns layer (its durable id) and track {parent, index}. An empty layer is a frame waiting for content, or a group whose tracks take layers; clip_add makes a layer of its own around each clip it adds. Refused with layer_not_found, wrong_layer_kind (parent is no group), overlap, track_locked, group_too_deep.", LayerAddParams, |p| edit(p.expected_revision, AgentEdit::LayerAdd { kind: p.kind.into(), parent: p.parent.map(LayerId), track: p.track, start: ticks(p.start), duration: ticks(p.duration), name: p.name })),
+        tool!("layer_remove", "Removes a layer (a group with everything in it) and the transitions touching it.", LayerOnlyParams, |p| edit(p.expected_revision, AgentEdit::LayerRemove { layer: LayerId(p.layer) })),
+        tool!("layer_move", "Moves a layer with everything inside it: onto track (an index) of parent (a group's layer id, the project when absent or null) when track is given, and to start (ticks in the timeline of its parent) when given. A group cannot go into itself. Refused with transition_in_the_way when a transition touches the layer.", LayerMoveParams, |p| edit(p.expected_revision, AgentEdit::LayerMove { layer: LayerId(p.layer), parent: p.parent.map(LayerId), track: p.track, start: p.start.map(ticks) })),
+        tool!("layer_group", "Groups layers that share a parent into a new group as large as the parent frame, so the picture stays; each of their tracks becomes a track of the group. Returns layer, the group's id.", LayerGroupParams, |p| edit(p.expected_revision, AgentEdit::LayerGroup { layers: p.layers.into_iter().map(LayerId).collect() })),
+        tool!("layer_ungroup", "Puts the layers of a group back in its parent, its opacity multiplied into theirs. Refused with group_refused when the group's frame, motion or effects cannot move onto its layers.", LayerOnlyParams, |p| edit(p.expected_revision, AgentEdit::LayerUngroup { layer: LayerId(p.layer) })),
+        tool!("layer_set_frame", "Sets the frame of a layer, which cuts everything drawn in it: width (part of the parent frame's width), aspect (width over height; null takes the shape of the parent frame), auto_size (text layers: the frame fits the text) and padding. What is absent stays.", LayerFrameParams, layer_set_frame),
+        tool!("layer_set_transform", "Sets the static motion of a layer: x, y (its centre in parts of the parent frame, 0.5 is the middle), scale, rotation (clockwise degrees), skew_x, skew_y (degrees, within 89), anchor [x, y] (the point it turns around, in parts of its own frame) and opacity (0 to 1). What is absent stays; a value with keyframes ignores its static value.", LayerTransformParams, |p| edit(p.expected_revision, AgentEdit::LayerSetTransform { layer: LayerId(p.layer), x: p.x, y: p.y, scale: p.scale, rotation: p.rotation, skew_x: p.skew_x, skew_y: p.skew_y, anchor: p.anchor, opacity: p.opacity })),
+        tool!("layer_keyframe_set", "Sets a keyframe of a layer property (x, y, scale, rotation, skew_x, skew_y or opacity) at `at`, ticks from the start of the layer, inside the layer. easing (linear, ease_in, ease_out, ease_in_out) is how the value moves to the next keyframe. Refused with outside_layer.", LayerKeyframeSetParams, |p| edit(p.expected_revision, AgentEdit::LayerKeyframeSet { layer: LayerId(p.layer), property: p.property.into(), at: ticks(p.at), value: p.value, easing: p.easing.map(Into::into) })),
+        tool!("layer_keyframe_remove", "Removes the keyframe of a layer property at `at`. Refused with keyframe_not_found.", LayerKeyframeRemoveParams, |p| edit(p.expected_revision, AgentEdit::LayerKeyframeRemove { layer: LayerId(p.layer), property: p.property.into(), at: ticks(p.at) })),
+        tool!("layer_set_path", "Moves the frame of a layer along equations of t (seconds from the start of the layer), d (the layer length) and p (t / d), or removes its path (remove true): x, y (offsets in parts of the parent frame), rotation (degrees added, may use dir), anchor_x, anchor_y (the point it turns around, in parts of its frame, instead of the static anchor), scale_x, scale_y (factors on its scale) and skew_x, skew_y (degrees added). The expressions are those of clip_set_path. Refused with invalid_expression.", LayerPathParams, layer_set_path),
+        tool!("layer_follow_set", "Makes the frame of a layer follow motion track track_id, as seen through clip ref_clip (0 when absent) of layer ref_layer, which shows the tracked file; anchored at the source time ref shows at timeline time at (its start when absent). follow_scale and follow_rotation take the size and turn of the object too; perspective pins the frame's corners on the object.", LayerFollowParams, |p| edit(p.expected_revision, AgentEdit::LayerFollowSet { layer: LayerId(p.layer), link: engine::TrackLink { track_id: p.track_id, anchor_source_time: ticks(p.anchor_source_time.unwrap_or(0)), follow_scale: p.follow_scale, follow_rotation: p.follow_rotation, smooth: p.smooth.unwrap_or(0.0) }, ref_layer: LayerId(p.ref_layer), ref_clip: p.ref_clip.unwrap_or(0), offset: [0.0, 0.0], follow_distance_scale: p.follow_distance_scale, perspective: p.perspective })),
+        tool!("layer_follow_clear", "Stops a layer following a motion track; it stays where its motion puts it.", LayerOnlyParams, |p| edit(p.expected_revision, AgentEdit::LayerFollowClear { layer: LayerId(p.layer) })),
+        tool!("clip_set_content", "Sets how a clip fills the frame of its layer: fit (cover fills the frame and cuts what is over, contain shows all of it, stretch fits it exactly), pan [x, y] (where its middle is, in parts of the frame), zoom, rotation (clockwise degrees), opacity (0 to 1) and crop {left, top, right, bottom} (a part of the source, 0 to 1). What is absent stays.", ContentParams, |p| edit(p.expected_revision, AgentEdit::ClipSetContent { clip: p.clip.into(), fit: p.fit.map(Into::into), pan: p.pan, zoom: p.zoom, rotation: p.rotation, opacity: p.opacity, crop: p.crop.map(|c| engine::layer::ContentCrop { left: c.left, top: c.top, right: c.right, bottom: c.bottom }) })),
+        tool!("track_set_locked", "Locks or unlocks a track. Edits of a locked track fail with track_locked.", TrackLockedParams, |p| edit(p.expected_revision, AgentEdit::TrackSetLocked { track: p.track.into(), locked: p.locked })),
         tool!("project_set_output", "Sets the output frame size in pixels (2 to 7680 a side, an odd side is rounded down to even) and the frame rate as an exact fraction {num, den} of frames per second, 1 to 60 fps: {num: 30, den: 1} is 30 fps, {num: 24000, den: 1001} is 23.976, {num: 30000, den: 1001} is 29.97 and {num: 60000, den: 1001} is 59.94. Give at least one; the others stay. Returns the output now in use. Text size and clip placement are parts of the frame, so they follow the new size: a vertical frame needs smaller text.", ProjectOutputParams, |p| edit(p.expected_revision, AgentEdit::ProjectSetOutput { width: p.width, height: p.height, frame_rate: p.frame_rate.map(|rate| engine::FrameRate { num: rate.num, den: rate.den }) })),
-        tool!("track_set_hidden", "Hides or shows a track in picture and sound.", TrackHiddenParams, |p| edit(p.expected_revision, AgentEdit::TrackSetHidden { track: p.track, hidden: p.hidden })),
-        tool!("clip_add", "Adds a source file, a still image (png, jpg, webp, on a video or sticker track), or a file of an installed pack as asset:<type>/<id>/<file> (type sfx, music or sticker; a sticker goes on a sticker track only), as a clip at start (ticks). duration defaults to what the stream the track plays still holds at that speed, and to 5 seconds for an image, whose end can be set freely. speed defaults to 1, between 0.1 and 10, and does not apply to an image. Returns the new clip.", ClipAddParams, |p| edit(p.expected_revision, AgentEdit::ClipAdd { track: p.track, source: p.source, start: ticks(p.start), source_in: p.source_in.map(ticks), duration: p.duration.map(ticks), speed: p.speed })),
+        tool!("track_set_hidden", "Hides or shows a track in picture and sound.", TrackHiddenParams, |p| edit(p.expected_revision, AgentEdit::TrackSetHidden { track: p.track.into(), hidden: p.hidden })),
+        tool!("clip_add", "Adds a source file, a still image (png, jpg, webp, on a video or sticker track), or a file of an installed pack as asset:<type>/<id>/<file> (type sfx, music or sticker; a sticker goes on a sticker track only), as a clip at start (ticks). duration defaults to what the stream the track plays still holds at that speed, and to 5 seconds for an image, whose end can be set freely. speed defaults to 1, between 0.1 and 10, and does not apply to an image. Returns the new clip.", ClipAddParams, |p| edit(p.expected_revision, AgentEdit::ClipAdd { track: p.track.into(), source: p.source, start: ticks(p.start), source_in: p.source_in.map(ticks), duration: p.duration.map(ticks), speed: p.speed })),
         tool!("text_add", "Adds a text clip of content at start (ticks) for duration, on track, which must be a text track, or, when track is absent, on the first text track with room or a new one. style sets any of font, size (parts of the output height, 0.08 by default), color, outline, background, shadow, glow, fill, outlines, shadows, inner_shadows, bloom, align, line_spacing, weight, italic, transform, letter_spacing and animation; what is absent is as the Text tab's new text: white, centred, in the default font (the system UI font, such as Segoe UI). It is placed at its natural size in the middle of the frame, which clip_set_transform can change. Returns the new clip.", TextAddParams, text_add),
         tool!("text_set", "Changes a text clip: give content and any style field of text_add; what is absent stays, and null takes an outline, background, shadow, glow, karaoke or an animation group off. outline and shadow change only the first outline or shadow of a text with several (null takes them all off); color fills the text with one colour, replacing a gradient or texture fill. The layered look goes through fill (solid, gradient or texture paint), outlines, shadows and inner_shadows, each list replacing all the layers of its kind ([] takes them off), and bloom (null takes it off); paints of outlines and shadows are the same kinds. A texture picture is a pack picture or an absolute local file. color with fill, outline with outlines, or shadow with shadows is refused. project_get shows every layer of a text. karaoke sets how the spoken word is marked (mode none, color, box or scale; looks for active, spoken, upcoming and emphasis words) and may give each word its time in source ticks; without times the words share the cue by their characters. Where the text is placed keeps the scale it was given around the same centre, so a bigger size or longer content draws bigger. Refused with not_text for a clip that is not text.", TextSetParams, text_set),
         tool!("font_list", "The fonts a text can name, each as the font value to give: the default font first (the system UI font, such as Segoe UI), then the installed families, then the fonts of the installed font packs (kind pack, with their name and pack_name). filter keeps the fonts whose family, name or pack match it, best first. state is loading while the installed fonts are still being read; ask again then.", FontListParams, |p| Ok(AgentRequest::FontList { filter: p.filter, limit: p.limit.map(NonZeroUsize::get) })),
@@ -1329,18 +1496,18 @@ pub fn all_tools() -> Vec<ToolDef> {
         tool!("text_style_list", "The styles of the installed text style and subtitle style packs, filtered by type (text or subtitle; both when absent) and by filter (name, category, id or pack; best first): each with its id to give as style_id to text_add (in style) or text_set, its name, type, category, preview_text, pack, the style values it copies into a text (absent ones are as on a new text; an absent size keeps the text's), its animations (durations in ticks) and, for a subtitle style, its layout (anchor_y and max_width in parts of the frame). font_hint names fonts used when installed. state is loading while the packs are still being read. When the editor shows a language other than English and the pack translates an item into it, the item also has translation: {language, name, description, category, tags}, with only the translated fields; the English fields and the ids stay as they are. Its pack has its own translation. filter also matches the translated names, categories and tags.", TextStyleListParams, |p| Ok(AgentRequest::TextStyleList { kind: p.kind.map(|kind| match kind { StyleTypeParam::Text => "text".to_owned(), StyleTypeParam::Subtitle => "subtitle".to_owned() }), filter: p.filter, limit: p.limit.map(NonZeroUsize::get) })),
         tool!("clip_animation_set", "Sets the preset animations of a clip with a picture (video, image, sticker or text): in plays as it appears, out as it goes away, loop the whole time it shows. Each is {preset, duration in ticks}, with a preset clip_animation_list names for that group; a group that is absent stays, and null takes its animation off. A negative duration on in or out is a hold: a still of the first (in) or last (out) source frame shown that long before or after the moving part, silent, with the animation playing over it; the clip gets that much longer and every later clip of its track moves by as much (changing or removing it moves them back). A hold removes a transition on the same cut; removed_transitions in the result lists them as {track, after_clip, package}. Refused with invalid_params for a clip on an audio track.", ClipAnimationSetParams, clip_animation_set),
         tool!("subtitle_import_srt", "Adds an SRT file as a new subtitle track on top: one text clip per cue, from its start to its end, with the cue's text (tags such as <i> and {\\an8} dropped). Give exactly one of path and content. style_id, a subtitle style text_style_list names, is copied into every cue and remembered on the track; without one the cues are the default text near the bottom of the frame. A cue that cannot be read is left out, a cue running into the next is cut where the next starts, and one starting together with an earlier one is left out; warnings says which, by line. Returns track, cues and warnings. One undo step.", SubtitleImportParams, |p| edit(p.expected_revision, AgentEdit::SubtitleImport { path: p.path, content: p.content, style_id: p.style_id })),
-        tool!("subtitle_add_words", "Adds subtitles timed by word, as a speech recogniser such as Whisper gives them, as text clips: segments is [{start, end, words: [{text, start, end}], text?}] in ticks of the timeline, in time order, each word inside its segment and after the one before it (a word starting inside the one before it is moved to its end; a word with a space, or out of order, is refused with invalid_params naming it). A segment is cut into clips of at most max_words_per_clip words, with lines broken before the word that would pass max_chars_per_line characters and at most as many lines as the style's layout allows (2 without one); a clip never crosses a segment and shows from its first word to its last. The word times go into each clip's karaoke.words, so a subtitle style that marks the spoken word (style_id, a subtitle style text_style_list names) follows the real times instead of sharing the clip by characters; a style without karaoke keeps them with the mode off. A segment without words shows its text for its whole span. The clips go in subtitle track track, or in a new subtitle track on top when it is absent; refused with overlap when a clip runs into one already there, and with invalid_params for a track that is not a subtitle track or times after the end of the project. Returns track, clips (their ids as {track, clip}, in time order), cues and adjusted (words moved). One undo step.", SubtitleAddWordsParams, |p| edit(p.expected_revision, AgentEdit::SubtitleAddWords { track: p.track, style_id: p.style_id, segments: p.segments.into_iter().map(|segment| SpokenSegment { start: ticks(segment.start), end: ticks(segment.end), text: segment.text, words: segment.words.into_iter().map(|word| SpokenWord { text: word.text, start: ticks(word.start), end: ticks(word.end) }).collect() }).collect(), max_chars_per_line: p.max_chars_per_line.map(NonZeroUsize::get), max_words_per_clip: p.max_words_per_clip.map(NonZeroUsize::get) })),
-        tool!("subtitle_set_style", "Gives a subtitle track the subtitle style style_id: its values are copied into every cue, which keeps its text and time, and each cue goes where the style's layout says unless its place has keyframes. A cue given a style of its own (text_set with style_id, or Apply style in the editor) keeps it unless all is true. Refused with invalid_params for a track that is not a subtitle track. Returns how many cues were restyled. One undo step.", SubtitleSetStyleParams, |p| edit(p.expected_revision, AgentEdit::SubtitleSetStyle { track: p.track, style_id: p.style_id, all: p.all })),
-        tool!("subtitle_export_srt", "The text clips of a subtitle track as an SRT file (CRLF line ends), returned as srt, and also written to path when given. An existing file is refused with file_exists unless overwrite is true.", SubtitleExportParams, |p| Ok(AgentRequest::SubtitleExport { track: p.track, path: p.path, overwrite: p.overwrite })),
-        tool!("clip_move", "Moves a clip to a track, as near start as the other clips allow. Returns where it landed.", ClipMoveParams, |p| edit(p.expected_revision, AgentEdit::ClipMove { clip: p.clip.into(), track: p.track, start: ticks(p.start) })),
+        tool!("subtitle_add_words", "Adds subtitles timed by word, as a speech recogniser such as Whisper gives them, as text clips: segments is [{start, end, words: [{text, start, end}], text?}] in ticks of the timeline, in time order, each word inside its segment and after the one before it (a word starting inside the one before it is moved to its end; a word with a space, or out of order, is refused with invalid_params naming it). A segment is cut into clips of at most max_words_per_clip words, with lines broken before the word that would pass max_chars_per_line characters and at most as many lines as the style's layout allows (2 without one); a clip never crosses a segment and shows from its first word to its last. The word times go into each clip's karaoke.words, so a subtitle style that marks the spoken word (style_id, a subtitle style text_style_list names) follows the real times instead of sharing the clip by characters; a style without karaoke keeps them with the mode off. A segment without words shows its text for its whole span. The clips go in subtitle track track, or in a new subtitle track on top when it is absent; refused with overlap when a clip runs into one already there, and with invalid_params for a track that is not a subtitle track or times after the end of the project. Returns track, clips (their ids as {track, clip}, in time order), cues and adjusted (words moved). One undo step.", SubtitleAddWordsParams, |p| edit(p.expected_revision, AgentEdit::SubtitleAddWords { track: p.track.map(Into::into), style_id: p.style_id, segments: p.segments.into_iter().map(|segment| SpokenSegment { start: ticks(segment.start), end: ticks(segment.end), text: segment.text, words: segment.words.into_iter().map(|word| SpokenWord { text: word.text, start: ticks(word.start), end: ticks(word.end) }).collect() }).collect(), max_chars_per_line: p.max_chars_per_line.map(NonZeroUsize::get), max_words_per_clip: p.max_words_per_clip.map(NonZeroUsize::get) })),
+        tool!("subtitle_set_style", "Gives a subtitle track the subtitle style style_id: its values are copied into every cue, which keeps its text and time, and each cue goes where the style's layout says unless its place has keyframes. A cue given a style of its own (text_set with style_id, or Apply style in the editor) keeps it unless all is true. Refused with invalid_params for a track that is not a subtitle track. Returns how many cues were restyled. One undo step.", SubtitleSetStyleParams, |p| edit(p.expected_revision, AgentEdit::SubtitleSetStyle { track: p.track.into(), style_id: p.style_id, all: p.all })),
+        tool!("subtitle_export_srt", "The text clips of a subtitle track as an SRT file (CRLF line ends), returned as srt, and also written to path when given. An existing file is refused with file_exists unless overwrite is true.", SubtitleExportParams, |p| Ok(AgentRequest::SubtitleExport { track: p.track.into(), path: p.path, overwrite: p.overwrite })),
+        tool!("clip_move", "Moves a clip to a track, as near start as the other clips allow. Returns where it landed.", ClipMoveParams, |p| edit(p.expected_revision, AgentEdit::ClipMove { clip: p.clip.into(), track: p.track.into(), start: ticks(p.start) })),
         tool!("clip_trim_start", "Moves the start edge of a clip, keeping the frames under the end edge.", ClipTrimStartParams, |p| edit(p.expected_revision, AgentEdit::ClipTrimStart { clip: p.clip.into(), start: ticks(p.start) })),
         tool!("clip_trim_end", "Moves the end edge of a clip.", ClipTrimEndParams, |p| edit(p.expected_revision, AgentEdit::ClipTrimEnd { clip: p.clip.into(), end: ticks(p.end) })),
         tool!("clip_split", "Splits a clip at a time; returns the second half.", ClipSplitParams, |p| edit(p.expected_revision, AgentEdit::ClipSplit { clip: p.clip.into(), at: ticks(p.at) })),
         tool!("clip_delete", "Deletes a clip and the transitions touching it.", ClipOnlyParams, |p| edit(p.expected_revision, AgentEdit::ClipDelete { clip: p.clip.into() })),
         tool!("effect_add", "Appends an effect package to a clip.", EffectAddParams, |p| edit(p.expected_revision, AgentEdit::EffectAdd { clip: p.clip.into(), package: p.package, params: p.params })),
         tool!("effect_remove", "Removes an effect of a clip by index.", EffectRemoveParams, |p| edit(p.expected_revision, AgentEdit::EffectRemove { clip: p.clip.into(), effect: p.effect })),
-        tool!("transition_add", "Adds a transition between clip after_clip and the next, which must touch. A hold (negative in or out animation) on that cut becomes a plain animation of the same length, and later clips move back by it; released_holds in the result lists them as {clip, group: in or out}.", TransitionAddParams, |p| edit(p.expected_revision, AgentEdit::TransitionAdd { track: p.track, after_clip: p.after_clip, package: p.package, duration: p.duration.map(ticks), params: p.params })),
-        tool!("transition_remove", "Removes the transition after a clip.", TransitionRemoveParams, |p| edit(p.expected_revision, AgentEdit::TransitionRemove { track: p.track, after_clip: p.after_clip })),
+        tool!("transition_add", "Adds a transition after clip `after` ({layer, clip}) to the next clip of that layer, or after layer `after_layer` to the next layer of its track; the two must touch. Give exactly one. A hold (negative in or out animation) on that cut becomes a plain animation of the same length, and later clips move back by it; released_holds in the result lists them as {clip, group: in or out}.", TransitionAddParams, |p| { let after = transition_after(p.after, p.after_layer)?; edit(p.expected_revision, AgentEdit::TransitionAdd { after, package: p.package, duration: p.duration.map(ticks), params: p.params }) }),
+        tool!("transition_remove", "Removes the transition after clip `after` ({layer, clip}) or after layer `after_layer`; give exactly one.", TransitionRemoveParams, |p| { let after = transition_after(p.after, p.after_layer)?; edit(p.expected_revision, AgentEdit::TransitionRemove { after }) }),
         tool!("clip_set_speed", "Sets the playback speed of a clip, 0.1 to 10; 2 plays twice as fast. Keeps the source range, so the timeline length becomes source length / speed. Audio keeps its pitch. Refused with speed_overlap when the clip would run into the next one, and with transition_on_edge when its end holds a transition.", SpeedParams, |p| edit(p.expected_revision, AgentEdit::ClipSetSpeed { clip: p.clip.into(), speed: p.speed })),
         tool!("clip_set_speed_ramp", "Gives a clip a speed curve that replaces its fixed speed: a preset (rampUp, rampDown, slowMiddle, fastMiddle; none removes the ramp) or points {at 0..1 of the clip, speed 0.1..10, ease to the next}. Keeps the source range: the timeline length becomes source length / mean speed. A ramped clip plays without sound and cannot be split or frozen (ramped_clip). Refused like clip_set_speed when the new length does not fit.", SpeedRampParams, speed_ramp_edit),
         tool!("clip_freeze_frame", "Freezes the frame of a video clip shown at time: splits the clip there and inserts a silent freeze-frame clip of that source frame, 2 seconds unless duration is given; the rest of the clip and later clips of the track move later. One undo step. Refused on a still or freeze frame (freeze_of_still), a ramped clip (ramped_clip), or where a split is refused.", FreezeParams, |p| edit(p.expected_revision, AgentEdit::ClipFreezeFrame { clip: p.clip.into(), at: ticks(p.time), length: p.duration.map(ticks) })),
@@ -1358,9 +1525,9 @@ pub fn all_tools() -> Vec<ToolDef> {
 
         tool!("clip_set_audio_filter_params", "Sets the parameters of the WASM plugins of a clip's audio filter: the ids, ranges, defaults, preset values and labels are the controls audio_filter_list gives for that filter. The values replace those set before ({} goes back to the preset's) and are kept in the clip's audio_filter_params (project_get). Nothing is clamped: an id the filter has no control for, a value outside min..max or a clip without a pack audio filter is refused with invalid_params, and loading while the packs are still read. Changing the clip's audio filter clears the values. A clip whose filter cannot play (a missing or broken pack, a plugin that failed) is listed in project_get's audio_filter_problems: it plays silence and an export is refused until its filter is removed (clip_set_audio_filter none).", AudioFilterValuesParams, clip_set_audio_filter_params),
         tool!("audio_filter_list", "The audio filters clip_set_audio_filter can give a clip: robot (built_in: true), then the effects of the installed audio filter packs, each with its id (\"<pack id>/<item id>\"), name, description, category, tags, pitch (semitones it adds), stages (the kinds of its processing stages in order, such as high_pass, reverb, delay, ring_mod) and pack {id, name, collection}. filter keeps the effects whose name, id, category, tags, description or pack match it, best first. state is loading while the packs are still being read. When the editor shows a language other than English and the pack translates an item into it, the item also has translation: {language, name, description, category, tags}, with only the translated fields; filter also matches them. An effect run by WASM plugins that take parameters has controls: [{id, label (in the editor's language), min, max, default, preset (the value the effect starts with), step, unit}], which clip_set_audio_filter_params sets.", AudioFilterListParams, |p| Ok(AgentRequest::AudioFilterList { filter: p.filter, limit: p.limit.map(NonZeroUsize::get) })),
-        tool!("clip_set_transform", "Sets the static place (x, y, width, all in parts of the frame), opacity (0 to 1) and rotation (clockwise degrees) of a clip. What is absent stays. A number with keyframes ignores its static value.", TransformParams, |p| edit(p.expected_revision, AgentEdit::ClipSetTransform { clip: p.clip.into(), placement: p.placement.map(Into::into), opacity: p.opacity, rotation: p.rotation })),
-        tool!("keyframe_set", "Sets a keyframe at `at`, ticks from the start of the clip (clip.start, not the clip_time of an effect), from 0 up to but not including the duration. Give property (x, y, width, opacity, rotation), or effect (its index) and param (a float parameter of that effect). Replaces one at the same tick; easing (linear, ease_in, ease_out, ease_in_out) is how the value moves to the next keyframe, and absent keeps the one replaced. Refused with keyframe_outside_clip.", KeyframeSetParams, |p| { let target = keyframe_target(p.property, p.effect, p.param)?; edit(p.expected_revision, AgentEdit::KeyframeSet { clip: p.clip.into(), target, at: ticks(p.at), value: p.value, easing: p.easing.map(Into::into) }) }),
-        tool!("keyframe_remove", "Removes the keyframe at `at` of a property, or of a parameter of an effect, as in keyframe_set, also one that lies outside the clip. After the last one inside the clip the static value applies again. Refused with keyframe_not_found.", KeyframeRemoveParams, |p| { let target = keyframe_target(p.property, p.effect, p.param)?; edit(p.expected_revision, AgentEdit::KeyframeRemove { clip: p.clip.into(), target, at: ticks(p.at) }) }),
+        tool!("clip_set_transform", "Sets the content of a clip inside the frame of its layer: pan [x, y] (where its middle is, in parts of the frame), zoom, rotation (clockwise degrees) and opacity (0 to 1). What is absent stays. The place, size and turn of the frame itself are those of the layer: layer_set_transform.", TransformParams, |p| edit(p.expected_revision, AgentEdit::ClipSetContent { clip: p.clip.into(), fit: None, pan: p.pan, zoom: p.zoom, rotation: p.rotation, opacity: p.opacity, crop: None })),
+        tool!("keyframe_set", "Sets a keyframe at `at`, ticks from the start of the clip (clip.start, not the clip_time of an effect), from 0 up to but not including the duration. Give property (pan_x, pan_y, zoom, rotation, opacity: the content of the clip in its layer's frame), or effect (its index) and param (a float parameter of that effect). The frame's own x, y, scale and rotation are keyed with layer_keyframe_set. Replaces one at the same tick; easing (linear, ease_in, ease_out, ease_in_out) is how the value moves to the next keyframe, and absent keeps the one replaced. Refused with keyframe_outside_clip or outside_layer.", KeyframeSetParams, keyframe_set),
+        tool!("keyframe_remove", "Removes the keyframe at `at` of a content property, or of a parameter of an effect, as in keyframe_set, also one that lies outside the clip. Refused with keyframe_not_found.", KeyframeRemoveParams, keyframe_remove),
         tool!("beats_detect", "Detects the beats of the sound of a clip (tempo by autocorrelation of a spectral-flux onset envelope, beats by dynamic programming, downbeats every 4 beats) and stores them for the clip's source file in the time of that source, shared by every clip of the file, so they follow the clips through moves, trims, splits and speed changes; one undo step (none when the stored beats are already the same), and they become snap targets in the editor. Returns state done with tempo (BPM of the source), count and beats: the beats the clip plays, each {at: timeline ticks, downbeat}. Without a window it waits; in the open window (live mode) detection runs in the background and the call answers state running with progress (0 to 1) and no edit: call again with the then current revision until it says done. A file is analysed once per version; detecting again is instant. Calling again after done returns the stored result and changes nothing while the stored beats are the same (no undo step, the redo stack stays). Refused with invalid_params for a still or text clip and detect_failed when the sound cannot be read; a failure is remembered for that version of the file and every later call reports it without decoding again, unless retry is true, which starts a new detection.", BeatsDetectParams, |p| Ok(AgentRequest::BeatsDetect { expected_revision: p.expected_revision, clip: p.clip.into(), retry: p.retry })),
         tool!("scenes_detect", "Detects the scene cuts of a video clip (luma histograms of small pictures about 10 times a second, a cut where the change is a local peak far above the change around it, scenes at least 0.5 s long; read from the proxy when there is one) and splits the clip at them, or with markers_only true adds a marker at each instead; one undo step, none when no cut is found. Returns state done with cuts (timeline ticks) and count (the cuts made: a cut inside a fade, hold or transition is skipped). Without a window it waits; in the open window (live mode) detection runs in the background and the call answers state running with progress (0 to 1) and no edit: call again with the then current revision until it says done. Refused with invalid_params for a still, text or audio clip and detect_failed when the video cannot be read; a failure is reported again until retry is true.", ScenesDetectParams, |p| Ok(AgentRequest::ScenesDetect { expected_revision: p.expected_revision, clip: p.clip.into(), markers_only: p.markers_only, retry: p.retry })),
         tool!("clips_arrange_on_beats", "Lays the clips of the track of clip, from that clip on, out one after another on the beats the clips of the other tracks play (see markers_list): each starts on a beat and is cut to end on the beat every beats later (1 when absent); a shorter clip keeps its length and the next one starts on the first beat after it; past the last beat the rest follow with no gap. The transitions touching those clips are removed. One undo step. Returns count, the clips laid out. Refused with invalid_params when no clip of another track has beats.", ArrangeOnBeatsParams, |p| edit(p.expected_revision, AgentEdit::ClipsArrangeOnBeats { clip: p.clip.into(), every: p.every })),

@@ -127,6 +127,10 @@ impl LayerProject {
         collect_ids(&self.tracks, &mut layer_ids);
         for id in layer_ids {
             let Some(old) = find_layer(self, id).cloned() else { continue };
+            // A layer with no clip never shows in the view: nothing of it was edited there.
+            if old.clips.is_empty() {
+                continue;
+            }
             let place = layer_place(&out, id).ok_or(EditError::LayerNotFound { id })?;
             let list = entries.remove(&id).unwrap_or_default();
             // Take the layer out; it goes back below, where its clips now are.
