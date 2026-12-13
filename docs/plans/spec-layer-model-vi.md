@@ -2,7 +2,7 @@
 
 Ghi thiết kế chuyển project từ "track chứa clip, mỗi clip tự di chuyển" sang **mô hình layer**: layer sở hữu khung và mọi chuyển động, clip chỉ là nội dung trong khung. Người đọc: người phát triển editor và agent code. Liên quan: [plan-video-editor-vi.md](plan-video-editor-vi.md), [spec-template-vi.md](spec-template-vi.md), [spec-mcp-server-vi.md](spec-mcp-server-vi.md). Code thắng tài liệu: thấy lệch thì sửa tài liệu theo code hoặc ghi backlog.
 
-Tài liệu viết trên commit `ce6dc24` (nay trong master); code làm trên nhánh `feat/layer-model` tách từ master. Mọi link code trỏ vào code ở commit đó (trước khi đổi mô hình).
+Tài liệu viết trên commit `ce6dc24` (nay trong master); code làm trên nhánh `feat/layer-model` tách từ master. Mọi link code trỏ vào code ở commit đó (trước khi đổi mô hình). Riêng mục "Câu hỏi còn mở" trỏ vào code sau giai đoạn 8. Spec giữ thiết kế và lý do; luật đã chốt và đã làm nằm ở `docs/designs/` ([LayerRules-vi.md](../designs/LayerRules-vi.md), [TimelineRules-vi.md](../designs/TimelineRules-vi.md), [McpRules-vi.md](../designs/McpRules-vi.md), [TemplateRules-vi.md](../designs/TemplateRules-vi.md)), code thắng tài liệu.
 
 ## Tóm tắt quyết định (đã chốt 2026-12-12)
 
@@ -319,78 +319,78 @@ Giai đoạn 2 và 3 chạy song song trên hai nhánh từ giai đoạn 1; 4, 5
 
 ## Câu hỏi còn mở
 
-Lựa chọn tạm của giai đoạn 1 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md):
+### Lựa chọn tạm chờ user duyệt (gom mọi giai đoạn)
 
-- Kiểu mô hình layer nằm ở module `engine::layer` (`LayerProject`, `Track`, `Layer`…); `engine::Project` vẫn là mô hình phẳng cho lịch/render/sửa/editor, đọc/ghi file version 2 qua ánh xạ tạm `to_flat`/`from_flat`. Giai đoạn 2/3 chuyển engine sang `LayerProject` rồi bỏ mô hình phẳng. (tạm, chờ user duyệt)
-- `ClipContent` nằm cạnh clip trong `LayerClip { clip, content }` (serde flatten) thay vì là trường của `Clip`, để không đụng mô hình phẳng; giai đoạn 3 gộp vào `Clip`. (tạm, chờ user duyệt)
-- Opacity tĩnh của clip nằm trong `ClipContent.opacity`; opacity tĩnh của layer trong `LayerMotion.opacity`. (tạm, chờ user duyệt)
-- `LayerFrame.auto_size` mặc định false trong file (editor bật khi tạo layer chữ ở giai đoạn sau); `fit` mặc định `cover` trong file, layer video mới do editor đặt `contain` (quyết định bổ sung 1). (tạm, chờ user duyệt)
-- `ContentCrop` ghi `left/top/right/bottom` trong 0..1 của nguồn. `ClipSlot.aspect` chưa bỏ (giai đoạn 7); `CensorContent.aspect` đã ra khỏi file ở giai đoạn 8a (xem dưới). (tạm, chờ user duyệt)
+Danh sách DUY NHẤT các lựa chọn tạm của giai đoạn 1-8 (user ngủ, agent tự chọn phương án đơn giản nhất khớp spec). Mỗi dòng trỏ tới luật hoặc code thực thi; duyệt xong thì đổi thành "(user chốt <ngày>)" ở file luật và xoá dòng ở đây.
 
-Lựa chọn tạm của giai đoạn 3 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Thao tác sửa":
+Mô hình dữ liệu, file:
 
-- Thao tác sửa mới nằm ở module riêng `engine::layer_edit` trên `LayerProject`; `edit.rs` phẳng vẫn giữ cho editor/MCP tới giai đoạn 4-6 (đổi editor sang `LayerProject` cần viết lại timeline/inspector/MCP, đúng phạm vi các giai đoạn đó). Vì editor còn lưu qua `from_flat`, id layer chỉ bền khi lưu/mở `LayerProject` trực tiếp. (tạm, chờ user duyệt)
-- `ClipContent` vẫn nằm cạnh clip trong `LayerClip` (chưa gộp vào `Clip`): `Clip` còn dùng chung với mô hình phẳng, gộp lúc bỏ mô hình phẳng. (tạm, chờ user duyệt)
-- Trim/tách/đổi speed clip trong layer chạy lại thao tác phẳng (`edit::trim_start`, `split_clip`, `set_speed`) trên một project phẳng một track chứa clip của layer, để giữ nguyên luật fade/hold/karaoke/tiếng; lỗi trả `EditError::Clip` kèm layer id. (tạm, chờ user duyệt)
-- Thao tác chạm transition giữa hai layer (dời, gom nhóm, bỏ nhóm, trim mép có transition) bị từ chối, không tự xoá transition. (tạm, chờ user duyệt)
-- Gom nhóm đặt nhóm lên track thấp nhất trong các layer được gom. (tạm, chờ user duyệt)
-- Bỏ nhóm chèn mỗi track con thành track mới ngay trên track của nhóm (không trộn vào track sẵn có). (tạm, chờ user duyệt)
-- Bake follow nhận hàm `pose(t)` từ bên gọi (lịch của giai đoạn 2 tính tư thế follow); Ken Burns/auto reframe lấy tỉ lệ khung = `frame.aspect`, trống thì tỉ lệ khung xuất (chưa tính khung nhóm cha). (tạm, chờ user duyệt)
-- Layer sticker mới: khung rộng bằng khung cha (`width: 1`) với tỉ lệ nguồn. (tạm, chờ user duyệt)
+- Kiểu layer ở `engine::layer` (`LayerProject`); `engine::Project` còn là khung nhìn phẳng cho editor/trộn âm thanh, chỗ chuyển duy nhất `Project::layer_project` ([project.rs:1820](../../crates/engine/src/project.rs#L1820), [LayerRules-vi.md:86](../designs/LayerRules-vi.md#L86)). (tạm, chờ user duyệt)
+- `ClipContent` nằm cạnh clip trong `LayerClip { clip, content }` (serde flatten), chưa gộp vào `Clip` vì `Clip` còn dùng chung với khung nhìn phẳng ([layer.rs:280](../../crates/engine/src/layer.rs#L280)). (tạm, chờ user duyệt)
+- Opacity tĩnh của clip ở `ClipContent.opacity`, của layer ở `LayerMotion.opacity` ([LayerRules-vi.md:35](../designs/LayerRules-vi.md#L35)). (tạm, chờ user duyệt)
+- Mặc định trong file: `auto_size` false, `fit` `cover`; editor đặt `contain` cho layer video mới, bật `auto_size` cho layer chữ ([LayerRules-vi.md:35](../designs/LayerRules-vi.md#L35)). (tạm, chờ user duyệt)
+- `ContentCrop` ghi `left/top/right/bottom` trong 0..1 của nguồn ([LayerRules-vi.md:35](../designs/LayerRules-vi.md#L35)). (tạm, chờ user duyệt)
+- `CensorContent.aspect` không ghi vào file, chỉ còn trong bộ nhớ làm bản phản chiếu `frame.aspect` cho khung nhìn phẳng; censor `aspect` trống hiện 16:9 ([LayerRules-vi.md:131](../designs/LayerRules-vi.md#L131)). (tạm, chờ user duyệt)
 
-Lựa chọn tạm của giai đoạn 2 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Render" và "Ánh xạ tạm":
+Render:
 
-- Render hình chạy thẳng trên `LayerProject`; editor còn giữ `Project` phẳng tới giai đoạn 4-6, nên chỗ chuyển duy nhất là `Project::layer_project`: project đọc từ file chưa sửa thì vẽ và lưu đúng layer gốc, đã sửa thì đổi qua `from_flat` (mất nhóm/skew/effect layer… nếu file có). (tạm, chờ user duyệt)
-- `to_flat` không còn từ chối: thứ khung nhìn phẳng không có chỉ vắng khỏi khung nhìn, vẫn được vẽ; track con của nhóm thừa hưởng `hidden`/`locked`. (tạm, chờ user duyệt)
-- `from_flat` bọc các track từ dưới lên tới track cao nhất có censor/adjustment vào một nhóm bằng khung xuất, để censor/adjustment của mô hình phẳng vẫn tác động mọi track bên dưới. (tạm, chờ user duyệt)
-- Thứ tự biến đổi khung: scale, rồi skew, rồi xoay, quanh tâm xoay. (tạm, chờ user duyệt)
-- Lock trên nhóm bị từ chối (nhóm không có clip để đọc vật thể). (tạm, chờ user duyệt)
+- Thứ tự biến đổi khung: scale, skew, xoay quanh tâm xoay; path cộng/nhân vào giá trị tĩnh ([LayerRules-vi.md:68](../designs/LayerRules-vi.md#L68)). (tạm, chờ user duyệt)
+- Lock trên nhóm bị từ chối (nhóm không có clip để đọc vật thể) ([LayerRules-vi.md:76](../designs/LayerRules-vi.md#L76)). (tạm, chờ user duyệt)
+- Hộp chữ `auto_size` đo theo chiều cao khung cha, font của clip (font gói/tệp tương đối đo bằng font mặc định), animation chỉ tính độ phình; không có hàm đo thì khung bằng khung cha ([LayerRules-vi.md:77](../designs/LayerRules-vi.md#L77)). (tạm, chờ user duyệt)
+- Chữ layer `auto_size`/phụ đề vẽ cỡ tự nhiên, giữa khung; khung phụ đề đặt một lần lúc tạo, đổi style sau đó không đặt lại ([LayerRules-vi.md:78](../designs/LayerRules-vi.md#L78)). (tạm, chờ user duyệt)
+- Chữ raster sắc theo bề rộng lớn nhất trên khung xuất, chưa tính hệ số scale của path ([LayerRules-vi.md:79](../designs/LayerRules-vi.md#L79)). (tạm, chờ user duyệt)
 
-Lựa chọn tạm của giai đoạn 6 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Khung nhìn phẳng của editor" và [McpRules-vi.md](../designs/McpRules-vi.md):
+Thao tác sửa (engine):
 
-- Editor giữ `LayerProject` trong lịch sử undo; timeline/inspector/overlay và lệnh phẳng cũ vẫn chạy trên khung nhìn phẳng dẫn xuất, mỗi clip/track của khung nhìn nhớ nó hiện gì (`ClipOrigin`, `TrackOrigin`), và `LayerProject::apply_flat` ghi đúng phần đã sửa vào layer gốc (không còn lưu qua `from_flat`). Sửa không ghi trung thực được thì từ chối (`layer_view_refused`). Trộn âm thanh vẫn chạy trên khung nhìn phẳng. (tạm, chờ user duyệt)
-- Track rỗng nhớ kiểu và vị trí trong khung nhìn chỉ trong phiên (`ViewHint`, không lưu file). (tạm, chờ user duyệt)
-- Câu phụ đề không có chỗ đặt riêng: sửa placement một câu trong khung nhìn không được ghi. (tạm, chờ user duyệt)
-- MCP: clip âm thanh `{audio_track, clip}`; giữ `track_add` cho track hình rỗng bên cạnh `audio_track_add`; `clip_set_path`/`clip_follow_set`/`clip_lock_set` tác động layer chứa clip; `template_save` giữ `slots` theo `{track, clip}` tới giai đoạn 7; thêm mã lỗi `group_refused`, `transition_in_the_way`, `outside_layer`, `no_pose`, `layer_view_refused`. (tạm, chờ user duyệt)
+- Trim/tách/đổi speed clip trong layer chạy lại thao tác phẳng (`edit::trim_start`, `split_clip`, `set_speed`) trên project phẳng một track để giữ luật fade/hold/karaoke ([LayerRules-vi.md:52](../designs/LayerRules-vi.md#L52)). (tạm, chờ user duyệt)
+- Thao tác chạm transition giữa hai layer bị từ chối, không tự xoá transition ([LayerRules-vi.md:59](../designs/LayerRules-vi.md#L59)). (tạm, chờ user duyệt)
+- Gom nhóm đặt nhóm lên track thấp nhất của các layer được gom; bỏ nhóm chèn mỗi track con thành track mới ngay trên track của nhóm ([layer_edit.rs:1170](../../crates/engine/src/layer_edit.rs#L1170), [layer_edit.rs:1222](../../crates/engine/src/layer_edit.rs#L1222)). (tạm, chờ user duyệt)
+- Bake follow nhận `pose(t)` từ bên gọi; Ken Burns/auto reframe lấy tỉ lệ khung = `frame.aspect`, trống thì tỉ lệ khung xuất (chưa tính khung nhóm cha) ([LayerRules-vi.md:57](../designs/LayerRules-vi.md#L57)). (tạm, chờ user duyệt)
+- Layer sticker mới: khung rộng bằng khung cha (`width: 1`) với tỉ lệ nguồn ([LayerRules-vi.md:46](../designs/LayerRules-vi.md#L46)). (tạm, chờ user duyệt)
 
-Lựa chọn tạm của giai đoạn 4 (tạm, chờ user duyệt), chi tiết ở [TimelineRules-vi.md](../designs/TimelineRules-vi.md):
+Khung nhìn phẳng (cầu nối editor):
 
-- Hàng của timeline vẫn là track của khung nhìn phẳng (mỗi hàng một track layer); khối layer, nhóm và lệnh thời gian đọc/sửa thẳng `LayerProject`. Từ giai đoạn 8 thứ tự hàng theo cây layer: track con của nhóm ngay dưới hàng của nhóm, vùng âm thanh cuối cùng (cuộn chung, không ghim). (tạm, chờ user duyệt)
-- Thu gọn/mở nhóm lưu trong project nhưng không là bước undo (như khoá track). (tạm, chờ user duyệt)
-- Bấm/kéo thanh trên cao 5 điểm ảnh của khối là thao tác layer (mép 6 điểm ảnh là trim); thân khối là clip; khối nhóm bấm đâu cũng là nhóm. (tạm, chờ user duyệt)
-- Có layer được chọn thì S tách layer tại đầu đọc, Delete xoá layer; Nhóm không có layer chọn thì gom layer của các clip đang chọn. (tạm, chờ user duyệt)
+- `to_flat` không từ chối; track con của nhóm thừa hưởng `hidden`/`locked` ([LayerRules-vi.md:87](../designs/LayerRules-vi.md#L87)). (tạm, chờ user duyệt)
+- `from_flat` (chỉ còn là đường lui khi `apply_flat` từ chối) bọc track tới censor/adjustment cao nhất vào nhóm bằng khung xuất; tâm y giả định nguồn cùng tỉ lệ khung xuất ([LayerRules-vi.md:88](../designs/LayerRules-vi.md#L88), [LayerRules-vi.md:130](../designs/LayerRules-vi.md#L130)). (tạm, chờ user duyệt)
+- Editor giữ `LayerProject` trong undo, sửa khung nhìn ghi ngược qua `apply_flat` ([LayerRules-vi.md:96](../designs/LayerRules-vi.md#L96)); đổi chỗ đặt của clip ghi vào chuyển động layer chứa nó ([LayerRules-vi.md:98](../designs/LayerRules-vi.md#L98)). (tạm, chờ user duyệt)
+- Câu phụ đề không có chỗ đặt riêng: sửa placement một câu không được ghi ([LayerRules-vi.md:100](../designs/LayerRules-vi.md#L100)). (tạm, chờ user duyệt)
+- Track rỗng nhớ kiểu/vị trí chỉ trong phiên (`ViewHint`), mở lại thành track video ([LayerRules-vi.md:102](../designs/LayerRules-vi.md#L102)). (tạm, chờ user duyệt)
+- Số trong khung nhìn bỏ sai số làm tròn của lần đổi qua lại ([LayerRules-vi.md:103](../designs/LayerRules-vi.md#L103)). (tạm, chờ user duyệt)
 
-Lựa chọn tạm của giai đoạn 5 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Inspector" và "Overlay player":
+Timeline:
 
-- Chọn layer là trạng thái riêng của editor (`select_layer`), loại trừ với chọn clip; nút "Layer chứa clip" ở đầu thẻ clip là lối tắt. Timeline giai đoạn 4 gọi cùng hàm khi bấm khối layer; Ctrl + bấm khối chọn nhiều layer (một danh sách chung), khi đó inspector/overlay không hiện layer nào (`selected_layer` chỉ trả về khi chọn đúng một). Nút Nhóm của tab Layer và lệnh Nhóm của timeline cùng gọi `group_selected`; bỏ nhóm chọn các layer con. (tạm, chờ user duyệt)
-- Effect của layer (giai đoạn 8): menu thêm từ catalog, thẻ tham số + keyframe như effect clip, Lên/Xuống đổi thứ tự. (tạm, chờ user duyệt)
-- Bám trên tab Layer (giai đoạn 8): menu chọn motion track của project, neo ở playhead, chỉ vị trí; tuỳ chọn scale/xoay/phối cảnh của follow layer chưa có điều khiển (MCP sửa được). (tạm, chờ user duyệt)
-- Tab Nội dung hiện cho mọi clip có layer (kể cả chữ); overlay pan/zoom nội dung bỏ qua clip chữ (khung chữ theo chữ). (tạm, chờ user duyệt)
-- Dán thuộc tính trên layer: nhóm Animation chỉ còn animation vào/ra/lặp (keyframe và path là của nhóm "Chuyển động layer"); dòng trạng thái liệt kê 4 mục bỏ qua đầu rồi "+n". (tạm, chờ user duyệt)
-- Overlay: khung tính follow/lock từ giai đoạn 8 (kéo vẫn sửa chuyển động gốc); lăn chuột trên khung zoom nội dung mỗi nấc 1.1 lần, mỗi nấc một bước undo; phần nội dung bị cắt chỉ tô mờ hình, không vẽ điểm ảnh. Overlay censor/tracking qua khung layer từ giai đoạn 8. (tạm, chờ user duyệt)
+- Hàng vẫn là track của khung nhìn phẳng, thứ tự theo cây layer; vùng âm thanh là các hàng cuối, cuộn chung (không ghim); track chưa có trong cây đứng ngay trên vùng âm thanh ([TimelineRules-vi.md:39](../designs/TimelineRules-vi.md#L39), [TimelineRules-vi.md:40](../designs/TimelineRules-vi.md#L40)). (tạm, chờ user duyệt)
+- Thu gọn nhóm lưu trong project nhưng không là bước undo ([TimelineRules-vi.md:25](../designs/TimelineRules-vi.md#L25)). (tạm, chờ user duyệt)
+- Thanh trên 5 điểm ảnh của khối là thao tác layer, mép 6 điểm ảnh là trim, thân khối là clip, khối nhóm bấm đâu cũng là nhóm; có layer chọn thì S tách layer, Delete xoá layer ([TimelineRules-vi.md:7](../designs/TimelineRules-vi.md#L7)). (tạm, chờ user duyệt)
+- Thả media vào thân khối: clip ở chỗ trống gần nhất của hàng, layer dài ra theo ([TimelineRules-vi.md:42](../designs/TimelineRules-vi.md#L42)). (tạm, chờ user duyệt)
+- Kéo clip ra khỏi layer nhiều clip: thành layer riêng mang khung và chuyển động tĩnh, không mang keyframe/path/follow/lock; các kéo/trim clip khác vẫn qua khung nhìn phẳng ([TimelineRules-vi.md:20](../designs/TimelineRules-vi.md#L20)). (tạm, chờ user duyệt)
 
-Lựa chọn tạm của giai đoạn 7 (tạm, chờ user duyệt), chi tiết ở [TemplateRules-vi.md](../designs/TemplateRules-vi.md):
+Inspector:
 
-- Ô hình/chữ chỉ cho layer một clip; layer nhiều clip (phụ đề, layer đã cắt) và nhóm không làm ô được. (tạm, chờ user duyệt)
-- Áp media chỉ đổi nguồn và đặt `fit: cover`, giữ pan/zoom/xoay/crop nội dung của template. (tạm, chờ user duyệt)
-- Hộp thoại "Lưu làm template" và `slot_choices` vẫn đọc khung nhìn phẳng (một dòng mỗi layer một clip), slot ghi lên layer qua `apply_flat`. (tạm, chờ user duyệt)
-- `Project::layer_project` của khung nhìn đã sửa đi qua `LayerProject::apply_flat` (giữ layer khi đổi nguồn tương đối/tuyệt đối lúc lưu/nạp), rơi về `from_flat` khi bị từ chối. (tạm, chờ user duyệt)
-- MCP `template_save` nhận `slots: [{layer, index?, label?} | {audio_track, clip, index?, label?}]`; ghi lẫn hai dạng là `invalid_params`. (tạm, chờ user duyệt)
-- Khung chờ ở ảnh xem trước của gói tô hộp đứng thẳng bao quanh khung layer (khung xoay thì to hơn khung). (tạm, chờ user duyệt)
-- Template mẫu: các cảnh, ô collage và adjustment lấp lánh gom vào một nhóm bằng khung xuất để adjustment vẫn tác động mọi thứ bên dưới (quyết định 5). (tạm, chờ user duyệt)
+- Chọn layer là trạng thái riêng, loại trừ chọn clip; Ctrl + bấm chọn nhiều thì inspector/overlay không hiện layer nào; Nhóm của tab Layer và timeline cùng gọi `group_selected` ([layers.rs:33](../../crates/gpufx-editor/src/editor/layers.rs#L33), [editor_layers.rs:124](../../crates/gpufx-editor/src/editor_layers.rs#L124)). (tạm, chờ user duyệt)
+- Effect của layer: menu thêm từ catalog, thẻ tham số + keyframe như effect clip, Lên/Xuống ([LayerRules-vi.md:111](../designs/LayerRules-vi.md#L111)). (tạm, chờ user duyệt)
+- Bám trên tab Layer: chọn motion track, neo ở playhead, chỉ vị trí; scale/xoay/phối cảnh của follow chưa có điều khiển ([LayerRules-vi.md:113](../designs/LayerRules-vi.md#L113)). (tạm, chờ user duyệt)
+- Tab Nội dung hiện cho mọi clip có layer (kể cả chữ) ([LayerRules-vi.md:114](../designs/LayerRules-vi.md#L114)). (tạm, chờ user duyệt)
+- Dán thuộc tính trên layer: nhóm Animation chỉ còn vào/ra/lặp; dòng trạng thái liệt kê 4 mục bỏ qua rồi "+n" ([LayerRules-vi.md:117](../designs/LayerRules-vi.md#L117)). (tạm, chờ user duyệt)
 
-Lựa chọn tạm của giai đoạn 8 (phần editor UI, tạm, chờ user duyệt), chi tiết ở [TimelineRules-vi.md](../designs/TimelineRules-vi.md) và [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Inspector", "Overlay player":
+Overlay player:
 
-- Vùng âm thanh của timeline là các hàng cuối danh sách, cuộn chung với vùng hình (không ghim khi cuộn dọc); track chưa có trong cây layer đứng ngay trên vùng âm thanh. (tạm, chờ user duyệt)
-- Thả media vào thân khối layer: clip đặt ở chỗ trống gần nhất của hàng, layer dài ra theo. (tạm, chờ user duyệt)
-- Kéo clip ra khỏi layer nhiều clip sang hàng hình khác: thành layer riêng mang khung và chuyển động tĩnh của layer cũ, không mang keyframe/path/follow/lock; các kéo/trim khác vẫn qua khung nhìn phẳng. (tạm, chờ user duyệt)
-- Overlay tracking của clip trong layer lock theo chính motion track đang sửa: bỏ lock của layer khỏi phép tính. (tạm, chờ user duyệt)
+- Khung tính follow/lock, kéo vẫn sửa chuyển động gốc ([LayerRules-vi.md:123](../designs/LayerRules-vi.md#L123)). (tạm, chờ user duyệt)
+- Lăn chuột zoom nội dung mỗi nấc 1.1 lần, mỗi nấc một bước undo; phần bị cắt chỉ tô mờ; pan/zoom bỏ qua clip chữ ([LayerRules-vi.md:125](../designs/LayerRules-vi.md#L125)). (tạm, chờ user duyệt)
+- Overlay tracking của clip trong layer lock theo chính motion track đang sửa: bỏ lock của layer khỏi phép tính ([LayerRules-vi.md:126](../designs/LayerRules-vi.md#L126)). (tạm, chờ user duyệt)
 
-Lựa chọn tạm của giai đoạn 8a (render, MCP còn lại; tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Render" và [McpRules-vi.md](../designs/McpRules-vi.md):
+MCP:
 
-- Hộp chữ của khung `auto_size` đo theo chiều cao khung cha (trong nhóm là khung nhóm), bằng font chữ ghi trong clip (font gói/tệp tương đối đo bằng font mặc định); animation chỉ tính độ phình (scale), không tính phần bay ra ngoài; chưa có hàm đo (không có backend) thì khung bằng khung cha. (tạm, chờ user duyệt)
-- Chữ của layer `auto_size` và layer phụ đề vẽ đúng cỡ tự nhiên trong khung, nằm giữa khung. (tạm, chờ user duyệt)
-- Khung layer phụ đề đặt một lần lúc tạo (nhập SRT, `subtitle_add_words`): rộng 1, cao `max_lines` dòng (dòng cao nhất của các câu), tâm `y` = `anchor_y`; đổi style sau đó chưa đặt lại khung. (tạm, chờ user duyệt)
-- Chữ raster sắc theo bề rộng lớn nhất trên khung xuất: khung (hoặc cỡ tự nhiên) × zoom nội dung lớn nhất × scale lớn nhất của layer và các nhóm cha (tĩnh và keyframe; chưa tính hệ số scale của path). (tạm, chờ user duyệt)
-- `CensorContent.aspect` không còn ghi vào file: vùng censor là khung layer; trường còn trong bộ nhớ làm bản phản chiếu `frame.aspect` cho khung nhìn phẳng (overlay, inspector), và clip censor mới của khung nhìn phẳng đưa nó vào `frame.aspect` của layer mới. Khung censor có `aspect` trống hiện là 16:9 trên khung nhìn phẳng. (tạm, chờ user duyệt)
-- MCP: keyframe tham số effect layer không kiểm tên tham số có trong gói (như keyframe effect của clip). (tạm, chờ user duyệt)
+- Clip âm thanh `{audio_track, clip}`; giữ `track_add` cho track hình rỗng bên cạnh `audio_track_add` ([McpRules-vi.md:8](../designs/McpRules-vi.md#L8), [McpRules-vi.md:17](../designs/McpRules-vi.md#L17)). (tạm, chờ user duyệt)
+- `clip_set_path`/`clip_follow_set`/`clip_lock_set`/`track_bake_keyframes` tác động layer chứa clip ([McpRules-vi.md:21](../designs/McpRules-vi.md#L21)). (tạm, chờ user duyệt)
+- `layer_effect_*`: keyframe tham số không kiểm tên tham số có trong gói ([McpRules-vi.md:22](../designs/McpRules-vi.md#L22)). (tạm, chờ user duyệt)
+- Tên các mã lỗi thêm (`group_refused`, `transition_in_the_way`, `outside_layer`, `no_pose`, `layer_view_refused`) ([McpRules-vi.md:28](../designs/McpRules-vi.md#L28)). (tạm, chờ user duyệt)
+
+Template:
+
+- Ô hình/chữ chỉ cho layer một clip; layer nhiều clip và nhóm không làm ô được ([TemplateRules-vi.md:21](../designs/TemplateRules-vi.md#L21)). (tạm, chờ user duyệt)
+- Áp media chỉ đổi nguồn và đặt `fit: cover`, giữ pan/zoom/xoay/crop nội dung của template ([TemplateRules-vi.md:43](../designs/TemplateRules-vi.md#L43)). (tạm, chờ user duyệt)
+- Hộp thoại "Lưu làm template" và `slot_choices` đọc khung nhìn phẳng, slot ghi lên layer qua `apply_flat` ([TemplateRules-vi.md:16](../designs/TemplateRules-vi.md#L16)). (tạm, chờ user duyệt)
+- `Project::layer_project` của khung nhìn đã sửa đi qua `apply_flat`, rơi về `from_flat` khi bị từ chối ([TemplateRules-vi.md:34](../designs/TemplateRules-vi.md#L34)). (tạm, chờ user duyệt)
+- MCP `template_save` nhận `slots: [{layer, index?, label?} | {audio_track, clip, index?, label?}]`, lẫn hai dạng là `invalid_params` ([TemplateRules-vi.md:21](../designs/TemplateRules-vi.md#L21)). (tạm, chờ user duyệt)
+- Khung chờ ở ảnh xem trước của gói tô hộp đứng thẳng bao quanh khung layer; template mẫu gom cảnh/collage/adjustment vào một nhóm bằng khung xuất ([TemplateRules-vi.md:36](../designs/TemplateRules-vi.md#L36)). (tạm, chờ user duyệt)

@@ -41,3 +41,5 @@ Trạng thái: giai đoạn 8. Mỗi hàng vẫn là một track của khung nh�
 - Thu gọn nhóm không là bước undo. (tạm, chờ user duyệt)
 - Clip thả vào layer đặt ở chỗ trống gần nhất của cả hàng (có thể nằm sau clip cuối của layer). (tạm, chờ user duyệt)
 - Clip kéo ra khỏi layer nhiều clip không mang theo keyframe/path/follow/lock của layer cũ. (tạm, chờ user duyệt)
+
+Mọi lựa chọn tạm của mô hình layer (cả các dòng trên) được gom thành một danh sách để user duyệt ở [spec-layer-model-vi.md](../plans/spec-layer-model-vi.md), mục "Câu hỏi còn mở".

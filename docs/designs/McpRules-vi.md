@@ -30,3 +30,5 @@ Nơi DUY NHẤT ghi luật nghiệp vụ về MCP/agent trên mô hình layer: c
 ## Câu hỏi còn mở
 
 - Có nên bỏ hẳn `track_add` (spec ghi đổi thành `layer_add` + `audio_track_add`) khi timeline layer (giai đoạn 4) không còn cần kiểu track?
+
+Mọi lựa chọn tạm của mô hình layer (cả các dòng trên) được gom thành một danh sách để user duyệt ở [spec-layer-model-vi.md](../plans/spec-layer-model-vi.md), mục "Câu hỏi còn mở".

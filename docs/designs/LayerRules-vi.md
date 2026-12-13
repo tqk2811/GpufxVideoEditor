@@ -2,7 +2,7 @@
 
 Nơi DUY NHẤT ghi luật nghiệp vụ về mô hình layer: cấu trúc project version 2 (track, layer, nhóm, khung, chuyển động, nội dung clip, track âm thanh), luật kiểm tra và cách đọc/ghi file. Người đọc: người phát triển editor và agent code. Thiết kế đầy đủ và lý do nằm ở [spec-layer-model-vi.md](../plans/spec-layer-model-vi.md); file này chỉ ghi luật đã có trong code. Code thắng tài liệu: thấy lệch thì sửa tài liệu theo code hoặc ghi backlog.
 
-Trạng thái: giai đoạn 1 (kiểu dữ liệu, file, kiểm tra), giai đoạn 2 (lịch và render hình chạy thẳng trên `LayerProject`, mục "Render") và giai đoạn 3 (thao tác sửa trên `LayerProject`, mục "Thao tác sửa"). Editor, thao tác phẳng và trộn âm thanh vẫn chạy trên khung nhìn phẳng (mục "Ánh xạ tạm"); `Project::layer_project` là chỗ chuyển DUY NHẤT.
+Trạng thái: giai đoạn 1-8 xong. Lịch, render và thao tác sửa chạy trên `LayerProject`; editor giữ `LayerProject` nhưng phần lớn timeline/inspector còn sửa qua khung nhìn phẳng ghi ngược bằng `apply_flat` (mục "Khung nhìn phẳng của editor"); `Project::layer_project` là chỗ chuyển DUY NHẤT.
 
 ## File project
 
@@ -129,3 +129,5 @@ Editor giữ `LayerProject` làm trạng thái: lịch sử undo, lưu, autosave
 
 - Tâm y khi chuyển `placement` sang layer giả định nguồn cùng tỉ lệ khung xuất (không có resolver khi đọc/ghi), và khung của clip đã đặt chỗ lấy hình dạng khung xuất; hết ý nghĩa khi giai đoạn 4-6 bỏ mô hình phẳng. (tạm, chờ user duyệt)
 - Sketch JSON trong spec ghi `frame_rate: "30/1"`; code đọc `{num, den}`. Censor không ghi `aspect` vào file (quyết định 5): khung layer giữ hình dạng vùng; `CensorContent.aspect` chỉ còn trong bộ nhớ làm bản phản chiếu `frame.aspect` cho khung nhìn phẳng ([layer.rs:1198](../../crates/engine/src/layer.rs#L1198)). (tạm, chờ user duyệt)
+
+Mọi lựa chọn tạm của mô hình layer (cả các dòng trên) được gom thành một danh sách để user duyệt ở [spec-layer-model-vi.md](../plans/spec-layer-model-vi.md), mục "Câu hỏi còn mở".

@@ -64,11 +64,19 @@ Chi tiết ở `external/FFmpegGpuFilter/docs/LIMITATIONS-vi.md`.
 | Lớp | Trách nhiệm | Dùng |
 |---|---|---|
 | UI | Timeline, preview, inspector; chỉ phát lệnh xuống engine | egui (đề xuất) |
-| Project model | Track, clip, keyframe, thời gian số nguyên, undo, lưu JSON | Viết mới |
+| Project model | Mô hình layer: track, layer, nhóm, clip, track âm thanh, keyframe, thời gian số nguyên, undo, lưu JSON version 2 (mục "Mô hình layer" dưới) | Viết mới |
 | Scheduler | Tính frame nào cần decode, cache frame, proxy | Viết mới |
 | Decode / encode | Hw decode lên texture, xuất file | libav* |
 | Compositor | Ghép nhiều layer, gọi hiệu ứng | `gpufx-core` (wgpu); phần layer viết mới, có thể tái dùng gói như `fit` nhưng chưa rà hết |
 | Audio | Mix, fade, làm đồng hồ chính cho preview | Viết mới |
+
+## Mô hình layer
+
+Project (file version 2) là cây layer: track hình xếp từ dưới lên, mỗi track chứa các layer nối nhau theo thời gian; layer có khung (`frame`) và chuyển động (`motion`) riêng, chứa một hoặc nhiều clip (nội dung đặt trong khung theo `content`: fit, pan, zoom, crop); layer nhóm chứa track con và là phạm vi của censor/adjustment. Âm thanh nằm ở `audio_tracks` riêng. Render, lịch và thao tác sửa chạy trên `LayerProject` (`crates/engine/src/layer*.rs`); timeline, inspector và một phần lệnh của editor còn sửa qua khung nhìn phẳng ghi ngược vào layer (`LayerProject::apply_flat`).
+
+- Thiết kế và lý do: [spec-layer-model-vi.md](spec-layer-model-vi.md) (lựa chọn tạm chờ user duyệt ở mục "Câu hỏi còn mở").
+- Luật nghiệp vụ đã chốt: [LayerRules-vi.md](../designs/LayerRules-vi.md), [TimelineRules-vi.md](../designs/TimelineRules-vi.md), [McpRules-vi.md](../designs/McpRules-vi.md), [TemplateRules-vi.md](../designs/TemplateRules-vi.md).
+- Việc còn treo: mục `[Cao]` mô hình layer trong [Backlog-vi.md](../Backlog-vi.md).
 
 ## Lộ trình
 

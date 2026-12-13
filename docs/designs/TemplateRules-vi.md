@@ -41,3 +41,5 @@ Trạng thái: giai đoạn 7 của mô hình layer (lưu/áp template theo laye
 
 - Ô hình chỉ cho layer một clip; layer nhiều clip có nên làm ô được không (mọi clip cùng nhận một media)? (tạm, chờ user duyệt)
 - Áp media giữ pan/zoom/xoay nội dung của template và chỉ đặt `fit: cover`; có nên đặt lại pan/zoom về mặc định không? (tạm, chờ user duyệt)
+
+Mọi lựa chọn tạm của mô hình layer (cả các dòng trên) được gom thành một danh sách để user duyệt ở [spec-layer-model-vi.md](../plans/spec-layer-model-vi.md), mục "Câu hỏi còn mở".
