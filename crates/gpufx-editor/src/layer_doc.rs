@@ -145,6 +145,26 @@ impl DocHistory {
         Ok(())
     }
 
+    /// Folds or opens group `id` on the timeline without an undo step, in every snapshot that has
+    /// the group, like [`DocHistory::set_track_locked`]. False when the current project has no
+    /// such group or it already is so.
+    pub fn set_group_collapsed(&mut self, id: engine::layer::LayerId, collapsed: bool) -> bool {
+        let changed = engine::layer_edit::find_layer(&self.current, id).is_some_and(|layer| layer.is_group() && layer.collapsed != collapsed);
+        if !changed {
+            return false;
+        }
+        let set = |layers: &mut LayerProject| {
+            if let Some(group) = engine::layer_edit::walk_mut(&mut layers.tracks, id).filter(|layer| layer.is_group()) {
+                group.collapsed = collapsed;
+            }
+        };
+        set(&mut self.current);
+        self.undo.iter_mut().for_each(set);
+        self.redo.iter_mut().for_each(set);
+        self.view = self.current.view();
+        true
+    }
+
     /// Goes back one step. Returns whether there was a step.
     pub fn undo(&mut self) -> bool {
         let Some(previous) = self.undo.pop_back() else {

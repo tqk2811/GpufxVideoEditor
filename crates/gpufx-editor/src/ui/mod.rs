@@ -407,6 +407,12 @@ fn handle_shortcuts(ctx: &egui::Context, state: &mut EditorState, requests: &mut
         if consume_exact(input, Modifiers::COMMAND | Modifiers::ALT, Key::V) {
             state.open_paste_attributes();
         }
+        if consume_exact(input, Modifiers::COMMAND, Key::G) {
+            state.group_selected();
+        }
+        if consume_exact(input, Modifiers::COMMAND | Modifiers::SHIFT, Key::G) {
+            state.ungroup_selected();
+        }
     });
 }
 

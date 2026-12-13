@@ -354,3 +354,11 @@ Lựa chọn tạm của giai đoạn 6 (tạm, chờ user duyệt), chi tiết 
 - Track rỗng nhớ kiểu và vị trí trong khung nhìn chỉ trong phiên (`ViewHint`, không lưu file). (tạm, chờ user duyệt)
 - Câu phụ đề không có chỗ đặt riêng: sửa placement một câu trong khung nhìn không được ghi. (tạm, chờ user duyệt)
 - MCP: clip âm thanh `{audio_track, clip}`; giữ `track_add` cho track hình rỗng bên cạnh `audio_track_add`; `clip_set_path`/`clip_follow_set`/`clip_lock_set` tác động layer chứa clip; `template_save` giữ `slots` theo `{track, clip}` tới giai đoạn 7; thêm mã lỗi `group_refused`, `transition_in_the_way`, `outside_layer`, `no_pose`, `layer_view_refused`. (tạm, chờ user duyệt)
+
+Lựa chọn tạm của giai đoạn 4 (tạm, chờ user duyệt), chi tiết ở [TimelineRules-vi.md](../designs/TimelineRules-vi.md):
+
+- Hàng của timeline vẫn là track của khung nhìn phẳng (mỗi hàng một track layer); khối layer, nhóm và lệnh thời gian đọc/sửa thẳng `LayerProject`. Track con của nhóm đứng ngay trên hàng của nhóm (thứ tự khung nhìn), không phải phía dưới. (tạm, chờ user duyệt)
+- Vùng âm thanh mới có đường chia; hàng âm thanh giữ vị trí của khung nhìn, chưa cố định phía dưới. (tạm, chờ user duyệt)
+- Thu gọn/mở nhóm lưu trong project nhưng không là bước undo (như khoá track). (tạm, chờ user duyệt)
+- Bấm/kéo thanh trên cao 5 điểm ảnh của khối là thao tác layer (mép 6 điểm ảnh là trim); thân khối là clip; khối nhóm bấm đâu cũng là nhóm. (tạm, chờ user duyệt)
+- Có layer được chọn thì S tách layer tại đầu đọc, Delete xoá layer; Nhóm không có layer chọn thì gom layer của các clip đang chọn. (tạm, chờ user duyệt)

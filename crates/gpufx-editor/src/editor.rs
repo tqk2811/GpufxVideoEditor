@@ -41,6 +41,9 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 
+#[path = "editor_layers.rs"]
+mod layers;
+
 const UNDO_DEPTH: usize = 200;
 /// The reports of finished tracker runs kept for an agent that asks later.
 pub const MAX_TRACK_REPORTS: usize = 64;
@@ -179,6 +182,11 @@ pub struct EditorState {
     extra_selection: Vec<ClipKey>,
     /// What "Copy attributes" took last.
     copied_attributes: Option<crate::clip_attrs::CopiedAttributes>,
+    /// The layers selected by their blocks on the timeline; see `editor_layers.rs`. Layer ids
+    /// last across edits, so an edit keeps them, unlike clip keys.
+    layer_selection: Vec<engine::layer::LayerId>,
+    /// A layer block being dragged on the timeline.
+    pub layer_drag: Option<crate::timeline::layers::LayerDrag>,
 }
 
 /// A backward tracker run that starts once forward job `after` has ended.
@@ -407,6 +415,8 @@ pub struct UiState {
     pub clip_field: Option<ClipField>,
     /// The clip the last right click on the timeline landed on, whose menu shows.
     pub clip_menu: Option<ClipKey>,
+    /// The layer whose block the last right click on the timeline landed on, whose menu shows.
+    pub layer_menu: Option<engine::layer::LayerId>,
     /// The groups ticked in the open "Paste attributes" dialog; `None` while it is closed.
     pub paste_attributes: Option<crate::clip_attrs::AttrGroups>,
     /// The groups ticked the last time attributes were pasted, which the dialog opens with.
@@ -769,6 +779,8 @@ impl EditorState {
             snap_cache: RefCell::new(None),
             extra_selection: Vec::new(),
             copied_attributes: None,
+            layer_selection: Vec::new(),
+            layer_drag: None,
         }
     }
 
@@ -1150,6 +1162,7 @@ impl EditorState {
         self.selection = selection;
         self.transition_selection = None;
         self.extra_selection.clear();
+        self.layer_selection.clear();
     }
 
     /// Adds `key` to the selection or takes it out, as Ctrl + click does. With nothing selected it
@@ -1604,7 +1617,7 @@ impl EditorState {
 
     /// Whether a timeline drag, a live edit or a time field drag is in progress.
     pub fn is_holding(&self) -> bool {
-        self.drag.is_some() || self.live.is_some() || self.ui.clip_field.is_some()
+        self.drag.is_some() || self.layer_drag.is_some() || self.live.is_some() || self.ui.clip_field.is_some()
     }
 
     /// Refuses, with a status, what must not see the preview of a live edit as the project: saving
@@ -3296,6 +3309,9 @@ impl EditorState {
 
     /// Splits the selected clip at the playhead and selects the right half.
     pub fn split_selected(&mut self) {
+        if self.split_selected_layer() {
+            return;
+        }
         let Some(key) = self.selection else {
             self.status = Status::Info(Message::SelectClip(ClipAction::Split));
             return;
@@ -3378,6 +3394,9 @@ impl EditorState {
             }
             return;
         }
+        if self.delete_selected_layers() {
+            return;
+        }
         let Some(key) = self.selection else {
             self.status = Status::Info(Message::SelectClip(ClipAction::Delete));
             return;
@@ -3392,7 +3411,7 @@ impl EditorState {
         self.hold_cancelled |= self.live.is_some() || self.ui.clip_field.is_some();
         self.cancel_live();
         self.ui.clip_field = None;
-        if self.drag.take().is_some() {
+        if self.drag.take().is_some() | self.layer_drag.take().is_some() {
             self.status = Status::Idle;
         }
     }
@@ -3430,6 +3449,7 @@ impl EditorState {
         self.ui.clip_menu = None;
         self.ui.tracking_pick = None;
         self.status = Status::Idle;
+        self.keep_existing_layers();
     }
 }
 

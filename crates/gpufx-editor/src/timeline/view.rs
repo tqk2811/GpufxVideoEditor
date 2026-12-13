@@ -103,8 +103,8 @@ impl TimelineView {
     }
 
     /// Height of the rows of tracks of `kinds` together.
-    pub fn content_height(&self, kinds: &[TrackKind]) -> f64 {
-        kinds.iter().map(|&kind| self.row_height(kind)).sum()
+    pub fn content_height<R: RowShape>(&self, kinds: &[R]) -> f64 {
+        kinds.iter().map(|row| row.height(self)).sum()
     }
 
     /// Changes the height of the rows of every kind but text by `delta` points; true when it changed.
@@ -228,24 +228,55 @@ impl TimelineView {
     }
 
     /// Top of the row of `track`. Track 0 is at the bottom, as in compositing order.
-    pub fn track_top(&self, track: usize, kinds: &[TrackKind]) -> f64 {
+    pub fn track_top<R: RowShape>(&self, track: usize, kinds: &[R]) -> f64 {
         self.content_height(kinds.get(track + 1..).unwrap_or(&[])) - self.scroll_y
     }
 
     /// The track whose row contains `y`, or `None` when `y` is outside the visible area of
     /// `height` points, so a pointer over the ruler does not reach a track scrolled out of sight.
-    pub fn track_at_y(&self, y: f64, kinds: &[TrackKind], height: f64) -> Option<usize> {
+    pub fn track_at_y<R: RowShape>(&self, y: f64, kinds: &[R], height: f64) -> Option<usize> {
         if y < 0.0 || y >= height {
             return None;
         }
         let mut bottom = -self.scroll_y;
-        for (track, &kind) in kinds.iter().enumerate().rev() {
-            bottom += self.row_height(kind);
-            if y < bottom {
+        for (track, row) in kinds.iter().enumerate().rev() {
+            let row_height = row.height(self);
+            bottom += row_height;
+            // A folded row has no height and takes no pointer.
+            if row_height > 0.0 && y < bottom {
                 return Some(track);
             }
         }
         None
+    }
+}
+
+/// What sets the height of a track row.
+pub trait RowShape {
+    fn height(&self, view: &TimelineView) -> f64;
+}
+
+impl RowShape for TrackKind {
+    fn height(&self, view: &TimelineView) -> f64 {
+        view.row_height(*self)
+    }
+}
+
+/// A row of the timeline: the kind of its track, and whether a collapsed group folds it away (no
+/// height, not drawn).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Row {
+    pub kind: TrackKind,
+    pub folded: bool,
+}
+
+impl RowShape for Row {
+    fn height(&self, view: &TimelineView) -> f64 {
+        if self.folded {
+            0.0
+        } else {
+            view.row_height(self.kind)
+        }
     }
 }
 

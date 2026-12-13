@@ -1,0 +1,365 @@
+//! The layer commands of the timeline: selecting a layer by its block, grouping and ungrouping,
+//! folding a group, and the time commands of a block (move, trim, split, delete). They run on the
+//! layer project ([`engine::layer_edit`]) as one undo step each. See
+//! `docs/designs/TimelineRules-vi.md`.
+
+use super::{EditorState, Status};
+use crate::i18n::Message;
+use crate::timeline::layers::{apply_layer_command, layer_blocks, layer_drag_command, layer_snap_points, rows, LayerBlock, LayerCommand, LayerDrag, LayerZone};
+use crate::timeline::snap::snap_tolerance;
+use crate::timeline::view::Row;
+use engine::layer::{LayerId, LayerProject};
+use engine::layer_edit;
+use engine::Time;
+
+impl EditorState {
+    /// The selected layers (selected by their blocks), in the order they were picked.
+    pub fn selected_layers(&self) -> &[LayerId] {
+        &self.layer_selection
+    }
+
+    pub fn is_layer_selected(&self, id: LayerId) -> bool {
+        self.layer_selection.contains(&id)
+    }
+
+    /// Selects layer `id` alone, or nothing. A layer selection drops the clip selection.
+    pub fn select_layer(&mut self, id: Option<LayerId>) {
+        self.select(None);
+        self.layer_selection = id.into_iter().collect();
+    }
+
+    /// Adds layer `id` to the layer selection or takes it out, as Ctrl + click on a block does.
+    pub fn toggle_layer_in_selection(&mut self, id: LayerId) {
+        let layers = std::mem::take(&mut self.layer_selection);
+        self.select(None);
+        self.layer_selection = layers;
+        match self.layer_selection.iter().position(|selected| *selected == id) {
+            Some(index) => {
+                self.layer_selection.remove(index);
+            }
+            None => self.layer_selection.push(id),
+        }
+    }
+
+    /// The layers a layer command acts on: the selected layers, else the layers of the selected
+    /// clips. Without repeats.
+    fn layers_to_act_on(&self) -> Vec<LayerId> {
+        let mut ids = self.layer_selection.clone();
+        if ids.is_empty() {
+            for key in self.selected_clips() {
+                let origin = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).and_then(|clip| clip.origin.0);
+                if let Some((id, _)) = origin.filter(|(id, _)| !ids.contains(id)) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Runs `command`, an edit of the layer project, as one undo step. A refusal goes to the status
+    /// line and the result is false.
+    pub(crate) fn run_layers(&mut self, command: impl FnOnce(&LayerProject) -> Result<LayerProject, layer_edit::EditError>) -> bool {
+        if self.edits_blocked() {
+            return false;
+        }
+        let before = self.history.layers().clone();
+        match self.history.apply_layers(command) {
+            Ok(_) => {
+                if *self.history.layers() != before {
+                    self.revision += 1;
+                    self.audio_revision = self.revision;
+                    // Clip keys name clips of one view: a layer edit may move them.
+                    self.selection = None;
+                    self.extra_selection.clear();
+                    self.transition_selection = None;
+                }
+                self.status = Status::Idle;
+                self.keep_existing_layers();
+                true
+            }
+            Err(error) => {
+                self.refuse(&error);
+                false
+            }
+        }
+    }
+
+    /// Drops the selected layers the project no longer has.
+    pub(super) fn keep_existing_layers(&mut self) {
+        let layers = self.history.layers();
+        let kept: Vec<LayerId> = self.layer_selection.iter().copied().filter(|id| layer_edit::find_layer(layers, *id).is_some()).collect();
+        self.layer_selection = kept;
+    }
+
+    /// Groups the selected layers (or the layers of the selected clips) and selects the group. The
+    /// picture stays as it is (see [`layer_edit::group_layers`]).
+    pub fn group_selected(&mut self) {
+        let ids = self.layers_to_act_on();
+        if ids.is_empty() {
+            self.status = Status::Info(Message::SelectLayersToGroup);
+            return;
+        }
+        self.group_layers(&ids);
+    }
+
+    /// Groups `ids` and selects the group.
+    pub fn group_layers(&mut self, ids: &[LayerId]) {
+        let mut group = None;
+        if self.run_layers(|layers| {
+            let (next, id) = layer_edit::group_layers(layers, ids)?;
+            group = Some(id);
+            Ok(next)
+        }) {
+            self.select_layer(group);
+        }
+    }
+
+    /// Ungroups the selected group, selecting what it held.
+    pub fn ungroup_selected(&mut self) {
+        let groups: Vec<LayerId> = self.layers_to_act_on().into_iter().filter(|id| layer_edit::find_layer(self.history.layers(), *id).is_some_and(|layer| layer.is_group())).collect();
+        let [group] = groups[..] else {
+            self.status = Status::Info(Message::SelectGroupToUngroup);
+            return;
+        };
+        let children: Vec<LayerId> = layer_edit::find_layer(self.history.layers(), group).map(|layer| layer.tracks.iter().flat_map(|track| &track.layers).map(|child| child.id).collect()).unwrap_or_default();
+        if self.run_layers(|layers| layer_edit::ungroup(layers, group)) {
+            self.select(None);
+            self.layer_selection = children;
+        }
+    }
+
+    /// Folds or opens group `id` on the timeline. Kept in the project (so it opens the same way),
+    /// but no undo step, like the lock of a track.
+    pub fn set_group_collapsed(&mut self, id: LayerId, collapsed: bool) {
+        if self.history.set_group_collapsed(id, collapsed) {
+            self.revision += 1;
+        }
+    }
+
+    /// The blocks of every layer on the timeline.
+    pub fn layer_blocks(&self) -> Vec<LayerBlock> {
+        layer_blocks(self.history.layers(), self.project())
+    }
+
+    /// The rows of the timeline, bottom first, with the tracks of collapsed groups folded.
+    pub fn timeline_rows(&self) -> Vec<Row> {
+        rows(self.history.layers(), self.project())
+    }
+
+    /// Starts dragging `block` by `zone` with the press at `press`, and selects it.
+    pub fn begin_layer_drag(&mut self, block: &LayerBlock, zone: LayerZone, press: Time) {
+        if !self.is_layer_selected(block.id) {
+            self.select_layer(Some(block.id));
+        }
+        self.layer_drag = Some(LayerDrag::new(block, zone, press));
+    }
+
+    /// What the layer drag does with the pointer at `pointer` over row `row`.
+    pub fn layer_drag_command(&self, pointer: Time, row: Option<usize>, free: bool) -> Option<LayerCommand> {
+        let drag = self.layer_drag?;
+        let layers = self.history.layers();
+        let points = layer_snap_points(layers, self.project(), drag.id, self.playhead);
+        layer_drag_command(layers, self.project(), &drag, pointer, row, &points, snap_tolerance(self.view.pixels_per_second()), free)
+    }
+
+    /// Ends the layer drag with the pointer at `pointer` over row `row`: one undo step.
+    pub fn finish_layer_drag(&mut self, pointer: Time, row: Option<usize>, free: bool) {
+        let command = self.layer_drag_command(pointer, row, free);
+        self.layer_drag = None;
+        if let Some(command) = command {
+            self.run_layer_command(command);
+        }
+    }
+
+    /// Runs a time command of a block, as one undo step.
+    pub fn run_layer_command(&mut self, command: LayerCommand) -> bool {
+        self.run_layers(|layers| apply_layer_command(layers, command))
+    }
+
+    /// Splits the selected layer at the playhead, selecting the right part. False when no layer is
+    /// selected, so the clip command can run instead.
+    pub(super) fn split_selected_layer(&mut self) -> bool {
+        let [id] = self.layer_selection[..] else { return false };
+        let place = layer_edit::layer_place(self.history.layers(), id);
+        let at = self.playhead.saturating_sub(crate::timeline::layers::parent_start(self.history.layers(), place.and_then(|place| place.parent)));
+        let mut right = None;
+        if self.run_layers(|layers| {
+            let (next, id) = layer_edit::split_layer(layers, id, at)?;
+            right = Some(id);
+            Ok(next)
+        }) {
+            self.select_layer(right);
+        }
+        true
+    }
+
+    /// Deletes the selected layers. False when no layer is selected.
+    pub(super) fn delete_selected_layers(&mut self) -> bool {
+        let ids = self.layer_selection.clone();
+        if ids.is_empty() {
+            return false;
+        }
+        if self.run_layers(|layers| ids.iter().try_fold(layers.clone(), |project, id| layer_edit::remove_layer(&project, *id))) {
+            self.layer_selection.clear();
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline::layers::LayerCommand;
+    use engine::layer::{LayerKind, Track};
+    use engine::layer_edit::Edge;
+    use engine::{Output, Project, SUPPORTED_VERSION};
+
+    const SECOND: i64 = 90_000;
+
+    fn seconds(s: i64) -> Time {
+        Time::from_ticks(s * SECOND)
+    }
+
+    fn clip(source: &str, start: i64, duration: i64) -> engine::Clip {
+        crate::editor::new_clip(source, seconds(start), seconds(duration))
+    }
+
+    /// Video `a` (0-10 s) on track 0 and `b` (2-6 s) on track 1, in an editor.
+    fn state_with_two_layers() -> (EditorState, LayerId, LayerId) {
+        let empty = LayerProject { version: SUPPORTED_VERSION, output: Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track::default(), Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let (p, a) = layer_edit::add_clip_layer(&empty, LayerKind::Video, None, 0, clip("a.mp4", 0, 10), None).unwrap();
+        let (p, b) = layer_edit::add_clip_layer(&p, LayerKind::Video, None, 1, clip("b.mp4", 2, 4), None).unwrap();
+        (EditorState::new(p.view()), a, b)
+    }
+
+    /// What the picture is made of, as the flat view shows it: every clip with where it sits and
+    /// how it is placed, in project time, sorted by source.
+    fn picture(project: &Project) -> Vec<String> {
+        let mut clips: Vec<String> = project.tracks.iter().flat_map(|track| &track.clips).map(|clip| format!("{} {:?} {:?} {:?} {:?}", clip.source, clip.start, clip.duration, clip.placement, clip.motion)).collect();
+        clips.sort();
+        clips
+    }
+
+    fn picture_order(project: &Project) -> Vec<String> {
+        project.tracks.iter().flat_map(|track| &track.clips).map(|clip| clip.source.clone()).collect()
+    }
+
+    #[test]
+    fn grouping_and_ungrouping_the_selection_keep_the_picture_and_are_one_undo_step_each() {
+        let (mut state, a, b) = state_with_two_layers();
+        let before = picture(state.project());
+        let order = picture_order(state.project());
+        state.select_layer(Some(a));
+        state.toggle_layer_in_selection(b);
+        state.group_selected();
+        let group = state.selected_layers()[0];
+        assert!(layer_edit::find_layer(state.layers(), group).is_some_and(|layer| layer.is_group()), "the new group is selected");
+        assert_eq!(layer_edit::layer_place(state.layers(), a).unwrap().parent, Some(group));
+        assert_eq!(picture(state.project()), before, "grouping keeps the picture");
+        assert_eq!(picture_order(state.project()), order, "and the stacking order");
+        state.ungroup_selected();
+        assert!(layer_edit::find_layer(state.layers(), group).is_none());
+        let mut selected = state.selected_layers().to_vec();
+        selected.sort();
+        assert_eq!(selected, { let mut ids = vec![a, b]; ids.sort(); ids }, "what the group held is selected");
+        assert_eq!(picture(state.project()), before, "ungrouping keeps the picture");
+        state.undo();
+        assert!(layer_edit::find_layer(state.layers(), group).is_some(), "one undo brings the group back");
+        state.undo();
+        assert_eq!(layer_edit::layer_place(state.layers(), a).unwrap().parent, None, "a second undo takes it away");
+    }
+
+    #[test]
+    fn grouping_the_layers_of_the_selected_clips_works_without_a_layer_selection() {
+        let (mut state, a, _) = state_with_two_layers();
+        let key = state.project().tracks.iter().enumerate().find_map(|(track, flat)| flat.clips.iter().position(|clip| clip.source == "a.mp4").map(|clip| engine::ClipKey { track, clip })).unwrap();
+        state.select(Some(key));
+        state.group_selected();
+        assert!(layer_edit::layer_place(state.layers(), a).unwrap().parent.is_some());
+    }
+
+    #[test]
+    fn nothing_selected_asks_for_a_selection() {
+        let (mut state, _, _) = state_with_two_layers();
+        state.group_selected();
+        assert_eq!(state.status(), &Status::Info(Message::SelectLayersToGroup));
+        state.ungroup_selected();
+        assert_eq!(state.status(), &Status::Info(Message::SelectGroupToUngroup));
+        assert!(!state.can_undo());
+    }
+
+    #[test]
+    fn folding_a_group_is_saved_in_the_project_folds_its_rows_and_is_no_undo_step() {
+        let (mut state, _, b) = state_with_two_layers();
+        state.select_layer(Some(b));
+        state.group_selected();
+        let group = state.selected_layers()[0];
+        let steps_before = state.can_undo();
+        let revision = state.revision();
+        state.set_group_collapsed(group, true);
+        assert!(state.revision() > revision, "a fold is a change to save");
+        assert!(state.timeline_rows().iter().any(|row| row.folded));
+        let saved = state.project().to_json();
+        let read = LayerProject::from_json(&saved).unwrap();
+        assert!(layer_edit::find_layer(&read, group).unwrap().collapsed, "the file keeps the fold");
+        assert_eq!(state.can_undo(), steps_before);
+        state.undo();
+        state.redo();
+        assert!(layer_edit::find_layer(state.layers(), group).unwrap().collapsed, "undo and redo keep the fold");
+        state.set_group_collapsed(group, false);
+        assert!(!state.timeline_rows().iter().any(|row| row.folded));
+    }
+
+    #[test]
+    fn a_top_level_adjustment_layer_is_flagged_until_its_group_button_groups_it() {
+        let (mut state, _, _) = state_with_two_layers();
+        let adjustment = engine::edit::adjustment_clip(Time::ZERO, seconds(2));
+        assert!(state.run_layers(|p| layer_edit::add_clip_layer(p, LayerKind::Sticker, None, 1, adjustment, None).map(|(p, _)| p)));
+        let flagged: Vec<LayerId> = state.layer_blocks().iter().filter(|block| block.no_effect).map(|block| block.id).collect();
+        assert_eq!(flagged.len(), 1);
+        state.group_layers(&flagged);
+        assert!(state.layer_blocks().iter().all(|block| !block.no_effect));
+    }
+
+    #[test]
+    fn the_time_commands_of_a_block_run_on_the_layer_as_one_undo_step_each() {
+        let (mut state, a, b) = state_with_two_layers();
+        // Move a block later on its own track.
+        assert!(state.run_layer_command(LayerCommand::Move { id: b, parent: None, track: 1, start: seconds(12) }));
+        assert_eq!(layer_edit::find_layer(state.layers(), b).unwrap().start, seconds(12));
+        // Drag the end edge of `a` in to 7 s: the one clip trims with it.
+        let block = state.layer_blocks().into_iter().find(|block| block.id == a).unwrap();
+        state.begin_layer_drag(&block, crate::timeline::layers::LayerZone::End, seconds(10));
+        assert!(state.is_holding());
+        state.finish_layer_drag(seconds(7), Some(block.row), true);
+        assert!(state.layer_drag.is_none());
+        let layer = layer_edit::find_layer(state.layers(), a).unwrap();
+        assert_eq!((layer.duration, layer.clips[0].clip.duration), (seconds(7), seconds(7)));
+        // Split the selected layer at the playhead with S, as the clip command does.
+        state.select_layer(Some(a));
+        state.set_playhead(seconds(3));
+        state.split_selected();
+        let right = state.selected_layers()[0];
+        assert_ne!(right, a, "the right part is selected");
+        assert_eq!(layer_edit::find_layer(state.layers(), right).unwrap().start, seconds(3));
+        // Delete it.
+        state.delete_selected();
+        assert!(layer_edit::find_layer(state.layers(), right).is_none());
+        assert!(state.selected_layers().is_empty());
+        for _ in 0..4 {
+            state.undo();
+        }
+        let layer = layer_edit::find_layer(state.layers(), a).unwrap();
+        assert_eq!((layer.duration, layer_edit::find_layer(state.layers(), b).unwrap().start), (seconds(10), seconds(2)), "four steps undo all four commands");
+        assert!(!state.can_undo());
+    }
+
+    #[test]
+    fn a_trim_on_a_locked_track_is_refused_with_a_reason() {
+        let (mut state, a, _) = state_with_two_layers();
+        let row = state.layer_blocks().into_iter().find(|block| block.id == a).unwrap().row;
+        state.toggle_track_locked(row);
+        assert!(!state.run_layer_command(LayerCommand::Trim { id: a, edge: Edge::End, at: seconds(5) }));
+        assert!(matches!(state.status(), Status::Refused(_)));
+    }
+}
