@@ -11,7 +11,7 @@ use crate::i18n::{Language, Message};
 use crate::packages::short_name;
 use engine::layer::{ClipContent, ContentCrop, ContentFit, ContentProperty, Layer, LayerId, LayerProperty, MAX_LAYER_OFFSET, MAX_SKEW};
 use engine::layer_edit as edit;
-use engine::{Easing, MotionPath, MAX_ROTATION};
+use engine::{Easing, MotionPath, Time, MAX_ROTATION};
 
 /// One row of a number of a layer or of its content.
 struct Row {
@@ -219,21 +219,78 @@ fn easing_row(ui: &mut egui::Ui, language: Language, salt: impl std::hash::Hash 
     chosen.filter(|picked| *picked != easing)
 }
 
-/// The effects drawn on the composed picture of the layer, each with a button that removes it.
+/// The effects drawn on the composed picture of the layer, in order, with the editor of the
+/// effects of a clip: a menu that adds one, and for each its parameters with keyframes (times from
+/// the start of the layer) and buttons that move it, reset it or remove it.
 fn effect_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
     let language = state.language();
-    ui.label(language.t(Message::LayerEffectsSection));
+    ui.horizontal(|ui| {
+        ui.label(language.t(Message::LayerEffectsSection));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.menu_button(language.t(Message::AddLayerEffect), |ui| {
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    let entries: Vec<(String, String)> = state.catalog.effects.iter().filter(|entry| !entry.hidden).map(|entry| (entry.package.clone(), entry.display_name(language.code()).to_owned())).collect();
+                    for (package, name) in entries {
+                        if ui.button(name).clicked() {
+                            state.add_layer_effect(layer.id, &package);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
+    });
     if layer.effects.is_empty() {
         ui.colored_label(theme::text_dim(), language.t(Message::NoLayerEffects));
         return;
     }
     let mut remove = None;
+    let count = layer.effects.len();
     for (index, effect) in layer.effects.iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(short_name(&effect.package));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button(language.t(Message::Remove)).clicked() {
-                    remove = Some(index);
+        ui.push_id(("layer-effect", layer.id, index, &effect.package), |ui| {
+            egui::CollapsingHeader::new(short_name(&effect.package)).default_open(true).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.small_button(language.t(Message::Remove)).clicked() {
+                        remove = Some(index);
+                    }
+                    if ui.small_button(language.t(Message::Reset)).clicked() {
+                        state.reset_layer_effect(layer.id, index);
+                    }
+                    if ui.add_enabled(index > 0, egui::Button::new(language.t(Message::MoveEffectUp)).small()).clicked() {
+                        state.move_layer_effect(layer.id, index, true);
+                    }
+                    if ui.add_enabled(index + 1 < count, egui::Button::new(language.t(Message::MoveEffectDown)).small()).clicked() {
+                        state.move_layer_effect(layer.id, index, false);
+                    }
+                });
+                match state.catalog.params_of(&effect.package).map(<[d3d12_backend::ParamInfo]>::to_vec) {
+                    Some(infos) => {
+                        let offset = state.layer_playhead_offset(layer.id);
+                        let start = crate::editor::layer_start(&state.layers_shown(), layer.id).unwrap_or(Time::ZERO);
+                        let shown = state.layer_effect_params_shown(layer.id, index).unwrap_or_default();
+                        let mut keyframes = super::param_widgets::RowKeyframes {
+                            keyframes: &effect.keyframes,
+                            offset,
+                            position: state.playhead().saturating_sub(start),
+                            duration: layer.duration,
+                            tolerance: state.keyframe_tolerance(),
+                            toggled: None,
+                            jump: None,
+                        };
+                        let texts = state.catalog.param_texts_of(&effect.package).cloned().unwrap_or_default();
+                        if let Some(next) = super::param_widgets::rows(ui, ui.scope_id(), language, &infos, &texts, &shown, Some(&mut keyframes)) {
+                            state.live_layer_effect_params(layer.id, index, next);
+                        }
+                        if let Some((param, value)) = keyframes.toggled.take() {
+                            state.toggle_layer_effect_keyframe(layer.id, index, &param, value);
+                        }
+                        if let Some(at) = keyframes.jump.take() {
+                            state.jump_to_layer_keyframe(layer.id, at);
+                        }
+                    }
+                    None => {
+                        ui.colored_label(theme::text_dim(), language.t(Message::PackageParamsUnreadable));
+                    }
                 }
             });
         });
@@ -304,8 +361,8 @@ pub(crate) fn with_path_field(path: &MotionPath, index: usize, text: String) -> 
     next
 }
 
-/// Whether the frame follows or is locked to a tracked object, and the button that stops it. A
-/// follow is set from the tracking rows of a clip (the Picture tab).
+/// Whether the frame follows or is locked to a tracked object, the button that stops it, and a
+/// menu of the motion tracks of the project the frame can follow ([`EditorState::follow_layer_motion_track`]).
 fn follow_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
     let language = state.language();
     ui.label(language.t(Message::LayerFollowSection));
@@ -314,16 +371,28 @@ fn follow_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
     } else if layer.motion.lock.is_some() {
         Message::LayerLocked
     } else {
-        ui.colored_label(theme::text_dim(), language.t(Message::LayerNoFollow));
-        return;
+        Message::LayerNoFollow
     };
     ui.colored_label(theme::text_dim(), language.t(note));
-    if ui.button(language.t(Message::StopFollowing)).clicked() {
-        state.change_layer_motion(layer.id, |motion| {
-            motion.follow = None;
-            motion.lock = None;
+    ui.horizontal(|ui| {
+        let tracks: Vec<(u32, String)> = state.project().motion_tracks.iter().map(|track| (track.id, format!("#{} {}", track.id, crate::editor::clip_label(&track.media_path)))).collect();
+        ui.add_enabled_ui(!tracks.is_empty(), |ui| {
+            ui.menu_button(language.t(Message::LayerFollowTrack), |ui| {
+                for (id, label) in tracks {
+                    if ui.button(label).clicked() {
+                        state.follow_layer_motion_track(layer.id, id);
+                        ui.close();
+                    }
+                }
+            });
         });
-    }
+        if (layer.motion.follow.is_some() || layer.motion.lock.is_some()) && ui.button(language.t(Message::StopFollowing)).clicked() {
+            state.change_layer_motion(layer.id, |motion| {
+                motion.follow = None;
+                motion.lock = None;
+            });
+        }
+    });
 }
 
 /// The title of the inspector for a layer.
@@ -415,6 +484,42 @@ fn ken_burns_rows(ui: &mut egui::Ui, state: &mut EditorState, key: edit::ClipKey
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every text one pass of the Layer tab of `id` draws.
+    fn layer_tab_texts(state: &mut EditorState, id: LayerId) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show_layer(ui, state, id));
+        output.textures_delta.clear();
+        fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, texts)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn the_layer_tab_lists_the_layer_effects_with_their_buttons_and_offers_a_follow() {
+        let empty = engine::layer::LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let clip = crate::editor::new_clip("a.mp4", Time::ZERO, Time::from_ticks(4 * engine::TICKS_PER_SECOND));
+        let (p, id) = edit::add_clip_layer(&empty, engine::layer::LayerKind::Video, None, 0, clip, None).unwrap();
+        let mut state = EditorState::new(p.view());
+        state.add_layer_effect(id, "packages/fx/blur");
+        let language = state.language();
+        let texts = layer_tab_texts(&mut state, id);
+        for message in [Message::AddLayerEffect, Message::MoveEffectUp, Message::MoveEffectDown, Message::Reset, Message::LayerFollowTrack] {
+            let text = language.t(message);
+            assert!(texts.iter().any(|drawn| *drawn == text), "{text} in {texts:?}");
+        }
+        assert!(texts.iter().any(|drawn| drawn == "blur"), "the effect has its card");
+        assert!(!texts.iter().any(|drawn| *drawn == language.t(Message::NoLayerEffects)));
+    }
 
     #[test]
     fn a_path_field_left_empty_clears_it_and_keeps_the_time_base() {

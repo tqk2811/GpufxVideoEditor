@@ -67,7 +67,7 @@ pub use edit::{
 pub use karaoke::{clip_words, karaoke_problem, KaraokeLook, KaraokeMode, KaraokeWord, TextKaraoke, WordState, WordStyle, MAX_KARAOKE_SCALE};
 pub use ken_burns::{clip_seed as ken_burns_clip_seed, plan as ken_burns_plan, KenBurnsPlan, KenBurnsPreset, DEFAULT_KEN_BURNS_STRENGTH, MAX_KEN_BURNS_STRENGTH};
 pub use keyframe::{
-    effects_at, keyframe_neighbors, keyframe_tolerance, nearest_keyframe, nearest_keyframe_inside, sample_keyframes, ClipMotion, ClipProperty, ClipTransform, Easing, Keyframe, KeyframeTarget, MAX_KEYFRAMES, MAX_KEYFRAME_TIME, MAX_ROTATION,
+    effects_at, keyframe_neighbors, keyframe_tolerance, nearest_keyframe, nearest_keyframe_inside, sample_keyframes, upsert_keyframe, ClipMotion, ClipProperty, ClipTransform, Easing, Keyframe, KeyframeTarget, MAX_KEYFRAMES, MAX_KEYFRAME_TIME, MAX_ROTATION,
 };
 pub use project::{
     ClipPlacement, ClipCrop, PlacedRect, CensorContent, CensorMode, EffectRegion, RegionShape, CENSOR_SOURCE, ADJUSTMENT_SOURCE, CENSOR_ASPECT_RANGE, MAX_CENSOR_BLOCK, MAX_CENSOR_BLUR, REGION_EFFECTS, MAX_PLACEMENT_OFFSET, MAX_PLACEMENT_WIDTH, MIN_PLACEMENT_WIDTH,

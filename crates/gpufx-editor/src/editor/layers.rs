@@ -172,6 +172,30 @@ impl EditorState {
         self.live_layers(|p| edit::set_layer_motion(p, id, motion));
     }
 
+    /// Makes the frame of layer `id` follow motion track `track_id`, seen through the clip of its
+    /// file at the playhead (or the nearest), anchored at the playhead, position only; a lock it
+    /// had goes. One undo step. Refused when that clip is in the layer itself.
+    pub fn follow_layer_motion_track(&mut self, id: LayerId, track_id: u32) {
+        let Some(media) = self.project().motion_track(track_id).map(|track| track.media_path.clone()) else { return };
+        let at = self.playhead();
+        let Some(reference) = crate::track_edit::reference_clip(self.project(), &media, at, None) else {
+            self.status = Status::Info(crate::i18n::Message::FollowNoReference);
+            return;
+        };
+        let Some(follow) = crate::track_edit::follow_at(self.project(), track_id, reference, at, false, false) else { return };
+        let Some((ref_layer, ref_clip)) = self.layer_of(reference) else { return };
+        let inside = ancestry(self.history.layers(), ref_layer).is_some_and(|chain| chain.iter().any(|layer| layer.id == id));
+        if inside {
+            self.status = Status::Refused(crate::i18n::Message::FollowRefInSameLayer);
+            return;
+        }
+        let follow = engine::layer::LayerFollow { link: follow.link, ref_layer, ref_clip, offset: [0.0, 0.0], follow_distance_scale: false, perspective: false };
+        self.change_layer_motion(id, |motion| {
+            motion.follow = Some(follow);
+            motion.lock = None;
+        });
+    }
+
     /// Sets or clears the path of layer `id`, as one undo step.
     pub fn set_layer_path(&mut self, id: LayerId, path: Option<engine::MotionPath>) {
         self.run_layers(|p| edit::set_layer_path(p, id, path));
@@ -233,6 +257,145 @@ impl EditorState {
             self.select(None);
             self.layer_selection = children;
         }
+    }
+
+    // The effects of a layer (the Layer tab). Their keyframe times count from the start of the
+    // layer.
+
+    fn layer_effects_now(&self, id: LayerId) -> Option<(Vec<engine::Effect>, Time)> {
+        let layers = self.layers_shown();
+        let layer = edit::find_layer(&layers, id)?;
+        Some((layer.effects.clone(), layer.duration))
+    }
+
+    /// Adds effect `package` with its default parameters at the end of the effects of layer `id`,
+    /// as one undo step.
+    pub fn add_layer_effect(&mut self, id: LayerId, package: &str) {
+        let Some((mut effects, _)) = self.layer_effects_now(id) else { return };
+        effects.push(engine::Effect { package: package.to_owned(), params: Default::default(), keyframes: Default::default(), region: None });
+        self.set_layer_effects(id, effects);
+    }
+
+    /// Moves effect `index` of layer `id` one place earlier (`up`) or later, as one undo step.
+    pub fn move_layer_effect(&mut self, id: LayerId, index: usize, up: bool) {
+        let Some((effects, _)) = self.layer_effects_now(id) else { return };
+        if let Some(effects) = moved_effect(effects, index, up) {
+            self.set_layer_effects(id, effects);
+        }
+    }
+
+    /// Puts effect `index` of layer `id` back to its defaults, keyframes included.
+    pub fn reset_layer_effect(&mut self, id: LayerId, index: usize) {
+        let Some((mut effects, _)) = self.layer_effects_now(id) else { return };
+        let Some(effect) = effects.get_mut(index) else { return };
+        effect.params.clear();
+        effect.keyframes.clear();
+        self.set_layer_effects(id, effects);
+    }
+
+    /// The parameters of effect `index` of layer `id` shown in the Layer tab: those at the
+    /// playhead, a parameter on a keyframe showing that keyframe's value.
+    pub fn layer_effect_params_shown(&self, id: LayerId, index: usize) -> Option<serde_json::Map<String, serde_json::Value>> {
+        let (effects, duration) = self.layer_effects_now(id)?;
+        Some(effect_params_shown(effects.get(index)?, self.layer_playhead_offset(id), self.keyframe_tolerance(), duration))
+    }
+
+    /// Sets effect `index` of layer `id` from the parameters shown at the playhead: a parameter
+    /// with keyframes gets a keyframe there. Live while held.
+    pub fn live_layer_effect_params(&mut self, id: LayerId, index: usize, params: serde_json::Map<String, serde_json::Value>) {
+        let Some((mut effects, duration)) = self.layer_effects_now(id) else { return };
+        let at = self.layer_playhead_offset(id).unwrap_or(Time::ZERO);
+        let Some(effect) = effects.get(index) else { return };
+        match effect_with_params_at(effect, params, at, self.keyframe_tolerance(), duration) {
+            Some(next) => effects[index] = next,
+            None => {
+                self.status = Status::Refused(crate::i18n::Message::KeyframeOutsideLayer);
+                return;
+            }
+        }
+        self.live_layers(|p| edit::set_layer_effects(p, id, effects));
+    }
+
+    /// Adds a keyframe of parameter `param` of effect `index` of layer `id` at the playhead with
+    /// `value`, or removes the one there; one undo step.
+    pub fn toggle_layer_effect_keyframe(&mut self, id: LayerId, index: usize, param: &str, value: f64) {
+        let Some(at) = self.layer_playhead_offset(id) else { return };
+        let Some((mut effects, duration)) = self.layer_effects_now(id) else { return };
+        let Some(effect) = effects.get_mut(index) else { return };
+        toggle_effect_keyframe(effect, param, at, value, self.keyframe_tolerance(), duration);
+        self.set_layer_effects(id, effects);
+    }
+
+    /// Moves the playhead onto the keyframe at `at` ticks from the start of layer `id`.
+    pub fn jump_to_layer_keyframe(&mut self, id: LayerId, at: Time) {
+        let Some(start) = layer_start(&self.layers_shown(), id) else { return };
+        self.scrub_to(start.saturating_add(at));
+        self.end_scrub();
+    }
+}
+
+/// `effects` with effect `index` moved one place earlier (`up`) or later; `None` at an end.
+pub fn moved_effect(mut effects: Vec<engine::Effect>, index: usize, up: bool) -> Option<Vec<engine::Effect>> {
+    let other = if up { index.checked_sub(1)? } else { index + 1 };
+    if index >= effects.len() || other >= effects.len() {
+        return None;
+    }
+    effects.swap(index, other);
+    Some(effects)
+}
+
+/// The parameters of `effect` shown at `offset` (ticks into a span of `duration`, `None` off it):
+/// those at that time, a parameter on a keyframe showing that keyframe's value.
+pub fn effect_params_shown(effect: &engine::Effect, offset: Option<Time>, tolerance: Time, duration: Time) -> serde_json::Map<String, serde_json::Value> {
+    let at = offset.unwrap_or(Time::ZERO);
+    let mut params = engine::effects_at(std::slice::from_ref(effect), at).first().map(|now| now.params.clone()).unwrap_or_default();
+    if offset.is_some() {
+        for (name, keys) in &effect.keyframes {
+            let Some(near) = engine::nearest_keyframe_inside(keys, at, tolerance, duration) else { continue };
+            if let Some(number) = engine::sample_keyframes(keys, near).and_then(serde_json::Number::from_f64) {
+                params.insert(name.clone(), serde_json::Value::Number(number));
+            }
+        }
+    }
+    params
+}
+
+/// `effect` set from `params` shown at `at` (ticks into a span of `duration`), as the effect of a
+/// clip is ([`engine::set_effect_params_at`]): a changed parameter with keyframes gets a keyframe
+/// at `at` (or the keyframe under it), the others take the value. `None` when that keyframe would
+/// fall outside the span.
+pub fn effect_with_params_at(effect: &engine::Effect, params: serde_json::Map<String, serde_json::Value>, at: Time, tolerance: Time, duration: Time) -> Option<engine::Effect> {
+    let mut next = effect.clone();
+    let mut merged = params;
+    for (name, keys) in &mut next.keyframes {
+        if let Some(value) = merged.get(name).and_then(serde_json::Value::as_f64) {
+            let near = engine::nearest_keyframe_inside(keys, at, tolerance, duration).unwrap_or(at);
+            let unchanged = [at, near].iter().any(|time| engine::sample_keyframes(keys, *time) == Some(value));
+            if !unchanged {
+                if near < Time::ZERO || near >= duration {
+                    return None;
+                }
+                engine::upsert_keyframe(keys, near, value, None);
+            }
+        }
+        match effect.params.get(name) {
+            Some(value) => merged.insert(name.clone(), value.clone()),
+            None => merged.remove(name),
+        };
+    }
+    next.params = merged;
+    Some(next)
+}
+
+/// Adds a keyframe of `param` of `effect` at `at` with `value`, or removes the one there.
+pub fn toggle_effect_keyframe(effect: &mut engine::Effect, param: &str, at: Time, value: f64, tolerance: Time, duration: Time) {
+    let keys = effect.keyframes.entry(param.to_owned()).or_default();
+    match engine::nearest_keyframe_inside(keys, at, tolerance, duration) {
+        Some(near) => keys.retain(|key| key.at != near),
+        None => engine::upsert_keyframe(keys, at, value, None),
+    }
+    if keys.is_empty() {
+        effect.keyframes.remove(param);
     }
 }
 
@@ -676,6 +839,63 @@ mod tests {
         // A source of the frame's shape covers the frame exactly.
         let picture = clip_picture_corners(&p, edit::ClipKey { layer: id, clip: 0 }, Time::ZERO, 16.0 / 9.0, false).unwrap();
         assert!(picture.iter().zip(&frame).all(|(a, b)| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6), "{picture:?} {frame:?}");
+    }
+
+    fn layer_effects(state: &EditorState, id: LayerId) -> Vec<engine::Effect> {
+        edit::find_layer(state.layers(), id).unwrap().effects.clone()
+    }
+
+    #[test]
+    fn layer_effects_are_added_reordered_reset_and_removed_one_undo_step_each() {
+        let (mut state, id) = state();
+        state.add_layer_effect(id, "fx/a");
+        state.add_layer_effect(id, "fx/b");
+        let packages = |state: &EditorState| layer_effects(state, id).iter().map(|effect| effect.package.clone()).collect::<Vec<_>>();
+        assert_eq!(packages(&state), ["fx/a", "fx/b"]);
+        state.move_layer_effect(id, 1, true);
+        assert_eq!(packages(&state), ["fx/b", "fx/a"]);
+        state.move_layer_effect(id, 0, true);
+        assert_eq!(packages(&state), ["fx/b", "fx/a"], "the first cannot go up");
+        state.undo();
+        assert_eq!(packages(&state), ["fx/a", "fx/b"], "one undo step undoes the move");
+        assert_eq!(moved_effect(layer_effects(&state, id), 1, false), None, "the last cannot go down");
+    }
+
+    #[test]
+    fn a_layer_effect_parameter_takes_a_keyframe_at_the_playhead_counted_from_the_layer() {
+        let (mut state, id) = state();
+        state.add_layer_effect(id, "fx/a");
+        // The layer starts at 1 s; the playhead at 2 s is 1 s into it.
+        state.set_playhead(Time::from_ticks(2 * engine::TICKS_PER_SECOND));
+        let one = Time::from_ticks(engine::TICKS_PER_SECOND);
+        state.toggle_layer_effect_keyframe(id, 0, "amount", 0.25);
+        let keys = layer_effects(&state, id)[0].keyframes["amount"].clone();
+        assert_eq!((keys.len(), keys[0].at, keys[0].value), (1, one, 0.25));
+        // A value shown there moves that keyframe instead of the plain value.
+        let mut params = serde_json::Map::new();
+        params.insert("amount".to_owned(), serde_json::json!(0.75));
+        params.insert("other".to_owned(), serde_json::json!(3));
+        state.live_layer_effect_params(id, 0, params);
+        state.commit_live();
+        let effect = layer_effects(&state, id)[0].clone();
+        assert_eq!(effect.keyframes["amount"][0].value, 0.75);
+        assert_eq!(effect.params.get("other"), Some(&serde_json::json!(3)), "a parameter without keyframes takes the value");
+        assert!(!effect.params.contains_key("amount"), "a keyed parameter keeps no plain value");
+        assert_eq!(state.layer_effect_params_shown(id, 0).unwrap()["amount"], serde_json::json!(0.75));
+        // The diamond again takes the keyframe away.
+        state.toggle_layer_effect_keyframe(id, 0, "amount", 0.75);
+        assert!(layer_effects(&state, id)[0].keyframes.is_empty());
+        state.reset_layer_effect(id, 0);
+        assert!(layer_effects(&state, id)[0].params.is_empty());
+    }
+
+    #[test]
+    fn a_keyed_value_outside_the_layer_is_refused() {
+        let effect = engine::Effect { package: "fx".to_owned(), params: Default::default(), keyframes: [("amount".to_owned(), vec![engine::Keyframe { at: Time::ZERO, value: 1.0, easing: Default::default() }])].into_iter().collect(), region: None };
+        let mut params = serde_json::Map::new();
+        params.insert("amount".to_owned(), serde_json::json!(2.0));
+        let ten = Time::from_ticks(10 * engine::TICKS_PER_SECOND);
+        assert!(effect_with_params_at(&effect, params, ten, Time::from_ticks(1), ten).is_none());
     }
 
     fn close(a: [f64; 2], b: [f64; 2]) -> bool {
