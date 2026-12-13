@@ -1,0 +1,439 @@
+//! The Layer tab of the inspector (the frame, motion, effects, path and follow of a selected
+//! layer) and the Content tab of a clip (fit, pan, zoom, turn, crop and opacity of the clip inside
+//! its frame). Every control goes through the commands of `editor/layers.rs`, which the tests call
+//! the same way. See `docs/designs/LayerRules-vi.md`, section "Inspector".
+
+use super::icons;
+use super::numeric::drag_field;
+use super::theme;
+use crate::editor::{acts_on_nothing, EditorState};
+use crate::i18n::{Language, Message};
+use crate::packages::short_name;
+use engine::layer::{ClipContent, ContentCrop, ContentFit, ContentProperty, Layer, LayerId, LayerProperty, MAX_LAYER_OFFSET, MAX_SKEW};
+use engine::layer_edit as edit;
+use engine::{Easing, MotionPath, MAX_ROTATION};
+
+/// One row of a number of a layer or of its content.
+struct Row {
+    label: Message,
+    range: std::ops::RangeInclusive<f64>,
+    speed: f64,
+    suffix: &'static str,
+}
+
+fn layer_row(property: LayerProperty) -> Row {
+    match property {
+        LayerProperty::X => Row { label: Message::FieldPositionX, range: -MAX_LAYER_OFFSET..=MAX_LAYER_OFFSET, speed: 0.005, suffix: "" },
+        LayerProperty::Y => Row { label: Message::FieldPositionY, range: -MAX_LAYER_OFFSET..=MAX_LAYER_OFFSET, speed: 0.005, suffix: "" },
+        LayerProperty::Scale => Row { label: Message::FieldScale, range: 0.01..=100.0, speed: 0.005, suffix: "" },
+        LayerProperty::Rotation => Row { label: Message::FieldRotation, range: -MAX_ROTATION..=MAX_ROTATION, speed: 0.5, suffix: "\u{b0}" },
+        LayerProperty::SkewX => Row { label: Message::FieldSkewX, range: -MAX_SKEW..=MAX_SKEW, speed: 0.5, suffix: "\u{b0}" },
+        LayerProperty::SkewY => Row { label: Message::FieldSkewY, range: -MAX_SKEW..=MAX_SKEW, speed: 0.5, suffix: "\u{b0}" },
+        LayerProperty::Opacity => Row { label: Message::FieldOpacity, range: 0.0..=1.0, speed: 0.005, suffix: "" },
+    }
+}
+
+fn content_row(property: ContentProperty) -> Row {
+    match property {
+        ContentProperty::PanX => Row { label: Message::FieldPanX, range: -MAX_LAYER_OFFSET..=MAX_LAYER_OFFSET, speed: 0.005, suffix: "" },
+        ContentProperty::PanY => Row { label: Message::FieldPanY, range: -MAX_LAYER_OFFSET..=MAX_LAYER_OFFSET, speed: 0.005, suffix: "" },
+        ContentProperty::Zoom => Row { label: Message::FieldZoom, range: 0.01..=100.0, speed: 0.005, suffix: "" },
+        ContentProperty::Rotation => Row { label: Message::FieldRotation, range: -MAX_ROTATION..=MAX_ROTATION, speed: 0.5, suffix: "\u{b0}" },
+        ContentProperty::Opacity => Row { label: Message::FieldOpacity, range: 0.0..=1.0, speed: 0.005, suffix: "" },
+    }
+}
+
+/// What a press of a number row asks for.
+enum RowAction {
+    None,
+    Set(f64),
+    Toggle,
+}
+
+/// A labelled number with its keyframe diamond: `keyed` when the property has keyframes, `on`
+/// when one is at the playhead, `timed` when the playhead is on the layer or clip.
+fn number_row(ui: &mut egui::Ui, language: Language, row: &Row, value: f64, keyed: bool, on: bool, timed: bool) -> RowAction {
+    let mut action = RowAction::None;
+    ui.horizontal(|ui| {
+        ui.colored_label(theme::text_dim(), language.t(row.label.clone()));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let tooltip = language.t(if on { Message::KeyframeRemove } else { Message::KeyframeAdd });
+            if ui.add_enabled_ui(timed, |ui| icons::keyframe_button(ui, on, keyed, &tooltip).clicked()).inner {
+                action = RowAction::Toggle;
+            }
+            // A value with keyframes can only be set where the playhead gives it a time.
+            ui.add_enabled_ui(timed || !keyed, |ui| {
+                let mut value = value;
+                if drag_field(ui, &mut value, row.range.clone(), row.speed, 3, row.suffix, None).1 {
+                    action = RowAction::Set(value);
+                }
+            });
+        });
+    });
+    action
+}
+
+/// A labelled number without keyframes. The new value when it changed.
+fn plain_row(ui: &mut egui::Ui, label: &str, value: f64, range: std::ops::RangeInclusive<f64>, speed: f64) -> Option<f64> {
+    let mut changed = None;
+    ui.horizontal(|ui| {
+        ui.colored_label(theme::text_dim(), label);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut value = value;
+            if drag_field(ui, &mut value, range, speed, 3, "", None).1 {
+                changed = Some(value);
+            }
+        });
+    });
+    changed
+}
+
+/// The warning on a censor or adjustment layer that sits in no group (user chốt 2026-12-12),
+/// with the button that groups it.
+fn acts_on_nothing_warning(ui: &mut egui::Ui, state: &mut EditorState) {
+    let language = state.language();
+    ui.add(egui::Label::new(egui::RichText::new(language.t(Message::ActsOnNoLayer)).color(theme::refused())).wrap());
+    if ui.button(language.t(Message::GroupLayers)).clicked() {
+        state.group_selection();
+    }
+    ui.separator();
+}
+
+/// The Layer tab of layer `id`.
+pub(super) fn show_layer(ui: &mut egui::Ui, state: &mut EditorState, id: LayerId) {
+    let Some(layer) = edit::find_layer(&state.layers_shown(), id).cloned() else { return };
+    let language = state.language();
+    if state.is_layer_locked(id) {
+        ui.add(egui::Label::new(egui::RichText::new(language.t(Message::TrackLockedNote)).color(theme::text_dim())).wrap());
+        ui.add_enabled_ui(false, |ui| layer_body(ui, state, &layer));
+    } else {
+        layer_body(ui, state, &layer);
+    }
+}
+
+fn layer_body(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
+    let (language, id) = (state.language(), layer.id);
+    if acts_on_nothing(state.layers(), id) {
+        acts_on_nothing_warning(ui, state);
+    }
+    ui.horizontal(|ui| {
+        if ui.button(language.t(Message::GroupLayers)).clicked() {
+            state.group_selection();
+        }
+        if layer.is_group() && ui.button(language.t(Message::UngroupLayer)).clicked() {
+            state.ungroup(id);
+        }
+    });
+    ui.separator();
+    frame_rows(ui, state, layer);
+    ui.separator();
+    motion_rows(ui, state, layer);
+    ui.separator();
+    effect_rows(ui, state, layer);
+    ui.separator();
+    path_rows(ui, state, id, layer.motion.path.as_ref());
+    ui.separator();
+    follow_rows(ui, state, layer);
+}
+
+/// The size of the frame: by hand (width, aspect or that of the parent), or fitted to the text.
+fn frame_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
+    let language = state.language();
+    let frame = &layer.frame;
+    ui.label(language.t(Message::LayerFrameSection));
+    if crate::editor::takes_auto_size(layer.kind) {
+        let mut auto = frame.auto_size;
+        if ui.checkbox(&mut auto, language.t(Message::FrameAutoSize)).changed() {
+            state.live_layer_frame(layer.id, engine::layer::LayerFrame { auto_size: auto, ..frame.clone() });
+            state.commit_live();
+        }
+        if frame.auto_size {
+            if let Some(padding) = plain_row(ui, &language.t(Message::FramePadding), frame.padding, 0.0..=1.0, 0.002) {
+                state.live_layer_frame(layer.id, engine::layer::LayerFrame { padding, ..frame.clone() });
+            }
+            return;
+        }
+    }
+    if let Some(width) = plain_row(ui, &language.t(Message::FieldWidth), frame.width, 0.01..=MAX_LAYER_OFFSET, 0.005) {
+        state.live_layer_frame(layer.id, crate::editor::sized_by_hand(frame, width, frame.aspect));
+    }
+    let mut of_parent = frame.aspect.is_none();
+    if ui.checkbox(&mut of_parent, language.t(Message::FrameAspectOfParent)).changed() {
+        let output = &state.project().output;
+        let aspect = (!of_parent).then(|| f64::from(output.width) / f64::from(output.height));
+        state.live_layer_frame(layer.id, crate::editor::sized_by_hand(frame, frame.width, aspect));
+        state.commit_live();
+    }
+    if let Some(aspect) = frame.aspect {
+        if let Some(aspect) = plain_row(ui, &language.t(Message::FieldAspect), aspect, 0.05..=20.0, 0.005) {
+            state.live_layer_frame(layer.id, crate::editor::sized_by_hand(frame, frame.width, Some(aspect)));
+        }
+    }
+}
+
+/// Position, scale, turn, skew and opacity with their keyframes, the easing of the keyframe at the
+/// playhead, and the pivot.
+fn motion_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
+    let language = state.language();
+    let offset = state.layer_playhead_offset(layer.id);
+    for property in LayerProperty::ALL {
+        let Some(value) = state.layer_value(layer.id, property) else { return };
+        let keys = layer.motion.keyframes.get(&property).cloned().unwrap_or_default();
+        let on = offset.and_then(|at| keys.iter().find(|key| key.at == at).copied());
+        match number_row(ui, language, &layer_row(property), value, !keys.is_empty(), on.is_some(), offset.is_some()) {
+            RowAction::Set(value) => state.live_layer_value(layer.id, property, value),
+            RowAction::Toggle => state.toggle_layer_keyframe(layer.id, property),
+            RowAction::None => {}
+        }
+        if let (Some(key), Some(at)) = (on, offset) {
+            if let Some(easing) = easing_row(ui, language, ("layer-easing", layer.id, property), key.easing) {
+                let id = layer.id;
+                state.run_layers(|p| edit::set_layer_keyframe(p, id, property, at, key.value, Some(easing)));
+            }
+        }
+    }
+    let anchor = layer.motion.anchor;
+    for (axis, label) in [(0, Message::FieldAnchorX), (1, Message::FieldAnchorY)] {
+        if let Some(value) = plain_row(ui, &language.t(label), anchor[axis], -MAX_LAYER_OFFSET..=MAX_LAYER_OFFSET, 0.005) {
+            state.live_layer_motion(layer.id, |motion| motion.anchor[axis] = value);
+        }
+    }
+}
+
+/// The easing of a keyframe. The one picked, when one was.
+fn easing_row(ui: &mut egui::Ui, language: Language, salt: impl std::hash::Hash + std::fmt::Debug, easing: Easing) -> Option<Easing> {
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.colored_label(theme::text_dim(), language.t(Message::FieldEasing));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            egui::ComboBox::from_id_salt(salt).selected_text(language.t(super::inspector::easing_label(easing))).show_ui(ui, |ui| {
+                for option in Easing::ALL {
+                    if ui.selectable_label(option == easing, language.t(super::inspector::easing_label(option))).clicked() {
+                        chosen = Some(option);
+                        ui.close();
+                    }
+                }
+            });
+        });
+    });
+    chosen.filter(|picked| *picked != easing)
+}
+
+/// The effects drawn on the composed picture of the layer, each with a button that removes it.
+fn effect_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
+    let language = state.language();
+    ui.label(language.t(Message::LayerEffectsSection));
+    if layer.effects.is_empty() {
+        ui.colored_label(theme::text_dim(), language.t(Message::NoLayerEffects));
+        return;
+    }
+    let mut remove = None;
+    for (index, effect) in layer.effects.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(short_name(&effect.package));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button(language.t(Message::Remove)).clicked() {
+                    remove = Some(index);
+                }
+            });
+        });
+    }
+    if let Some(index) = remove {
+        let mut effects = layer.effects.clone();
+        effects.remove(index);
+        state.set_layer_effects(layer.id, effects);
+    }
+}
+
+/// The equations of the frame: whether it has some, each of them (with the new pivot, stretch and
+/// skew), and ready-made curves.
+fn path_rows(ui: &mut egui::Ui, state: &mut EditorState, id: LayerId, path: Option<&MotionPath>) {
+    let language = state.language();
+    let mut on = path.is_some();
+    if ui.checkbox(&mut on, language.t(Message::MotionPath)).changed() {
+        state.set_layer_path(id, on.then(MotionPath::default));
+    }
+    let Some(path) = path else { return };
+    let optional = |value: &Option<String>| value.clone().unwrap_or_default();
+    let fields = [
+        (Message::MotionPathX, path.x.clone(), false),
+        (Message::MotionPathY, path.y.clone(), false),
+        (Message::MotionPathRotation, optional(&path.rotation), true),
+        (Message::MotionPathAnchorX, optional(&path.anchor_x), false),
+        (Message::MotionPathAnchorY, optional(&path.anchor_y), false),
+        (Message::MotionPathScaleX, optional(&path.scale_x), false),
+        (Message::MotionPathScaleY, optional(&path.scale_y), false),
+        (Message::MotionPathSkewX, optional(&path.skew_x), false),
+        (Message::MotionPathSkewY, optional(&path.skew_y), false),
+    ];
+    for (index, (label, saved, rotation)) in fields.into_iter().enumerate() {
+        ui.colored_label(theme::text_dim(), language.t(label));
+        let vars = if rotation { engine::motion_path::rotation_vars() } else { engine::motion_path::position_vars() };
+        let changed = ui.push_id(("layer-path", id, index), |ui| super::param_widgets::expression_text(ui, language, saved, &vars, true)).inner;
+        if let Some(text) = changed {
+            state.set_layer_path(id, Some(with_path_field(path, index, text)));
+        }
+    }
+    ui.colored_label(theme::text_dim(), language.t(Message::MotionPathHint));
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(theme::text_dim(), language.t(Message::MotionPathPresets));
+        for preset in engine::PathPreset::ALL {
+            if ui.button(language.t(super::inspector::path_preset_label(preset))).clicked() {
+                state.set_layer_path(id, Some(preset.path()));
+            }
+        }
+    });
+}
+
+/// `path` with field `index` (in the order of [`path_rows`]) set to `text`; an empty optional
+/// field is cleared. Its time base stays.
+pub(crate) fn with_path_field(path: &MotionPath, index: usize, text: String) -> MotionPath {
+    let mut next = path.fresh();
+    let optional = (!text.trim().is_empty()).then(|| text.clone());
+    match index {
+        0 => next.x = text,
+        1 => next.y = text,
+        2 => next.rotation = optional,
+        3 => next.anchor_x = optional,
+        4 => next.anchor_y = optional,
+        5 => next.scale_x = optional,
+        6 => next.scale_y = optional,
+        7 => next.skew_x = optional,
+        _ => next.skew_y = optional,
+    }
+    next
+}
+
+/// Whether the frame follows or is locked to a tracked object, and the button that stops it. A
+/// follow is set from the tracking rows of a clip (the Picture tab).
+fn follow_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
+    let language = state.language();
+    ui.label(language.t(Message::LayerFollowSection));
+    let note = if layer.motion.follow.is_some() {
+        Message::LayerFollowing
+    } else if layer.motion.lock.is_some() {
+        Message::LayerLocked
+    } else {
+        ui.colored_label(theme::text_dim(), language.t(Message::LayerNoFollow));
+        return;
+    };
+    ui.colored_label(theme::text_dim(), language.t(note));
+    if ui.button(language.t(Message::StopFollowing)).clicked() {
+        state.change_layer_motion(layer.id, |motion| {
+            motion.follow = None;
+            motion.lock = None;
+        });
+    }
+}
+
+/// The title of the inspector for a layer.
+pub(super) fn layer_title(layer: &Layer) -> Message {
+    if layer.is_group() { Message::GroupTitle } else { Message::LayerTitle }
+}
+
+/// The Content tab of clip `key` of the layers: fit, pan, zoom, turn and opacity with their
+/// keyframes, the crop of the source, and Ken Burns for a still image.
+pub(super) fn content_rows(ui: &mut egui::Ui, state: &mut EditorState, key: edit::ClipKey, clip: &engine::Clip) {
+    let language = state.language();
+    let Some(content) = state.content_of(key) else { return };
+    ui.colored_label(theme::text_dim(), language.t(Message::FieldFit));
+    ui.horizontal(|ui| {
+        for (fit, label) in [(ContentFit::Cover, Message::FitCover), (ContentFit::Contain, Message::FitContain), (ContentFit::Stretch, Message::FitStretch)] {
+            if ui.selectable_label(content.fit == fit, language.t(label)).clicked() && content.fit != fit {
+                state.set_content(key, ClipContent { fit, ..content.clone() });
+            }
+        }
+    });
+    let offset = state.content_playhead_offset(key);
+    for property in ContentProperty::ALL {
+        let Some(value) = state.content_value(key, property) else { return };
+        let keys = content.keyframes.get(&property).cloned().unwrap_or_default();
+        let on = offset.and_then(|at| keys.iter().find(|k| k.at == at).copied());
+        match number_row(ui, language, &content_row(property), value, !keys.is_empty(), on.is_some(), offset.is_some()) {
+            RowAction::Set(value) => state.live_content_value(key, property, value),
+            RowAction::Toggle => state.toggle_content_keyframe(key, property),
+            RowAction::None => {}
+        }
+        if let (Some(keyframe), Some(at)) = (on, offset) {
+            if let Some(easing) = easing_row(ui, language, ("content-easing", key.layer, key.clip, property), keyframe.easing) {
+                state.run_layers(|p| edit::set_content_keyframe(p, key, property, at, keyframe.value, Some(easing)));
+            }
+        }
+    }
+    ui.separator();
+    crop_rows(ui, state, key, &content);
+    if clip.is_image() && !clip.is_text() && !clip.is_censor() {
+        ui.separator();
+        ken_burns_rows(ui, state, key);
+    }
+}
+
+/// The crop of the source, its four sides in parts of the source.
+fn crop_rows(ui: &mut egui::Ui, state: &mut EditorState, key: edit::ClipKey, content: &ClipContent) {
+    let language = state.language();
+    ui.label(language.t(Message::ContentCropSection));
+    let crop = content.crop;
+    let sides = [(Message::CropLeft, crop.left), (Message::CropTop, crop.top), (Message::CropRight, crop.right), (Message::CropBottom, crop.bottom)];
+    for (index, (label, value)) in sides.into_iter().enumerate() {
+        if let Some(value) = plain_row(ui, &language.t(label), value, 0.0..=1.0, 0.002) {
+            if let Some(next) = with_crop_side(crop, index, value) {
+                state.live_content(key, ClipContent { crop: next, ..content.clone() });
+            }
+        }
+    }
+}
+
+/// `crop` with side `index` (left, top, right, bottom) at `value`, when the sides stay apart.
+pub(crate) fn with_crop_side(crop: ContentCrop, index: usize, value: f64) -> Option<ContentCrop> {
+    let mut next = crop;
+    *[&mut next.left, &mut next.top, &mut next.right, &mut next.bottom][index] = value;
+    (next.left < next.right && next.top < next.bottom).then_some(next)
+}
+
+/// The Ken Burns buttons of a still image: a strength, then one button per move, on its content.
+fn ken_burns_rows(ui: &mut egui::Ui, state: &mut EditorState, key: edit::ClipKey) {
+    let language = state.language();
+    ui.label(language.t(Message::KenBurns));
+    let id = ui.scope_id().with("ken-burns-strength");
+    let mut percent = ui.data_mut(|data| *data.get_temp_mut_or(id, engine::DEFAULT_KEN_BURNS_STRENGTH * 100.0));
+    ui.horizontal(|ui| {
+        ui.colored_label(theme::text_dim(), language.t(Message::KenBurnsStrength));
+        let max = engine::MAX_KEN_BURNS_STRENGTH * 100.0;
+        if drag_field(ui, &mut percent, 0.0..=max, 0.5, 0, "%", None).1 {
+            ui.data_mut(|data| data.insert_temp(id, percent));
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for preset in engine::KenBurnsPreset::ALL {
+            if ui.button(language.t(super::inspector::ken_burns_label(preset))).clicked() {
+                state.content_ken_burns(key, preset, percent / 100.0);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_field_left_empty_clears_it_and_keeps_the_time_base() {
+        let mut path = MotionPath::new("0", "0", None);
+        path.origin = 2.0;
+        let next = with_path_field(&path, 5, "1 + 0.1*t".to_owned());
+        assert_eq!(next.scale_x.as_deref(), Some("1 + 0.1*t"));
+        assert_eq!(next.origin, 2.0);
+        let cleared = with_path_field(&next, 5, "  ".to_owned());
+        assert_eq!(cleared.scale_x, None);
+        let anchor = with_path_field(&path, 3, "0.5 + 0.1*t".to_owned());
+        assert_eq!(anchor.anchor_x.as_deref(), Some("0.5 + 0.1*t"));
+        assert_eq!(with_path_field(&path, 8, "t".to_owned()).skew_y.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn a_crop_side_past_the_opposite_one_is_refused() {
+        let crop = ContentCrop::default();
+        assert_eq!(with_crop_side(crop, 0, 0.25).map(|c| c.left), Some(0.25));
+        assert_eq!(with_crop_side(crop, 2, 0.0), None);
+    }
+}

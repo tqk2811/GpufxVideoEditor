@@ -1,0 +1,638 @@
+//! The layer side of the editor state: the selected layer, edits of a layer or of the content of a
+//! clip (each one undo step, or a live preview while a control or a handle of the player is held),
+//! the values the inspector and the player overlay read, grouping, and the math of the overlay
+//! drags. See `docs/designs/LayerRules-vi.md`, sections "Inspector" and "Overlay player".
+
+use super::{EditorState, LiveEdit, Status};
+use crate::i18n::Message;
+use engine::layer::{ClipContent, ContentProperty, Layer, LayerFrame, LayerId, LayerKind, LayerProject, LayerProperty};
+use engine::layer_edit::{self as edit, EditError as LayerError};
+use engine::{ClipKey, Time};
+use std::borrow::Cow;
+
+impl EditorState {
+    /// The layer project as shown: during a live edit, its preview.
+    pub fn layers_shown(&self) -> Cow<'_, LayerProject> {
+        match &self.live {
+            Some(live) => live.shown.layer_project(),
+            None => Cow::Borrowed(self.history.layers()),
+        }
+    }
+
+    /// The selected layer, while it is still in the project. Selecting a layer drops the clip
+    /// selection and the other way round.
+    pub fn selected_layer(&self) -> Option<LayerId> {
+        self.layer_selection.filter(|id| edit::find_layer(self.history.layers(), *id).is_some())
+    }
+
+    /// Selects layer `id` (the inspector shows its Layer tab, the player its frame).
+    pub fn select_layer(&mut self, id: Option<LayerId>) {
+        self.select(None);
+        self.layer_selection = id;
+    }
+
+    /// Whether layer `id` sits on a locked track (its own or one of a group above it).
+    pub fn is_layer_locked(&self, id: LayerId) -> bool {
+        edit::layer_place(self.history.layers(), id).is_some_and(|place| place.is_locked())
+    }
+
+    /// The layer clip `key` of the view shows, and its index in the layer.
+    pub fn layer_of(&self, key: ClipKey) -> Option<(LayerId, usize)> {
+        self.project().tracks.get(key.track)?.clips.get(key.clip)?.origin.0
+    }
+
+    /// The clip of the layer project clip `key` of the view shows.
+    pub fn layer_clip_key(&self, key: ClipKey) -> Option<edit::ClipKey> {
+        self.layer_of(key).map(|(layer, clip)| edit::ClipKey { layer, clip })
+    }
+
+    /// The shortcut of a clip to the Layer tab of the layer holding it.
+    pub fn select_layer_of_selection(&mut self) {
+        if let Some((id, _)) = self.selection.and_then(|key| self.layer_of(key)) {
+            self.select_layer(Some(id));
+        }
+    }
+
+    /// Runs `command`, an edit of the layer project, as one undo step. A refusal goes to the
+    /// status line and the result is false.
+    pub(crate) fn run_layers(&mut self, command: impl FnOnce(&LayerProject) -> Result<LayerProject, LayerError>) -> bool {
+        if self.edits_blocked() {
+            return false;
+        }
+        let before = self.history.layers().clone();
+        match self.history.apply_layers(command) {
+            Ok(_) => {
+                if *self.history.layers() != before {
+                    self.revision += 1;
+                    self.audio_revision = self.revision;
+                }
+                self.status = Status::Idle;
+                true
+            }
+            Err(error) => {
+                self.refuse(&error);
+                false
+            }
+        }
+    }
+
+    /// Shows the result of `command` on the layer project before the drag, as [`Self::live_edit`]
+    /// does for the view; the release makes it one undo step.
+    pub fn live_layers(&mut self, command: impl FnOnce(&LayerProject) -> Result<LayerProject, LayerError>) {
+        if self.hold_cancelled {
+            return;
+        }
+        if self.live.is_none() && (self.export.is_some() || self.drag.is_some()) {
+            self.edits_blocked();
+            return;
+        }
+        match command(self.history.layers()) {
+            Ok(next) => {
+                // A change the view does not show (a skew, a layer effect) still has to redraw.
+                let changed = *self.layers_shown() != next;
+                let was_clean = self.live.as_ref().map_or(!self.is_dirty(), |live| live.was_clean);
+                self.live = Some(LiveEdit { shown: next.view(), was_clean });
+                if changed {
+                    self.revision += 1;
+                }
+                if !self.shows_hold_refusal() {
+                    self.status = Status::Idle;
+                }
+            }
+            Err(error) => self.refuse(&error.into()),
+        }
+    }
+
+    /// Ticks from the start of layer `id` to the playhead, when the playhead is on it.
+    pub fn layer_playhead_offset(&self, id: LayerId) -> Option<Time> {
+        let layers = self.layers_shown();
+        let start = layer_start(&layers, id)?;
+        let layer = edit::find_layer(&layers, id)?;
+        (self.playhead >= start && self.playhead < start.saturating_add(layer.duration)).then(|| self.playhead.saturating_sub(start))
+    }
+
+    /// The value of `property` of layer `id` at the playhead (its static value off the layer).
+    pub fn layer_value(&self, id: LayerId, property: LayerProperty) -> Option<f64> {
+        let layers = self.layers_shown();
+        let layer = edit::find_layer(&layers, id)?;
+        Some(edit::layer_value_at(&layer.motion, property, self.layer_playhead_offset(id).unwrap_or(Time::ZERO)))
+    }
+
+    /// Ticks from the start of the clip `key` of the layers to the playhead, when it is on it.
+    pub fn content_playhead_offset(&self, key: edit::ClipKey) -> Option<Time> {
+        let offset = self.layer_playhead_offset(key.layer)?;
+        let layers = self.layers_shown();
+        let clip = &edit::find_layer(&layers, key.layer)?.clips.get(key.clip)?.clip;
+        (offset >= clip.start && offset < clip.start.saturating_add(clip.duration)).then(|| offset.saturating_sub(clip.start))
+    }
+
+    /// Sets `value` of `property` of layer `id` as the inspector and the overlay do: at the
+    /// playhead when the property has keyframes, else its static value. Live while held.
+    pub fn live_layer_value(&mut self, id: LayerId, property: LayerProperty, value: f64) {
+        let at = self.layer_playhead_offset(id);
+        self.live_layers(|p| with_layer_value(p, id, property, at, value));
+    }
+
+    /// Adds a keyframe of `property` at the playhead with the value shown, or removes the one there.
+    pub fn toggle_layer_keyframe(&mut self, id: LayerId, property: LayerProperty) {
+        let (Some(at), Some(value)) = (self.layer_playhead_offset(id), self.layer_value(id, property)) else { return };
+        self.run_layers(|p| toggle_layer_keyframe(p, id, property, at, value));
+    }
+
+    /// Sets the frame of layer `id`. Live while held.
+    pub fn live_layer_frame(&mut self, id: LayerId, frame: LayerFrame) {
+        self.live_layers(|p| edit::set_layer_frame(p, id, frame));
+    }
+
+    /// Sets the whole motion of layer `id` with `change` made to it, as one undo step.
+    pub fn change_layer_motion(&mut self, id: LayerId, change: impl FnOnce(&mut engine::layer::LayerMotion)) {
+        let Some(mut motion) = edit::find_layer(self.history.layers(), id).map(|layer| layer.motion.clone()) else { return };
+        change(&mut motion);
+        self.run_layers(|p| edit::set_layer_motion(p, id, motion));
+    }
+
+    /// Like [`Self::change_layer_motion`], live while held.
+    pub fn live_layer_motion(&mut self, id: LayerId, change: impl FnOnce(&mut engine::layer::LayerMotion)) {
+        let Some(mut motion) = edit::find_layer(self.history.layers(), id).map(|layer| layer.motion.clone()) else { return };
+        change(&mut motion);
+        self.live_layers(|p| edit::set_layer_motion(p, id, motion));
+    }
+
+    /// Sets or clears the path of layer `id`, as one undo step.
+    pub fn set_layer_path(&mut self, id: LayerId, path: Option<engine::MotionPath>) {
+        self.run_layers(|p| edit::set_layer_path(p, id, path));
+    }
+
+    /// Sets the effects of layer `id`, as one undo step.
+    pub fn set_layer_effects(&mut self, id: LayerId, effects: Vec<engine::Effect>) {
+        self.run_layers(|p| edit::set_layer_effects(p, id, effects));
+    }
+
+    /// The content of clip `key` of the layers, as shown.
+    pub fn content_of(&self, key: edit::ClipKey) -> Option<ClipContent> {
+        Some(edit::find_layer(&self.layers_shown(), key.layer)?.clips.get(key.clip)?.content.clone())
+    }
+
+    /// The value of `property` of the content of `key` at the playhead.
+    pub fn content_value(&self, key: edit::ClipKey, property: ContentProperty) -> Option<f64> {
+        let content = self.content_of(key)?;
+        Some(content_value_at(&content, property, self.content_playhead_offset(key).unwrap_or(Time::ZERO)))
+    }
+
+    /// Sets `value` of `property` of the content of `key`, at the playhead when it has keyframes.
+    /// Live while held.
+    pub fn live_content_value(&mut self, key: edit::ClipKey, property: ContentProperty, value: f64) {
+        let at = self.content_playhead_offset(key);
+        self.live_layers(|p| with_content_value(p, key, property, at, value));
+    }
+
+    /// Adds a keyframe of the content of `key` at the playhead, or removes the one there.
+    pub fn toggle_content_keyframe(&mut self, key: edit::ClipKey, property: ContentProperty) {
+        let (Some(at), Some(value)) = (self.content_playhead_offset(key), self.content_value(key, property)) else { return };
+        self.run_layers(|p| toggle_content_keyframe(p, key, property, at, value));
+    }
+
+    /// Sets the whole content of `key`. Live while held.
+    pub fn live_content(&mut self, key: edit::ClipKey, content: ClipContent) {
+        self.live_layers(|p| edit::set_clip_content(p, key, content));
+    }
+
+    /// Sets the whole content of `key`, as one undo step.
+    pub fn set_content(&mut self, key: edit::ClipKey, content: ClipContent) {
+        self.run_layers(|p| edit::set_clip_content(p, key, content));
+    }
+
+    /// Gives the content of the selected still image a slow zoom or pan (in the Content tab), as
+    /// one undo step; see [`edit::set_content_ken_burns`].
+    pub fn content_ken_burns(&mut self, key: edit::ClipKey, preset: engine::KenBurnsPreset, strength: f64) {
+        let Some(clip) = edit::find_layer(self.history.layers(), key.layer).and_then(|layer| layer.clips.get(key.clip)).map(|held| held.clip.clone()) else { return };
+        let seed = engine::ken_burns_clip_seed(&clip.source, clip.start.ticks());
+        let source_aspect = self.clip_aspect(&clip);
+        self.run_layers(|p| edit::set_content_ken_burns(p, key, preset, strength, seed, source_aspect));
+    }
+
+    /// Groups the selected layer (or the layer of the selected clips) into a new group, which
+    /// becomes the selection.
+    pub fn group_selection(&mut self) {
+        let mut ids: Vec<LayerId> = self.selected_layer().into_iter().collect();
+        ids.extend(self.selected_clips().into_iter().filter_map(|key| self.layer_of(key)).map(|(id, _)| id));
+        ids.dedup();
+        if ids.is_empty() {
+            self.status = Status::Info(Message::SelectLayerFirst);
+            return;
+        }
+        let mut group = None;
+        if self.run_layers(|p| {
+            let (next, id) = edit::group_layers(p, &ids)?;
+            group = Some(id);
+            Ok(next)
+        }) {
+            self.select_layer(group);
+        }
+    }
+
+    /// Takes group `id` apart (decision 10: its opacity goes into its layers; what cannot is refused).
+    pub fn ungroup(&mut self, id: LayerId) {
+        if self.run_layers(|p| edit::ungroup(p, id)) {
+            self.select_layer(None);
+        }
+    }
+}
+
+/// Where layer `id` starts on the timeline of the project (its start plus those of its groups).
+pub fn layer_start(project: &LayerProject, id: LayerId) -> Option<Time> {
+    Some(ancestry(project, id)?.iter().fold(Time::ZERO, |at, layer| at.saturating_add(layer.start)))
+}
+
+/// The groups holding layer `id`, outermost first, then the layer itself.
+pub fn ancestry(project: &LayerProject, id: LayerId) -> Option<Vec<&Layer>> {
+    fn walk<'a>(tracks: &'a [engine::layer::Track], id: LayerId, path: &mut Vec<&'a Layer>) -> bool {
+        for layer in tracks.iter().flat_map(|track| &track.layers) {
+            path.push(layer);
+            if layer.id == id || walk(&layer.tracks, id, path) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    let mut path = Vec::new();
+    walk(&project.tracks, id, &mut path).then_some(path)
+}
+
+/// Whether layer `id` holds a censor or an adjustment clip while it sits in no group, so it acts
+/// on nothing (user chốt 2026-12-12): the inspector warns and offers to group it.
+pub fn acts_on_nothing(project: &LayerProject, id: LayerId) -> bool {
+    let Some(place) = edit::layer_place(project, id) else { return false };
+    place.parent.is_none() && edit::find_layer(project, id).is_some_and(|layer| layer.clips.iter().any(|held| held.clip.is_censor() || held.clip.is_adjustment()))
+}
+
+/// The value of `property` of `content` at `at` from the start of its clip.
+pub fn content_value_at(content: &ClipContent, property: ContentProperty, at: Time) -> f64 {
+    if let Some(value) = content.keyframes.get(&property).and_then(|keys| engine::sample_keyframes(keys, at)) {
+        return value;
+    }
+    match property {
+        ContentProperty::PanX => content.pan[0],
+        ContentProperty::PanY => content.pan[1],
+        ContentProperty::Zoom => content.zoom,
+        ContentProperty::Rotation => content.rotation,
+        ContentProperty::Opacity => content.opacity,
+    }
+}
+
+/// `project` with `value` for `property` of layer `id`: a keyframe at `at` when the property has
+/// keyframes (refused without a time, off the layer), else the static value.
+pub fn with_layer_value(project: &LayerProject, id: LayerId, property: LayerProperty, at: Option<Time>, value: f64) -> Result<LayerProject, LayerError> {
+    let layer = edit::find_layer(project, id).ok_or(LayerError::LayerNotFound { id })?;
+    if layer.motion.keyframes.get(&property).is_some_and(|keys| !keys.is_empty()) {
+        let at = at.ok_or(LayerError::OutsideLayer { id, at: Time::ZERO })?;
+        return edit::set_layer_keyframe(project, id, property, at, value, None);
+    }
+    if !property.accepts(value) {
+        return Err(LayerError::BadValue { id, field: format!("motion.{}", property.name()), problem: format!("{value} is out of its limits") });
+    }
+    let mut motion = layer.motion.clone();
+    *match property {
+        LayerProperty::X => &mut motion.x,
+        LayerProperty::Y => &mut motion.y,
+        LayerProperty::Scale => &mut motion.scale,
+        LayerProperty::Rotation => &mut motion.rotation,
+        LayerProperty::SkewX => &mut motion.skew_x,
+        LayerProperty::SkewY => &mut motion.skew_y,
+        LayerProperty::Opacity => &mut motion.opacity,
+    } = value;
+    edit::set_layer_motion(project, id, motion)
+}
+
+/// Removes the keyframe of `property` of layer `id` at `at`, or adds one with `value`.
+pub fn toggle_layer_keyframe(project: &LayerProject, id: LayerId, property: LayerProperty, at: Time, value: f64) -> Result<LayerProject, LayerError> {
+    let layer = edit::find_layer(project, id).ok_or(LayerError::LayerNotFound { id })?;
+    if layer.motion.keyframes.get(&property).is_some_and(|keys| keys.iter().any(|key| key.at == at)) {
+        edit::remove_layer_keyframe(project, id, property, at)
+    } else {
+        edit::set_layer_keyframe(project, id, property, at, value, None)
+    }
+}
+
+/// `project` with `value` for `property` of the content of `key`, as [`with_layer_value`].
+pub fn with_content_value(project: &LayerProject, key: edit::ClipKey, property: ContentProperty, at: Option<Time>, value: f64) -> Result<LayerProject, LayerError> {
+    let content = edit::find_layer(project, key.layer).and_then(|layer| layer.clips.get(key.clip)).ok_or(LayerError::ClipNotFound { key })?.content.clone();
+    if content.keyframes.get(&property).is_some_and(|keys| !keys.is_empty()) {
+        let at = at.ok_or(LayerError::OutsideClip { key, at: Time::ZERO })?;
+        return edit::set_content_keyframe(project, key, property, at, value, None);
+    }
+    if !property.accepts(value) {
+        return Err(LayerError::BadValue { id: key.layer, field: format!("clips[{}].content.{}", key.clip, property.name()), problem: format!("{value} is out of its limits") });
+    }
+    let mut next = content;
+    *match property {
+        ContentProperty::PanX => &mut next.pan[0],
+        ContentProperty::PanY => &mut next.pan[1],
+        ContentProperty::Zoom => &mut next.zoom,
+        ContentProperty::Rotation => &mut next.rotation,
+        ContentProperty::Opacity => &mut next.opacity,
+    } = value;
+    edit::set_clip_content(project, key, next)
+}
+
+/// Removes the keyframe of `property` of the content of `key` at `at`, or adds one with `value`.
+pub fn toggle_content_keyframe(project: &LayerProject, key: edit::ClipKey, property: ContentProperty, at: Time, value: f64) -> Result<LayerProject, LayerError> {
+    let content = &edit::find_layer(project, key.layer).and_then(|layer| layer.clips.get(key.clip)).ok_or(LayerError::ClipNotFound { key })?.content;
+    if content.keyframes.get(&property).is_some_and(|keys| keys.iter().any(|k| k.at == at)) {
+        edit::remove_content_keyframe(project, key, property, at)
+    } else {
+        edit::set_content_keyframe(project, key, property, at, value, None)
+    }
+}
+
+/// `frame` sized by hand: a width or an aspect typed or dragged turns `auto_size` off (user chốt
+/// 2026-12-12).
+pub fn sized_by_hand(frame: &LayerFrame, width: f64, aspect: Option<f64>) -> LayerFrame {
+    LayerFrame { width, aspect, auto_size: false, ..frame.clone() }
+}
+
+/// Whether layer kind `kind` may fit its frame to its text.
+pub fn takes_auto_size(kind: LayerKind) -> bool {
+    kind == LayerKind::Text
+}
+
+// ---------------------------------------------------------------------------------------------
+// The geometry of the overlay.
+
+/// The corners of the frame of layer `id` on the output (0..1), at `at` on the timeline of the
+/// project, through the frames of its groups. Follow and lock are left out: the overlay edits the
+/// place they start from.
+pub fn layer_corners(project: &LayerProject, id: LayerId, at: Time) -> Option<[[f64; 2]; 4]> {
+    let chain = ancestry(project, id)?;
+    let output = [f64::from(project.output.width), f64::from(project.output.height)];
+    let mut parent = output;
+    let mut start = Time::ZERO;
+    let mut map: Option<engine::tracker::homography::Homography> = None;
+    let mut corners = [[0.0; 2]; 4];
+    for layer in chain {
+        start = start.saturating_add(layer.start);
+        let offset = at.saturating_sub(start).clamp(Time::ZERO, layer.duration.saturating_sub(Time::from_ticks(1)).max(Time::ZERO));
+        let place = engine::layer_render::layer_place(layer, offset, parent).ok()?;
+        corners = match &map {
+            Some(map) => {
+                let mut out = [[0.0; 2]; 4];
+                for (o, c) in out.iter_mut().zip(place.corners) {
+                    *o = map.apply(c)?;
+                }
+                out
+            }
+            None => place.corners,
+        };
+        map = engine::layer_render::frame_map(&corners);
+        parent = place.frame;
+    }
+    Some(corners)
+}
+
+/// Where the content of clip `index` of `layer` lies, as corners in the 0..1 space of the frame,
+/// at `offset` from the start of the clip, for a source of `source_aspect`.
+pub fn content_corners(layer: &Layer, index: usize, offset: Time, frame: [f64; 2], source_aspect: f64) -> Option<[[f64; 2]; 4]> {
+    let held = layer.clips.get(index)?;
+    let (placement, _) = engine::layer_render::content_placement(layer, index, &held.content, offset, frame).ok()?;
+    Some(placement.box_corners(source_aspect, &engine::ClipTransform::default()))
+}
+
+/// `delta` (in the space the corners are in) in the axes of the frame on `corners`: how far it
+/// goes along the top side and along the left side, in parts of each.
+pub fn in_frame_axes(corners: &[[f64; 2]; 4], delta: [f64; 2]) -> Option<[f64; 2]> {
+    let u = [corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]];
+    let v = [corners[3][0] - corners[0][0], corners[3][1] - corners[0][1]];
+    let det = u[0] * v[1] - u[1] * v[0];
+    if det.abs() < 1.0e-12 {
+        return None;
+    }
+    Some([(delta[0] * v[1] - delta[1] * v[0]) / det, (u[0] * delta[1] - u[1] * delta[0]) / det])
+}
+
+/// The position of a frame dragged by `delta` (parts of the output) from `start`, its parent
+/// frame on `parent` (corners on the output; the unit square for the project).
+pub fn moved_position(start: [f64; 2], parent: &[[f64; 2]; 4], delta: [f64; 2]) -> Option<[f64; 2]> {
+    let [dx, dy] = in_frame_axes(parent, delta)?;
+    Some([start[0] + dx, start[1] + dy])
+}
+
+/// The scale after a corner grip went from `press` to `now`, around `centre` (all in pixels on
+/// screen): the ratio of their distances from the centre.
+pub fn scaled_by_grip(start: f64, centre: [f64; 2], press: [f64; 2], now: [f64; 2]) -> f64 {
+    let from = (press[0] - centre[0]).hypot(press[1] - centre[1]);
+    let to = (now[0] - centre[0]).hypot(now[1] - centre[1]);
+    if from < 1.0e-9 {
+        return start;
+    }
+    (start * to / from).clamp(*engine::layer::SCALE_RANGE.start(), *engine::layer::SCALE_RANGE.end())
+}
+
+/// The turn after the turn handle went from `press` to `now` around `centre` (pixels on screen,
+/// y down, so clockwise degrees grow).
+pub fn turned_by_handle(start: f64, centre: [f64; 2], press: [f64; 2], now: [f64; 2]) -> f64 {
+    let angle = |p: [f64; 2]| (p[1] - centre[1]).atan2(p[0] - centre[0]).to_degrees();
+    let mut turn = angle(now) - angle(press);
+    if turn > 180.0 {
+        turn -= 360.0;
+    } else if turn < -180.0 {
+        turn += 360.0;
+    }
+    start + turn
+}
+
+/// The pan of content dragged by `delta` (parts of the output) inside the frame on `frame` (its
+/// corners on the output): the drag measured in the axes of the frame, so it follows a turned or
+/// skewed frame.
+pub fn panned(start: [f64; 2], frame: &[[f64; 2]; 4], delta: [f64; 2]) -> Option<[f64; 2]> {
+    let [dx, dy] = in_frame_axes(frame, delta)?;
+    let limit = engine::layer::MAX_LAYER_OFFSET;
+    Some([(start[0] + dx).clamp(-limit, limit), (start[1] + dy).clamp(-limit, limit)])
+}
+
+/// How much one notch of the wheel zooms the content.
+pub const WHEEL_ZOOM_STEP: f64 = 1.1;
+
+/// The zoom of content after `notches` of the wheel (up zooms in).
+pub fn wheel_zoomed(start: f64, notches: f64) -> f64 {
+    (start * WHEEL_ZOOM_STEP.powf(notches)).clamp(*engine::layer::SCALE_RANGE.start(), *engine::layer::SCALE_RANGE.end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::layer::Track;
+    use engine::{Output, SUPPORTED_VERSION};
+
+    fn clip(source: &str, start: i64, duration: i64) -> engine::Clip {
+        crate::editor::new_clip(source, Time::from_ticks(start), Time::from_ticks(duration))
+    }
+
+    fn empty() -> LayerProject {
+        LayerProject { version: SUPPORTED_VERSION, output: Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track::default(), Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
+    }
+
+    /// A state holding one video layer of 4 s at 1 s, selected.
+    fn state() -> (EditorState, LayerId) {
+        let (p, id) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("a.mp4", engine::TICKS_PER_SECOND, 4 * engine::TICKS_PER_SECOND), None).unwrap();
+        let mut state = EditorState::default();
+        state.history = crate::layer_doc::DocHistory::from_layers(p, 10);
+        state.select_layer(Some(id));
+        (state, id)
+    }
+
+    fn motion(state: &EditorState, id: LayerId) -> engine::layer::LayerMotion {
+        edit::find_layer(state.layers(), id).unwrap().motion.clone()
+    }
+
+    #[test]
+    fn a_layer_value_without_keyframes_sets_the_static_value_as_one_step() {
+        let (mut state, id) = state();
+        state.live_layer_value(id, LayerProperty::Rotation, 30.0);
+        state.live_layer_value(id, LayerProperty::Rotation, 45.0);
+        assert_eq!(motion(&state, id).rotation, 0.0, "nothing is recorded while held");
+        assert_eq!(edit::find_layer(&state.layers_shown(), id).unwrap().motion.rotation, 45.0, "the preview shows it");
+        state.commit_live();
+        assert_eq!(motion(&state, id).rotation, 45.0);
+        assert!(state.history.undo());
+        assert_eq!(motion(&state, id).rotation, 0.0, "one undo step");
+    }
+
+    #[test]
+    fn a_keyed_layer_value_sets_the_keyframe_at_the_playhead_from_the_layer_start() {
+        let (mut state, id) = state();
+        state.set_playhead(Time::from_ticks(2 * engine::TICKS_PER_SECOND));
+        state.toggle_layer_keyframe(id, LayerProperty::Scale);
+        let keys = motion(&state, id).keyframes[&LayerProperty::Scale].clone();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].at, Time::from_ticks(engine::TICKS_PER_SECOND), "one second into the layer");
+        state.live_layer_value(id, LayerProperty::Scale, 2.0);
+        state.commit_live();
+        assert_eq!(motion(&state, id).keyframes[&LayerProperty::Scale][0].value, 2.0);
+        assert_eq!(motion(&state, id).scale, 1.0, "the static value stays");
+        state.toggle_layer_keyframe(id, LayerProperty::Scale);
+        assert!(!motion(&state, id).keyframes.contains_key(&LayerProperty::Scale), "the second press removes it");
+    }
+
+    #[test]
+    fn a_value_out_of_its_limits_is_refused_with_a_status() {
+        let (mut state, id) = state();
+        state.live_layer_value(id, LayerProperty::Opacity, 3.0);
+        assert!(matches!(state.status(), Status::Refused(_)));
+    }
+
+    #[test]
+    fn the_frame_set_by_hand_turns_auto_size_off() {
+        let frame = LayerFrame { auto_size: true, ..LayerFrame::default() };
+        let next = sized_by_hand(&frame, 0.5, Some(2.0));
+        assert_eq!((next.width, next.aspect, next.auto_size), (0.5, Some(2.0), false));
+        let (mut state, id) = state();
+        state.live_layer_frame(id, next.clone());
+        state.commit_live();
+        assert_eq!(edit::find_layer(state.layers(), id).unwrap().frame, next);
+    }
+
+    #[test]
+    fn the_content_of_a_clip_is_set_through_its_layer_key() {
+        let (mut state, id) = state();
+        let view_key = ClipKey { track: state.project().tracks.iter().position(|t| !t.clips.is_empty()).unwrap(), clip: 0 };
+        let key = state.layer_clip_key(view_key).expect("the clip names its layer");
+        assert_eq!(key, edit::ClipKey { layer: id, clip: 0 });
+        state.live_content_value(key, ContentProperty::Zoom, 1.5);
+        state.live_content_value(key, ContentProperty::PanX, 0.25);
+        state.commit_live();
+        let content = state.content_of(key).unwrap();
+        assert_eq!((content.zoom, content.pan[0]), (1.0, 0.25), "each live value starts from the project before the drag");
+        state.set_content(key, ClipContent { zoom: 2.0, ..content });
+        assert_eq!(state.content_of(key).unwrap().zoom, 2.0);
+    }
+
+    #[test]
+    fn the_shortcut_from_a_clip_selects_its_layer() {
+        let (mut state, id) = state();
+        let track = state.project().tracks.iter().position(|t| !t.clips.is_empty()).unwrap();
+        state.select(Some(ClipKey { track, clip: 0 }));
+        assert_eq!(state.selected_layer(), None, "a clip selection drops the layer one");
+        state.select_layer_of_selection();
+        assert_eq!((state.selected_layer(), state.selection()), (Some(id), None));
+    }
+
+    #[test]
+    fn grouping_selects_the_group_and_ungrouping_takes_it_apart() {
+        let (mut state, id) = state();
+        state.group_selection();
+        let group = state.selected_layer().expect("the group is selected");
+        assert_ne!(group, id);
+        assert!(edit::find_layer(state.layers(), group).unwrap().is_group());
+        state.ungroup(group);
+        assert!(edit::find_layer(state.layers(), group).is_none());
+        assert!(edit::find_layer(state.layers(), id).is_some());
+    }
+
+    #[test]
+    fn a_censor_outside_any_group_acts_on_nothing_and_one_inside_does() {
+        let mut censor = clip(engine::CENSOR_SOURCE, 0, engine::TICKS_PER_SECOND);
+        censor.censor = Some(engine::CensorContent::default());
+        let (p, id) = edit::add_clip_layer(&empty(), LayerKind::Sticker, None, 1, censor, None).unwrap();
+        assert!(acts_on_nothing(&p, id));
+        let (p, _) = edit::group_layers(&p, &[id]).unwrap();
+        assert!(!acts_on_nothing(&p, id));
+    }
+
+    #[test]
+    fn the_frame_corners_go_through_the_group() {
+        let (p, id) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("a.mp4", 0, 90_000), None).unwrap();
+        let mut frame = edit::find_layer(&p, id).unwrap().frame.clone();
+        frame.width = 0.5;
+        let p = edit::set_layer_frame(&p, id, frame).unwrap();
+        let corners = layer_corners(&p, id, Time::ZERO).unwrap();
+        assert!(close(corners[0], [0.25, 0.25]) && close(corners[2], [0.75, 0.75]), "{corners:?}");
+        let (p, group) = edit::group_layers(&p, &[id]).unwrap();
+        let mut motion = edit::find_layer(&p, group).unwrap().motion.clone();
+        motion.x = 0.25;
+        let p = edit::set_layer_motion(&p, group, motion).unwrap();
+        let corners = layer_corners(&p, id, Time::ZERO).unwrap();
+        assert!(close(corners[0], [0.0, 0.25]) && close(corners[2], [0.5, 0.75]), "the group moved it a quarter left: {corners:?}");
+    }
+
+    fn close(a: [f64; 2], b: [f64; 2]) -> bool {
+        (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9
+    }
+
+    #[test]
+    fn a_frame_drag_moves_the_position_in_the_axes_of_its_parent() {
+        let unit = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        assert!(close(moved_position([0.5, 0.5], &unit, [0.1, -0.2]).unwrap(), [0.6, 0.3]));
+        // A parent half as wide on the output: the same drag is twice as far in its own parts.
+        let half = [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]];
+        assert!(close(moved_position([0.5, 0.5], &half, [0.1, 0.0]).unwrap(), [0.7, 0.5]));
+    }
+
+    #[test]
+    fn a_corner_grip_scales_by_the_distance_from_the_centre() {
+        assert!((scaled_by_grip(1.0, [0.0, 0.0], [10.0, 0.0], [20.0, 0.0]) - 2.0).abs() < 1e-9);
+        assert!((scaled_by_grip(2.0, [0.0, 0.0], [10.0, 10.0], [5.0, 5.0]) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_turn_handle_turns_clockwise_with_y_down() {
+        let turned = turned_by_handle(10.0, [0.0, 0.0], [0.0, -10.0], [10.0, 0.0]);
+        assert!((turned - 100.0).abs() < 1e-9, "{turned}");
+        let back = turned_by_handle(0.0, [0.0, 0.0], [-10.0, 0.1], [-10.0, -0.1]);
+        assert!(back.abs() < 2.0, "no jump across the back: {back}");
+    }
+
+    #[test]
+    fn a_drag_inside_the_frame_pans_in_the_axes_of_the_frame() {
+        // A frame of half the output turned a quarter clockwise: its top side runs down.
+        let frame = [[0.75, 0.25], [0.75, 0.75], [0.25, 0.75], [0.25, 0.25]];
+        let pan = panned([0.5, 0.5], &frame, [0.0, 0.25]).unwrap();
+        assert!(close(pan, [1.0, 0.5]), "down the output is along the top side: {pan:?}");
+    }
+
+    #[test]
+    fn the_wheel_zooms_the_content_by_steps() {
+        assert!((wheel_zoomed(1.0, 1.0) - WHEEL_ZOOM_STEP).abs() < 1e-12);
+        assert!((wheel_zoomed(1.0, -2.0) - 1.0 / (WHEEL_ZOOM_STEP * WHEEL_ZOOM_STEP)).abs() < 1e-12);
+    }
+}

@@ -175,6 +175,13 @@ pub struct LayerPlace {
     locked: Option<(Option<LayerId>, usize)>,
 }
 
+impl LayerPlace {
+    /// Whether the track of the layer, or one of a group above it, is locked.
+    pub fn is_locked(&self) -> bool {
+        self.locked.is_some()
+    }
+}
+
 fn find_in(tracks: &[Track], id: LayerId, parent: Option<LayerId>, locked: Option<(Option<LayerId>, usize)>) -> Option<LayerPlace> {
     for (t, track) in tracks.iter().enumerate() {
         let locked = locked.or(track.locked.then_some((parent, t)));

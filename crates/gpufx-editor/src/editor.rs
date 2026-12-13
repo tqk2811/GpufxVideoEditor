@@ -40,6 +40,8 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
+mod layers;
+pub use layers::{acts_on_nothing, ancestry, content_corners, in_frame_axes, layer_corners, layer_start, moved_position, panned, scaled_by_grip, sized_by_hand, takes_auto_size, turned_by_handle, wheel_zoomed};
 
 const UNDO_DEPTH: usize = 200;
 /// The reports of finished tracker runs kept for an agent that asks later.
@@ -73,6 +75,8 @@ pub enum Status {
 pub struct EditorState {
     history: crate::layer_doc::DocHistory,
     selection: Option<ClipKey>,
+    /// The selected layer (see [`EditorState::select_layer`]); a clip selection drops it.
+    layer_selection: Option<engine::layer::LayerId>,
     /// The selected transition. A clip selection wins over it, so setting one drops the other.
     transition_selection: Option<TransitionKey>,
     playhead: Time,
@@ -564,6 +568,8 @@ pub enum ClipTab {
     Picture,
     /// Volume, fades, noise, voice and beats, for a clip with a sound.
     Sound,
+    /// Fit, pan, zoom, turn, crop and opacity of the clip inside the frame of its layer.
+    Content,
 }
 
 /// The tabs inside [`ClipTab::Picture`].
@@ -712,6 +718,7 @@ impl EditorState {
         Self {
             history: crate::layer_doc::DocHistory::new(project, UNDO_DEPTH),
             selection: None,
+            layer_selection: None,
             transition_selection: None,
             playhead: Time::ZERO,
             status: Status::Idle,
@@ -1150,6 +1157,7 @@ impl EditorState {
         self.selection = selection;
         self.transition_selection = None;
         self.extra_selection.clear();
+        self.layer_selection = None;
     }
 
     /// Adds `key` to the selection or takes it out, as Ctrl + click does. With nothing selected it

@@ -3,6 +3,7 @@
 
 mod icons;
 mod inspector;
+mod layer_inspector;
 pub mod launcher;
 mod left_panel;
 pub mod mcp_settings;

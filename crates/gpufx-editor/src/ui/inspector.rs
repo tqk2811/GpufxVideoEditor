@@ -5,13 +5,13 @@ use super::numeric::{self, drag_field, speed_field};
 use super::param_widgets;
 use super::theme;
 use crate::editor::{clip_name, LeftTab, speed_limits, tempo_text, transition_duration_limits, ClipField, ClipTab, EditorState, PictureTab};
-use crate::i18n::{Language, Message};
+use crate::i18n::Message;
 use crate::packages::short_name;
 use crate::timecode::{aspect_label, format_fps, format_timecode, from_seconds, to_seconds};
 use crate::timeline::hit::TransitionKey;
 use crate::timeline::view::content_end;
 use egui::{Rect, Stroke, UiBuilder, Vec2};
-use engine::{ClipKey, ClipProperty, Easing, Keyframe, KeyframeTarget, Time, Transition, MAX_PLACEMENT_OFFSET, MAX_PLACEMENT_WIDTH, MAX_ROTATION, MIN_PLACEMENT_WIDTH};
+use engine::{ClipKey, Easing, KeyframeTarget, Time, Transition};
 use serde_json::{Map, Value};
 
 const HEADER_HEIGHT: f32 = 34.0;
@@ -31,8 +31,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
     let key = state.selection().filter(|key| clip_of(state, *key).is_some());
     follow_clip(ui.ctx(), state, key);
     let transition = if key.is_none() { state.selected_transition() } else { None };
+    let layer = if key.is_none() { state.selected_layer().and_then(|id| engine::layer_edit::find_layer(state.layers(), id).map(|layer| (id, super::layer_inspector::layer_title(layer)))) } else { None };
     let title = state.language().t(if let Some(key) = key {
         clip_title(state.project().tracks[key.track].kind, clip_of(state, key))
+    } else if let Some((_, title)) = &layer {
+        title.clone()
     } else if transition.is_some() {
         Message::TransitionTitle
     } else {
@@ -60,10 +63,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut EditorState) {
             effects_tab_contents(ui, state, key);
             return;
         }
-        egui::ScrollArea::vertical().id_salt("inspector").auto_shrink([false, false]).show(ui, |ui| match (key, transition) {
-            (Some(key), _) => clip_inspector(ui, state, key),
-            (None, Some(transition)) => transition_inspector(ui, state, transition),
-            (None, None) => project_summary(ui, state),
+        egui::ScrollArea::vertical().id_salt("inspector").auto_shrink([false, false]).show(ui, |ui| match (key, layer, transition) {
+            (Some(key), _, _) => clip_inspector(ui, state, key),
+            (None, Some((id, _)), _) => super::layer_inspector::show_layer(ui, state, id),
+            (None, None, Some(transition)) => transition_inspector(ui, state, transition),
+            (None, None, None) => project_summary(ui, state),
         });
     });
 }
@@ -184,12 +188,15 @@ fn project_summary(ui: &mut egui::Ui, state: &EditorState) {
     ui.add(egui::Label::new(egui::RichText::new(language.t(Message::SelectClipHint)).color(theme::text_dim())).wrap());
 }
 
-/// The tabs `clip` on a track of `kind` has: the general one, the picture one when it shows a
-/// picture and the sound one when it has a sound.
+/// The tabs `clip` on a track of `kind` has: the general one, the picture and content ones when
+/// it shows a picture and the sound one when it has a sound.
 fn clip_tabs(kind: engine::TrackKind, clip: &engine::Clip) -> Vec<ClipTab> {
     let mut tabs = vec![ClipTab::General];
     if super::animation_inspector::shows_animation(kind) {
         tabs.push(ClipTab::Picture);
+        if clip.origin.0.is_some() {
+            tabs.push(ClipTab::Content);
+        }
     }
     // A still, an image or text, has no sound.
     if !clip.is_still() {
@@ -211,6 +218,7 @@ fn clip_tab_label(tab: ClipTab, kind: engine::TrackKind, clip: &engine::Clip) ->
         ClipTab::General => clip_title(kind, Some(clip)),
         ClipTab::Picture => Message::ClipTabPicture,
         ClipTab::Sound => Message::TabAudio,
+        ClipTab::Content => Message::TabContent,
     }
 }
 
@@ -221,6 +229,20 @@ fn clip_header(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey) -> Clip
     let kind = state.project().tracks[key.track].kind;
     if state.is_track_locked(key.track) {
         ui.add(egui::Label::new(egui::RichText::new(language.t(Message::TrackLockedNote)).color(theme::text_dim())).wrap());
+    }
+    if let Some((layer, _)) = clip.origin.0 {
+        if crate::editor::acts_on_nothing(state.layers(), layer) {
+            ui.add(egui::Label::new(egui::RichText::new(language.t(Message::ActsOnNoLayer)).color(theme::refused())).wrap());
+        }
+        ui.add_enabled_ui(!state.is_track_locked(key.track), |ui| ui.horizontal(|ui| {
+            // The shortcut to the Layer tab of the layer holding the clip.
+            if ui.small_button(language.t(Message::OpenLayerTab)).clicked() {
+                state.select_layer_of_selection();
+            }
+            if ui.small_button(language.t(Message::GroupLayers)).clicked() {
+                state.group_selection();
+            }
+        }));
     }
     let tabs = clip_tabs(kind, &clip);
     let mut shown = shown_clip_tab(state.ui.clip_tab, &tabs);
@@ -287,6 +309,11 @@ fn clip_inspector(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey) {
         }
         ClipTab::Sound => {
             ui.add_enabled_ui(editable, |ui| sound_rows(ui, state, key, &clip));
+        }
+        ClipTab::Content => {
+            if let Some(layer_key) = state.layer_clip_key(key) {
+                ui.add_enabled_ui(editable, |ui| super::layer_inspector::content_rows(ui, state, layer_key, &clip));
+            }
         }
         ClipTab::Picture => match state.ui.picture_tab {
             PictureTab::Properties => picture_rows(ui, state, key, &clip, editable),
@@ -394,10 +421,9 @@ fn sound_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: &e
     beats_rows(ui, state, key, clip);
 }
 
-/// The picture's properties: the text and font of a text clip, then place, motion and the
-/// background removal.
+/// The picture's properties: the text and font of a text clip, a censor, tracking and the
+/// background removal. Place and motion are on the Layer tab, fit and crop on the Content tab.
 fn picture_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: &engine::Clip, editable: bool) {
-    let language = state.language();
     if let Some(text) = &clip.text {
         let id = ui.scope_id().with(("text-inspector", clip_identity(key, clip)));
         ui.add_enabled_ui(editable, |ui| super::text_inspector::show(ui, state, key, id, text));
@@ -407,20 +433,6 @@ fn picture_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: 
         ui.add_enabled_ui(editable, |ui| censor_rows(ui, state, censor));
         ui.separator();
     }
-    ui.add_enabled_ui(editable, |ui| {
-        placement_row(ui, state, &language.t(Message::FieldPlacement), clip.placement.is_some() || ClipProperty::ALL.into_iter().any(|property| property.is_placement() && clip.motion.has_keyframes(property)));
-        motion_rows(ui, state, key, clip);
-        ui.separator();
-        path_rows(ui, state, clip.motion.path.as_ref());
-        if !clip.is_censor() {
-            ui.separator();
-            crop_rows(ui, state, clip.crop);
-        }
-        if clip.is_image() && !clip.is_text() && !clip.is_censor() {
-            ui.separator();
-            ken_burns_rows(ui, state);
-        }
-    });
     let kind = state.project().tracks[key.track].kind;
     let tracked_video = kind == engine::TrackKind::Video && !clip.is_still() && clip.text.is_none() && clip.censor.is_none() && clip.follow.is_none();
     if tracked_video {
@@ -433,42 +445,6 @@ fn picture_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: 
     if clip.text.is_none() && clip.censor.is_none() {
         ui.separator();
         ui.add_enabled_ui(editable, |ui| matte_rows(ui, state, &clip.matte));
-    }
-}
-
-/// The crop rectangle of a clip ("Crop frame"): a check box turns it on (the whole box of the clip
-/// to start with) or off, and four numbers in parts of the clip's own box set it, so the cut moves
-/// with the clip.
-fn crop_rows(ui: &mut egui::Ui, state: &mut EditorState, crop: Option<engine::ClipCrop>) {
-    let language = state.language();
-    let mut on = crop.is_some();
-    if ui.checkbox(&mut on, language.t(Message::CropFrame)).changed() {
-        state.live_crop(on.then_some(engine::ClipCrop { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }));
-    }
-    let Some(crop) = crop else { return };
-    let limit = MAX_PLACEMENT_OFFSET;
-    let rows = [
-        (Message::FieldPositionX, crop.x, -limit..=limit),
-        (Message::FieldPositionY, crop.y, -limit..=limit),
-        (Message::FieldWidth, crop.width, engine::ClipCrop::MIN_SIZE..=2.0 * limit),
-        (Message::FieldHeight, crop.height, engine::ClipCrop::MIN_SIZE..=2.0 * limit),
-    ];
-    for (index, (label, value, range)) in rows.into_iter().enumerate() {
-        let mut value = value;
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.colored_label(theme::text_dim(), language.t(label));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                changed = drag_field(ui, &mut value, range, 0.005, 3, "", None).1;
-            });
-        });
-        if changed {
-            let mut next = crop;
-            *[&mut next.x, &mut next.y, &mut next.width, &mut next.height][index] = value;
-            if next.is_valid() {
-                state.live_crop(Some(next));
-            }
-        }
     }
 }
 
@@ -911,111 +887,7 @@ fn time_field(ui: &mut egui::Ui, state: &mut EditorState, label: &str, actual: f
     });
 }
 
-/// The place of a video clip in the frame, which the red frame on the player changes. The button
-/// puts the clip back where it fits the frame, and is off when it already does.
-fn placement_row(ui: &mut egui::Ui, state: &mut EditorState, label: &str, placed: bool) {
-    ui.horizontal(|ui| {
-        ui.colored_label(theme::text_dim(), label);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let tooltip = state.language().t(Message::Reset);
-            let clicked = ui.add_enabled_ui(placed && !state.is_holding(), |ui| icons::button_of_size(ui, Icon::Undo, &tooltip, false, RESET_BUTTON_SIDE).clicked()).inner;
-            if clicked {
-                state.reset_placement();
-            }
-        });
-    });
-}
-
-/// One row of the place, opacity or rotation of a clip.
-struct MotionRow {
-    label: Message,
-    range: std::ops::RangeInclusive<f64>,
-    speed: f64,
-    suffix: &'static str,
-}
-
-fn motion_row_of(property: ClipProperty) -> MotionRow {
-    match property {
-        ClipProperty::X => MotionRow { label: Message::FieldPositionX, range: -MAX_PLACEMENT_OFFSET..=MAX_PLACEMENT_OFFSET, speed: 0.005, suffix: "" },
-        ClipProperty::Y => MotionRow { label: Message::FieldPositionY, range: -MAX_PLACEMENT_OFFSET..=MAX_PLACEMENT_OFFSET, speed: 0.005, suffix: "" },
-        ClipProperty::Width => MotionRow { label: Message::FieldWidth, range: MIN_PLACEMENT_WIDTH..=MAX_PLACEMENT_WIDTH, speed: 0.005, suffix: "" },
-        ClipProperty::Opacity => MotionRow { label: Message::FieldOpacity, range: 0.0..=1.0, speed: 0.005, suffix: "" },
-        ClipProperty::Rotation => MotionRow { label: Message::FieldRotation, range: -MAX_ROTATION..=MAX_ROTATION, speed: 0.5, suffix: "\u{b0}" },
-    }
-}
-
-/// Each animatable number of the clip: its value at the playhead, and a diamond for its keyframe.
-fn motion_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: &engine::Clip) {
-    let offset = state.playhead_offset(key);
-    for property in ClipProperty::ALL {
-        let row = motion_row_of(property);
-        let Some(mut value) = state.property_shown(key, property) else { return };
-        let target = KeyframeTarget::Property(property);
-        let keys = clip.keyframes_of(&target).unwrap_or_default();
-        let keyed = !keys.is_empty();
-        let on_keyframe = state.keyframe_at_playhead(key, &target);
-        let (before, after) = state.keyframe_neighbors_of(key, &target);
-        // Until the probe says what shape the picture is, the place of the clip would be made from
-        // the shape of the output.
-        let blocked = property.is_placement() && !state.placement_ready(key);
-        let language = state.language();
-        let mut toggled = false;
-        let mut jump = None;
-        ui.horizontal(|ui| {
-            ui.colored_label(theme::text_dim(), language.t(row.label.clone()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (previous_tooltip, next_tooltip) = (language.t(Message::KeyframePrevious), language.t(Message::KeyframeNext));
-                if ui.add_enabled_ui(after.is_some(), |ui| icons::keyframe_step_button(ui, true, &next_tooltip).clicked()).inner {
-                    jump = after;
-                }
-                let tooltip = language.t(if on_keyframe.is_some() { Message::KeyframeRemove } else { Message::KeyframeAdd });
-                toggled = ui.add_enabled_ui(offset.is_some() && !blocked, |ui| icons::keyframe_button(ui, on_keyframe.is_some(), keyed, &tooltip).clicked()).inner;
-                if ui.add_enabled_ui(before.is_some(), |ui| icons::keyframe_step_button(ui, false, &previous_tooltip).clicked()).inner {
-                    jump = before;
-                }
-                // A value with keyframes can only be set where the playhead gives it a time.
-                ui.add_enabled_ui((offset.is_some() || !keyed) && !blocked, |ui| {
-                    if drag_field(ui, &mut value, row.range.clone(), row.speed, 3, row.suffix, None).1 {
-                        state.live_motion_value(key, property, value);
-                    }
-                });
-            });
-        });
-        if toggled {
-            state.toggle_keyframe(key, target.clone(), value);
-        }
-        if let Some(at) = jump {
-            state.jump_to_keyframe(key, at);
-        }
-        if let Some(keyframe) = on_keyframe {
-            easing_row(ui, state, language, key, target, keyframe);
-        }
-    }
-}
-
-/// The Ken Burns buttons of an image clip: a strength, then one button per move.
-fn ken_burns_rows(ui: &mut egui::Ui, state: &mut EditorState) {
-    let language = state.language();
-    ui.label(language.t(Message::KenBurns));
-    let id = ui.scope_id().with("ken-burns-strength");
-    let mut percent = ui.data_mut(|data| *data.get_temp_mut_or(id, engine::DEFAULT_KEN_BURNS_STRENGTH * 100.0));
-    ui.horizontal(|ui| {
-        ui.colored_label(theme::text_dim(), language.t(Message::KenBurnsStrength));
-        let max = engine::MAX_KEN_BURNS_STRENGTH * 100.0;
-        if drag_field(ui, &mut percent, 0.0..=max, 0.5, 0, "%", None).1 {
-            ui.data_mut(|data| data.insert_temp(id, percent));
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        for preset in engine::KenBurnsPreset::ALL {
-            if ui.button(language.t(ken_burns_label(preset))).clicked() {
-                state.ken_burns(preset, percent / 100.0);
-            }
-        }
-    });
-}
-
-fn ken_burns_label(preset: engine::KenBurnsPreset) -> Message {
+pub(super) fn ken_burns_label(preset: engine::KenBurnsPreset) -> Message {
     match preset {
         engine::KenBurnsPreset::ZoomIn => Message::KenBurnsZoomIn,
         engine::KenBurnsPreset::ZoomOut => Message::KenBurnsZoomOut,
@@ -1027,42 +899,7 @@ fn ken_burns_label(preset: engine::KenBurnsPreset) -> Message {
     }
 }
 
-/// The motion path of the clip: whether it has one, its three expressions and ready-made curves.
-fn path_rows(ui: &mut egui::Ui, state: &mut EditorState, path: Option<&engine::MotionPath>) {
-    let language = state.language();
-    let mut on = path.is_some();
-    if ui.checkbox(&mut on, language.t(Message::MotionPath)).changed() {
-        state.set_motion_path(on.then(engine::MotionPath::default));
-    }
-    let Some(path) = path else { return };
-    let fields = [(Message::MotionPathX, path.x.clone(), false), (Message::MotionPathY, path.y.clone(), false), (Message::MotionPathRotation, path.rotation.clone().unwrap_or_default(), true)];
-    for (index, (label, saved, rotation)) in fields.into_iter().enumerate() {
-        ui.colored_label(theme::text_dim(), language.t(label));
-        let vars = if rotation { engine::motion_path::rotation_vars() } else { engine::motion_path::position_vars() };
-        let changed = ui.push_id(("motion-path", index), |ui| super::param_widgets::expression_text(ui, language, saved, &vars, true)).inner;
-        if let Some(text) = changed {
-            // The same path with one text changed: its time base (after a split or a trim) stays.
-            let mut next = path.fresh();
-            match index {
-                0 => next.x = text,
-                1 => next.y = text,
-                _ => next.rotation = (!text.trim().is_empty()).then_some(text),
-            }
-            state.set_motion_path(Some(next));
-        }
-    }
-    ui.colored_label(theme::text_dim(), language.t(Message::MotionPathHint));
-    ui.horizontal_wrapped(|ui| {
-        ui.colored_label(theme::text_dim(), language.t(Message::MotionPathPresets));
-        for preset in engine::PathPreset::ALL {
-            if ui.button(language.t(path_preset_label(preset))).clicked() {
-                state.set_motion_path(Some(preset.path()));
-            }
-        }
-    });
-}
-
-fn path_preset_label(preset: engine::PathPreset) -> Message {
+pub(super) fn path_preset_label(preset: engine::PathPreset) -> Message {
     match preset {
         engine::PathPreset::Circle => Message::PathCircle,
         engine::PathPreset::FigureEight => Message::PathFigureEight,
@@ -1071,28 +908,7 @@ fn path_preset_label(preset: engine::PathPreset) -> Message {
     }
 }
 
-/// How the keyframe under the playhead moves on to the next one.
-fn easing_row(ui: &mut egui::Ui, state: &mut EditorState, language: Language, key: ClipKey, target: KeyframeTarget, keyframe: Keyframe) {
-    ui.horizontal(|ui| {
-        ui.colored_label(theme::text_dim(), language.t(Message::FieldEasing));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt(("easing", &target)).selected_text(language.t(easing_label(keyframe.easing))).show_ui(ui, |ui| {
-                for easing in Easing::ALL {
-                    if ui.selectable_label(easing == keyframe.easing, language.t(easing_label(easing))).clicked() {
-                        chosen = Some(easing);
-                        ui.close();
-                    }
-                }
-            });
-            if let Some(easing) = chosen {
-                state.set_keyframe_easing(key, target.clone(), easing);
-            }
-        });
-    });
-}
-
-fn easing_label(easing: Easing) -> Message {
+pub(super) fn easing_label(easing: Easing) -> Message {
     match easing {
         Easing::Linear => Message::EasingLinear,
         Easing::EaseIn => Message::EasingEaseIn,
