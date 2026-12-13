@@ -408,6 +408,16 @@ pub enum AgentEdit {
     /// `ref_layer`.
     LayerFollowSet { layer: engine::layer::LayerId, link: engine::TrackLink, ref_layer: engine::layer::LayerId, ref_clip: usize, offset: [f64; 2], follow_distance_scale: bool, perspective: bool },
     LayerFollowClear { layer: engine::layer::LayerId },
+    /// Adds an effect to a layer, at `index` of its effects (the end when absent).
+    LayerEffectAdd { layer: engine::layer::LayerId, package: String, params: Map<String, Value>, index: Option<usize> },
+    LayerEffectRemove { layer: engine::layer::LayerId, effect: usize },
+    /// Moves effect `effect` of a layer to index `to`.
+    LayerEffectMove { layer: engine::layer::LayerId, effect: usize, to: usize },
+    /// Sets parameters of effect `effect` of a layer; the others stay.
+    LayerEffectSetParams { layer: engine::layer::LayerId, effect: usize, params: Map<String, Value> },
+    /// A keyframe of a parameter of an effect of a layer, `at` from the start of the layer.
+    LayerEffectKeyframeSet { layer: engine::layer::LayerId, effect: usize, param: String, at: Time, value: f64, easing: Option<Easing> },
+    LayerEffectKeyframeRemove { layer: engine::layer::LayerId, effect: usize, param: String, at: Time },
     /// `at` is in ticks from the start of the clip. `easing` of `None` keeps the one replaced.
     KeyframeSet { clip: ClipRef, target: KeyframeTarget, at: Time, value: f64, easing: Option<Easing> },
     KeyframeRemove { clip: ClipRef, target: KeyframeTarget, at: Time },

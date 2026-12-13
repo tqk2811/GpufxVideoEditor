@@ -223,3 +223,46 @@ fn sound_tracks_and_transitions_between_layers_use_their_own_addresses() {
     assert!(layers_of(&mut session).tracks[0].transitions.is_empty());
     assert_eq!(refused(&mut session, "clip_add", json!({"track": {"parent": null, "index": 5}, "source": a, "start": 0})), "track_not_found");
 }
+
+const PIXELATE: &str = "packages/gpufx/ffmpeg/pixelate";
+
+#[test]
+fn layer_effects_are_added_moved_set_keyframed_and_removed() {
+    let mut session = FileSession::with_roots(vec![packages_root()]);
+    let video = video_layer(&mut session);
+    let block = |session: &mut FileSession| -> Vec<Value> { layer(&layers_of(session), video).effects.iter().map(|effect| effect.params["block"].clone()).collect() };
+    assert_eq!(ok(&mut session, "layer_effect_add", json!({"layer": video, "package": PIXELATE, "params": {"block": 4}}))["effect"], json!(0));
+    assert_eq!(ok(&mut session, "layer_effect_add", json!({"layer": video, "package": PIXELATE, "params": {"block": 8}, "index": 0}))["effect"], json!(0));
+    assert_eq!(block(&mut session), vec![json!(8), json!(4)]);
+    ok(&mut session, "layer_effect_move", json!({"layer": video, "effect": 0, "to": 1}));
+    assert_eq!(block(&mut session), vec![json!(4), json!(8)]);
+    ok(&mut session, "layer_effect_set_params", json!({"layer": video, "effect": 1, "params": {"block": 12}}));
+    assert_eq!(block(&mut session), vec![json!(4), json!(12)]);
+    // Keyframe times count from the start of the layer (decision 25).
+    ok(&mut session, "layer_effect_keyframe_set", json!({"layer": video, "effect": 0, "param": "block", "at": SECOND, "value": 6.0, "easing": "ease_out"}));
+    let keys = layer(&layers_of(&mut session), video).effects[0].keyframes["block"].clone();
+    assert_eq!((keys.len(), keys[0].at.ticks(), keys[0].value), (1, SECOND, 6.0));
+    assert_eq!(refused(&mut session, "layer_effect_keyframe_set", json!({"layer": video, "effect": 0, "param": "block", "at": 4 * SECOND, "value": 6.0})), "outside_layer");
+    assert_eq!(refused(&mut session, "layer_effect_set_params", json!({"layer": video, "effect": 5, "params": {}})), "effect_not_found");
+    assert_eq!(refused(&mut session, "layer_effect_add", json!({"layer": video, "package": "packages/gpufx/ffmpeg/no-such-effect"})), "package_not_found");
+    ok(&mut session, "layer_effect_keyframe_remove", json!({"layer": video, "effect": 0, "param": "block", "at": SECOND}));
+    assert!(layer(&layers_of(&mut session), video).effects[0].keyframes.is_empty());
+    assert_eq!(refused(&mut session, "layer_effect_keyframe_remove", json!({"layer": video, "effect": 0, "param": "block", "at": SECOND})), "keyframe_not_found");
+    ok(&mut session, "layer_effect_remove", json!({"layer": video, "effect": 0}));
+    assert_eq!(block(&mut session), vec![json!(12)]);
+}
+
+#[test]
+fn clip_paste_attributes_pastes_the_layer_motion_and_reports_what_it_left_out() {
+    let mut session = FileSession::with_roots(vec![packages_root()]);
+    let source = video_layer(&mut session);
+    let target = video_layer(&mut session);
+    ok(&mut session, "layer_set_transform", json!({"layer": source, "x": 0.3, "rotation": 15.0}));
+    ok(&mut session, "layer_effect_add", json!({"layer": source, "package": PIXELATE, "params": {"block": 4}}));
+    let pasted = ok(&mut session, "clip_paste_attributes", json!({"source": {"layer": source, "clip": 0}, "targets": [{"layer": target, "clip": 0}, {"layer": source, "clip": 0}], "groups": ["layer_motion"]}));
+    let moved = layer(&layers_of(&mut session), target);
+    assert_eq!((moved.motion.x, moved.motion.rotation, moved.effects.len()), (0.3, 15.0, 1), "{pasted}");
+    assert_eq!(pasted["changed"], json!(1), "{pasted}");
+    let skipped = pasted["skipped"].to_string();
+    assert!(skipped.contains("layer_motion (its layer is the one copied from)"), "said, not dropped: {skipped}");
+}
