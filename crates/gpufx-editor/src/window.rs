@@ -2377,7 +2377,13 @@ impl Session {
     }
 
     fn close_requested(&mut self) {
-        let action = self.tasks.close_requested(&mut self.state);
+        // The window's X on a project opened from the launcher closes the project, back to the
+        // launcher; on the launcher, or on a project the app was started with, it closes the app.
+        let action = if self.state.ui.launcher.is_none() && !self.close_exits {
+            self.tasks.close_project(&mut self.state)
+        } else {
+            self.tasks.close_requested(&mut self.state)
+        };
         self.perform(action);
     }
 
