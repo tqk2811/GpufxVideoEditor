@@ -94,18 +94,56 @@ pub fn depth_of(layers: &LayerProject, mut parent: Option<LayerId>) -> usize {
     depth
 }
 
-/// The rows of the view, bottom first: the tracks of a collapsed group fold away.
+/// The rows of the view, in the order of the flat tracks: the tracks of a collapsed group fold
+/// away, and each row gets its place from the top from the layer tree. Picture tracks come first,
+/// the top track on top, and the tracks of a group stand directly below the row of the group's
+/// track, its top track first; the sound tracks stand last, in an area of their own at the bottom.
 pub fn rows(layers: &LayerProject, view: &Project) -> Vec<Row> {
+    let order = row_order(layers, view);
+    let mut rank = vec![0; view.tracks.len()];
+    for (place, &track) in order.iter().enumerate() {
+        rank[track] = place;
+    }
     view.tracks
         .iter()
-        .map(|track| {
+        .enumerate()
+        .map(|(t, track)| {
             let folded = match track.origin.0 {
                 Some(TrackRef::Picture { parent, .. }) => folded_by(layers, parent),
                 _ => false,
             };
-            Row { kind: track.kind, folded }
+            Row { kind: track.kind, folded, rank: rank[t] }
         })
         .collect()
+}
+
+/// The flat tracks from the top row down; see [`rows`].
+fn row_order(layers: &LayerProject, view: &Project) -> Vec<usize> {
+    fn walk(tracks: &[Track], parent: Option<LayerId>, view: &Project, order: &mut Vec<usize>) {
+        for index in (0..tracks.len()).rev() {
+            if let Some(row) = row_of(view, parent, index) {
+                order.push(row);
+            }
+            for layer in tracks[index].layers.iter().filter(|layer| layer.is_group()) {
+                walk(&layer.tracks, Some(layer.id), view, order);
+            }
+        }
+    }
+    let mut order = Vec::with_capacity(view.tracks.len());
+    walk(&layers.tracks, None, view, &mut order);
+    // Tracks the tree does not name (added by a flat edit): pictures above the sound area, top first.
+    let is_audio = |t: usize| view.tracks[t].kind == engine::TrackKind::Audio;
+    for t in (0..view.tracks.len()).rev() {
+        if !order.contains(&t) && !is_audio(t) {
+            order.push(t);
+        }
+    }
+    for t in (0..view.tracks.len()).rev() {
+        if !order.contains(&t) {
+            order.push(t);
+        }
+    }
+    order
 }
 
 /// Where the time of `parent` starts on the project (0 for the project).
@@ -301,6 +339,22 @@ mod tests {
         let row = view.tracks[of(b).row].origin.0;
         assert_eq!(row, Some(TrackRef::Picture { parent: Some(group), index: 0 }));
         assert_eq!(block_at(&blocks, of(b).row, Time::from_ticks(3 * SECOND)).map(|block| block.id), Some(b));
+    }
+
+    #[test]
+    fn the_tracks_of_a_group_stand_below_its_row_and_sound_at_the_bottom() {
+        let (mut p, a, b, group) = grouped();
+        p.audio_tracks.push(Default::default());
+        let view = p.view();
+        let blocks = layer_blocks(&p, &view);
+        let row = |id| blocks.iter().find(|block| block.id == id).unwrap().row;
+        let rows = rows(&p, &view);
+        let audio = view.tracks.iter().position(|track| track.kind == engine::TrackKind::Audio).unwrap();
+        let rank = |t: usize| rows[t].rank;
+        assert_eq!(rank(row(group)), 0, "the group's track is the top track");
+        assert_eq!(rank(row(b)), 1, "the group's own track stands directly below it");
+        assert_eq!(rank(row(a)), 2);
+        assert_eq!(rank(audio), 3, "sound stands at the bottom");
     }
 
     #[test]

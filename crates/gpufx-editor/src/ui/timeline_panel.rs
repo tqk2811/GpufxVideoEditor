@@ -850,13 +850,13 @@ fn is_inside(blocks: &[LayerBlock], inner: &LayerBlock, group: engine::layer::La
     false
 }
 
-/// A line between the picture rows and the sound rows, where they meet.
+/// A line between the picture rows and the sound area below them.
 fn draw_audio_divider(painter: &egui::Painter, state: &EditorState, tracks_rect: Rect, kinds: &[Row]) {
-    for t in 1..kinds.len() {
-        let (below, above) = (kinds[t - 1].kind == TrackKind::Audio, kinds[t].kind == TrackKind::Audio);
-        if below != above {
-            // Track `t` sits above track `t - 1`: the line is at the bottom of row `t`.
-            let y = tracks_rect.top() + (state.view.track_top(t, kinds) + kinds[t].height(&state.view)) as f32;
+    let order = crate::timeline::view::display_order(kinds);
+    for pair in order.windows(2) {
+        let (above, below) = (kinds[pair[0]].kind == TrackKind::Audio, kinds[pair[1]].kind == TrackKind::Audio);
+        if above != below {
+            let y = tracks_rect.top() + state.view.track_top(pair[1], kinds) as f32;
             if tracks_rect.y_range().contains(y) {
                 painter.hline(tracks_rect.x_range(), y, Stroke::new(2.0, theme::border()));
             }

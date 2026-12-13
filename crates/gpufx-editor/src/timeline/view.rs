@@ -227,9 +227,14 @@ impl TimelineView {
         self.scroll_y_by(-wheel.delta_y, area)
     }
 
-    /// Top of the row of `track`. Track 0 is at the bottom, as in compositing order.
+    /// Top of the row of `track`: the rows ranked above it (see [`RowShape::rank`]) stack over it.
     pub fn track_top<R: RowShape>(&self, track: usize, kinds: &[R]) -> f64 {
-        self.content_height(kinds.get(track + 1..).unwrap_or(&[])) - self.scroll_y
+        let len = kinds.len();
+        let Some(rank) = kinds.get(track).map(|row| row.rank(track, len)) else {
+            return -self.scroll_y;
+        };
+        let above: f64 = kinds.iter().enumerate().filter(|(t, row)| row.rank(*t, len) < rank).map(|(_, row)| row.height(self)).sum();
+        above - self.scroll_y
     }
 
     /// The track whose row contains `y`, or `None` when `y` is outside the visible area of
@@ -239,8 +244,8 @@ impl TimelineView {
             return None;
         }
         let mut bottom = -self.scroll_y;
-        for (track, row) in kinds.iter().enumerate().rev() {
-            let row_height = row.height(self);
+        for track in display_order(kinds) {
+            let row_height = kinds[track].height(self);
             bottom += row_height;
             // A folded row has no height and takes no pointer.
             if row_height > 0.0 && y < bottom {
@@ -251,9 +256,23 @@ impl TimelineView {
     }
 }
 
+/// The tracks of `kinds` from the top row down.
+pub fn display_order<R: RowShape>(kinds: &[R]) -> Vec<usize> {
+    let len = kinds.len();
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by_key(|&t| kinds[t].rank(t, len));
+    order
+}
+
 /// What sets the height of a track row.
 pub trait RowShape {
     fn height(&self, view: &TimelineView) -> f64;
+
+    /// Where the row of track `index` of `len` stands from the top (0 = top). By default track 0
+    /// is at the bottom, as in compositing order.
+    fn rank(&self, index: usize, len: usize) -> usize {
+        len - 1 - index
+    }
 }
 
 impl RowShape for TrackKind {
@@ -262,12 +281,14 @@ impl RowShape for TrackKind {
     }
 }
 
-/// A row of the timeline: the kind of its track, and whether a collapsed group folds it away (no
-/// height, not drawn).
+/// A row of the timeline: the kind of its track, whether a collapsed group folds it away (no
+/// height, not drawn), and where it stands from the top.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Row {
     pub kind: TrackKind,
     pub folded: bool,
+    /// The place of the row from the top (0 = top), set by the layer tree.
+    pub rank: usize,
 }
 
 impl RowShape for Row {
@@ -277,6 +298,10 @@ impl RowShape for Row {
         } else {
             view.row_height(self.kind)
         }
+    }
+
+    fn rank(&self, _: usize, _: usize) -> usize {
+        self.rank
     }
 }
 
@@ -508,5 +533,19 @@ mod tests {
         assert!(view.apply_wheel(Wheel { alt: true, ..wheel(false, false, -1e6) }, &area));
         assert_eq!(view.row_height(TrackKind::Audio), MIN_TRACK_HEIGHT);
         assert!(!view.apply_wheel(Wheel { alt: true, ..wheel(false, false, -10.0) }, &area), "a limit passes the event on");
+    }
+
+    #[test]
+    fn rows_stack_by_their_rank_not_their_index() {
+        let row = |rank| Row { kind: TrackKind::Video, folded: false, rank };
+        // Track 0 on top, then 2, then 1.
+        let kinds = [row(0), row(2), row(1)];
+        let view = TimelineView::default();
+        assert_eq!(display_order(&kinds), vec![0, 2, 1]);
+        assert_eq!(view.track_top(0, &kinds), 0.0);
+        assert_eq!(view.track_top(2, &kinds), TRACK_HEIGHT);
+        assert_eq!(view.track_top(1, &kinds), TRACK_HEIGHT * 2.0);
+        assert_eq!(view.track_at_y(TRACK_HEIGHT + 1.0, &kinds, 1000.0), Some(2));
+        assert_eq!(view.track_at_y(TRACK_HEIGHT * 2.5, &kinds, 1000.0), Some(1));
     }
 }
