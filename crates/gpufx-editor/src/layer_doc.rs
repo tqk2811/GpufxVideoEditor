@@ -33,7 +33,10 @@ impl DocHistory {
             Ok(layers) => layers.into_owned(),
             Err(error) => {
                 eprintln!("the layers behind the project are lost, it starts from its flat view: {error}");
-                LayerProject::from_flat(&project)
+                LayerProject::from_flat(&project).unwrap_or_else(|error| {
+                    eprintln!("and the flat view has no layers either, it starts empty: {error}");
+                    LayerProject::from_flat(&Project { tracks: Vec::new(), ..project.clone() }).expect("a project without tracks has layers")
+                })
             }
         };
         Self::from_layers(layers, depth)
@@ -154,9 +157,29 @@ impl DocHistory {
     }
 
     /// Locks or unlocks track `track` of the view without an undo step, in every snapshot that has
-    /// the same layer track (see [`engine::EditHistory::set_track_locked`]).
+    /// the same layer track (see [`engine::EditHistory::set_track_locked`]). Tracks have no id, so
+    /// a picture track of another snapshot counts as the same when it sits at the same place and
+    /// holds one of the same layers (or both are empty under a parent with as many tracks); a
+    /// sound track when it sits at the same place among as many sound tracks.
     pub fn set_track_locked(&mut self, track: usize, locked: bool) -> Result<(), EditError> {
         let origin = self.view.tracks.get(track).ok_or(EditError::TrackNotFound { track })?.origin.0;
+        let shape = |layers: &mut LayerProject| -> Option<(Vec<engine::layer::LayerId>, usize)> {
+            match origin {
+                Some(TrackRef::Audio(_)) => Some((Vec::new(), layers.audio_tracks.len())),
+                Some(TrackRef::Picture { parent, index }) => {
+                    let count = match parent {
+                        None => layers.tracks.len(),
+                        Some(id) => engine::layer_edit::walk_mut(&mut layers.tracks, id)?.tracks.len(),
+                    };
+                    Some((picture_track(layers, parent, index)?.layers.iter().map(|layer| layer.id).collect(), count))
+                }
+                None => None,
+            }
+        };
+        let Some((ids, count)) = shape(&mut self.current) else { return Ok(()) };
+        let same = |layers: &mut LayerProject| {
+            shape(layers).is_some_and(|(other, other_count)| if ids.is_empty() || other.is_empty() { ids.is_empty() && other.is_empty() && count == other_count } else { other.iter().any(|id| ids.contains(id)) })
+        };
         let set = |layers: &mut LayerProject| match origin {
             Some(TrackRef::Audio(a)) => {
                 if let Some(target) = layers.audio_tracks.get_mut(a) {
@@ -171,8 +194,13 @@ impl DocHistory {
             None => {}
         };
         set(&mut self.current);
-        self.undo.iter_mut().for_each(set);
-        self.redo.iter_mut().for_each(set);
+        let mut others = |layers: &mut LayerProject| {
+            if same(layers) {
+                set(layers);
+            }
+        };
+        self.undo.iter_mut().for_each(&mut others);
+        self.redo.iter_mut().for_each(&mut others);
         self.view = self.current.view();
         Ok(())
     }
@@ -289,6 +317,21 @@ mod tests {
         let mut history = DocHistory::from_layers(layers.clone(), 10);
         assert!(history.rewrite_all(drop_group_track).is_err(), "the refusal is reported");
         assert_eq!(history.layers(), &layers, "the step is left as it was");
+    }
+
+    /// A lock goes to another snapshot only onto the same track, not onto whatever track sits at
+    /// that index there.
+    #[test]
+    fn a_lock_does_not_land_on_another_track_of_an_undo_step() {
+        let (mut layers, ..) = grouped();
+        layers.tracks.insert(0, Track::default());
+        let mut history = DocHistory::from_layers(layers, 10);
+        history.apply_layers(|p| edit::remove_track(p, None, 0)).unwrap();
+        let track = history.current().tracks.iter().position(|t| t.origin.0 == Some(TrackRef::Picture { parent: None, index: 0 })).unwrap();
+        history.set_track_locked(track, true).unwrap();
+        assert!(history.layers().tracks[0].locked);
+        assert!(history.undo());
+        assert!(!history.layers().tracks[0].locked, "the empty track of the step before is not locked");
     }
 
     #[test]

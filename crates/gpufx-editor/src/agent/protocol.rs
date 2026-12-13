@@ -685,7 +685,7 @@ pub fn layer_error_code(error: &engine::layer_edit::EditError) -> &'static str {
         E::NotGroup { .. } | E::IsGroup { .. } | E::WrongLayerKind { .. } => "wrong_layer_kind",
         E::TrackLocked { .. } => "track_locked",
         E::Overlap { .. } => "overlap",
-        E::IntoItself { .. } | E::NotSiblings { .. } | E::NothingToGroup | E::UngroupRefused { .. } => "group_refused",
+        E::IntoItself { .. } | E::NotSiblings { .. } | E::NothingToGroup | E::UngroupRefused { .. } | E::GroupRestacks { .. } => "group_refused",
         E::TransitionInTheWay { .. } => "transition_in_the_way",
         E::OutsideLayer { .. } | E::OutsideClip { .. } => "outside_layer",
         E::KeyframeNotFound { .. } => "keyframe_not_found",

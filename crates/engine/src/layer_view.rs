@@ -271,7 +271,7 @@ impl LayerProject {
             let follow = flat_clip.follow.take();
             let id = LayerId(next_id);
             next_id += 1;
-            let layer = layer_of_flat_clip(id, kind, &flat_clip, |_| None);
+            let layer = layer_of_flat_clip(id, kind, &flat_clip, |_| None).map_err(|error| EditError::Invalid(vec![error]))?;
             follows.push((id, follow));
             keys.insert((t, c), (id, 0));
             row.layers.push(layer);

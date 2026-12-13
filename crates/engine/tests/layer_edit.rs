@@ -130,6 +130,16 @@ fn splitting_a_layer_gives_each_part_its_clips_and_keyframes() {
     assert!(right.0 > id.0, "the right part gets a new id");
 }
 
+/// The template slot of a split layer stays on the left part only.
+#[test]
+fn splitting_a_slot_layer_keeps_the_slot_on_the_left_part() {
+    let (mut project, id) = one_video();
+    project.tracks[0].layers[0].slot = Some(engine::ClipSlot { index: 1, kind: engine::SlotKind::Media, label_key: None });
+    let (split, right) = edit::split_layer(&project, id, t(3 * S)).unwrap();
+    assert!(layer(&split, id).slot.is_some());
+    assert_eq!(layer(&split, right).slot, None);
+}
+
 fn project_layer_keys(project: &LayerProject, id: LayerId) -> Vec<Keyframe> {
     layer(project, id).motion.keyframes[&LayerProperty::Rotation].clone()
 }
@@ -150,6 +160,24 @@ fn a_slower_clip_grows_its_layer_and_ripples_the_later_layers() {
     let slow = edit::set_clip_speed(&project, ClipKey { layer: id, clip: 0 }, 0.5).unwrap();
     assert_eq!(layer(&slow, id).duration, t(8 * S));
     assert_eq!(layer(&slow, later).start, t(9 * S), "the next layer moves by as much");
+}
+
+/// A clip slowed inside a group grows its layer, and the group with it (and the layers after
+/// the group move by as much), so the layer stays inside its group.
+#[test]
+fn a_slower_clip_in_a_group_grows_the_group_too() {
+    let (project, id) = one_video();
+    let (project, later) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("b.mp4", 5 * S, 0, S), None).unwrap();
+    let (grouped, group) = edit::group_layers(&project, &[id]).unwrap();
+    let slow = edit::set_clip_speed(&grouped, ClipKey { layer: id, clip: 0 }, 0.5).unwrap();
+    assert_eq!(layer(&slow, id).duration, t(8 * S));
+    assert_eq!(layer(&slow, group).duration, t(8 * S), "the group holds its layer");
+    assert_eq!(layer(&slow, later).start, t(9 * S), "the next layer moves by as much");
+    // A layer past the end of its group is refused when read.
+    let mut past = grouped.clone();
+    let place = edit::layer_place(&past, group).unwrap();
+    past.tracks[place.track].layers[place.index].tracks[0].layers[0].start = t(S);
+    assert!(LayerProject::from_json(&past.to_json()).is_err(), "a layer must lie inside its group");
 }
 
 fn two_layers_on_two_tracks() -> (LayerProject, LayerId, LayerId) {
@@ -183,6 +211,34 @@ fn grouping_keeps_the_picture() {
     let back = edit::ungroup(&grouped, group).unwrap();
     for id in [video, sticker] {
         assert_eq!(layer(&back, id), layer(&project, id));
+    }
+}
+
+/// A layer left out of the group on a track between would end up over a higher member it
+/// overlaps: refused, since grouping keeps the picture.
+#[test]
+fn grouping_refuses_to_put_a_member_under_a_layer_between() {
+    let (project, video, sticker) = two_layers_on_two_tracks();
+    let (project, top) = edit::add_track(&project, None).unwrap();
+    let (project, high) = edit::add_clip_layer(&project, LayerKind::Sticker, None, top, clip("h.png", 2 * S, 0, S), Some(1.0)).unwrap();
+    assert_eq!(edit::group_layers(&project, &[video, high]), Err(EditError::GroupRestacks { id: high, under: sticker }));
+    assert!(edit::group_layers(&project, &[video, sticker, high]).is_ok(), "with the layer between it is fine");
+    // A layer between that does not overlap the higher member in time is no problem.
+    let (late, late_id) = edit::add_clip_layer(&project, LayerKind::Sticker, None, top, clip("l.png", 4 * S, 0, S / 2), Some(1.0)).unwrap();
+    assert!(edit::group_layers(&late, &[video, late_id]).is_ok());
+}
+
+/// The layers of a hidden group stay hidden once ungrouped.
+#[test]
+fn ungrouping_a_hidden_group_keeps_its_layers_hidden() {
+    let (project, video, sticker) = two_layers_on_two_tracks();
+    let (mut grouped, group) = edit::group_layers(&project, &[video, sticker]).unwrap();
+    let place = edit::layer_place(&grouped, group).unwrap();
+    grouped.tracks[place.track].hidden = true;
+    let back = edit::ungroup(&grouped, group).unwrap();
+    for id in [video, sticker] {
+        let at = edit::layer_place(&back, id).unwrap();
+        assert!(back.tracks[at.track].hidden, "layer {id} stays hidden");
     }
 }
 
@@ -247,6 +303,25 @@ fn trimming_a_group_trims_the_layers_inside() {
     assert!(edit::find_layer(&trimmed, sticker).is_none(), "the sticker ended at 3 s, so it is trimmed away");
     let v = layer(&trimmed, video);
     assert_eq!((v.start, v.duration, v.clips[0].clip.source_in), (Time::ZERO, t(2 * S), t(4 * S)));
+}
+
+/// Trimming a group into a transition between its layers is refused like trimming the layer
+/// itself, and a transition must join touching layers.
+#[test]
+fn trimming_a_group_refuses_a_transition_inside_in_the_way() {
+    let (project, first) = one_video();
+    let (project, second) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("b.mp4", 5 * S, 0, 2 * S), None).unwrap();
+    let (mut grouped, group) = edit::group_layers(&project, &[first, second]).unwrap();
+    let place = edit::layer_place(&grouped, group).unwrap();
+    grouped.tracks[place.track].layers[place.index].tracks[0].transitions.push(LayerTransition { after_layer: first, package: "fade".into(), duration: t(S / 2), params: Default::default() });
+    assert_eq!(edit::trim_layer(&grouped, group, Edge::End, t(4 * S)), Err(EditError::TransitionInTheWay { id: first }));
+    assert_eq!(edit::trim_layer(&grouped, group, Edge::Start, t(6 * S)), Err(EditError::TransitionInTheWay { id: second }));
+    assert!(edit::trim_layer(&grouped, group, Edge::End, t(7 * S - S / 2)).is_ok(), "a cut past the transition is fine");
+    // A transition between layers that do not touch is refused when read.
+    let mut apart = grouped.clone();
+    apart.tracks[place.track].layers[place.index].tracks[0].layers[1].start = t(5 * S);
+    apart.tracks[place.track].layers[place.index].duration = t(7 * S);
+    assert!(LayerProject::from_json(&apart.to_json()).is_err());
 }
 
 #[test]

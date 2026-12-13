@@ -344,6 +344,7 @@ Thao tác sửa (engine):
 
 - Trim/tách/đổi speed clip trong layer chạy lại thao tác phẳng (`edit::trim_start`, `split_clip`, `set_speed`) trên project phẳng một track để giữ luật fade/hold/karaoke ([LayerRules-vi.md:52](../designs/LayerRules-vi.md#L52)). (tạm, chờ user duyệt)
 - Thao tác chạm transition giữa hai layer bị từ chối, không tự xoá transition ([LayerRules-vi.md:59](../designs/LayerRules-vi.md#L59)). (tạm, chờ user duyệt)
+- Gom nhóm từ chối khi layer không gom ở track giữa chồng thời gian với layer được gom ở track cao hơn (`GroupRestacks`); bỏ nhóm giữ `hidden` của track nhóm cho các track con; tách layer để `slot` ở bên trái; nhóm tự nới (ripple) để chứa layer con dài ra/dời quá đuôi, validate bắt layer con nằm trong nhóm và transition nối hai layer/clip chạm nhau; trim nhóm xét transition giữa layer con ([LayerRules-vi.md:24](../designs/LayerRules-vi.md#L24)). (tạm, chờ user duyệt)
 - Gom nhóm đặt nhóm lên track thấp nhất của các layer được gom; bỏ nhóm chèn mỗi track con thành track mới ngay trên track của nhóm ([layer_edit.rs:1170](../../crates/engine/src/layer_edit.rs#L1170), [layer_edit.rs:1222](../../crates/engine/src/layer_edit.rs#L1222)). (tạm, chờ user duyệt)
 - Bake follow nhận `pose(t)` từ bên gọi; Ken Burns/auto reframe lấy tỉ lệ khung = `frame.aspect`, trống thì tỉ lệ khung xuất (chưa tính khung nhóm cha) ([LayerRules-vi.md:57](../designs/LayerRules-vi.md#L57)). (tạm, chờ user duyệt)
 - Layer sticker mới: khung rộng bằng khung cha (`width: 1`) với tỉ lệ nguồn ([LayerRules-vi.md:46](../designs/LayerRules-vi.md#L46)). (tạm, chờ user duyệt)
@@ -391,6 +392,6 @@ Template:
 - Ô hình/chữ chỉ cho layer một clip; layer nhiều clip và nhóm không làm ô được ([TemplateRules-vi.md:21](../designs/TemplateRules-vi.md#L21)). (tạm, chờ user duyệt)
 - Áp media chỉ đổi nguồn và đặt `fit: cover`, giữ pan/zoom/xoay/crop nội dung của template ([TemplateRules-vi.md:43](../designs/TemplateRules-vi.md#L43)). (tạm, chờ user duyệt)
 - Hộp thoại "Lưu làm template" và `slot_choices` đọc khung nhìn phẳng, slot ghi lên layer qua `apply_flat` ([TemplateRules-vi.md:16](../designs/TemplateRules-vi.md#L16)). (tạm, chờ user duyệt)
-- `Project::layer_project` của khung nhìn đã sửa đi qua `apply_flat`, rơi về `from_flat` khi bị từ chối ([TemplateRules-vi.md:34](../designs/TemplateRules-vi.md#L34)). (tạm, chờ user duyệt)
+- `Project::layer_project` của khung nhìn đã sửa đi qua `apply_flat`; bị từ chối thì là lỗi, không rơi về `from_flat` ([TemplateRules-vi.md:34](../designs/TemplateRules-vi.md#L34)). (tạm, chờ user duyệt)
 - MCP `template_save` nhận `slots: [{layer, index?, label?} | {audio_track, clip, index?, label?}]`, lẫn hai dạng là `invalid_params` ([TemplateRules-vi.md:21](../designs/TemplateRules-vi.md#L21)). (tạm, chờ user duyệt)
 - Khung chờ ở ảnh xem trước của gói tô hộp đứng thẳng bao quanh khung layer; template mẫu gom cảnh/collage/adjustment vào một nhóm bằng khung xuất ([TemplateRules-vi.md:36](../designs/TemplateRules-vi.md#L36)). (tạm, chờ user duyệt)

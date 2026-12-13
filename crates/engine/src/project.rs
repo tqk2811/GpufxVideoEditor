@@ -1836,7 +1836,7 @@ impl Project {
             }
             return origin.1.apply_flat(&origin.0, self).map(std::borrow::Cow::Owned).map_err(Into::into);
         }
-        Ok(std::borrow::Cow::Owned(crate::layer::LayerProject::from_flat(self)))
+        crate::layer::LayerProject::from_flat(self).map(std::borrow::Cow::Owned).map_err(|error| crate::layer_edit::EditError::Invalid(vec![error]).into())
     }
 
     /// Reads the flat model itself from JSON in its own shape (tracks of clips), whatever version

@@ -85,6 +85,9 @@ pub enum EditError {
     /// The group cannot be undone without changing the picture: `field` of the group (its frame,
     /// motion, effects...) has no place on its layers.
     UngroupRefused { id: LayerId, field: &'static str },
+    /// Grouping would put layer `id` (a member on a higher track) under layer `under`, a layer
+    /// left out of the group on a track between, which it overlaps in time: the picture would change.
+    GroupRestacks { id: LayerId, under: LayerId },
     /// The time is not inside the layer (or, for a cut, not strictly inside it).
     OutsideLayer { id: LayerId, at: Time },
     /// The time is not inside the clip.
@@ -140,6 +143,7 @@ impl fmt::Display for EditError {
             EditError::NothingToGroup => write!(f, "no layer to group, or a layer named twice"),
             EditError::TransitionInTheWay { id } => write!(f, "layer {id}: a transition touches it; remove the transition first"),
             EditError::UngroupRefused { id, field } => write!(f, "group {id}: its {field} cannot move onto its layers, so ungrouping would change the picture"),
+            EditError::GroupRestacks { id, under } => write!(f, "layer {id}: grouping would put it under layer {under}, which sits on a track between and is not grouped; group that layer too or move it"),
             EditError::OutsideLayer { id, at } => write!(f, "layer {id}: {at} is not inside the layer"),
             EditError::OutsideClip { key, at } => write!(f, "layer {}, clip {}: {at} is not inside the clip", key.layer, key.clip),
             EditError::KeyframeNotFound { id, at } => write!(f, "layer {id}: no keyframe at {at}"),
@@ -278,13 +282,33 @@ pub fn next_layer_id(project: &LayerProject) -> LayerId {
     LayerId(project.max_layer_id() + 1)
 }
 
-fn finish(project: LayerProject) -> Result<LayerProject, EditError> {
+fn finish(mut project: LayerProject) -> Result<LayerProject, EditError> {
+    grow_groups(&mut project)?;
     let errors = validate_layers(&project);
     if errors.is_empty() {
         Ok(project)
     } else {
         Err(EditError::Invalid(errors))
     }
+}
+
+/// Grows every group whose layers now end past it (a layer moved or put into it late, a clip
+/// grown inside), deepest first, with the ripple of [`fit_layer_to_clips`], so a layer always
+/// lies inside its group (tạm, chờ user duyệt).
+fn grow_groups(project: &mut LayerProject) -> Result<(), EditError> {
+    fn groups(tracks: &[Track], out: &mut Vec<LayerId>) {
+        for layer in tracks.iter().flat_map(|track| &track.layers).filter(|layer| layer.is_group()) {
+            groups(&layer.tracks, out);
+            out.push(layer.id);
+        }
+    }
+    let mut ids = Vec::new();
+    groups(&project.tracks, &mut ids);
+    for id in ids {
+        let needed = layer_ref(project, id)?.tracks.iter().flat_map(|track| &track.layers).filter_map(Layer::end).max().unwrap_or(Time::ZERO);
+        grow_layer_to(project, id, needed)?;
+    }
+    Ok(())
 }
 
 /// Puts `layer` into `track` in start order, refused when it overlaps a layer there.
@@ -433,11 +457,21 @@ fn one_filling_clip(layer: &Layer) -> bool {
 
 /// Grows layer `id` to hold its clips when one now ends past it, and moves the later layers of
 /// its track by as much (ripple, user decision 12 of 2026-12-13). A layer never shrinks here.
+/// The groups around it grow the same way when it now ends past them, so it stays inside.
 fn fit_layer_to_clips(project: &mut LayerProject, id: LayerId) -> Result<(), EditError> {
+    let end = {
+        let layer = layer_ref(project, id)?;
+        layer.clips.iter().filter_map(|held| held.clip.end()).max().unwrap_or(Time::ZERO)
+    };
+    grow_layer_to(project, id, end)
+}
+
+/// Grows layer `id` to last `end` (from its start) with the ripple of [`fit_layer_to_clips`], then
+/// its parent group to hold it, up to the project.
+fn grow_layer_to(project: &mut LayerProject, id: LayerId, end: Time) -> Result<(), EditError> {
     let place = layer_place(project, id).ok_or(EditError::LayerNotFound { id })?;
     let track = &mut tracks_mut(project, place.parent)?[place.track];
     let layer = &mut track.layers[place.index];
-    let end = layer.clips.iter().filter_map(|held| held.clip.end()).max().unwrap_or(Time::ZERO);
     if end <= layer.duration {
         return Ok(());
     }
@@ -449,7 +483,9 @@ fn fit_layer_to_clips(project: &mut LayerProject, id: LayerId) -> Result<(), Edi
             later.start = later.start.saturating_add(grow);
         }
     }
-    Ok(())
+    let Some(group) = place.parent else { return Ok(()) };
+    let needed = tracks_of(project, Some(group))?.iter().flat_map(|track| &track.layers).filter_map(Layer::end).max().unwrap_or(Time::ZERO);
+    grow_layer_to(project, group, needed)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -892,6 +928,9 @@ fn trim_start_of(output: &Output, layer: &mut Layer, at: Time) -> Result<(), Edi
     }
     if layer.is_group() {
         let cut = at.saturating_sub(old_start);
+        if let Some(held) = layer.tracks.iter().find_map(|track| transition_across(track, cut, Edge::Start)) {
+            return Err(EditError::TransitionInTheWay { id: held });
+        }
         for track in &mut layer.tracks {
             let gone: Vec<LayerId> = track.layers.iter().filter(|child| child.end().is_some_and(|e| e <= cut)).map(|child| child.id).collect();
             drop_layers(track, &gone);
@@ -931,6 +970,22 @@ fn set_start(layer: &mut Layer, start: Time, end: Time) {
     layer.duration = end.saturating_sub(start);
 }
 
+/// The layer of `track` whose transition the `edge` of its group, moved to `cut` (group time),
+/// would cut into: at the end, a transition after a layer that stays and joins it at or after
+/// the cut; at the start, one joining at or before the cut a layer that stays. Transitions
+/// between layers that all fall out go with them.
+fn transition_across(track: &Track, cut: Time, edge: Edge) -> Option<LayerId> {
+    track.transitions.iter().find_map(|transition| {
+        let i = track.layers.iter().position(|layer| layer.id == transition.after_layer)?;
+        let (before, after) = (&track.layers[i], track.layers.get(i + 1)?);
+        let join = before.end().unwrap_or(Time::MAX);
+        match edge {
+            Edge::End => (before.start < cut && join >= cut).then_some(before.id),
+            Edge::Start => (join <= cut && after.end().is_some_and(|end| end > cut)).then_some(after.id),
+        }
+    })
+}
+
 fn drop_layers(track: &mut Track, gone: &[LayerId]) {
     if gone.is_empty() {
         return;
@@ -960,6 +1015,9 @@ fn trim_end_of(output: &Output, layer: &mut Layer, at: Time) -> Result<(), EditE
     }
     let cut = at.saturating_sub(layer.start);
     if layer.is_group() {
+        if let Some(held) = layer.tracks.iter().find_map(|track| transition_across(track, cut, Edge::End)) {
+            return Err(EditError::TransitionInTheWay { id: held });
+        }
         for track in &mut layer.tracks {
             let gone: Vec<LayerId> = track.layers.iter().filter(|child| child.start >= cut).map(|child| child.id).collect();
             drop_layers(track, &gone);
@@ -1022,6 +1080,8 @@ fn split_of(output: &Output, layer: &mut Layer, at: Time, next_id: &mut u64) -> 
     let mut right = layer.clone();
     right.id = LayerId(*next_id);
     *next_id += 1;
+    // The template slot stays with the left part: a slot is one place to fill, not two.
+    right.slot = None;
     if layer.is_group() {
         right.tracks = Vec::new();
         let mut left_tracks = Vec::new();
@@ -1165,8 +1225,10 @@ pub fn arrange_layers_on_beats(project: &LayerProject, ids: &[LayerId], beats: &
 /// as large as the parent frame and does not move, so the picture stays as it was: every layer
 /// keeps its frame and motion (user rule of 2026-12-12). The group goes on the lowest track of the
 /// layers and spans them all; inside, each track that held some of them becomes a track of the
-/// group, in the same order. Refused when a transition touches one of them, or when the group
-/// would overlap another layer of its track. Returns the project and the group's id.
+/// group, in the same order. Refused when a transition touches one of them, when the group would
+/// overlap another layer of its track, or when a layer left out sits on a track between the
+/// lowest and a higher member it overlaps in time (the group would draw that member under it,
+/// [`EditError::GroupRestacks`]). Returns the project and the group's id.
 pub fn group_layers(project: &LayerProject, ids: &[LayerId]) -> Result<(LayerProject, LayerId), EditError> {
     if ids.is_empty() || (1..ids.len()).any(|i| ids[..i].contains(&ids[i])) {
         return Err(EditError::NothingToGroup);
@@ -1180,6 +1242,16 @@ pub fn group_layers(project: &LayerProject, ids: &[LayerId]) -> Result<(LayerPro
     for (id, place) in ids.iter().zip(&places) {
         if touches_transition(&tracks[place.track], *id) {
             return Err(EditError::TransitionInTheWay { id: *id });
+        }
+    }
+    let lowest = places.iter().map(|place| place.track).min().unwrap_or(0);
+    for (id, place) in ids.iter().zip(&places) {
+        let member = &tracks[place.track].layers[place.index];
+        for track in tracks.get(lowest + 1..place.track).unwrap_or_default() {
+            let between = track.layers.iter().find(|other| !ids.contains(&other.id) && overlaps(other, member));
+            if let Some(other) = between {
+                return Err(EditError::GroupRestacks { id: *id, under: other.id });
+            }
         }
     }
     let group_id = next_layer_id(project);
@@ -1214,6 +1286,11 @@ pub fn group_layers(project: &LayerProject, ids: &[LayerId]) -> Result<(LayerPro
     Ok((finish(next)?, group_id))
 }
 
+/// Whether layers `a` and `b` show at a same time.
+fn overlaps(a: &Layer, b: &Layer) -> bool {
+    a.start < b.start.saturating_add(b.duration) && b.start < a.start.saturating_add(a.duration)
+}
+
 /// Takes the layers of group `id` out of it, back into its parent: each track of the group becomes
 /// a track of the parent right above the group's track, so the stacking stays. The opacity of the
 /// group multiplies into each layer (user decision 10 of 2026-12-13). Refused, with the field,
@@ -1243,6 +1320,7 @@ pub fn ungroup(project: &LayerProject, id: LayerId) -> Result<LayerProject, Edit
         return Err(EditError::TransitionInTheWay { id });
     }
     let opacity = group.motion.opacity;
+    let group_track_hidden = tracks_of(project, place.parent)?[place.track].hidden;
     let mut next = project.clone();
     let group = take_layer(&mut next, place)?;
     let parent_tracks = tracks_mut(&mut next, place.parent)?;
@@ -1256,6 +1334,8 @@ pub fn ungroup(project: &LayerProject, id: LayerId) -> Result<LayerProject, Edit
                 }
             }
         }
+        // A hidden group hid its layers: they stay hidden once out of it.
+        inner.hidden |= group_track_hidden;
         parent_tracks.insert(place.track + 1 + k, inner);
     }
     finish(next)

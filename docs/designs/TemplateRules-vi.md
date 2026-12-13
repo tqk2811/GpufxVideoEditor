@@ -31,7 +31,7 @@ Trạng thái: giai đoạn 7 của mô hình layer (lưu/áp template theo laye
 
 ## Chuyển phẳng sang layer
 
-- `Project::layer_project` của một khung nhìn đã sửa ghi phần sửa lên layer gốc bằng `LayerProject::apply_flat` thay vì `from_flat`, nên lưu template (đổi nguồn sang tương đối, gom media) và nạp template (đổi nguồn sang tuyệt đối) giữ nguyên layer, nhóm, khung ([project.rs:1820](../../crates/engine/src/project.rs#L1820)). `apply_flat` từ chối thì vẫn rơi về `from_flat` như trước. (tạm, chờ user duyệt)
+- `Project::layer_project` của một khung nhìn đã sửa ghi phần sửa lên layer gốc bằng `LayerProject::apply_flat` thay vì `from_flat`, nên lưu template (đổi nguồn sang tương đối, gom media) và nạp template (đổi nguồn sang tuyệt đối) giữ nguyên layer, nhóm, khung ([project.rs:1820](../../crates/engine/src/project.rs#L1820)). `apply_flat` từ chối thì là lỗi (lưu/lưu template báo lỗi, nạp template từ chối), không rơi về `from_flat`. (tạm, chờ user duyệt)
 
 ## Template mẫu
 

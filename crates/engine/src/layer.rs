@@ -650,7 +650,7 @@ pub fn validate_layers(project: &LayerProject) -> Vec<LayerError> {
     let mut errors = Vec::new();
     let mut ids = HashSet::new();
     let mut path = Vec::new();
-    validate_tracks(&project.tracks, None, &mut path, &mut ids, &mut errors);
+    validate_tracks(&project.tracks, None, None, &mut path, &mut ids, &mut errors);
     for (t, track) in project.audio_tracks.iter().enumerate() {
         let problem = |clip: Option<usize>, problem: String| LayerError::AudioTrack { track: t, clip, problem };
         for (c, clip) in track.clips.iter().enumerate() {
@@ -706,12 +706,18 @@ fn clips_overlap<'a>(clips: impl Iterator<Item = &'a Clip>) -> Option<String> {
     None
 }
 
-fn validate_tracks(tracks: &[Track], parent: Option<LayerId>, path: &mut Vec<LayerId>, ids: &mut HashSet<LayerId>, errors: &mut Vec<LayerError>) {
+/// `within` is the duration of the parent group: its layers lie inside it (`None` for the project).
+fn validate_tracks(tracks: &[Track], parent: Option<LayerId>, within: Option<Time>, path: &mut Vec<LayerId>, ids: &mut HashSet<LayerId>, errors: &mut Vec<LayerError>) {
     for (t, track) in tracks.iter().enumerate() {
         let mut end = Time::ZERO;
         for (l, layer) in track.layers.iter().enumerate() {
             if l > 0 && layer.start < end {
                 errors.push(LayerError::Track { parent, track: t, problem: format!("layer {} starts before layer {} ends", layer.id, track.layers[l - 1].id) });
+            }
+            if let Some(within) = within {
+                if layer.start < Time::ZERO || layer.end().is_none_or(|end| end > within) {
+                    errors.push(LayerError::Track { parent, track: t, problem: format!("layer {} must lie inside its group (its start counts from the start of the group)", layer.id) });
+                }
             }
             end = layer.end().unwrap_or(Time::MAX);
             validate_layer(layer, path, ids, errors);
@@ -721,6 +727,7 @@ fn validate_tracks(tracks: &[Track], parent: Option<LayerId>, path: &mut Vec<Lay
             let problem = match at {
                 None => Some(format!("a transition names layer {}, which is not on the track", transition.after_layer)),
                 Some(i) if i + 1 >= track.layers.len() => Some(format!("a transition after layer {} has no layer after it", transition.after_layer)),
+                Some(i) if track.layers[i].end() != Some(track.layers[i + 1].start) => Some(format!("the layers around the transition after layer {} do not touch", transition.after_layer)),
                 Some(_) if transition.duration <= Time::ZERO => Some(format!("the transition after layer {} must last more than 0", transition.after_layer)),
                 Some(_) if transition.package.trim().is_empty() => Some(format!("the transition after layer {} names no package", transition.after_layer)),
                 Some(_) => None,
@@ -833,7 +840,7 @@ fn validate_layer(layer: &Layer, path: &mut Vec<LayerId>, ids: &mut HashSet<Laye
         if path.len() > MAX_GROUP_DEPTH {
             errors.push(LayerError::GroupTooDeep { path: path.clone() });
         } else {
-            validate_tracks(&layer.tracks, Some(id), path, ids, errors);
+            validate_tracks(&layer.tracks, Some(id), Some(layer.duration), path, ids, errors);
         }
         path.pop();
         return;
@@ -863,6 +870,8 @@ fn validate_layer(layer: &Layer, path: &mut Vec<LayerId>, ids: &mut HashSet<Laye
     for transition in &layer.transitions {
         if transition.after_clip + 1 >= layer.clips.len() {
             errors.push(LayerError::Layer { id, field: "transitions".to_owned(), problem: format!("a transition after clip {} has no clip after it", transition.after_clip) });
+        } else if layer.clips[transition.after_clip].clip.end() != Some(layer.clips[transition.after_clip + 1].clip.start) {
+            errors.push(LayerError::Layer { id, field: "transitions".to_owned(), problem: format!("the clips around the transition after clip {} do not touch", transition.after_clip) });
         }
     }
 }
@@ -942,8 +951,9 @@ impl LayerProject {
     /// A clip's place becomes its layer: `placement` the frame width and the centre (the centre y
     /// is taken as if the source had the shape of the output, provisional), rotation, keyframes of
     /// x, y, width and rotation, motion path, follow and lock move to the layer motion; opacity
-    /// and crop to the content, which shows the whole source inside the frame (`contain`).
-    pub fn from_flat(project: &Project) -> LayerProject {
+    /// and crop to the content, which shows the whole source inside the frame (`contain`). A
+    /// follow whose reference clip is not on a picture track is an error, not dropped.
+    pub fn from_flat(project: &Project) -> Result<LayerProject, LayerError> {
         let mut next_id = 1u64;
         // The layer id of each flat (track, clip), for the follows.
         let mut ids: HashMap<(usize, usize), (LayerId, usize)> = HashMap::new();
@@ -991,7 +1001,7 @@ impl LayerProject {
                         TrackKind::Text => LayerKind::Text,
                         TrackKind::Video | TrackKind::Audio => LayerKind::Video,
                     };
-                    layers.push(layer_of_flat_clip(id, kind, clip, |r: &Follow| ids.get(&(r.ref_track, r.ref_clip)).copied()));
+                    layers.push(layer_of_flat_clip(id, kind, clip, |r: &Follow| ids.get(&(r.ref_track, r.ref_clip)).copied())?);
                 }
                 transitions = track.transitions.iter().filter_map(|tr| ids.get(&(t, tr.after_clip)).map(|id| LayerTransition { after_layer: id.0, package: tr.package.clone(), duration: tr.duration, params: tr.params.clone() })).collect();
             }
@@ -1013,7 +1023,7 @@ impl LayerProject {
             group.tracks = inner;
             tracks.insert(0, Track { layers: vec![group], transitions: Vec::new(), locked: false, hidden: false, name: None, view_hint: ViewHint { position: Some(usize::MAX), ..ViewHint::default() } });
         }
-        LayerProject {
+        Ok(LayerProject {
             version: SUPPORTED_VERSION,
             output: project.output.clone(),
             tracks,
@@ -1022,7 +1032,7 @@ impl LayerProject {
             beats: project.beats.clone(),
             motion_tracks: project.motion_tracks.clone(),
             template: project.template.clone(),
-        }
+        })
     }
 
     /// The flat view of the project (temporary, until layer model phases 4-6 move the editor onto
@@ -1179,8 +1189,8 @@ fn flatten_tracks(layer_tracks: &[Track], parent: Option<LayerId>, offset: Time,
 }
 
 /// The layer wrapping one clip of the flat model (see [`LayerProject::from_flat`]). `reference`
-/// gives the layer and clip index of the clip a follow names.
-pub(crate) fn layer_of_flat_clip(id: LayerId, kind: LayerKind, clip: &Clip, reference: impl Fn(&Follow) -> Option<(LayerId, usize)>) -> Layer {
+/// gives the layer and clip index of the clip a follow names; a follow it cannot place is an error.
+pub(crate) fn layer_of_flat_clip(id: LayerId, kind: LayerKind, clip: &Clip, reference: impl Fn(&Follow) -> Option<(LayerId, usize)>) -> Result<Layer, LayerError> {
     let mut layer = Layer::new(id, kind, clip.start, clip.duration);
     let mut inner = clip.clone();
     inner.start = Time::ZERO;
@@ -1224,13 +1234,14 @@ pub(crate) fn layer_of_flat_clip(id: LayerId, kind: LayerKind, clip: &Clip, refe
     }
     layer.motion.lock = inner.lock.take();
     if let Some(follow) = inner.follow.take() {
-        if let Some((ref_layer, ref_clip)) = reference(&follow) {
-            layer.motion.follow = Some(LayerFollow { link: follow.link, ref_layer, ref_clip, offset: follow.offset, follow_distance_scale: follow.follow_distance_scale, perspective: follow.perspective });
-        }
+        let Some((ref_layer, ref_clip)) = reference(&follow) else {
+            return Err(LayerError::Layer { id, field: "motion.follow".to_owned(), problem: format!("follows clip {} of track {}, which is not a clip of a picture track", follow.ref_clip, follow.ref_track) });
+        };
+        layer.motion.follow = Some(LayerFollow { link: follow.link, ref_layer, ref_clip, offset: follow.offset, follow_distance_scale: follow.follow_distance_scale, perspective: follow.perspective });
     }
     inner.placement = None;
     layer.clips.push(LayerClip { clip: inner, content });
-    layer
+    Ok(layer)
 }
 
 /// `value` without the last bits of rounding error a round trip through the layer model adds
