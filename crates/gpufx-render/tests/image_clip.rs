@@ -110,6 +110,21 @@ fn project_json(tracks: &str) -> String {
     format!(r#"{{"version":1,"output":{{"width":{WIDTH},"height":{HEIGHT},"frame_rate":{{"num":90000,"den":{FRAME}}}}},"tracks":[{tracks}]}}"#)
 }
 
+/// A project file of the layer model (version 2) with these tracks.
+fn layer_project_json(tracks: &str) -> String {
+    format!(r#"{{"version":2,"output":{{"width":{WIDTH},"height":{HEIGHT},"frame_rate":{{"num":90000,"den":{FRAME}}}}},"tracks":[{tracks}]}}"#)
+}
+
+/// [`run`] for a project file of the layer model.
+fn run_layers(gpu: &Arc<Gpu>, json: &str, capture: &mut Capture) -> Result<(), RenderError> {
+    let project = Project::from_json(json).expect("project parses");
+    let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
+    let errors = validate(&project, paths.as_ref());
+    assert!(errors.is_empty(), "invalid project: {errors:?}");
+    let mut compositor = D3d12Compositor::new(gpu.clone(), paths, project.output.width, project.output.height).map_err(RenderError)?;
+    render(&project, &mut compositor, capture).map(|_| ())
+}
+
 fn image_track(path: &Path, duration: i64, placement: &str) -> String {
     format!(r#"{{"clips":[{{"source":"{}","start":0,"source_in":0,"duration":{}{placement}}}]}}"#, json_path(path), duration * FRAME)
 }
@@ -305,25 +320,30 @@ fn a_clip_longer_than_five_seconds_keeps_showing_the_picture_and_the_file_is_rea
     assert_eq!(first, late, "the same picture past five seconds, the file not read again");
 }
 
-/// A crop (`Clip::crop`) keeps the picture inside its rectangle, measured on the clip's own box:
-/// past it is what lies below (black here), whether the clip fills the frame, is placed wider than
-/// it or is turned (the cut stays upright).
+/// The layer frame is the cut that moves with the picture: what the content draws past the frame
+/// is not shown (black below here), whether the content fills the frame, is cropped from its
+/// source, zoomed past the frame or turned inside it (the cut stays upright with the frame).
 #[test]
-#[ignore = "layer model phase 2: a crop is now of the source and fitted in the frame (content.crop); the cut that moves with the clip is the layer frame (rewrite on the layer model)"]
-fn a_cropped_clip_draws_nothing_outside_its_rectangle() {
+fn a_layer_frame_draws_nothing_outside_its_rectangle() {
     let _lock = gpu_lock();
     let Some(gpu) = gpu() else { return };
     let scratch = Scratch::new("crop");
     let red = scratch.png("red.png", (WIDTH, HEIGHT), |_, _| [255, 0, 0, 255]);
-    // The box: x from 16 to 48 pixels, y from 9 to 27.
-    let crop = r#","crop":{"x":0.25,"y":0.25,"width":0.5,"height":0.5}"#;
-    for (what, extra) in [
-        ("filling the frame", crop.to_owned()),
-        ("placed wider than the frame", r#","placement":{"x":-0.5,"y":-0.5,"width":2.0},"crop":{"x":0.375,"y":0.375,"width":0.25,"height":0.25}"#.to_owned()),
-        ("turned", format!(r#","motion":{{"rotation":10}}{crop}"#)),
+    // The frame: half the output wide, of the output's shape, in the middle: x from 16 to 48 pixels, y from 9 to 27.
+    for (what, content) in [
+        ("filling the frame", ""),
+        ("cropped from its source", r#","content":{"crop":{"left":0.25,"top":0.25,"right":0.75,"bottom":0.75}}"#),
+        ("zoomed past the frame", r#","content":{"zoom":2.5}"#),
+        ("turned inside the frame", r#","content":{"rotation":10,"zoom":1.5}"#),
     ] {
         let mut capture = Capture::new(&[1]);
-        run(&gpu, &project_json(&image_track(&red, 3, &extra)), &mut capture).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let layer = format!(
+            r#"{{"layers":[{{"id":1,"kind":"sticker","start":0,"duration":{},"frame":{{"width":0.5}},"motion":{{"x":0.5,"y":0.5}},"clips":[{{"source":"{}","start":0,"source_in":0,"duration":{}{content}}}]}}]}}"#,
+            3 * FRAME,
+            json_path(&red),
+            3 * FRAME
+        );
+        run_layers(&gpu, &layer_project_json(&layer), &mut capture).unwrap_or_else(|e| panic!("{what}: {e}"));
         let frame = capture.frame(1);
         for y in 0..HEIGHT {
             for x in 0..WIDTH {
@@ -334,9 +354,9 @@ fn a_cropped_clip_draws_nothing_outside_its_rectangle() {
                 }
                 let colour = pixel(frame, x, y);
                 if inside {
-                    assert!(colour[0] > 200, "{what}: ({x}, {y}) inside the crop is red: {colour:?}");
+                    assert!(colour[0] > 200, "{what}: ({x}, {y}) inside the frame is red: {colour:?}");
                 } else {
-                    assert_near(colour, [0, 0, 0], 2, &format!("{what}: ({x}, {y}) outside the crop"));
+                    assert_near(colour, [0, 0, 0], 2, &format!("{what}: ({x}, {y}) outside the frame"));
                 }
             }
         }

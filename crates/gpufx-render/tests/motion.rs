@@ -122,6 +122,27 @@ fn image_track(path: &Path, frames: i64, extra: &str) -> String {
     format!(r#"{{"clips":[{{"source":"{}","start":0,"source_in":0,"duration":{}{extra}}}]}}"#, json_path(path), frames * FRAME)
 }
 
+/// A project file of the layer model (version 2) with these tracks.
+fn layer_project_json(tracks: &str) -> String {
+    format!(r#"{{"version":2,"output":{{"width":{WIDTH},"height":{HEIGHT},"frame_rate":{{"num":90000,"den":{FRAME}}}}},"tracks":[{tracks}]}}"#)
+}
+
+fn parse_layers(json: &str) -> Project {
+    Project::from_json(json).expect("project parses")
+}
+
+/// A sticker layer of id `id` showing the picture at `path` for `frames` frames; `extra` is more
+/// fields of the layer (frame, motion), or empty.
+fn sticker_layer(id: u64, path: &Path, frames: i64, extra: &str) -> String {
+    let extra = if extra.is_empty() { String::new() } else { format!(",{extra}") };
+    format!(
+        r#"{{"id":{id},"kind":"sticker","start":0,"duration":{}{extra},"clips":[{{"source":"{}","start":0,"source_in":0,"duration":{}}}]}}"#,
+        frames * FRAME,
+        json_path(path),
+        frames * FRAME
+    )
+}
+
 fn video_track(path: &Path, frames: i64) -> String {
     format!(r#"{{"clips":[{{"source":"{}","start":0,"source_in":0,"duration":{}}}]}}"#, json_path(path), frames * FRAME)
 }
@@ -180,19 +201,54 @@ fn a_quarter_turn_keeps_the_shape_of_the_picture() {
 }
 
 #[test]
-#[ignore = "layer model phase 2: from_flat cannot know the source shape, so a placed clip gets a frame of the output shape (rewrite on the layer model)"]
 fn a_turn_on_a_frame_of_another_shape_is_not_skewed() {
     let _lock = gpu_lock();
     let Some(gpu) = gpu() else { return };
     let scratch = Scratch::new("skew");
-    // A square image placed as a square of the frame's height.
+    // A square image in a square layer frame as tall as the output, in the middle.
     let square = scratch.png("square.png", (16, 16), |_, _| [255, 255, 255, 255]);
-    let placed = r#","placement":{"x":0.21875,"y":0.0,"width":0.5625}"#;
-    let turned = run(&gpu, &parse(&project_json(&image_track(&square, 1, &format!(r#"{placed},"motion":{{"rotation":90}}"#)))), None);
-    // 36 pixels wide and tall on a frame of 64 by 36: a quarter turn of a square gives the same square.
+    let layer = sticker_layer(1, &square, 1, r#""frame":{"width":0.5625,"aspect":1.0},"motion":{"rotation":90}"#);
+    let turned = run(&gpu, &parse_layers(&layer_project_json(&format!(r#"{{"layers":[{layer}]}}"#))), None);
+    // 36 pixels wide and tall on a frame of 64 by 36, x from 14 to 50: a quarter turn of a square gives the same square.
     assert_near(pixel(turned.frame(0), WIDTH / 2, 1), [255; 3], 8, "the top edge is where it was");
     assert_near(pixel(turned.frame(0), 16, HEIGHT / 2), [255; 3], 8, "the left edge");
     assert_near(pixel(turned.frame(0), 10, HEIGHT / 2), [0; 3], 8, "and nothing past it");
+}
+
+/// The basic layout of the layer model on the GPU: a group placed in the top-left quarter of the
+/// output, a layer filling the group and a layer in the bottom-right quarter of the group, each
+/// drawn where its frame says, nothing elsewhere.
+#[test]
+fn layers_in_a_group_are_laid_out_in_the_frame_of_the_group() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let scratch = Scratch::new("group-layout");
+    let white = white(&scratch);
+    let red = scratch.png("red.png", (WIDTH, HEIGHT), |_, _| [255, 0, 0, 255]);
+    let filling = sticker_layer(2, &white, 2, "");
+    let corner = sticker_layer(3, &red, 2, r#""frame":{"width":0.5},"motion":{"x":0.75,"y":0.75}"#);
+    let group = format!(
+        r#"{{"id":1,"kind":"group","start":0,"duration":{},"frame":{{"width":0.5}},"motion":{{"x":0.25,"y":0.25}},"tracks":[{{"layers":[{filling}]}},{{"layers":[{corner}]}}]}}"#,
+        2 * FRAME
+    );
+    let frames = run(&gpu, &parse_layers(&layer_project_json(&format!(r#"{{"layers":[{group}]}}"#))), None);
+    let frame = frames.frame(1);
+    // The group is x 0..32, y 0..18; its bottom-right quarter is x 16..32, y 9..18.
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            if [15, 16, 31, 32].contains(&x) || [8, 9, 17, 18].contains(&y) {
+                continue;
+            }
+            let expected = if x < 16 && y < 18 || x < 32 && y < 9 {
+                [255, 255, 255]
+            } else if x < 32 && y < 18 {
+                [255, 0, 0]
+            } else {
+                [0, 0, 0]
+            };
+            assert_near(pixel(frame, x, y), expected, 8, &format!("({x}, {y})"));
+        }
+    }
 }
 
 #[test]
