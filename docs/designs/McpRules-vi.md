@@ -9,7 +9,7 @@ Nơi DUY NHẤT ghi luật nghiệp vụ về MCP/agent trên mô hình layer: c
 - Transition giữa clip trong layer: `after: {layer, clip}`; giữa hai layer kề: `after_layer` (quyết định 20, user chốt 2026-12-13).
 - Mọi địa chỉ đổi sang chỗ trong khung nhìn phẳng của editor ngay khi nhận yêu cầu (`resolve_request`, [protocol.rs:151](../../crates/gpufx-editor/src/agent/protocol.rs#L151), gọi ở [run.rs:1686](../../crates/gpufx-editor/src/agent/run.rs#L1686)) và đổi ngược trong kết quả (`to_layer_addresses`, [protocol.rs:160](../../crates/gpufx-editor/src/agent/protocol.rs#L160)); địa chỉ không có trả `layer_not_found`, `clip_not_found` hoặc `track_not_found`. (tạm, chờ user duyệt)
 - `project_get` trả cây layer version 2 ([run.rs:1701](../../crates/gpufx-editor/src/agent/run.rs#L1701)) (user chốt 2026-12-12).
-- `template_save` vẫn nhận `slots` theo `{track, clip}` của khung nhìn phẳng tới giai đoạn template (7). (tạm, chờ user duyệt)
+- `template_save` nhận `slots` theo `{layer}` (ô hình/chữ) hoặc `{audio_track, clip}` (ô âm thanh) từ giai đoạn 7; xem [TemplateRules-vi.md](TemplateRules-vi.md).
 
 ## Tool layer
 

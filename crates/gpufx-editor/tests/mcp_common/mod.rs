@@ -153,8 +153,7 @@ pub fn call_flat(session: &mut dyn EditorSession, tool: &str, mut arguments: Val
         }
     }
     let needs_view = arguments.to_string().contains("\"track\"");
-    // template_save names its slots by flat place until the template phase of the layer model.
-    if needs_view && tool != "project_get" && tool != "template_save" {
+    if needs_view && tool != "project_get" {
         let view = view_of(session);
         if let Some(object) = arguments.as_object_mut() {
             if tool.starts_with("transition_") {

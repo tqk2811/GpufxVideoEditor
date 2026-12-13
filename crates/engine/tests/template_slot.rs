@@ -4,7 +4,7 @@ use common::*;
 use engine::{audio_segments, empty_slots, layers_at_frame, validate, ClipKey, ClipSlot, LayerContent, SlotKind, ValidationError};
 
 fn slot(index: u32, kind: SlotKind) -> ClipSlot {
-    ClipSlot { index, kind, label_key: Some("opening".to_owned()), aspect: Some(16.0 / 9.0) }
+    ClipSlot { index, kind, label_key: Some("opening".to_owned()) }
 }
 
 /// A clip of slot `index` with no media.
@@ -16,7 +16,7 @@ fn empty(index: u32, kind: SlotKind, start: i64, duration: i64) -> engine::Clip 
 fn a_slot_is_saved_and_read_back_and_left_out_when_absent() {
     let with_slot = empty(2, SlotKind::Media, 0, 90_000);
     let json = serde_json::to_value(&with_slot).unwrap();
-    assert_eq!(json["slot"], serde_json::json!({"index": 2, "kind": "media", "label_key": "opening", "aspect": 16.0 / 9.0}));
+    assert_eq!(json["slot"], serde_json::json!({"index": 2, "kind": "media", "label_key": "opening"}));
     assert_eq!(serde_json::from_value::<engine::Clip>(json).unwrap(), with_slot);
     let plain = serde_json::to_value(clip("a.mp4", 0, 0, 90_000)).unwrap();
     assert!(plain.get("slot").is_none());
@@ -25,6 +25,7 @@ fn a_slot_is_saved_and_read_back_and_left_out_when_absent() {
         assert!(serde_json::from_str::<ClipSlot>(&text).is_ok(), "{kind}");
     }
     assert!(serde_json::from_str::<ClipSlot>(r#"{"index":1,"kind":"video","extra":1}"#).is_err(), "strict");
+    assert!(serde_json::from_str::<ClipSlot>(r#"{"index":1,"kind":"video","aspect":1.5}"#).is_err(), "the shape of a slot is its layer's frame");
     assert!(serde_json::from_str::<ClipSlot>(r#"{"index":1,"kind":"sticker"}"#).is_err(), "no such kind");
 }
 
@@ -69,7 +70,6 @@ fn an_empty_slot_needs_no_file_but_a_slot_must_fit_its_track() {
     for (what, bad) in [
         ("index 0", empty(0, SlotKind::Video, 0, 90_000)),
         ("an empty label", engine::Clip { slot: Some(ClipSlot { label_key: Some(" ".to_owned()), ..slot(1, SlotKind::Video) }), ..clip("", 0, 0, 90_000) }),
-        ("a bad aspect", engine::Clip { slot: Some(ClipSlot { aspect: Some(f64::NAN), ..slot(1, SlotKind::Video) }), ..clip("", 0, 0, 90_000) }),
         ("an audio slot on a video track", empty(1, SlotKind::Audio, 0, 90_000)),
         ("a text slot on a media clip", engine::Clip { slot: Some(slot(1, SlotKind::Text)), ..clip("a.mp4", 0, 0, 90_000) }),
     ] {

@@ -5,9 +5,10 @@
 //!
 //! A slot's media is cut hard to the length of the slot from the start of the file. A video shorter
 //! than the slot holds its last frame there, as the decoder holds the last frame past the end of a
-//! file. A picture is placed to cover the slot's box (fill), centred on it, and cut to the box
-//! ([`engine::Clip::crop`], measured on the clip's own box so it moves with the clip). Keyframes of
-//! the slot's place are moved with it, so an animated slot box slides and zooms with its media.
+//! file. A picture or text slot is a layer (layer model, decision 10): the media becomes the content
+//! of its clip with `fit: cover`, so it fills the frame of the layer and the frame cuts it; the
+//! frame, its motion and keyframes stay as the template made them. An audio slot is a clip of a
+//! sound track. See `docs/designs/TemplateRules-vi.md`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use d3d12_backend::{parse_template_manifest, TemplateManifest};
-use engine::{ClipCrop, ClipPlacement, ClipProperty, ClipSlot, PlacedRect, Project, SlotKind, Time, MAX_PLACEMENT_WIDTH};
+use engine::layer::{ContentFit, LayerProject, Track};
+use engine::{ClipSlot, Project, SlotKind, Time};
 
 use crate::asset_install::MANIFEST;
 use crate::i18n::pack::PackTranslations;
@@ -148,97 +150,54 @@ pub enum SlotFill {
     Text(String),
 }
 
-/// The place that makes a picture of `media_aspect` cover the box of a slot (fill), centred on the
-/// box: the box is where the clip rests (`placement`) in the shape the slot was made with
-/// (`slot_aspect`, else the frame's). All aspects are width over height.
-pub fn fill_placement(placement: Option<ClipPlacement>, slot_aspect: Option<f64>, output_aspect: f64, media_aspect: f64) -> ClipPlacement {
-    let area = PlacedRect::of(placement, output_aspect, slot_aspect.unwrap_or(output_aspect));
-    // The height in parts of the frame of a picture `width` wide is `width * output / media`.
-    let width = area.width.max(area.height * media_aspect / output_aspect).min(MAX_PLACEMENT_WIDTH);
-    let height = width * output_aspect / media_aspect;
-    ClipPlacement { x: area.x + (area.width - width) / 2.0, y: area.y + (area.height - height) / 2.0, width }
-}
-
-/// The box of a slot: where the clip rests (`placement`) in the shape the slot was made with
-/// (`slot_aspect`, else the frame's), in parts of the frame.
-pub fn slot_box(placement: Option<ClipPlacement>, slot_aspect: Option<f64>, output_aspect: f64) -> PlacedRect {
-    PlacedRect::of(placement, output_aspect, slot_aspect.unwrap_or(output_aspect))
-}
-
-/// The crop that keeps a filled slot inside its box `area` (in parts of the frame, at the clip's
-/// resting place) when its media rests at `placed`: measured on the clip's own box, so the cut
-/// moves and scales with the clip's keyframes, motion path, animation and tracking (user decision
-/// 2026-12-12, the slot box itself moves). `None` when the media fits the box exactly, or when the
-/// box covers the frame and the clip never moves (the frame cuts it already).
-pub fn slot_crop(clip: &engine::Clip, area: PlacedRect, placed: PlacedRect) -> Option<ClipCrop> {
-    let crop = ClipCrop::of_area(area, placed).filter(|crop| crop.is_valid() && !crop.covers_box())?;
-    let motion = &clip.motion;
-    let moves = motion.path.is_some() || !clip.animation.is_empty() || clip.follow.is_some() || [ClipProperty::X, ClipProperty::Y, ClipProperty::Width].into_iter().any(|property| motion.has_keyframes(property));
-    let covers_frame = area.x <= 0.0 && area.y <= 0.0 && area.x + area.width >= 1.0 && area.y + area.height >= 1.0;
-    (moves || !covers_frame).then_some(crop)
-}
-
-/// Moves the keyframes of a slot's place from its box `area` to the media that covers it at
-/// `placed`: a Width is scaled by how much wider the media is, an X or a Y keeps the media centred
-/// on the box as wide as the box is at that keyframe.
-fn follow_slot_keyframes(clip: &mut engine::Clip, area: PlacedRect, placed: PlacedRect) {
-    if !(area.width > 0.0) {
-        return;
-    }
-    let scale = placed.width / area.width;
-    let widths = clip.motion.keyframes.get(&ClipProperty::Width).cloned().unwrap_or_default();
-    // How wide the box is at `at`, in parts of the box at rest.
-    let width_at = |at: Time| engine::sample_keyframes(&widths, at).map_or(1.0, |width| width / area.width);
-    for (property, shift) in [(ClipProperty::X, placed.x - area.x), (ClipProperty::Y, placed.y - area.y)] {
-        if let Some(keys) = clip.motion.keyframes.get_mut(&property) {
-            for key in keys {
-                key.value += shift * width_at(key.at);
-            }
-        }
-    }
-    if let Some(keys) = clip.motion.keyframes.get_mut(&ClipProperty::Width) {
-        for key in keys {
-            key.value *= scale;
-        }
-    }
-}
-
-/// The project made from `template` with `fills` by slot index: a slot given media plays it from
-/// the start of the file for the slot's length, placed to fill its box; a text slot given a text
-/// shows it; a media slot with no fill is left empty (its packed media dropped). Everything else of
-/// the clips stays.
+/// The project made from `template` with `fills` by slot index: a picture slot given media plays
+/// it from the start of the file for the slot's length, as content filling the frame of its layer
+/// (`fit: cover`); a text slot given a text shows it; an audio slot given a sound plays it; a media
+/// slot with no fill is left empty (its packed media dropped). Everything else stays. Works on the
+/// layer project behind `template` ([`Project::layer_project`]) and gives its view.
 pub fn apply(template: &Project, fills: &BTreeMap<u32, SlotFill>) -> Project {
-    let mut project = template.clone();
-    let output_aspect = project.output_aspect();
-    for clip in project.all_clips_mut() {
-        let Some(slot) = clip.slot.clone() else { continue };
-        match (slot.kind, fills.get(&slot.index)) {
-            (SlotKind::Text, Some(SlotFill::Text(text))) => {
-                if let Some(content) = clip.text.as_mut().filter(|_| !text.trim().is_empty()) {
-                    content.content = text.clone();
-                }
-            }
-            (SlotKind::Text, _) => {}
-            (_, Some(SlotFill::Media(choice))) => {
-                clip.source = choice.path.to_string_lossy().into_owned();
-                clip.source_in = Time::ZERO;
-                if slot.kind != SlotKind::Audio {
-                    let aspect = choice.facts.aspect.filter(|aspect| aspect.is_finite() && *aspect > 0.0).or(slot.aspect).unwrap_or(output_aspect);
-                    let area = slot_box(clip.placement, slot.aspect, output_aspect);
-                    let placement = fill_placement(clip.placement, slot.aspect, output_aspect, aspect);
-                    let placed = PlacedRect::of(Some(placement), output_aspect, aspect);
-                    follow_slot_keyframes(clip, area, placed);
-                    // A crop the template sets itself wins over the box.
-                    if clip.crop.is_none() {
-                        clip.crop = slot_crop(clip, area, placed);
+    apply_layers(&template.layer_project(), fills).view()
+}
+
+/// [`apply`] on the layer project itself.
+pub fn apply_layers(template: &LayerProject, fills: &BTreeMap<u32, SlotFill>) -> LayerProject {
+    fn fill_tracks(tracks: &mut [Track], fills: &BTreeMap<u32, SlotFill>) {
+        for layer in tracks.iter_mut().flat_map(|track| &mut track.layers) {
+            fill_tracks(&mut layer.tracks, fills);
+            let Some(slot) = layer.slot.clone() else { continue };
+            for held in &mut layer.clips {
+                match (slot.kind, fills.get(&slot.index)) {
+                    (SlotKind::Text, Some(SlotFill::Text(text))) => {
+                        if let Some(content) = held.clip.text.as_mut().filter(|_| !text.trim().is_empty()) {
+                            content.content = text.clone();
+                        }
                     }
-                    clip.placement = Some(placement);
+                    (SlotKind::Text, _) => {}
+                    (_, Some(SlotFill::Media(choice))) => {
+                        fill_clip(&mut held.clip, choice);
+                        held.content.fit = ContentFit::Cover;
+                    }
+                    (_, _) => held.clip.source.clear(),
                 }
             }
-            (_, _) => clip.source.clear(),
+        }
+    }
+    let mut project = template.clone();
+    fill_tracks(&mut project.tracks, fills);
+    for clip in project.audio_tracks.iter_mut().flat_map(|track| &mut track.clips) {
+        let Some(slot) = &clip.slot else { continue };
+        match fills.get(&slot.index) {
+            Some(SlotFill::Media(choice)) => fill_clip(clip, choice),
+            _ => clip.source.clear(),
         }
     }
     project
+}
+
+/// Puts the media of `choice` in `clip`, from the start of the file.
+fn fill_clip(clip: &mut engine::Clip, choice: &MediaChoice) {
+    clip.source = choice.path.to_string_lossy().into_owned();
+    clip.source_in = Time::ZERO;
 }
 
 /// The fills `paths` give in turn to the slots of `slots` that are still empty in `fills` and take
@@ -507,79 +466,29 @@ mod tests {
         assert!(apply(&template, &fills).tracks[1].clips[0].placement.is_none(), "a sound has no place");
     }
 
+    /// A picture slot is a layer: the media fills its frame as content (`fit: cover`), and the
+    /// frame, its motion and its keyframes stay as the template made them.
     #[test]
-    fn a_picture_fills_the_box_of_its_slot() {
-        let tall = 1080.0 / 1920.0;
-        // A wide video in a tall frame: as tall as the frame, wider than it, centred.
-        let wide = fill_placement(None, None, tall, 16.0 / 9.0);
-        let rect = PlacedRect::of(Some(wide), tall, 16.0 / 9.0);
-        assert!((rect.height - 1.0).abs() < 1e-9 && rect.width > 1.0 && (rect.x + rect.width / 2.0 - 0.5).abs() < 1e-9, "{rect:?}");
-        // The same shape as the frame just fills it.
-        let same = PlacedRect::of(Some(fill_placement(None, None, tall, tall)), tall, tall);
-        assert!(same.fills_frame(1080, 1920), "{same:?}");
-        // A square box in the upper half of the frame, a tall picture: as wide as the box.
-        let square = Some(ClipPlacement { x: 0.0, y: 0.0, width: 1.0 });
-        let placed = fill_placement(square, Some(1.0), tall, 0.5);
-        let area = PlacedRect::of(square, tall, 1.0);
-        let rect = PlacedRect::of(Some(placed), tall, 0.5);
-        assert!((rect.width - area.width).abs() < 1e-9 && rect.height > area.height, "{rect:?} in {area:?}");
-        assert!((rect.y + rect.height / 2.0 - (area.y + area.height / 2.0)).abs() < 1e-9, "centred on the box");
-
-        let mut fills = BTreeMap::new();
-        fills.insert(1, SlotFill::Media(picture("D:/me/p.png", 16.0 / 9.0)));
-        let project = apply(&template(), &fills);
-        assert_eq!(project.tracks[0].clips[1].placement, Some(wide));
-    }
-
-    #[test]
-    fn a_slot_smaller_than_the_frame_is_cut_to_its_box() {
-        let tall = 1080.0 / 1920.0;
-        let mut template = template();
-        let square = ClipPlacement { x: 0.1, y: 0.1, width: 0.5 };
-        template.tracks[0].clips[1].placement = Some(square);
-        template.tracks[0].clips[1].slot.as_mut().unwrap().aspect = Some(1.0);
-        let mut fills = BTreeMap::new();
-        fills.insert(1, SlotFill::Media(picture("D:/me/p.png", 16.0 / 9.0)));
-        let project = apply(&template, &fills);
-        let area = PlacedRect::of(Some(square), tall, 1.0);
-        let clip = &project.tracks[0].clips[1];
-        let crop = clip.crop.expect("cut to the box");
-        let cut = crop.in_frame(PlacedRect::of(clip.placement, tall, 16.0 / 9.0));
-        assert!((cut.x - area.x).abs() < 1e-9 && (cut.y - area.y).abs() < 1e-9 && (cut.width - area.width).abs() < 1e-9 && (cut.height - area.height).abs() < 1e-9, "{cut:?} vs {area:?}");
-        // A slot covering the frame needs no crop.
-        assert!(apply(&self::template(), &fills).tracks[0].clips[1].crop.is_none());
-    }
-
-    /// A slot box that slides and grows (X, Y and Width keyframes) keeps its media cut to the box
-    /// at every moment, the media centred on it.
-    #[test]
-    fn an_animated_slot_moves_its_box_with_the_media() {
-        let tall = 1080.0 / 1920.0;
-        let mut template = template();
-        let square = ClipPlacement { x: 0.0, y: 0.0, width: 0.5 };
+    fn a_picture_fills_the_frame_of_its_layer_which_keeps_its_motion() {
+        let mut layers = template().layer_project().into_owned();
         let key = |at: i64, value: f64| engine::Keyframe { at: Time::from_ticks(at), value, easing: Default::default() };
-        {
-            let clip = &mut template.tracks[0].clips[1];
-            clip.placement = Some(square);
-            clip.slot.as_mut().unwrap().aspect = Some(1.0);
-            clip.motion.keyframes.insert(ClipProperty::X, vec![key(0, 0.0), key(90_000, 0.5)]);
-            clip.motion.keyframes.insert(ClipProperty::Y, vec![key(0, 0.0), key(90_000, 0.25)]);
-            clip.motion.keyframes.insert(ClipProperty::Width, vec![key(0, 0.5), key(90_000, 0.25)]);
-        }
-        // The box of the empty slot at a moment, from the template's own keyframes.
-        let slot_at = |at: i64| engine::ClipTransform { placement: Some(square), x: Some(0.5 * at as f64 / 90_000.0), y: Some(0.25 * at as f64 / 90_000.0), width: Some(0.5 - 0.25 * at as f64 / 90_000.0), ..engine::ClipTransform::still(Some(square)) }.rect(tall, 1.0);
+        let id = {
+            let layer = layers.tracks[0].layers.iter_mut().find(|layer| layer.slot.as_ref().is_some_and(|slot| slot.index == 1)).expect("slot 1 is a layer");
+            layer.frame.width = 0.5;
+            layer.frame.aspect = Some(1.0);
+            layer.motion.keyframes.insert(engine::layer::LayerProperty::X, vec![key(0, 0.25), key(90_000, 0.75)]);
+            layer.clips[0].content.fit = ContentFit::Contain;
+            layer.id
+        };
         let mut fills = BTreeMap::new();
         fills.insert(1, SlotFill::Media(picture("D:/me/p.png", 16.0 / 9.0)));
-        let project = apply(&template, &fills);
-        let clip = &project.tracks[0].clips[1];
-        let crop = clip.crop.expect("an animated slot is cut to its box");
-        for at in [0, 90_000] {
-            let sample = |property| engine::sample_keyframes(&clip.motion.keyframes[&property], Time::from_ticks(at));
-            let media = engine::ClipTransform { x: sample(ClipProperty::X), y: sample(ClipProperty::Y), width: sample(ClipProperty::Width), ..engine::ClipTransform::still(clip.placement) }.rect(tall, 16.0 / 9.0);
-            let (cut, area) = (crop.in_frame(media), slot_at(at));
-            assert!((cut.x - area.x).abs() < 1e-9 && (cut.y - area.y).abs() < 1e-9 && (cut.width - area.width).abs() < 1e-9 && (cut.height - area.height).abs() < 1e-9, "at {at}: {cut:?} vs {area:?}");
-            assert!(media.width > area.width - 1e-9 && media.height > area.height - 1e-9, "at {at}: the media covers the box: {media:?} vs {area:?}");
-        }
+        let made = apply_layers(&layers, &fills);
+        let before = engine::layer_edit::find_layer(&layers, id).unwrap();
+        let after = engine::layer_edit::find_layer(&made, id).unwrap();
+        assert_eq!((&after.frame, &after.motion), (&before.frame, &before.motion), "the frame of the slot stays");
+        assert_eq!(after.clips[0].clip.source, "D:/me/p.png");
+        assert_eq!(after.clips[0].content.fit, ContentFit::Cover, "the media covers the frame");
+        assert!(engine::layer::validate_layers(&made).is_empty(), "{:?}", engine::layer::validate_layers(&made));
     }
 
     #[test]

@@ -29,14 +29,20 @@ pub struct SlotGiven {
     pub text: Option<String>,
 }
 
-/// A clip `template_save` makes a slot.
+/// What `template_save` makes a slot: a layer of one clip (`{layer}`, a picture or text slot whose
+/// box is the layer's frame) or a sound clip (`{audio_track, clip}`, an audio slot).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SlotMark {
-    /// The track of the clip, from 0.
-    pub track: usize,
-    /// The clip on that track, from 0.
-    pub clip: usize,
+    /// The id of the layer.
+    #[serde(default)]
+    pub layer: Option<u64>,
+    /// The sound track of the clip, from 0.
+    #[serde(default)]
+    pub audio_track: Option<usize>,
+    /// The clip on that sound track, from 0.
+    #[serde(default)]
+    pub clip: Option<usize>,
     /// The slot's number; clips of one number share one media. By default the number the Save as
     /// template dialog offers (one per file).
     #[serde(default)]
@@ -232,8 +238,19 @@ pub fn save<H: AgentHost>(host: &mut H, request: &AgentRequest) -> Result<Pendin
     if let Some(marks) = slots {
         choices.iter_mut().for_each(|choice| choice.marked = false);
         for mark in marks {
-            let Some(choice) = choices.iter_mut().find(|choice| choice.key.track == mark.track && choice.key.clip == mark.clip) else {
-                errors.push(json!({"track": mark.track, "clip": mark.clip, "code": "not_slottable", "message": format!("clip {} of track {} cannot be a slot: it is not a media, audio or text clip of the project's own tracks", mark.clip, mark.track)}));
+            let found = match (mark.layer, mark.audio_track, mark.clip) {
+                (Some(layer), None, None) => choices.iter_mut().find(|choice| choice.layer == Some(engine::layer::LayerId(layer))),
+                (None, Some(audio), Some(clip)) => choices.iter_mut().find(|choice| choice.layer.is_none() && choice.key.clip == clip && project.tracks.get(choice.key.track).is_some_and(|track| track.origin.0 == Some(engine::TrackRef::Audio(audio)))),
+                _ => return Err(AgentError::new("invalid_params", "a slot is {layer} or {audio_track, clip}")),
+            };
+            let Some(choice) = found else {
+                let (mut error, what) = match mark.layer {
+                    Some(layer) => (json!({"layer": layer}), format!("layer {layer} cannot be a slot: it is not a layer of one media or text clip")),
+                    None => (json!({"audio_track": mark.audio_track, "clip": mark.clip}), format!("clip {:?} of sound track {:?} cannot be a slot: no such clip", mark.clip, mark.audio_track)),
+                };
+                error["code"] = json!("not_slottable");
+                error["message"] = json!(what);
+                errors.push(error);
                 continue;
             };
             choice.marked = true;
@@ -253,17 +270,11 @@ pub fn save<H: AgentHost>(host: &mut H, request: &AgentRequest) -> Result<Pendin
     if marked == 0 {
         return Err(AgentError::new("no_slots", "no clip is marked as a slot; give slots"));
     }
-    let mut aspects = BTreeMap::new();
-    for choice in choices.iter().filter(|choice| choice.marked) {
-        if let Some(clip) = project.tracks.get(choice.key.track).and_then(|track| track.clips.get(choice.key.clip)) {
-            aspects.insert((choice.key.track, choice.key.clip), state.clip_aspect(clip));
-        }
-    }
     let revision = state.revision();
     let info = crate::template_save::TemplateInfo { name: name.to_owned(), description: description.clone().unwrap_or_default(), tags: crate::template_save::parse_tags(&tags.join(",")) };
     let out = out.as_deref().map(|out| template_out(out, *overwrite)).transpose()?;
     // `out` is filled in by the host once it is known.
-    let request = crate::template_save::SaveRequest { project, paths, info, choices, aspects, out: PathBuf::new(), user_root, work: std::env::temp_dir().join("gpufx-template-save"), preview: true };
+    let request = crate::template_save::SaveRequest { project, paths, info, choices, out: PathBuf::new(), user_root, work: std::env::temp_dir().join("gpufx-template-save"), preview: true };
     let outcome = host.save_template(request, out)?;
     Ok(PendingTemplate { outcome, slots: marked, errors, revision })
 }

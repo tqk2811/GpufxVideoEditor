@@ -260,10 +260,10 @@ pub(crate) mod tests {
         let mut empty = filled.clone();
         empty.source.clear();
         empty.start = Time::from_ticks(9000);
-        empty.slot = Some(engine::ClipSlot { index: 3, kind: engine::SlotKind::Media, label_key: Some("intro".to_owned()), aspect: None });
+        empty.slot = Some(engine::ClipSlot { index: 3, kind: engine::SlotKind::Media, label_key: Some("intro".to_owned()) });
         let mut full = filled;
         full.start = Time::from_ticks(18000);
-        full.slot = Some(engine::ClipSlot { index: 4, kind: engine::SlotKind::Video, label_key: None, aspect: None });
+        full.slot = Some(engine::ClipSlot { index: 4, kind: engine::SlotKind::Video, label_key: None });
         project.tracks[0].clips.extend([empty, full]);
         project
     }
@@ -276,7 +276,7 @@ pub(crate) mod tests {
         assert!(empty_slot_list(&with_slot).is_empty());
         let clip = &mut with_slot.tracks[0].clips[0];
         clip.source.clear();
-        clip.slot = Some(engine::ClipSlot { index: 1, kind: engine::SlotKind::Video, label_key: None, aspect: None });
+        clip.slot = Some(engine::ClipSlot { index: 1, kind: engine::SlotKind::Video, label_key: None });
         assert_eq!(finished_status(finished, Path::new("o.mp4"), &with_slot), crate::editor::Status::Warning(Message::ExportLeftEmptySlots { count: 1, path: "o.mp4".to_owned() }));
         let listed = empty_slot_list(&project_with_empty_slot());
         assert_eq!(listed, vec![EmptySlot { index: 3, label_key: Some("intro".to_owned()), track: 0, clip: 1, start: Time::from_ticks(9000), duration: Time::from_ticks(9000) }], "a filled slot is not listed");

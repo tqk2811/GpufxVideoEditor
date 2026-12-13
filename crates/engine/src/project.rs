@@ -433,7 +433,9 @@ impl SlotKind {
 /// The most slots a template may number.
 pub const MAX_SLOT_INDEX: u32 = 999;
 
-/// A slot of a template on a clip. Clips of one `index` share one media.
+/// A slot of a template: on a layer for a picture or text slot (its shape is the layer's frame,
+/// `docs/designs/TemplateRules-vi.md`), on a clip of a sound track for an audio slot. Slots of one
+/// `index` share one media.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClipSlot {
@@ -443,10 +445,6 @@ pub struct ClipSlot {
     /// The key of its label in the template's manifest and language files. Left out when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label_key: Option<String>,
-    /// Width over height of the media the slot was made with, which the placeholder keeps. Absent:
-    /// the shape of the output frame.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aspect: Option<f64>,
 }
 
 impl ClipSlot {
@@ -457,9 +455,6 @@ impl ClipSlot {
         }
         if self.label_key.as_deref().is_some_and(|key| key.trim().is_empty()) {
             return Some("label_key is empty".to_owned());
-        }
-        if self.aspect.is_some_and(|aspect| !(aspect.is_finite() && CENSOR_ASPECT_RANGE.contains(&aspect))) {
-            return Some(format!("aspect {:?} not from {} to {}", self.aspect, CENSOR_ASPECT_RANGE.start(), CENSOR_ASPECT_RANGE.end()));
         }
         None
     }
@@ -1403,12 +1398,6 @@ impl ClipCrop {
     /// The smallest side of a crop, in parts of the box.
     pub const MIN_SIZE: f64 = 0.001;
 
-    /// The crop that leaves `area` (in parts of the frame) of a clip whose box is `placed`, or
-    /// `None` when `placed` has no size.
-    pub fn of_area(area: PlacedRect, placed: PlacedRect) -> Option<Self> {
-        (placed.width > 0.0 && placed.height > 0.0).then(|| Self { x: (area.x - placed.x) / placed.width, y: (area.y - placed.y) / placed.height, width: area.width / placed.width, height: area.height / placed.height })
-    }
-
     /// Whether every number is finite, the sides are at least [`Self::MIN_SIZE`] and the edges lie
     /// within [`MAX_PLACEMENT_OFFSET`] of the box.
     pub fn is_valid(self) -> bool {
@@ -1821,14 +1810,20 @@ impl Project {
     /// flat edits, sound mix) and the layer model (file, schedule and render of the picture),
     /// layer model phase 2, until phases 4-6 move the editor onto the layer model.
     ///
-    /// A view read from a file and not edited since gives the layer project it was read from,
-    /// whole (groups, skew, layer effects… which the view leaves out). Any other view is turned
-    /// into a layer project by [`crate::layer::LayerProject::from_flat`]; an edited view of a
-    /// file loses what the view left out (backlog, layer model phases 4-6).
+    /// A view read from a file (or made by [`crate::layer::LayerProject::view`]) and not edited
+    /// since gives the layer project it came from, whole (groups, skew, layer effects… which the
+    /// view leaves out). An edited view of one gives that layer project with the edit written onto
+    /// it ([`crate::layer::LayerProject::apply_flat`]), so a flat change such as making the sources
+    /// of a saved or a template project relative keeps the layers. Any other view, or an edit
+    /// `apply_flat` refuses, is turned into a layer project by
+    /// [`crate::layer::LayerProject::from_flat`], which loses what the view left out.
     pub fn layer_project(&self) -> std::borrow::Cow<'_, crate::layer::LayerProject> {
         if let Some(origin) = &self.layer_origin.0 {
             if origin.0 == *self {
                 return std::borrow::Cow::Borrowed(&origin.1);
+            }
+            if let Ok(layers) = origin.1.apply_flat(&origin.0, self) {
+                return std::borrow::Cow::Owned(layers);
             }
         }
         std::borrow::Cow::Owned(crate::layer::LayerProject::from_flat(self))

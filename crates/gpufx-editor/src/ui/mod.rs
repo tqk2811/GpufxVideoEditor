@@ -20,7 +20,7 @@ mod text_inspector;
 mod text_layers;
 mod player;
 mod recovery_dialog;
-mod slot_overlay;
+pub mod slot_overlay;
 pub mod template_apply;
 pub mod template_save;
 pub mod theme;

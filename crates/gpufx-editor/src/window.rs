@@ -1745,18 +1745,11 @@ impl Session {
         let out = crate::template_save::with_template_extension(out);
         let project = self.state.project().clone();
         let dialog = &self.state.ui.template_save;
-        let mut aspects = std::collections::BTreeMap::new();
-        for choice in dialog.choices.iter().filter(|choice| choice.marked) {
-            if let Some(clip) = project.tracks.get(choice.key.track).and_then(|track| track.clips.get(choice.key.clip)) {
-                aspects.insert((choice.key.track, choice.key.clip), self.state.clip_aspect(clip));
-            }
-        }
         let request = crate::template_save::SaveRequest {
             paths: Arc::new(project_paths(self.state.project_file(), project.template.as_deref(), &self.package_roots)),
             project: project.clone(),
             info: crate::template_save::TemplateInfo { name: dialog.name.trim().to_owned(), description: dialog.description.clone(), tags: crate::template_save::parse_tags(&dialog.tags) },
             choices: dialog.choices.clone(),
-            aspects,
             out,
             work: std::env::temp_dir().join("gpufx-template-save"),
             user_root: Some(user_root),

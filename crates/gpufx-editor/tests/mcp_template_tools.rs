@@ -71,7 +71,10 @@ fn template_apply_fills_every_slot_and_leaves_an_unsaved_project() {
     let clips = &project.tracks[0].clips;
     assert_eq!((Path::new(&clips[0].source), Path::new(&clips[2].source)), (Path::new(&video), Path::new(&video)));
     assert_eq!(Path::new(&clips[1].source), picture.as_path());
-    assert!(clips[1].placement.is_some(), "the picture fills the slot's box");
+    let layer = clips[1].origin.0.expect("a clip of a layer").0;
+    let layers = project.layer_project();
+    let filled = engine::layer_edit::find_layer(&layers, layer).unwrap();
+    assert_eq!(filled.clips[0].content.fit, engine::layer::ContentFit::Cover, "the picture fills the frame of the slot's layer");
     assert!(project.tracks[1].clips[0].source.ends_with("song.mp3"), "the music of the template stays");
     let status = call_ok(&mut session, "session_status", json!({}));
     assert_eq!(status["dirty"], json!(true), "{status}");
@@ -93,7 +96,9 @@ fn template_save_installs_a_template_that_lists_and_applies() {
     let out = root.join("saved/made");
     assert_eq!(call_err(&mut session, "template_save", json!({"name": "Made", "expected_revision": revision + 1})).code, "stale_revision");
     assert_eq!(call_err(&mut session, "template_save", json!({"name": "Made", "slots": []})).code, "no_slots");
-    let saved = call_ok(&mut session, "template_save", json!({"name": "Made Here", "description": "From MCP", "tags": ["mcp", "test"], "out": out, "expected_revision": revision, "slots": [{"track": 0, "clip": 0, "label": "First"}, {"track": 0, "clip": 1}, {"track": 0, "clip": 2}, {"track": 7, "clip": 0}]}));
+    let layers: Vec<u64> = project_of(&mut session).tracks[0].clips.iter().map(|clip| clip.origin.0.expect("a clip of a layer").0 .0).collect();
+    assert_eq!(call_err(&mut session, "template_save", json!({"name": "Made", "slots": [{"layer": layers[0], "audio_track": 0}]})).code, "invalid_params");
+    let saved = call_ok(&mut session, "template_save", json!({"name": "Made Here", "description": "From MCP", "tags": ["mcp", "test"], "out": out, "expected_revision": revision, "slots": [{"layer": layers[0], "label": "First"}, {"layer": layers[1]}, {"layer": layers[2]}, {"layer": 9999}]}));
     assert_eq!((saved["id"].as_str(), saved["slots"].as_u64(), saved["installed"].as_bool()), (Some("made-here"), Some(2), Some(true)), "{saved}");
     assert!(saved["path"].as_str().unwrap().ends_with("made.zip.gpufxpack") && Path::new(saved["path"].as_str().unwrap()).is_file(), "{saved}");
     let codes: Vec<&str> = saved["errors"].as_array().unwrap().iter().map(|error| error["code"].as_str().unwrap()).collect();

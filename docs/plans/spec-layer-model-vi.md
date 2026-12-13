@@ -261,6 +261,7 @@ Lỗi: mọi bước trả `RenderError` có layer id, clip và lý do; không �
 - Ô chờ là layer (quyết định 10): `slot` nằm trên layer, `aspect` của ô = `frame.aspect`. Áp media: clip nội dung `fit: cover` lấp khung, không cần tính placement/crop (`fill_placement` [template_apply.rs:154](../../crates/gpufx-editor/src/template_apply.rs#L154), `slot_crop` [template_apply.rs:173](../../crates/gpufx-editor/src/template_apply.rs#L173) bỏ).
 - Lưu template (`template_project` [template_save.rs:125](../../crates/gpufx-editor/src/template_save.rs#L125), `slot_choices` [template_save.rs:61](../../crates/gpufx-editor/src/template_save.rs#L61)): chọn layer làm ô thay vì clip. Nhiều layer cùng `index` dùng chung media như hiện nay. Khung chờ vẽ theo khung layer ([template_save.rs:314](../../crates/gpufx-editor/src/template_save.rs#L314), `slot_overlay.rs`).
 - Cập nhật [spec-template-vi.md](spec-template-vi.md) mục "Ô chờ". Template đã làm trên version 1 phải làm lại (quyết định 8).
+- Đã làm ở giai đoạn 7; luật trong code ghi ở [TemplateRules-vi.md](../designs/TemplateRules-vi.md).
 
 ### Test
 
@@ -372,3 +373,13 @@ Lựa chọn tạm của giai đoạn 5 (tạm, chờ user duyệt), chi tiết 
 - Dán thuộc tính trên layer: nhóm Animation chỉ còn animation vào/ra/lặp (keyframe và path là của nhóm "Chuyển động layer"); dòng trạng thái liệt kê 4 mục bỏ qua đầu rồi "+n". (tạm, chờ user duyệt)
 - Overlay: khung chưa tính follow/lock; lăn chuột trên khung zoom nội dung mỗi nấc 1.1 lần, mỗi nấc một bước undo; phần nội dung bị cắt chỉ tô mờ hình, không vẽ điểm ảnh. Overlay censor/tracking chưa qua khung layer. (tạm, chờ user duyệt)
 - Khoảng trống render của giai đoạn 2 (quyết định 23, 24, chữ sắc theo scale, adjustment trong khung) chưa làm ở giai đoạn 5; các test liên quan vẫn `#[ignore]`. (tạm, chờ user duyệt)
+
+Lựa chọn tạm của giai đoạn 7 (tạm, chờ user duyệt), chi tiết ở [TemplateRules-vi.md](../designs/TemplateRules-vi.md):
+
+- Ô hình/chữ chỉ cho layer một clip; layer nhiều clip (phụ đề, layer đã cắt) và nhóm không làm ô được. (tạm, chờ user duyệt)
+- Áp media chỉ đổi nguồn và đặt `fit: cover`, giữ pan/zoom/xoay/crop nội dung của template. (tạm, chờ user duyệt)
+- Hộp thoại "Lưu làm template" và `slot_choices` vẫn đọc khung nhìn phẳng (một dòng mỗi layer một clip), slot ghi lên layer qua `apply_flat`. (tạm, chờ user duyệt)
+- `Project::layer_project` của khung nhìn đã sửa đi qua `LayerProject::apply_flat` (giữ layer khi đổi nguồn tương đối/tuyệt đối lúc lưu/nạp), rơi về `from_flat` khi bị từ chối. (tạm, chờ user duyệt)
+- MCP `template_save` nhận `slots: [{layer, index?, label?} | {audio_track, clip, index?, label?}]`; ghi lẫn hai dạng là `invalid_params`. (tạm, chờ user duyệt)
+- Khung chờ ở ảnh xem trước của gói tô hộp đứng thẳng bao quanh khung layer (khung xoay thì to hơn khung). (tạm, chờ user duyệt)
+- Template mẫu: các cảnh, ô collage và adjustment lấp lánh gom vào một nhóm bằng khung xuất để adjustment vẫn tác động mọi thứ bên dưới (quyết định 5). (tạm, chờ user duyệt)

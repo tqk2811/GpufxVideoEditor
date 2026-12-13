@@ -4,9 +4,11 @@
 //! `<name>.zip.gpufxpack` written through a temporary file, then installed in the user's root. No
 //! window here; the dialog is [`crate::ui::template_save`].
 //!
-//! A slot keeps everything of its clip (place, effects, keyframes, animation, transitions, crop)
-//! but its media: a `video`/`image`/`media` slot loses its source, an `audio` slot keeps its media
-//! as the default, a `text` slot keeps its words.
+//! A picture or text slot is a layer of one clip (layer model, decision 10): the slot goes on the
+//! layer, whose frame is the box of the slot, and keeps everything of it (frame, motion, effects,
+//! keyframes, animation, transitions) but its media: a `video`/`image`/`media` slot loses its
+//! source, a `text` slot keeps its words. An `audio` slot is a clip of a sound track and keeps its
+//! media as the default. See `docs/designs/TemplateRules-vi.md`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,7 +18,8 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
 use d3d12_backend::{is_asset_source, ProjectPaths, TemplateManifest, TEMPLATE_FORMAT, TEMPLATE_TYPE};
-use engine::{ClipKey, ClipSlot, PlacedRect, Project, SlotKind, Time, TrackKind};
+use engine::layer::LayerId;
+use engine::{ClipKey, ClipSlot, Project, SlotKind, Time, TrackKind};
 
 use crate::asset_install::MANIFEST;
 use crate::package_import::ImportOutcome;
@@ -40,10 +43,13 @@ pub fn with_template_extension(path: PathBuf) -> PathBuf {
     path.with_file_name(format!("{stem}{TEMPLATE_EXTENSION}"))
 }
 
-/// A clip the dialog offers as a slot, and what the user made of it.
+/// A layer (or a sound clip) the dialog offers as a slot, and what the user made of it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlotChoice {
+    /// The clip in the flat view: the one clip of the layer, or the sound clip.
     pub key: ClipKey,
+    /// The layer that becomes the slot; `None` for a sound clip.
+    pub layer: Option<LayerId>,
     pub kind: SlotKind,
     /// Becomes a slot.
     pub marked: bool,
@@ -53,19 +59,27 @@ pub struct SlotChoice {
     pub label: String,
 }
 
-/// The clips of `project` that can become slots, in
-/// timeline order: media clips of video and sticker tracks (`media`), clips of audio tracks
-/// (`audio`) and text clips (`text`). Marked at first: a clip that already is a slot (keeping its
+/// The layers and sound clips of `project` that can become slots, in timeline order: layers of
+/// one media clip (`media`), layers of one text clip (`text`) and clips of audio tracks (`audio`).
+/// A layer of several clips (a subtitle, a layer of cut clips) or a group is no slot. Marked at first: a clip that already is a slot (keeping its
 /// number, kind and label), and a picture the user brought in (a file, not a pack's `asset:`).
 /// Clips playing one file share a number; numbers run from 1 in the order the files first show.
 pub fn slot_choices(project: &Project, english_label: impl Fn(&ClipSlot) -> Option<String>) -> Vec<SlotChoice> {
+    let layers = project.layer_project();
     let mut found: Vec<(Time, SlotChoice, Option<String>)> = Vec::new();
     for (t, track) in project.tracks.iter().enumerate() {
         for (c, clip) in track.clips.iter().enumerate() {
             let key = ClipKey { track: t, clip: c };
+            let layer = match clip.origin.0 {
+                Some((id, _)) if track.kind != TrackKind::Audio => match engine::layer_edit::find_layer(&layers, id) {
+                    Some(layer) if layer.clips.len() == 1 => Some(id),
+                    _ => continue,
+                },
+                _ => None,
+            };
             if let Some(slot) = &clip.slot {
                 let label = english_label(slot).unwrap_or_default();
-                found.push((clip.start, SlotChoice { key, kind: slot.kind, marked: true, index: slot.index, label }, None));
+                found.push((clip.start, SlotChoice { key, layer, kind: slot.kind, marked: true, index: slot.index, label }, None));
                 continue;
             }
             let (kind, marked) = if clip.is_text() {
@@ -80,7 +94,7 @@ pub fn slot_choices(project: &Project, english_label: impl Fn(&ClipSlot) -> Opti
                 continue;
             };
             let shared = (kind != SlotKind::Text).then(|| clip.source.to_lowercase());
-            found.push((clip.start, SlotChoice { key, kind, marked, index: 0, label: String::new() }, shared));
+            found.push((clip.start, SlotChoice { key, layer, kind, marked, index: 0, label: String::new() }, shared));
         }
     }
     found.sort_by_key(|(start, choice, _)| (*start, choice.key.track, choice.key.clip));
@@ -118,11 +132,12 @@ pub fn label_key(index: u32) -> String {
     format!("slot{index}")
 }
 
-/// `project` with the marked choices made slots: a picture slot loses its media and keeps the shape
-/// of it (`aspect_of`, width over height) so its placeholder and the media given later fill the same
-/// box; an audio slot keeps its media; a text slot its words. The template's own id is dropped: the
+/// `project` with the marked choices made slots: a picture slot loses its media (the frame of its
+/// layer is the box the media given later fills, [`crate::template_apply::apply`]); an audio slot
+/// keeps its media; a text slot its words. The slot of a picture or text choice goes on its layer
+/// (through the flat view, [`Project::layer_project`]). The template's own id is dropped: the
 /// project made from it gets the id of the new template when it is opened.
-pub fn template_project(project: &Project, choices: &[SlotChoice], aspect_of: impl Fn(ClipKey) -> Option<f64>) -> Result<Project, String> {
+pub fn template_project(project: &Project, choices: &[SlotChoice]) -> Result<Project, String> {
     let mut made = project.clone();
     made.template = None;
     for choice in choices {
@@ -135,9 +150,8 @@ pub fn template_project(project: &Project, choices: &[SlotChoice], aspect_of: im
             return Err(format!("slot number {} is not from 1 to {}", choice.index, engine::MAX_SLOT_INDEX));
         }
         let label = choice.label.trim();
-        let mut slot = ClipSlot { index: choice.index, kind: choice.kind, label_key: (!label.is_empty()).then(|| label_key(choice.index)), aspect: None };
+        let slot = ClipSlot { index: choice.index, kind: choice.kind, label_key: (!label.is_empty()).then(|| label_key(choice.index)) };
         if matches!(choice.kind, SlotKind::Video | SlotKind::Image | SlotKind::Media) {
-            slot.aspect = clip.slot.as_ref().and_then(|old| old.aspect).or_else(|| aspect_of(choice.key)).filter(|aspect| aspect.is_finite() && *aspect > 0.0);
             clip.source.clear();
             clip.source_in = Time::ZERO;
         }
@@ -310,16 +324,15 @@ fn collect_files(folder: &Path, prefix: &str, found: &mut Vec<(String, PathBuf)>
 }
 
 /// Draws the placeholder of every empty slot showing at `time` on `rgba` (`width` x `height`): a
-/// dark box where the clip rests, with its number, as the preview shows it.
+/// dark box over the frame of the slot's layer at `time` (the upright box around it when the
+/// frame is turned), with its number, as the preview shows it.
 pub fn draw_placeholders(rgba: &mut [u8], width: u32, height: u32, project: &Project, time: Time) {
-    let output_aspect = project.output_aspect();
-    for track in project.tracks.iter().filter(|track| !track.hidden && !track.is_audio()) {
-        for clip in track.clips.iter().filter(|clip| clip.is_empty_slot() && clip.start <= time && clip.end().is_some_and(|end| time < end)) {
-            let Some(slot) = &clip.slot else { continue };
-            let area = PlacedRect::of(clip.placement, output_aspect, slot.aspect.unwrap_or(output_aspect));
+    for (index, corners) in crate::ui::slot_overlay::placeholders(project, time) {
+        {
+            let [x0, y0, x1, y1] = crate::ui::slot_overlay::bounds(&corners);
             let to_x = |v: f64| (v * f64::from(width)).round().clamp(0.0, f64::from(width)) as u32;
             let to_y = |v: f64| (v * f64::from(height)).round().clamp(0.0, f64::from(height)) as u32;
-            let (left, top, right, bottom) = (to_x(area.x), to_y(area.y), to_x(area.x + area.width), to_y(area.y + area.height));
+            let (left, top, right, bottom) = (to_x(x0), to_y(y0), to_x(x1), to_y(y1));
             if right <= left || bottom <= top {
                 continue;
             }
@@ -330,7 +343,7 @@ pub fn draw_placeholders(rgba: &mut [u8], width: u32, height: u32, project: &Pro
                     put(rgba, width, x, y, if edge { [160, 160, 160] } else { [24, 24, 24] });
                 }
             }
-            draw_number(rgba, width, height, slot.index, (left + right) / 2, (top + bottom) / 2, ((bottom - top).min(right - left) / 4).max(5));
+            draw_number(rgba, width, height, index, (left + right) / 2, (top + bottom) / 2, ((bottom - top).min(right - left) / 4).max(5));
         }
     }
 }
@@ -443,8 +456,6 @@ pub struct SaveRequest {
     pub paths: Arc<ProjectPaths>,
     pub info: TemplateInfo,
     pub choices: Vec<SlotChoice>,
-    /// The shape of each marked picture clip, width over height.
-    pub aspects: BTreeMap<(usize, usize), f64>,
     /// Where the `.zip.gpufxpack` goes.
     pub out: PathBuf,
     /// The user's root, where the template is installed; `None` leaves it uninstalled.
@@ -469,7 +480,7 @@ pub struct SaveOutcome {
 /// Saves `request.project` as a template: the slots made, the folder built, zipped to
 /// `request.out` and installed (replacing an installed template of the same id).
 pub fn save_template(request: &SaveRequest) -> Result<SaveOutcome, String> {
-    let project = template_project(&request.project, &request.choices, |key| request.aspects.get(&(key.track, key.clip)).copied())?;
+    let project = template_project(&request.project, &request.choices)?;
     let (preview, cpu_preview) = if request.preview {
         let preview = render_preview(&project, request.paths.clone())?;
         (Some(preview.webp), preview.cpu)
@@ -587,15 +598,12 @@ mod tests {
         choices[0].label = "Opening".to_owned();
         // The song becomes an audio slot and keeps its media.
         choices[2].marked = true;
-        let mut aspects = BTreeMap::new();
-        aspects.insert((1, 0), 1.0);
         let user_root = dir.join("user");
         let request = SaveRequest {
             project: source.clone(),
             paths: Arc::new(ProjectPaths::new(&dir.join("in/project.json"), Vec::new())),
             info: TemplateInfo { name: "My Vlog!".to_owned(), description: "A test".to_owned(), tags: parse_tags("vlog, , Vlog, fun") },
             choices,
-            aspects,
             out: dir.join("out/my-vlog.zip.gpufxpack"),
             user_root: Some(user_root.clone()),
             work: dir.join("work"),
@@ -618,7 +626,13 @@ mod tests {
         let summary: Vec<(u32, SlotKind)> = slots.iter().map(|slot| (slot.slot.index, slot.slot.kind)).collect();
         assert_eq!(summary, vec![(1, SlotKind::Media), (2, SlotKind::Media), (3, SlotKind::Audio), (4, SlotKind::Media)]);
         let corner = &template.project.tracks[1].clips[0];
-        assert!(corner.is_empty_slot() && corner.slot.as_ref().unwrap().aspect == Some(1.0) && corner.placement == source.tracks[1].clips[0].placement);
+        assert!(corner.is_empty_slot() && corner.placement == source.tracks[1].clips[0].placement, "{corner:?}");
+        // The slot is on the layer of the corner picture, which keeps its frame.
+        let layers = template.project.layer_project();
+        let saved = layers.tracks[1].layers.iter().find(|layer| layer.slot.as_ref().is_some_and(|slot| slot.index == 2)).expect("slot 2 is a layer");
+        let before = source.layer_project();
+        assert_eq!(saved.frame, before.tracks[1].layers[0].frame, "the frame is the box of the slot");
+        assert!(saved.clips.iter().all(|held| held.clip.slot.is_none()), "no slot on the clip");
         assert!(template.project.tracks[2].clips[0].source.ends_with("song.mp3") && Path::new(&template.project.tracks[2].clips[0].source).is_file(), "the song plays from the template");
 
         let mut fills = crate::template_apply::preset_fills(&slots);
@@ -627,9 +641,61 @@ mod tests {
         let made = apply(&template.project, &fills);
         let corner = &made.tracks[1].clips[0];
         assert!(corner.source.ends_with("mine.png"));
-        assert!(corner.crop.is_some(), "the picture is cut to the corner box");
+        let filled = made.layer_project();
+        assert_eq!(filled.tracks[1].layers[0].clips[0].content.fit, engine::layer::ContentFit::Cover, "the picture covers the corner frame, cut by it");
+        assert_eq!(filled.tracks[1].layers[0].frame, before.tracks[1].layers[0].frame);
         assert!(made.tracks[0].clips[0].is_empty_slot(), "a slot left empty stays empty");
         assert_eq!(made.template.as_deref(), Some("my-vlog"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A slot layer inside a group, with a frame and a moving position of its own: saved as a
+    /// template, read back and filled, it stays a layer of that group with that frame and motion,
+    /// the slot on the layer and the media covering the frame.
+    #[test]
+    fn a_slot_layer_in_a_group_keeps_its_frame_through_save_and_apply() {
+        use engine::layer::{ContentFit, LayerKind, LayerProject, LayerProperty};
+        use engine::layer_edit::{add_clip_layer, find_layer, group_layers, walk_mut};
+        let dir = scratch("layer-round-trip");
+        let a = write(&dir.join("in/a.mp4"), b"video a");
+        let b = write(&dir.join("in/b.png"), b"picture");
+        let empty = LayerProject { version: engine::SUPPORTED_VERSION, output: Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default(), engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let (p, back) = add_clip_layer(&empty, LayerKind::Video, None, 0, clip(&a, 0, 180_000), None).unwrap();
+        let (mut p, cell) = add_clip_layer(&p, LayerKind::Sticker, None, 1, clip(&b, 0, 180_000), Some(1.0)).unwrap();
+        {
+            let layer = walk_mut(&mut p.tracks, cell).unwrap();
+            layer.frame.width = 0.4;
+            layer.frame.aspect = Some(0.75);
+            layer.motion.x = 0.3;
+            let key = |at: i64, value: f64| engine::Keyframe { at: Time::from_ticks(at), value, easing: Default::default() };
+            layer.motion.keyframes.insert(LayerProperty::Y, vec![key(0, 0.3), key(90_000, 0.7)]);
+        }
+        let (p, group) = group_layers(&p, &[back, cell]).unwrap();
+        let view = p.view();
+        let choices = slot_choices(&view, |_| None);
+        let marked: Vec<Option<engine::layer::LayerId>> = choices.iter().filter(|choice| choice.marked).map(|choice| choice.layer).collect();
+        assert_eq!(marked, [Some(back), Some(cell)], "both layers are offered as slots, by layer");
+        let made = template_project(&view, &choices).unwrap();
+
+        let read = Project::from_json(&made.to_json()).unwrap();
+        let layers = read.layer_project();
+        let saved = find_layer(&layers, cell).expect("the layer keeps its id");
+        let before = find_layer(&p, cell).unwrap();
+        assert_eq!((&saved.frame, &saved.motion), (&before.frame, &before.motion), "the frame is the box of the slot");
+        assert_eq!(saved.slot.as_ref().map(|slot| slot.index), Some(2));
+        assert!(saved.clips[0].clip.source.is_empty() && saved.clips[0].clip.slot.is_none());
+        assert!(find_layer(&layers, group).is_some_and(|layer| layer.is_group() && layer.tracks.iter().any(|track| track.layers.iter().any(|layer| layer.id == cell))), "still in its group");
+        assert!(crate::ui::slot_overlay::placeholders(&read, Time::ZERO).iter().any(|(index, _)| *index == 2), "the placeholder of the cell shows");
+
+        let mut fills = BTreeMap::new();
+        fills.insert(2, SlotFill::Media(MediaChoice { path: dir.join("mine.mp4"), facts: MediaFacts { image: false, has_video: true, has_audio: true, aspect: Some(16.0 / 9.0) } }));
+        let filled = crate::template_apply::apply_layers(&layers, &fills);
+        let cell_layer = find_layer(&filled, cell).unwrap();
+        assert_eq!((&cell_layer.frame, &cell_layer.motion), (&before.frame, &before.motion));
+        assert!(cell_layer.clips[0].clip.source.ends_with("mine.mp4"));
+        assert_eq!(cell_layer.clips[0].content.fit, ContentFit::Cover);
+        assert!(find_layer(&filled, back).unwrap().clips[0].clip.source.is_empty(), "slot 1 got nothing");
+        assert!(engine::layer::validate_layers(&filled).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -642,7 +708,7 @@ mod tests {
         let dir = scratch("preview");
         let mut choices = slot_choices(&project(&dir), |_| None);
         choices.iter_mut().for_each(|choice| choice.marked = choice.kind != SlotKind::Audio);
-        let mut made = template_project(&project(&dir), &choices, |_| None).unwrap();
+        let mut made = template_project(&project(&dir), &choices).unwrap();
         made.tracks.truncate(2);
         made.output.audio = None;
         let preview = render_preview(&made, Arc::new(ProjectPaths::new(&dir.join("t.json"), crate::project_file::package_roots()))).unwrap();
@@ -656,7 +722,7 @@ mod tests {
         let dir = scratch("preview-cpu");
         let mut choices = slot_choices(&project(&dir), |_| None);
         choices.iter_mut().for_each(|choice| choice.marked = choice.kind != SlotKind::Audio);
-        let mut made = template_project(&project(&dir), &choices, |_| None).unwrap();
+        let mut made = template_project(&project(&dir), &choices).unwrap();
         made.tracks.truncate(2);
         made.output.audio = None;
         let gpu = d3d12_backend::Gpu::create_software().expect("WARP comes with Windows");
@@ -671,7 +737,7 @@ mod tests {
         let dir = scratch("placeholders");
         let mut choices = slot_choices(&project(&dir), |_| None);
         choices.iter_mut().for_each(|choice| choice.marked = choice.kind != SlotKind::Audio);
-        let mut made = template_project(&project(&dir), &choices, |_| None).unwrap();
+        let mut made = template_project(&project(&dir), &choices).unwrap();
         made.output.width = 90;
         made.output.height = 160;
         let mut rgba = vec![0; 90 * 160 * 4];
