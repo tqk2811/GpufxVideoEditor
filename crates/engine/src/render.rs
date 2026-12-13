@@ -20,7 +20,7 @@ use crate::tracking::{follow_region, RegionBox};
 use std::borrow::Cow;
 use crate::schedule::{frame_count, frame_time, ClipClock, LayerContent, Progress, SourceSample};
 use crate::layer::{Layer, Track};
-use crate::layer_render::{content_placement, frame_map, layer_place, track_show, LayerScene, PictureLayout, TrackShow};
+use crate::layer_render::{content_placement, frame_map, is_unit, layer_place, natural_zoom, track_show, LayerScene, PictureLayout, TrackShow};
 use crate::tracker::homography::Homography;
 use std::sync::Arc;
 use crate::time::Time;
@@ -134,8 +134,9 @@ pub trait Compositor {
     }
 
     /// Runs `effects` on `base`, the picture of the tracks below an adjustment clip, and returns
-    /// that picture mixed with `base` by the opacity of `transform` (placed as `transform` says, so a
-    /// clip with no placement covers the frame), as a new image; the caller still releases `base`.
+    /// that picture mixed with `base` by the opacity of `transform`, as a new image; the caller still
+    /// releases `base`. A [`PictureLayout::Quad`] in `transform` limits the change to that quad (the
+    /// frame of the adjustment layer, in the 0..1 space of `base`); without one it covers `base`.
     /// `base` may be the image of [`Compositor::blank`]. The default refuses, for a backend without
     /// adjustment clips.
     #[allow(clippy::too_many_arguments)]
@@ -501,8 +502,8 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
     }
 
     /// A censor or adjustment layer: changes `canvas`, what is below it in its group, inside the
-    /// frame of the layer for a censor and over the whole group for an adjustment (tạm, chờ user
-    /// duyệt). Outside any group, or over nothing, it changes nothing.
+    /// frame of the layer (spec, "Render" step 3). Outside any group, or over nothing, it changes
+    /// nothing.
     #[allow(clippy::too_many_arguments)]
     fn effect_layer(&mut self, layer: &'s Layer, sample: SourceSample<'s>, at: Time, canvas: Option<C::Image>, parent: [f64; 2], to_output: &Homography, in_group: bool) -> Result<Option<C::Image>, RenderError> {
         let Some(base) = canvas.filter(|_| in_group) else { return Ok(canvas) };
@@ -525,7 +526,10 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
             self.used.push(key);
             let own = regions_now(self.scene.flat(), &sample, effects_at(sample.effects, sample.offset), self.at.time);
             let added = animation_effects(&sample.model.animation, sample.clock, self.scene.project().output.frame_rate);
-            let transform = ClipTransform { opacity, ..ClipTransform::default() };
+            // An adjustment as large as the canvas changes all of it; a smaller frame limits the
+            // change to the frame (the backend mixes it in through the quad).
+            let layout = (!is_unit(&place.corners)).then_some(PictureLayout::Quad(place.corners));
+            let transform = ClipTransform { opacity, layout, ..ClipTransform::default() };
             let (compositor, at) = (&mut *self.compositor, self.at);
             with_preset_fallback(&own, added, |effects| compositor.adjust(key, base, effects, transform, sample.clock, at))
         })();
@@ -550,7 +554,7 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
                 LayerContent::Transition { from, .. } => from.clip,
             };
             place.corners = self.scene.tracked_corners(layer, Some(shown), place.corners, to_output, self.at.time)?;
-            Some(self.clips(layer, content, place.frame)?)
+            Some(self.clips(layer, content, place.frame, parent[1])?)
         };
         let Some(content) = content else { return Ok(None) };
         let effects = effects_at(&layer.effects, local);
@@ -569,13 +573,13 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
     }
 
     /// The clips `content` of `layer` (one, or two in a transition) laid in a frame of `frame`
-    /// pixels.
-    fn clips(&mut self, layer: &'s Layer, content: LayerContent<'s>, frame: [f64; 2]) -> Result<C::Image, RenderError> {
+    /// pixels, in a parent `parent_height` pixels high.
+    fn clips(&mut self, layer: &'s Layer, content: LayerContent<'s>, frame: [f64; 2], parent_height: f64) -> Result<C::Image, RenderError> {
         match content {
-            LayerContent::Clip(sample) => self.clip(layer, sample, frame),
+            LayerContent::Clip(sample) => self.clip(layer, sample, frame, parent_height),
             LayerContent::Transition { package, params, from, to, progress } => {
-                let first = self.clip(layer, from, frame)?;
-                let second = match self.clip(layer, to, frame) {
+                let first = self.clip(layer, from, frame, parent_height)?;
+                let second = match self.clip(layer, to, frame, parent_height) {
                     Ok(image) => image,
                     Err(e) => {
                         self.compositor.release(first);
@@ -590,11 +594,14 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
         }
     }
 
-    /// Clip `sample` of `layer` decoded and laid in a frame of `frame` pixels by its content.
-    fn clip(&mut self, layer: &'s Layer, mut sample: SourceSample<'s>, frame: [f64; 2]) -> Result<C::Image, RenderError> {
+    /// Clip `sample` of `layer` decoded and laid in a frame of `frame` pixels by its content, in a
+    /// parent `parent_height` pixels high. The text of a text layer with `auto_size` or of a
+    /// subtitle layer keeps its natural size in the frame ([`natural_zoom`]).
+    fn clip(&mut self, layer: &'s Layer, mut sample: SourceSample<'s>, frame: [f64; 2], parent_height: f64) -> Result<C::Image, RenderError> {
         let failed = |e: RenderError| RenderError(format!("layer {}, clip {}: {e}", layer.id, sample.clip));
         let held = layer.clips.get(sample.clip).ok_or_else(|| failed(RenderError("not in the layer".into())))?;
-        let (placement, opacity) = content_placement(layer, sample.clip, &held.content, sample.offset, frame)?;
+        let (mut placement, opacity) = content_placement(layer, sample.clip, &held.content, sample.offset, frame)?;
+        placement.zoom *= natural_zoom(layer, held.clip.text.as_ref(), &placement, parent_height);
         sample.transform.layout = Some(PictureLayout::Content(placement));
         sample.transform.opacity *= opacity;
         let key = layer_key(layer, sample.clip);
@@ -834,7 +841,11 @@ mod tests {
             let mut journal = self.journal.borrow_mut();
             journal.acquired += 1;
             let packages: Vec<&str> = effects.iter().map(|effect| effect.package.as_str()).collect();
-            journal.events.push(format!("f{} adjust {}:{} {packages:?} x{:.2}", at.index, key.track, key.clip, transform.opacity));
+            let quad = match transform.layout {
+                Some(PictureLayout::Quad(quad)) => format!(" in {:?}", quad[0]),
+                _ => String::new(),
+            };
+            journal.events.push(format!("f{} adjust {}:{} {packages:?} x{:.2}{quad}", at.index, key.track, key.clip, transform.opacity));
             Ok(journal.acquired)
         }
 
@@ -1209,7 +1220,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "layer model phase 2: text is drawn for its fitted width; drawing it sharp at the scale of its layer is not wired yet (backlog)"]
     fn new_text_or_width_reopens_but_opacity_does_not() {
         let (mut compositor, mut renderer, journal) = single_frame_rig();
         let base = Project::from_flat_json(TEXT).expect("valid json");
@@ -1227,7 +1237,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "layer model phase 2: text is drawn for its fitted width; drawing it sharp at the scale of its layer is not wired yet (backlog)"]
     fn moving_a_text_or_widening_it_within_a_step_keeps_its_decoder() {
         let (mut compositor, mut renderer, journal) = single_frame_rig();
         let mut placed = Project::from_flat_json(TEXT).expect("valid json");
@@ -1419,6 +1428,14 @@ mod tests {
         let at = |needle: &str| journal.events.iter().position(|event| event.starts_with(needle)).unwrap_or_else(|| panic!("{needle}: {:?}", journal.events));
         assert!(at("f1 clip 2:0") < at("f1 adjust") && at("f1 adjust") < at("f1 clip 4:0"), "{:?}", journal.events);
         assert_eq!(journal.acquired, journal.released, "every image is given back");
+    }
+
+    #[test]
+    fn an_adjustment_with_a_smaller_frame_changes_only_its_frame() {
+        let framed = ADJUSTMENT.replace(r#""kind":"sticker","start":100,"duration":100,"#, r#""kind":"sticker","start":100,"duration":100,"frame":{"width":0.5},"motion":{"x":0.25,"y":0.25},"#);
+        let journal = run_layers(&framed);
+        let adjusted: Vec<&String> = journal.events.iter().filter(|event| event.contains(" adjust ")).collect();
+        assert_eq!(adjusted, vec![&"f1 adjust 3:0 [\"invert\"] x0.50 in [0.0, 0.0]".to_owned()], "the top-left quarter: {:?}", journal.events);
     }
 
     /// A layer of the left half of the frame holding two clips with a transition between them.

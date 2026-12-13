@@ -16,14 +16,15 @@
 //! độ"); turns are done in pixels, so a frame that is not square does not shear.
 
 use crate::keyframe::{sample_keyframes, ClipTransform};
-use crate::layer::{ClipContent, ContentCrop, ContentFit, ContentProperty, Layer, LayerId, LayerKind, LayerProject, LayerProperty, Track};
-use crate::project::{Clip, Project, Track as FlatTrack};
+use crate::layer::{ClipContent, ContentCrop, ContentFit, ContentProperty, Layer, LayerClip, LayerId, LayerKind, LayerProject, LayerProperty, Track};
+use crate::project::{Clip, ClipPlacement, Project, TextContent, Track as FlatTrack};
 use crate::render::RenderError;
 use crate::schedule::{content_at, sample_at, transition_window, without_empty_slots, LayerContent, Progress};
 use crate::time::{Time, TICKS_PER_SECOND};
 use crate::tracker::homography::Homography;
 use crate::tracking::{Follow, FollowPose};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// The corners of the unit square: top-left, top-right, bottom-right, bottom-left.
 pub const UNIT_CORNERS: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
@@ -142,18 +143,99 @@ fn seconds(time: Time) -> f64 {
     time.ticks() as f64 / TICKS_PER_SECOND as f64
 }
 
+/// Measures the box of a text at scale 1: its width and height in parts of the height it is laid
+/// out for (a text of `size` 0.1 laid out for 1000 pixels is about 100 pixels high). `None` when it
+/// cannot be measured now. The backend that draws text gives it ([`set_text_measure`]).
+pub type TextMeasure = fn(&TextContent) -> Option<[f64; 2]>;
+
+static TEXT_MEASURE: OnceLock<TextMeasure> = OnceLock::new();
+
+/// Gives the engine the measure of text boxes, which the frame of a text layer with `auto_size`
+/// and the size of the text in a subtitle layer are read from. The first one given stays.
+pub fn set_text_measure(measure: TextMeasure) {
+    let _ = TEXT_MEASURE.set(measure);
+}
+
+/// The box of `text` at scale 1 laid out for a parent `parent_height` pixels high, in pixels, or
+/// `None` without a measure.
+pub fn text_box(text: &TextContent, parent_height: f64) -> Option<[f64; 2]> {
+    let [w, h] = TEXT_MEASURE.get()?(text)?;
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some([w * parent_height, h * parent_height])
+}
+
+/// Whether the clips of `layer` are drawn at the natural size of their text instead of fitted to
+/// the frame: a text layer with `auto_size` (its frame is the largest of the boxes, decision 23)
+/// and a subtitle layer (its frame is as wide as the output and as high as the lines of its
+/// style, decision 24).
+pub fn natural_text(layer: &Layer) -> bool {
+    (layer.kind == LayerKind::Text && layer.frame.auto_size) || layer.kind == LayerKind::Subtitle
+}
+
+/// The frame of a text layer with `auto_size` in a parent of `parent` pixels: the largest box of
+/// the texts of all its clips, grown by how far their preset animations scale them, plus the
+/// padding on each side (decision 23). The frame stays the same for the whole layer. Animations
+/// that move the text without scaling it are not counted (tạm, chờ user duyệt). `None` when no text
+/// can be measured.
+fn auto_frame(layer: &Layer, parent: [f64; 2]) -> Option<[f64; 2]> {
+    let boxes = layer.clips.iter().filter_map(|held| {
+        let text = held.clip.text.as_ref()?;
+        let [w, h] = text_box(text, parent[1])?;
+        let grow = crate::clip_animation::animation_max_scale(&held.clip.animation).max(1.0) * held.content.zoom.abs().max(f64::MIN_POSITIVE);
+        Some([w * grow, h * grow])
+    });
+    let [w, h] = boxes.reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])])?;
+    let pad = 2.0 * layer.frame.padding.max(0.0) * parent[0];
+    Some([w + pad, h + pad])
+}
+
 /// The size in pixels of the frame of `layer` at scale 1 in a parent of `parent` pixels.
 ///
-/// A text layer with `auto_size` and a subtitle layer take the parent's frame, their text fitted
-/// in it (tạm, chờ user duyệt: the text box is measured by the backend, which the frame cannot ask
-/// yet).
+/// A text layer with `auto_size` fits its frame to its text ([`auto_frame`]); while no text can be
+/// measured it takes the parent's frame. Every other layer, a subtitle layer too, has the frame
+/// set by hand (the editor sets the frame of a subtitle layer from its style, decision 24).
 pub fn frame_size(layer: &Layer, parent: [f64; 2]) -> [f64; 2] {
     let frame = &layer.frame;
-    if (frame.auto_size && layer.kind == LayerKind::Text) || layer.kind == LayerKind::Subtitle {
-        return parent;
+    if frame.auto_size && layer.kind == LayerKind::Text {
+        return auto_frame(layer, parent).unwrap_or(parent);
     }
     let width = frame.width * parent[0];
     [width, frame.aspect.map_or(frame.width * parent[1], |aspect| width / aspect)]
+}
+
+/// The zoom that draws the text of `text` at its natural size in a frame laid by `placement` in a
+/// parent `parent_height` pixels high, on top of the content zoom: 1 when the layer does not draw
+/// its text at natural size ([`natural_text`]) or the text cannot be measured.
+pub fn natural_zoom(layer: &Layer, text: Option<&TextContent>, placement: &ContentPlacement, parent_height: f64) -> f64 {
+    let Some(text) = text.filter(|_| natural_text(layer)) else { return 1.0 };
+    let Some([w, h]) = text_box(text, parent_height) else { return 1.0 };
+    let crop = placement.crop;
+    let aspect = w / h * (crop.right - crop.left) / (crop.bottom - crop.top);
+    let fitted = fitted_size(placement.fit, aspect, placement.frame);
+    let zoom = w * (crop.right - crop.left) / fitted[0];
+    if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 }
+}
+
+/// The largest scale `layer` takes: its static scale and its scale keyframes (not the factors of
+/// its path, tạm, chờ user duyệt).
+fn max_scale(layer: &Layer) -> f64 {
+    let keys = layer.motion.keyframes.get(&LayerProperty::Scale).map_or(&[][..], Vec::as_slice);
+    keys.iter().map(|key| key.value.abs()).filter(|value| value.is_finite()).fold(layer.motion.scale.abs(), f64::max)
+}
+
+/// The widest the text of clip `held` of `layer` is shown, in parts of the output width: the
+/// width it has in the frame (its natural width, or the frame's), times the largest content zoom,
+/// the largest scale of the layer and of every group around it (`scale_around`), for a frame laid
+/// in a parent of `parent` pixels in an output `output_width` pixels wide. The text is rasterized
+/// sharp for that width ([`crate::text_raster_scale`]).
+fn widest_text(layer: &Layer, held: &LayerClip, parent: [f64; 2], scale_around: f64, output_width: f64) -> Option<f64> {
+    let text = held.clip.text.as_ref()?;
+    let frame = frame_size(layer, parent);
+    let content = &held.content;
+    let zooms = content.keyframes.get(&ContentProperty::Zoom).map_or(&[][..], Vec::as_slice);
+    let zoom = zooms.iter().map(|key| key.value.abs()).filter(|value| value.is_finite()).fold(content.zoom.abs(), f64::max);
+    let width = natural_text(layer).then(|| text_box(text, parent[1])).flatten().map_or(frame[0], |[w, _]| w);
+    let widest = width * zoom * max_scale(layer) * scale_around / output_width;
+    (widest.is_finite() && widest > 0.0).then_some(widest)
 }
 
 /// Where the frame of a layer is at one moment, in the 0..1 space of its parent.
@@ -296,12 +378,27 @@ impl LayerScene {
     pub fn new(project: LayerProject) -> LayerScene {
         let (flat, places) = project.flat_view();
         let mut lanes = HashMap::new();
-        fn collect(tracks: &[Track], lanes: &mut HashMap<LayerId, FlatTrack>) {
+        /// `parent`: the parent frame in pixels; `scale_around`: the largest scale of the groups
+        /// around the tracks; `output_width`: the output width in pixels.
+        fn collect(tracks: &[Track], lanes: &mut HashMap<LayerId, FlatTrack>, parent: [f64; 2], scale_around: f64, output_width: f64) {
             for layer in tracks.iter().flat_map(|track| &track.layers) {
                 if layer.is_group() {
-                    collect(&layer.tracks, lanes);
+                    collect(&layer.tracks, lanes, frame_size(layer, parent), scale_around * max_scale(layer), output_width);
                 } else {
-                    let mut clips: Vec<Clip> = layer.clips.iter().map(|held| held.clip.clone()).collect();
+                    let mut clips: Vec<Clip> = layer
+                        .clips
+                        .iter()
+                        .map(|held| {
+                            let mut clip = held.clip.clone();
+                            // A text is rasterized for the widest it is shown on the output (the
+                            // placement of a text clip of the flat model said so), so it stays
+                            // sharp under the scale of its layer and of the groups around it.
+                            if let Some(width) = widest_text(layer, held, parent, scale_around, output_width) {
+                                clip.placement = Some(ClipPlacement { x: 0.0, y: 0.0, width });
+                            }
+                            clip
+                        })
+                        .collect();
                     // The slot of a template sits on the layer; a lone clip of an empty slot
                     // draws nothing, as an empty slot of the flat model.
                     if let ([clip], Some(slot)) = (clips.as_mut_slice(), &layer.slot) {
@@ -311,7 +408,8 @@ impl LayerScene {
                 }
             }
         }
-        collect(&project.tracks, &mut lanes);
+        let output = [f64::from(project.output.width), f64::from(project.output.height)];
+        collect(&project.tracks, &mut lanes, output, 1.0, output[0]);
         LayerScene { project, flat, places, lanes }
     }
 
@@ -419,6 +517,57 @@ mod tests {
 
     fn content(fit: ContentFit) -> ContentPlacement {
         ContentPlacement { fit, pan: [0.5, 0.5], zoom: 1.0, rotation: 0.0, crop: ContentCrop::default(), frame: [1920.0, 1080.0] }
+    }
+
+    /// A measure for the tests: half the size wide per character of the longest line, 1.2 the
+    /// size high per line.
+    fn fake_measure(text: &TextContent) -> Option<[f64; 2]> {
+        let size = f64::from(text.size);
+        let longest = text.content.lines().map(|line| line.chars().count()).max().unwrap_or(0);
+        Some([longest as f64 * size * 0.5, size * 1.2 * text.content.lines().count() as f64])
+    }
+
+    fn text_layer(texts: &[&str]) -> Layer {
+        set_text_measure(fake_measure);
+        let mut layer = Layer::new(LayerId(1), LayerKind::Text, Time::ZERO, Time::from_ticks(90_000));
+        layer.frame.auto_size = true;
+        for (index, content) in texts.iter().enumerate() {
+            let text: TextContent = serde_json::from_value(serde_json::json!({"content": content, "size": 0.1})).expect("a text");
+            layer.clips.push(LayerClip::new(crate::edit::text_clip(Time::from_ticks(index as i64 * 1000), Time::from_ticks(1000), text)));
+        }
+        layer
+    }
+
+    #[test]
+    fn an_auto_size_frame_is_the_largest_text_box_of_its_clips_and_the_padding() {
+        let mut layer = text_layer(&["Hi", "Hello"]);
+        layer.frame.padding = 0.01;
+        let [w, h] = frame_size(&layer, [1920.0, 1080.0]);
+        // "Hello": 5 * 0.05 * 1080 = 270 px wide, 0.12 * 1080 = 129.6 px high, plus 19.2 px each side.
+        assert!((w - (270.0 + 38.4)).abs() < 1e-3 && (h - (129.6 + 38.4)).abs() < 1e-3, "{w} {h}");
+        // An animation that grows the text grows the frame, so it is not cut.
+        layer.clips[1].clip.animation.enter = Some(crate::project::AnimationRef { preset: "zoom-in".into(), duration: Time::from_ticks(100) });
+        let grown = crate::clip_animation::animation_max_scale(&layer.clips[1].clip.animation);
+        let [w, _] = frame_size(&layer, [1920.0, 1080.0]);
+        assert!((w - (270.0 * grown.max(1.0) + 38.4)).abs() < 1e-3, "{w} {grown}");
+        // A frame set by hand ignores the text.
+        layer.frame.auto_size = false;
+        assert_eq!(frame_size(&layer, [1920.0, 1080.0]), [1920.0, 1080.0]);
+    }
+
+    #[test]
+    fn the_text_of_an_auto_size_layer_keeps_its_natural_size_in_the_largest_frame() {
+        // "Hi" is 108 x 129.6 px; the frame is that of "Hello\nWorld", 270 x 259.2 px.
+        let layer = text_layer(&["Hi", "Hello\nWorld"]);
+        let frame = frame_size(&layer, [1920.0, 1080.0]);
+        let placement = ContentPlacement { frame, ..content(ContentFit::Contain) };
+        let short = layer.clips[0].clip.text.as_ref();
+        let zoom = natural_zoom(&layer, short, &placement, 1080.0);
+        let fitted = fitted_size(ContentFit::Contain, 108.0 / 129.6, frame);
+        assert!((zoom - 0.5).abs() < 1e-3 && (fitted[0] * zoom - 108.0).abs() < 1e-3, "\"Hi\" is 108 px wide, not stretched to the frame: {zoom}");
+        let mut video = layer.clone();
+        video.kind = LayerKind::Video;
+        assert_eq!(natural_zoom(&video, short, &placement, 1080.0), 1.0, "only text and subtitle layers");
     }
 
     #[test]

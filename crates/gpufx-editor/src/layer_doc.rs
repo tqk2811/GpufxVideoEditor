@@ -75,6 +75,19 @@ impl DocHistory {
         Ok(&self.view)
     }
 
+    /// [`Self::apply`], then `then` on the layer project the flat edit made, recorded as one step
+    /// (the frame of a new subtitle layer, which the flat view has no place for).
+    pub fn apply_then(&mut self, command: impl FnOnce(&Project) -> Result<Project, EditError>, then: impl FnOnce(&LayerProject) -> Result<LayerProject, engine::layer_edit::EditError>) -> Result<&Project, EditError> {
+        let after = command(&self.view)?;
+        if after == self.view {
+            return Ok(&self.view);
+        }
+        let next = self.current.apply_flat(&self.view, &after)?;
+        let next = then(&next)?;
+        self.push(next);
+        Ok(&self.view)
+    }
+
     /// Runs `command`, an edit of the layer project, and records the result as one step.
     pub fn apply_layers(&mut self, command: impl FnOnce(&LayerProject) -> Result<LayerProject, engine::layer_edit::EditError>) -> Result<&Project, EditError> {
         let next = command(&self.current)?;

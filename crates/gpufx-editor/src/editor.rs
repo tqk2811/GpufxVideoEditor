@@ -1369,6 +1369,18 @@ impl EditorState {
         Ok(())
     }
 
+    /// [`EditorState::add_subtitle_layer`] for an agent, like [`EditorState::apply_agent_command`].
+    pub fn add_agent_subtitle_layer(&mut self, subtitle: engine::SubtitleTrack, clips: Vec<engine::Clip>, layout: &SubtitleLayout) -> Result<(), EditError> {
+        let revision = self.revision;
+        self.add_subtitle_layer(subtitle, clips, layout)?;
+        if self.revision != revision {
+            self.selection = None;
+            self.transition_selection = None;
+            self.library.adopt_project_media(self.history.current());
+        }
+        Ok(())
+    }
+
     /// The layer project behind [`EditorState::project`], the model the file, the render and the
     /// undo history hold.
     pub fn layers(&self) -> &engine::layer::LayerProject {
@@ -3021,13 +3033,49 @@ impl EditorState {
         }
         let cues = clips.len();
         let track = self.project().tracks.len();
+        let layout = style.as_ref().and_then(|style| style.layout).unwrap_or(DEFAULT_SUBTITLE_LAYOUT);
         let subtitle = engine::SubtitleTrack { style: style.map(|style| style.reference) };
-        if !self.run(|project| engine::add_subtitle_track(project, subtitle, clips)) {
+        if self.edits_blocked() {
+            return None;
+        }
+        if let Err(error) = self.add_subtitle_layer(subtitle, clips, &layout) {
+            self.refuse(&error);
             return None;
         }
         self.selection = Some(ClipKey { track, clip: 0 });
         self.status = Status::Info(Message::SubtitlesImported { cues, skipped: notes.iter().filter(|note| note.skipped()).count() });
         Some((track, notes))
+    }
+
+    /// Adds `clips` as a new subtitle track, as one undo step, its layer framed by `layout`
+    /// (decision 24): as wide as the output, as high as `max_lines` lines of its cues, its middle
+    /// at `anchor_y`. The cues are drawn at the natural size of their text in that frame.
+    pub(crate) fn add_subtitle_layer(&mut self, subtitle: engine::SubtitleTrack, clips: Vec<engine::Clip>, layout: &SubtitleLayout) -> Result<(), EditError> {
+        let frame = self.subtitle_frame(&clips, layout);
+        let before = self.history.layers().clone();
+        let anchor_y = layout.anchor_y;
+        self.history.apply_then(|project| engine::add_subtitle_track(project, subtitle, clips), |next| frame_new_subtitle_layers(&before, next, frame, anchor_y))?;
+        if *self.history.layers() != before {
+            self.revision += 1;
+            self.audio_revision = self.revision;
+            self.extra_selection.clear();
+        }
+        self.status = Status::Idle;
+        Ok(())
+    }
+
+    /// The frame of a subtitle layer of `clips` in `layout`: the output width, and the height of
+    /// `max_lines` lines, a line as high as the highest line of the cues.
+    fn subtitle_frame(&self, clips: &[engine::Clip], layout: &SubtitleLayout) -> engine::layer::LayerFrame {
+        let (width, _) = self.output_pixels();
+        let line = clips
+            .iter()
+            .filter_map(|clip| clip.text.as_ref())
+            .map(|text| f64::from(self.text_pixels(text).1) / text.content.lines().count().max(1) as f64)
+            .fold(0.0, f64::max);
+        let height = line * f64::from(layout.max_lines.max(1));
+        let aspect = (height > 0.0 && width > 0).then(|| f64::from(width) / height).filter(|aspect| aspect.is_finite());
+        engine::layer::LayerFrame { width: 1.0, aspect, ..engine::layer::LayerFrame::default() }
     }
 
     /// Reads the SRT file at `path` and imports it as [`Self::import_subtitles`] does, with no
@@ -3523,6 +3571,30 @@ const TEXT_NAME_CHARS: usize = 40;
 
 /// The name shown for `clip`: the file name of its source, or for a text clip the first line of
 /// its text, cut short with an ellipsis.
+/// `next` with each subtitle layer that is not in `before` given `frame` and its middle at
+/// `anchor_y` (decision 24).
+fn frame_new_subtitle_layers(before: &engine::layer::LayerProject, next: &engine::layer::LayerProject, frame: engine::layer::LayerFrame, anchor_y: f64) -> Result<engine::layer::LayerProject, engine::layer_edit::EditError> {
+    fn subtitles(tracks: &[engine::layer::Track], found: &mut Vec<engine::layer::LayerId>) {
+        for layer in tracks.iter().flat_map(|track| &track.layers) {
+            if layer.kind == engine::layer::LayerKind::Subtitle {
+                found.push(layer.id);
+            }
+            subtitles(&layer.tracks, found);
+        }
+    }
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    subtitles(&before.tracks, &mut old);
+    subtitles(&next.tracks, &mut new);
+    let mut out = next.clone();
+    for id in new.into_iter().filter(|id| !old.contains(id)) {
+        out = engine::layer_edit::set_layer_frame(&out, id, frame.clone())?;
+        let mut motion = engine::layer_edit::find_layer(&out, id).map(|layer| layer.motion.clone()).unwrap_or_default();
+        motion.y = anchor_y;
+        out = engine::layer_edit::set_layer_motion(&out, id, motion)?;
+    }
+    Ok(out)
+}
+
 /// Where a new censor region of `censor` goes in a frame of `output` pixels: a third of the frame
 /// wide, in the middle.
 pub fn censor_placement(output: (u32, u32), censor: &engine::CensorContent) -> engine::ClipPlacement {
@@ -5918,7 +5990,6 @@ second line")), "Title…");
     const SRT: &str = "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:03,000 --> 00:00:04,500\n<i>Two</i>\nlines\n\n3\nbroken\n";
 
     #[test]
-    #[ignore = "layer model phase 5: a subtitle cue has no place of its own; the subtitle layer's frame places the cues (decision 24)"]
     fn importing_subtitles_adds_one_text_clip_per_cue_as_one_undo_step() {
         let mut state = EditorState::default();
         let before = state.project().clone();
@@ -5928,8 +5999,14 @@ second line")), "Title…");
         assert_eq!(added.subtitle, Some(engine::SubtitleTrack { style: None }));
         let cues: Vec<(i64, i64, &str)> = added.clips.iter().map(|clip| (clip.start.ticks(), clip.duration.ticks(), clip.text.as_ref().unwrap().content.as_str())).collect();
         assert_eq!(cues, vec![(90_000, 90_000, "One"), (270_000, 135_000, "Two\nlines")]);
-        let (x, y) = centre_of(&state, &added.clips[0]);
-        assert!((x - 0.5).abs() < 1e-6 && (y - DEFAULT_SUBTITLE_LAYOUT.anchor_y).abs() < 1e-6, "{x} {y}");
+        // The cues have no place of their own: the frame of the subtitle layer places them, as
+        // wide as the output, two lines high, its middle at the anchor of the layout (decision 24).
+        let layer = subtitle_layer(&state);
+        assert!((layer.motion.x - 0.5).abs() < 1e-9 && (layer.motion.y - DEFAULT_SUBTITLE_LAYOUT.anchor_y).abs() < 1e-9, "{:?}", layer.motion);
+        assert_eq!(layer.frame.width, 1.0);
+        let aspect = layer.frame.aspect.expect("as high as its lines");
+        let line = f64::from(state.text_pixels(added.clips[0].text.as_ref().unwrap()).1);
+        assert!((f64::from(state.project().output.width) / aspect - 2.0 * line).abs() < 1.0, "{aspect} {line}");
         assert_eq!(state.status, Status::Info(Message::SubtitlesImported { cues: 2, skipped: 1 }));
         assert_eq!(state.subtitle_srt(track).unwrap(), "1\r\n00:00:01,000 --> 00:00:02,000\r\nOne\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,500\r\nTwo\r\nlines\r\n\r\n");
         state.undo();
@@ -5941,7 +6018,6 @@ second line")), "Title…");
     }
 
     #[test]
-    #[ignore = "layer model phase 5: a subtitle cue has no place of its own; the subtitle layer's frame places the cues (decision 24)"]
     fn a_styled_import_copies_the_style_and_remembers_it_on_the_track() {
         let mut state = EditorState::default();
         state.text_style_library = style_library();
@@ -5949,8 +6025,8 @@ second line")), "Title…");
         let added = &state.project().tracks[track];
         assert_eq!(added.subtitle.as_ref().and_then(|subtitle| subtitle.style.as_deref()), Some("s/low"));
         assert!(added.clips.iter().all(|clip| clip.text.as_ref().is_some_and(|text| text.weight == 800 && !text.own_style)));
-        let (_, y) = centre_of(&state, &added.clips[1]);
-        assert!((y - 0.85).abs() < 1e-6, "{y}");
+        let y = subtitle_layer(&state).motion.y;
+        assert!((y - 0.85).abs() < 1e-9, "the anchor of the style's layout: {y}");
     }
 
     #[test]
@@ -6051,6 +6127,21 @@ lines"));
         state.add_text_at_playhead();
         let key = state.selection().expect("the new text is selected");
         (state, key)
+    }
+
+    /// The last subtitle layer of the project of `state`.
+    fn subtitle_layer(state: &EditorState) -> engine::layer::Layer {
+        fn find(tracks: &[engine::layer::Track], found: &mut Option<engine::layer::Layer>) {
+            for layer in tracks.iter().flat_map(|track| &track.layers) {
+                if layer.kind == engine::layer::LayerKind::Subtitle {
+                    *found = Some(layer.clone());
+                }
+                find(&layer.tracks, found);
+            }
+        }
+        let mut found = None;
+        find(&state.layers().tracks, &mut found);
+        found.expect("a subtitle layer")
     }
 
     fn centre_of(state: &EditorState, clip: &Clip) -> (f64, f64) {

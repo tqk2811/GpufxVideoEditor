@@ -516,9 +516,10 @@ impl CensorMode {
     }
 }
 
-/// A censor region: a clip of a sticker track that changes the picture of the tracks under it
-/// inside its box, as an adjustment layer limited to that box. Its box is placed as a sticker is
-/// ([`Clip::placement`], keyframes, [`Clip::follow`]), with the shape `aspect`.
+/// A censor region: a clip of a sticker layer that changes the picture under it in its group
+/// inside the frame of its layer (decision 5: the region is the layer frame, `points` are measured
+/// in the frame). The flat view places its box as a sticker ([`Clip::placement`], keyframes,
+/// [`Clip::follow`]), with the shape `aspect`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CensorContent {
     #[serde(default)]
@@ -530,13 +531,21 @@ pub struct CensorContent {
     // with `EffectRegion`, which takes no polygon.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<[f64; 2]>,
-    /// Width over height of the box, in output pixels.
+    /// Width over height of the box, in output pixels: the shape of the frame of its layer, shown
+    /// in the flat view and given to the layer when the view makes one. Not in the file, where the
+    /// layer frame holds it (decision 5); a region read from a file has the default until the view
+    /// gives it its frame's (tạm, chờ user duyệt: a frame of the parent's shape shows as 16:9).
+    #[serde(skip, default = "default_censor_aspect")]
     pub aspect: f64,
     /// Softness of the edge, in parts of half the smaller side of the box, 0 to 1.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub feather: f64,
     #[serde(default)]
     pub mode: CensorMode,
+}
+
+fn default_censor_aspect() -> f64 {
+    16.0 / 9.0
 }
 
 impl Default for CensorContent {

@@ -140,3 +140,24 @@ fn an_adjustment_clip_mixes_its_result_with_the_picture_below_by_its_opacity() {
         }
     }
 }
+
+#[test]
+fn an_adjustment_with_a_smaller_frame_changes_only_inside_its_frame() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let stripes = Stripes::new("frame");
+    // The adjustment's layer is the top-left quarter of the frame (spec, "Render" step 3).
+    let frames = run(&gpu, &layered(&stripes, r#","placement":{"x":0.0,"y":0.0,"width":0.5}"#));
+    let middle = &frames[1];
+    for y in 4..14 {
+        for x in 4..28 {
+            let value = red(middle, x, y);
+            assert!((96..=160).contains(&value), "inside the frame, the mean of the stripes at ({x}, {y}): {value}");
+        }
+    }
+    for y in 22..34 {
+        for x in 2..30 {
+            assert_eq!(red(middle, x, y), stripe(x)[0], "below the frame, the stripes at ({x}, {y})");
+        }
+    }
+}

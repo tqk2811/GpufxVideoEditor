@@ -56,7 +56,6 @@ fn speech() -> Value {
 }
 
 #[test]
-#[ignore = "layer model phase 5: a subtitle cue has no place of its own; the subtitle layer's frame places the cues (decision 24)"]
 fn words_become_clips_with_their_real_times_in_the_karaoke_of_the_style() {
     let (mut session, revision) = with_timeline();
     let added = call_ok(&mut session, "subtitle_add_words", json!({"expected_revision": revision, "style_id": "subs/karaoke", "segments": speech(), "max_words_per_clip": 3}));
@@ -74,8 +73,10 @@ fn words_become_clips_with_their_real_times_in_the_karaoke_of_the_style() {
     assert_eq!(karaoke.mode, KaraokeMode::Color);
     let times: Vec<(i64, i64)> = karaoke.words.iter().map(|word| (word.start.ticks(), word.end.ticks())).collect();
     assert_eq!(times, vec![(0, 30_000), (40_000, SECOND), (SECOND, 2 * SECOND)], "uneven, as said, not shared by characters");
-    let placement = first.placement.expect("placed by the style's layout");
-    assert!(placement.y > 0.7, "{placement:?}");
+    // The subtitle layer is placed by the style's layout (decision 24), the cues not.
+    let layers = project.layer_project();
+    let layer = layers.tracks.iter().flat_map(|track| &track.layers).find(|layer| layer.kind == engine::layer::LayerKind::Subtitle).expect("a subtitle layer");
+    assert!(layer.motion.y > 0.7 && layer.frame.width == 1.0 && layer.frame.aspect.is_some(), "{:?} {:?}", layer.motion, layer.frame);
     // The second clip starts where its word does, not where the first clip ends.
     assert_eq!(track.clips[1].start.ticks(), 3 * SECOND);
 }

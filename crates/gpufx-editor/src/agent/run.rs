@@ -152,7 +152,7 @@ pub fn prepare(request: AgentRequest, package_roots: &[PathBuf]) -> Prepared {
             prepared.probe = Some(probe(source, package_roots));
             prepared.animation = animation(source, package_roots);
         }
-        AgentRequest::Edit { edit: AgentEdit::EffectAdd { package, .. } | AgentEdit::TransitionAdd { package, .. }, .. } => prepared.packages_problem = package_problem(package, package_roots),
+        AgentRequest::Edit { edit: AgentEdit::EffectAdd { package, .. } | AgentEdit::LayerEffectAdd { package, .. } | AgentEdit::TransitionAdd { package, .. }, .. } => prepared.packages_problem = package_problem(package, package_roots),
         _ => {}
     }
     prepared
@@ -475,6 +475,19 @@ fn layer_edit_of(state: &mut EditorState, command: impl FnOnce(&engine::layer::L
     state.apply_agent_layers(command).map_err(|error| AgentError::from_edit(&error))
 }
 
+/// Changes the effects of layer `id` by `change`, which also sees the layer, as one undo step.
+fn change_layer_effects(state: &mut EditorState, id: engine::layer::LayerId, change: impl FnOnce(&engine::layer::Layer, &mut Vec<Effect>) -> Result<(), AgentError>) -> Result<(), AgentError> {
+    let layer = layer_of(state, id)?;
+    let mut effects = layer.effects.clone();
+    change(&layer, &mut effects)?;
+    layer_edit_of(state, |layers| engine::layer_edit::set_layer_effects(layers, id, effects))
+}
+
+/// The error of effect `effect` that layer `id` does not have.
+fn no_layer_effect(id: engine::layer::LayerId, effect: usize, count: usize) -> AgentError {
+    AgentError::new("effect_not_found", format!("layer {id} has no effect {effect} ({count} effects)"))
+}
+
 fn layer_of(state: &EditorState, id: engine::layer::LayerId) -> Result<engine::layer::Layer, AgentError> {
     engine::layer_edit::find_layer(state.layers(), id).cloned().ok_or_else(|| AgentError::from_edit(&engine::layer_edit::EditError::LayerNotFound { id }.into()))
 }
@@ -574,6 +587,67 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             layer_edit_of(state, |layers| engine::layer_edit::set_layer_motion(layers, layer, motion))?;
         }
         AgentEdit::LayerKeyframeSet { layer, property, at, value, easing } => layer_edit_of(state, |layers| engine::layer_edit::set_layer_keyframe(layers, layer, property, at, value, easing))?,
+        AgentEdit::LayerEffectAdd { layer, package, params, index } => {
+            let params = crate::params::without_clip_clock(state.catalog.params_of(&package), params);
+            let mut at = 0;
+            change_layer_effects(state, layer, |_, effects| {
+                at = index.unwrap_or(effects.len());
+                if at > effects.len() {
+                    return Err(AgentError::new("invalid_params", format!("index {at} is past the {} effects of layer {layer}", effects.len())));
+                }
+                effects.insert(at, Effect { package, params, keyframes: Default::default(), region: None });
+                Ok(())
+            })?;
+            result.insert("effect".to_owned(), json!(at));
+        }
+        AgentEdit::LayerEffectRemove { layer, effect } => change_layer_effects(state, layer, |_, effects| {
+            if effect >= effects.len() {
+                return Err(no_layer_effect(layer, effect, effects.len()));
+            }
+            effects.remove(effect);
+            Ok(())
+        })?,
+        AgentEdit::LayerEffectMove { layer, effect, to } => change_layer_effects(state, layer, |_, effects| {
+            if effect >= effects.len() {
+                return Err(no_layer_effect(layer, effect, effects.len()));
+            }
+            if to >= effects.len() {
+                return Err(AgentError::new("invalid_params", format!("to {to} is past the {} effects of layer {layer}", effects.len())));
+            }
+            let moved = effects.remove(effect);
+            effects.insert(to, moved);
+            Ok(())
+        })?,
+        AgentEdit::LayerEffectSetParams { layer, effect, params } => change_layer_effects(state, layer, |_, effects| {
+            let count = effects.len();
+            let target = effects.get_mut(effect).ok_or_else(|| no_layer_effect(layer, effect, count))?;
+            target.params.extend(params);
+            Ok(())
+        })?,
+        AgentEdit::LayerEffectKeyframeSet { layer, effect, param, at, value, easing } => change_layer_effects(state, layer, |found, effects| {
+            // The time counts from the start of the layer (decision 25).
+            if at < Time::ZERO || at >= found.duration {
+                return Err(AgentError::from_edit(&engine::layer_edit::EditError::OutsideLayer { id: layer, at }.into()));
+            }
+            if !value.is_finite() {
+                return Err(AgentError::new("invalid_params", format!("value {value} is not a finite number")));
+            }
+            let count = effects.len();
+            let target = effects.get_mut(effect).ok_or_else(|| no_layer_effect(layer, effect, count))?;
+            engine::keyframe::upsert_keyframe(target.keyframes.entry(param).or_default(), at, value, easing);
+            Ok(())
+        })?,
+        AgentEdit::LayerEffectKeyframeRemove { layer, effect, param, at } => change_layer_effects(state, layer, |_, effects| {
+            let count = effects.len();
+            let target = effects.get_mut(effect).ok_or_else(|| no_layer_effect(layer, effect, count))?;
+            let keys = target.keyframes.get_mut(&param).filter(|keys| keys.iter().any(|key| key.at == at));
+            let Some(keys) = keys else { return Err(AgentError::from_edit(&engine::layer_edit::EditError::KeyframeNotFound { id: layer, at }.into())) };
+            keys.retain(|key| key.at != at);
+            if keys.is_empty() {
+                target.keyframes.remove(&param);
+            }
+            Ok(())
+        })?,
         AgentEdit::LayerKeyframeRemove { layer, property, at } => layer_edit_of(state, |layers| engine::layer_edit::remove_layer_keyframe(layers, layer, property, at))?,
         AgentEdit::LayerSetPath { layer, path } => {
             // Every equation of a layer path, the frame ones too.
@@ -813,8 +887,9 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 }
                 None => {
                     let track = state.project().tracks.len();
+                    let layout = style.as_ref().and_then(|style| style.layout).unwrap_or(crate::subtitle_track::DEFAULT_SUBTITLE_LAYOUT);
                     let subtitle = engine::SubtitleTrack { style: style.map(|style| style.reference) };
-                    state.apply_agent_command(|project| engine::add_subtitle_track(project, subtitle, clips)).map_err(refused)?;
+                    state.add_agent_subtitle_layer(subtitle, clips, &layout).map_err(refused)?;
                     track
                 }
             };
@@ -992,26 +1067,27 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         AgentEdit::ClipSetMuted { clip, muted } => state.apply_agent_command(|project| engine::set_muted(project, clip.into(), muted)).map_err(refused)?,
         AgentEdit::ClipSetReverse { clip, reverse } => state.apply_agent_command(|project| engine::set_reverse(project, clip.into(), reverse)).map_err(refused)?,
         AgentEdit::ClipPasteAttributes { source, targets, groups } => {
-            use crate::clip_attrs::{paste_attributes, AttrGroup, AttrGroups, CopiedAttributes};
+            use crate::clip_attrs::{paste_onto_layers, AttrGroup, AttrGroups, CopiedAttributes};
             let groups = groups
                 .iter()
-                .map(|name| AttrGroup::from_name(name).ok_or_else(|| AgentError::new("invalid_params", format!("group {name:?}: effects, color, transform or animation"))))
+                .map(|name| AttrGroup::from_name(name).ok_or_else(|| AgentError::new("invalid_params", format!("group {name:?}: effects, color, transform, animation or layer_motion"))))
                 .collect::<Result<Vec<_>, AgentError>>()?;
             let groups = if groups.is_empty() { AttrGroups::all() } else { AttrGroups::of(groups) };
             let key: engine::ClipKey = source.into();
             let clip = state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).ok_or_else(|| refused(engine::EditError::ClipNotFound { key }))?;
-            let copied = CopiedAttributes::of(clip);
+            // On the layer project (as the editor pastes): the layer motion of the source's layer
+            // goes onto the targets' layers, and what is left out is reported, never dropped.
+            let copied = CopiedAttributes::of_layered(clip, state.layers());
             let targets: Vec<engine::ClipKey> = targets.into_iter().map(Into::into).collect();
-            let mut changed = 0;
-            state
-                .apply_agent_command(|project| {
-                    paste_attributes(project, &copied, &targets, groups).map(|pasted| {
-                        changed = pasted.changed;
-                        pasted.project
-                    })
-                })
-                .map_err(refused)?;
-            result.insert("changed".to_owned(), Value::from(changed));
+            let view = state.project().clone();
+            let mut outcome = (0, Vec::new());
+            layer_edit_of(state, |layers| {
+                let (next, pasted) = paste_onto_layers(layers, &view, &copied, &targets, groups)?;
+                outcome = (pasted.changed, pasted.skipped);
+                Ok(next)
+            })?;
+            result.insert("changed".to_owned(), Value::from(outcome.0));
+            result.insert("skipped".to_owned(), json!(outcome.1));
         }
         AgentEdit::ClipSetFades { clip, fade_in, fade_out } => state.apply_agent_command(|project| engine::set_fades(project, clip.into(), fade_in, fade_out)).map_err(refused)?,
         AgentEdit::ClipSetDenoise { clip, mode, strength } => {
