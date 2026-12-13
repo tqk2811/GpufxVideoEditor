@@ -354,3 +354,13 @@ Lựa chọn tạm của giai đoạn 6 (tạm, chờ user duyệt), chi tiết 
 - Track rỗng nhớ kiểu và vị trí trong khung nhìn chỉ trong phiên (`ViewHint`, không lưu file). (tạm, chờ user duyệt)
 - Câu phụ đề không có chỗ đặt riêng: sửa placement một câu trong khung nhìn không được ghi. (tạm, chờ user duyệt)
 - MCP: clip âm thanh `{audio_track, clip}`; giữ `track_add` cho track hình rỗng bên cạnh `audio_track_add`; `clip_set_path`/`clip_follow_set`/`clip_lock_set` tác động layer chứa clip; `template_save` giữ `slots` theo `{track, clip}` tới giai đoạn 7; thêm mã lỗi `group_refused`, `transition_in_the_way`, `outside_layer`, `no_pose`, `layer_view_refused`. (tạm, chờ user duyệt)
+
+Lựa chọn tạm của giai đoạn 5 (tạm, chờ user duyệt), chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Inspector" và "Overlay player":
+
+- Chọn layer là trạng thái riêng của editor (`select_layer`), loại trừ với chọn clip; nút "Layer chứa clip" ở đầu thẻ clip là lối tắt. Timeline giai đoạn 4 gọi cùng hàm khi bấm header layer. (tạm, chờ user duyệt)
+- Effect của layer: tab Layer chỉ liệt kê và xoá; chưa có chỗ thêm/sửa tham số. (tạm, chờ user duyệt)
+- Bám/khoá trên tab Layer chỉ hiện trạng thái và nút "Bỏ bám"; đặt bám vẫn từ hàng tracking của clip ở tab Hình. (tạm, chờ user duyệt)
+- Tab Nội dung hiện cho mọi clip có layer (kể cả chữ); overlay pan/zoom nội dung bỏ qua clip chữ (khung chữ theo chữ). (tạm, chờ user duyệt)
+- Dán thuộc tính trên layer: nhóm Animation chỉ còn animation vào/ra/lặp (keyframe và path là của nhóm "Chuyển động layer"); dòng trạng thái liệt kê 4 mục bỏ qua đầu rồi "+n". (tạm, chờ user duyệt)
+- Overlay: khung chưa tính follow/lock; lăn chuột trên khung zoom nội dung mỗi nấc 1.1 lần, mỗi nấc một bước undo; phần nội dung bị cắt chỉ tô mờ hình, không vẽ điểm ảnh. Overlay censor/tracking chưa qua khung layer. (tạm, chờ user duyệt)
+- Khoảng trống render của giai đoạn 2 (quyết định 23, 24, chữ sắc theo scale, adjustment trong khung) chưa làm ở giai đoạn 5; các test liên quan vẫn `#[ignore]`. (tạm, chờ user duyệt)
