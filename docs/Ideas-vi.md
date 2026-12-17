@@ -89,3 +89,15 @@ API [Openverse](https://api.openverse.org/v1/) tìm audio/ảnh giấy phép CC 
 ## quay màn hình / cửa sổ kèm ghi chuột và phím
 
 Quay toàn màn hình, một vùng hoặc một cửa sổ (Windows Graphics Capture, đường GPU sẵn có) thành clip trong project. Song song, hook chuột và bàn phím (low-level hook) ghi luồng sự kiện có mốc thời gian (vị trí con trỏ, click, cuộn, phím bấm) vào file đi kèm clip, không đốt vào hình. Nhờ vậy sau khi quay vẫn chỉnh được: ẩn hoặc phóng to con trỏ, làm mượt đường di chuyển, hiệu ứng vòng tròn khi click, tự zoom theo vùng đang thao tác, hiện phím tắt đã bấm thành chữ trên hình. Cần lọc phím nhạy cảm (ô mật khẩu) và cho tắt ghi phím. Ghi ngày 2026-12-12.
+
+## so sánh với Concat (editor Rust kiểu CapCut, có MCP)
+
+[jub0t/Concat](https://github.com/jub0t/Concat) (AGPL-3.0, Rust): video editor mã nguồn mở đa nền tảng, tự nhận là bản thay CapCut, có MCP server. Cùng hướng với editor này nên đáng khảo sát để so tính năng, giao diện timeline và bộ tool MCP. AGPL nên chỉ đọc học ý tưởng, không chép code. Ghi ngày 2026-12-17.
+
+## mẫu video giải thích tham khảo (explainer-video)
+
+[doorlessai/explainer-video](https://doorlessai.github.io/explainer-video/) ([repo](https://github.com/doorlessai/explainer-video), MIT): bộ 132 template video giải thích dựng hoàn toàn bằng code, mô phỏng phong cách các kênh như Vox, Kurzgesagt, Fern, 3Blue1Brown; có mẫu cho ra mắt sản phẩm, demo CLI, Shorts; khung 16:9 và 9:16. Dùng làm mẫu tham khảo để dựng template project và kiểu chữ/chuyển cảnh tương tự (qua MCP). Chưa đọc repo, cần khảo sát stack và danh sách mẫu. Ghi ngày 2026-12-17.
+
+## so sánh với BananaV (editor Rust, host OpenFX và VST 3)
+
+[acasoq-web/BananaV](https://github.com/acasoq-web/BananaV) (GPL-3.0, Rust): video editor phi tuyến mã nguồn mở cho Windows, macOS, Linux; timeline theo track, envelope và keyframe, effect ở mọi cấp (event, track, master), host plugin OpenFX và VST 3, âm thanh và chỉnh màu kiểu studio. Đáng khảo sát cách host OpenFX/VST 3 (mở rộng hệ plugin ngoài WASM audio hiện có), bus master và envelope. GPL nên chỉ đọc học ý tưởng, không chép code. Ghi ngày 2026-12-17.
