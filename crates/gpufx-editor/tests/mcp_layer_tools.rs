@@ -154,6 +154,23 @@ fn frame_transform_and_keyframes_of_a_layer() {
 }
 
 #[test]
+fn a_new_anchor_keeps_the_frame_on_screen_and_content_may_push_the_frame() {
+    let mut session = FileSession::with_roots(vec![packages_root()]);
+    let video = video_layer(&mut session);
+    ok(&mut session, "layer_set_frame", json!({"layer": video, "width": 0.5}));
+    // The bottom-right corner as anchor: x, y move to it, the frame stays.
+    ok(&mut session, "layer_set_transform", json!({"layer": video, "anchor": [1.0, 1.0]}));
+    let held = layer(&layers_of(&mut session), video);
+    assert_eq!(held.motion.anchor, [1.0, 1.0]);
+    assert!((held.motion.x - 0.75).abs() < 1e-9 && (held.motion.y - 0.75).abs() < 1e-9, "{:?}", held.motion);
+    // Content pushes the frame of a video layer; a group refuses it.
+    ok(&mut session, "layer_set_frame", json!({"layer": video, "auto_size": true}));
+    assert!(layer(&layers_of(&mut session), video).frame.auto_size);
+    let group = ok(&mut session, "layer_group", json!({"layers": [video]}))["layer"].as_u64().unwrap();
+    assert_eq!(refused(&mut session, "layer_set_frame", json!({"layer": group, "auto_size": true})), "invalid_project");
+}
+
+#[test]
 fn layer_set_path_takes_the_frame_equations_and_refuses_a_bad_one() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let video = video_layer(&mut session);
