@@ -347,7 +347,12 @@ pub fn frame_size(layer: &Layer, parent: [f64; 2], sources: &SourceAspects) -> [
 pub fn natural_layout(layer: &Layer, held: &LayerClip, placement: &mut ContentPlacement, parent: [f64; 2], sources: &SourceAspects) {
     let Some([w, h]) = natural_box(layer, held, parent, sources) else { return };
     let crop = placement.crop;
+    // The crop of a text is taken here; that of a picture is already in its natural box (its
+    // shape is measured inside the crop, [`source_aspect`]), so neither is cropped twice.
     let (w, h) = if held.clip.text.is_some() { (w * (crop.right - crop.left), h * (crop.bottom - crop.top)) } else { (w, h) };
+    // The fit has no effect on content drawn at its natural size (user chốt 2026-12-19): laid as
+    // contain, which keeps its shape, so a stretch does not squash it and a cover does not cut it.
+    placement.fit = ContentFit::Contain;
     let fitted = fitted_size(placement.fit, w / h, placement.frame);
     let zoom = w / fitted[0];
     if !(zoom.is_finite() && zoom > 0.0) {
@@ -914,6 +919,26 @@ mod tests {
         let low = lay(&layer);
         let corners = low.box_corners(108.0 / 129.6, &ClipTransform::default());
         assert!((corners[2][1] - 1.0).abs() < 1e-6 && (low.pan[0] - 0.5).abs() < 1e-9, "the bottom of the box is the bottom of the frame: {corners:?}");
+    }
+
+    #[test]
+    fn a_short_text_keeps_its_natural_size_by_an_off_centre_anchor_whatever_the_fit() {
+        // "Hi" (108 x 129.6 px) in the frame of "Hello\nWorld" (270 x 259.2 px), anchored at the
+        // bottom-left corner: whatever the fit, it is drawn at its own size in that corner.
+        let mut layer = text_layer(&["Hi", "Hello\nWorld"]);
+        layer.motion.anchor = [0.0, 1.0];
+        let parent = [1920.0, 1080.0];
+        let frame = frame_size(&layer, parent, &SourceAspects::default());
+        for fit in [ContentFit::Contain, ContentFit::Cover, ContentFit::Stretch] {
+            for zoom in [1.0, 0.5] {
+                let mut placement = ContentPlacement { frame, zoom, ..content(fit) };
+                natural_layout(&layer, &layer.clips[0], &mut placement, parent, &SourceAspects::default());
+                let c = placement.box_corners(108.0 / 129.6, &ClipTransform::default());
+                let (w, h) = (c[1][0] - c[0][0], c[3][1] - c[0][1]);
+                assert!((w - zoom * 108.0 / 270.0).abs() < 1e-6 && (h - zoom * 129.6 / 259.2).abs() < 1e-6, "{fit:?} {zoom}: its own size: {c:?}");
+                assert!(c[0][0].abs() < 1e-6 && (c[3][1] - 1.0).abs() < 1e-6, "{fit:?} {zoom}: in the bottom-left corner: {c:?}");
+            }
+        }
     }
 
     /// The sources of `project` measured for the tests: "wide" sources are 2:1, the rest square.

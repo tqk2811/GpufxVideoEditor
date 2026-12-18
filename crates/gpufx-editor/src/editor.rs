@@ -6039,6 +6039,47 @@ second line")), "Title…");
     }
 
     #[test]
+    fn a_short_subtitle_sits_in_the_pushed_frame_by_the_anchor_in_a_real_project() {
+        // The measure the compositor gives the engine, so nothing else is measured differently.
+        engine::layer_render::set_text_measure(d3d12_backend::measure_text_box);
+        let mut state = EditorState::default();
+        state.import_subtitles(SRT, None).unwrap();
+        let id = subtitle_layer(&state).id;
+        let sources = engine::layer_render::SourceAspects::default();
+        let parent = [f64::from(state.layers().output.width), f64::from(state.layers().output.height)];
+        let boxes: Vec<_> = subtitle_layer(&state).clips.iter().map(|held| engine::layer_render::text_box(held.clip.text.as_ref().unwrap(), parent[1])).collect();
+        let (Some(short), Some(long)) = (boxes[0], boxes[1]) else {
+            assert!(std::env::var_os("GPUFX_REQUIRE_FONTS").is_none(), "no font to measure the cues with");
+            eprintln!("skipped: no font to measure the cues with");
+            return;
+        };
+        assert!(short[1] < long[1], "One is one line, Two/lines two: {short:?} {long:?}");
+        let before = crate::editor::layer_corners(state.layers(), id, Time::ZERO, &sources).unwrap();
+        assert!(state.run_layers(|p| engine::layer_edit::set_layer_anchor(p, id, [0.5, 1.0], &sources)));
+        let after = crate::editor::layer_corners(state.layers(), id, Time::ZERO, &sources).unwrap();
+        for (a, b) in before.iter().zip(&after) {
+            assert!((a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9, "the frame stays: {before:?} {after:?}");
+        }
+        let layer = subtitle_layer(&state);
+        let frame = engine::layer_render::frame_size(&layer, parent, &sources);
+        // The short cue keeps to the bottom of the frame, in the middle across.
+        let corners = crate::editor::content_corners(&layer, 0, Time::ZERO, frame, parent, short[0] / short[1], &sources).unwrap();
+        assert!((corners[2][1] - 1.0).abs() < 1e-6 && (corners[3][1] - 1.0).abs() < 1e-6, "{corners:?}");
+        assert!(((corners[0][0] + corners[1][0]) / 2.0 - 0.5).abs() < 1e-6 && corners[0][1] > 0.01, "{corners:?}");
+        // The lines are broken when the cues are made, never by the width of the frame: a group
+        // around the layer, half as wide, keeps every line as it was.
+        let texts: Vec<_> = layer.clips.iter().map(|held| held.clip.text.clone()).collect();
+        state.select_layer(Some(id));
+        state.group_selected();
+        let group = engine::layer_edit::layer_place(state.layers(), id).and_then(|place| place.parent).expect("grouped");
+        let mut group_frame = engine::layer_edit::find_layer(state.layers(), group).unwrap().frame.clone();
+        group_frame.width = 0.5;
+        assert!(state.run_layers(|p| engine::layer_edit::set_layer_frame(p, group, group_frame)));
+        let regrouped: Vec<_> = subtitle_layer(&state).clips.iter().map(|held| held.clip.text.clone()).collect();
+        assert_eq!(regrouped, texts);
+    }
+
+    #[test]
     fn a_styled_import_copies_the_style_and_remembers_it_on_the_track() {
         let mut state = EditorState::default();
         state.text_style_library = style_library();
