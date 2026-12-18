@@ -4,7 +4,7 @@
 //! or a corner of the content to zoom it; the part of the content the frame cuts away is outlined
 //! and shaded outside the frame. See `docs/designs/LayerRules-vi.md`, section "Overlay player".
 
-use crate::editor::{content_corners, layer_corners, moved_position, tracked_layer_corners, panned, scaled_by_grip, turned_by_handle, wheel_zoomed, EditorState};
+use crate::editor::{content_corners, layer_corners, moved_position, tracked_layer_corners, panned, scaled_by_grip, turned_in_parent, wheel_zoomed, EditorState};
 use egui::{Color32, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Vec2};
 use engine::layer::{ContentProperty, LayerId, LayerProperty};
 use engine::layer_edit as edit;
@@ -116,6 +116,11 @@ fn middle(points: &[Pos2; 4]) -> Pos2 {
 
 fn as_array(point: Pos2) -> [f64; 2] {
     [f64::from(point.x), f64::from(point.y)]
+}
+
+/// `point` (points on screen) in the 0..1 space of the output shown on `picture`.
+fn on_output(point: [f64; 2], picture: Rect) -> [f64; 2] {
+    [(point[0] - f64::from(picture.min.x)) / f64::from(picture.width()), (point[1] - f64::from(picture.min.y)) / f64::from(picture.height())]
 }
 
 /// Whether `point` lies inside the convex quadrilateral `corners`, given in order around it.
@@ -243,8 +248,15 @@ fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: 
     if hit.is_positive() {
         let response = ui.interact(hit, turn_id, Sense::drag());
         let start = Start { values: [value(state, LayerProperty::Rotation), 0.0], ..start };
+        // The turn is measured in the axes of the parent frame, as the layer turns in them.
+        let layers = state.layers_shown();
+        let pixels = edit::parent_pixels(&layers, id, &state.source_aspects(&layers));
+        drop(layers);
         drag(ui, state, picture, &response, start, move |state, start, press, now, _| {
-            state.live_layer_value(id, LayerProperty::Rotation, turned_by_handle(start.values[0], start.centre, press, now));
+            let Some(pixels) = pixels else { return };
+            let [pivot, press, now] = [start.centre, press, now].map(|point| on_output(point, picture));
+            let Some(turn) = turned_in_parent(start.values[0], &start.frame, pixels, pivot, press, now) else { return };
+            state.live_layer_value(id, LayerProperty::Rotation, turn);
         });
         response.on_hover_and_drag_cursor(CursorIcon::Grab);
     }
