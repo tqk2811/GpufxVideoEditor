@@ -537,3 +537,48 @@ fn a_group_scaled_to_nothing_draws_nothing() {
     let frames = run(&gpu, &parse_layers(&layer_project_json(&format!(r#"{{"layers":[{group}]}}"#))), None);
     assert_near(pixel(frames.frame(0), WIDTH / 2, HEIGHT / 2), [0; 3], 8, "nothing shows");
 }
+
+/// Backlog 8(a): a frame scaled up past the output draws on a canvas as large, so a picture with
+/// detail finer than the output keeps it. Columns one pixel wide in a picture of twice the output,
+/// at scale 2, land one to one on the output; on a canvas of the output size they blurred to grey.
+#[test]
+fn a_frame_scaled_past_the_output_keeps_the_detail_of_its_picture() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let scratch = Scratch::new("canvas-res");
+    let stripes = scratch.png("stripes.png", (2 * WIDTH, 2 * HEIGHT), |x, _| if x % 2 == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 255] });
+    let layer = sticker_layer(1, &stripes, 1, r#""motion":{"scale":2}"#);
+    let frames = run(&gpu, &parse_layers(&layer_project_json(&format!(r#"{{"layers":[{layer}]}}"#))), None);
+    let frame = frames.frame(0);
+    let y = HEIGHT / 2;
+    let sharp = (8..WIDTH - 8).filter(|&x| (pixel(frame, x, y)[0] - pixel(frame, x + 1, y)[0]).abs() > 160).count();
+    assert!(sharp as u32 >= WIDTH - 20, "neighbouring columns stay apart: {sharp} of {}, row {:?}", WIDTH - 16, (0..WIDTH).map(|x| pixel(frame, x, y)[0]).collect::<Vec<_>>());
+}
+
+/// How many pixels of row `y` of `frame` are part way between dark and lit, per edge between a
+/// dark and a lit run: about one for a sharp edge, more for one stretched from a smaller picture.
+fn soft_per_edge(frame: &[u8], y: u32) -> f64 {
+    let values: Vec<i32> = (0..WIDTH).map(|x| pixel(frame, x, y)[0]).collect();
+    let soft = values.iter().filter(|value| (40..216).contains(*value)).count();
+    let lit: Vec<bool> = values.iter().map(|value| *value >= 128).collect();
+    let edges = lit.windows(2).filter(|pair| pair[0] != pair[1]).count();
+    soft as f64 / edges.max(1) as f64
+}
+
+/// Backlog 8(a): a text layer scaled up past the output keeps sharp edges: its canvas is as large
+/// as the frame shows, so its raster is not stretched from the output size.
+#[test]
+fn a_text_layer_scaled_past_the_output_keeps_sharp_edges() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let layer = format!(
+        r#"{{"layers":[{{"id":1,"kind":"text","start":0,"duration":{FRAME},"frame":{{"auto_size":true}},"motion":{{"scale":4}},"clips":[{{"source":"text:","start":0,"source_in":0,"duration":{FRAME},"text":{{"content":"HI","size":0.9,"fill":{{"kind":"solid","color":[255,255,255,255]}}}}}}]}}]}}"#
+    );
+    let mut compositor = text_compositor(&gpu);
+    let frame = text_frame(&mut compositor, &parse_layers(&layer_project_json(&layer)));
+    // The sharpest of the rows around the middle: one through the stems only (a row along a bar
+    // of the H has a long soft run). On a canvas of the output size it had 2.5 per edge.
+    let rows: Vec<f64> = (HEIGHT / 2 - 3..HEIGHT / 2 + 4).map(|y| soft_per_edge(&frame, y)).collect();
+    let sharpest = rows.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(sharpest <= 1.6, "sharp edges: {sharpest} soft pixels per edge, rows {rows:?}");
+}

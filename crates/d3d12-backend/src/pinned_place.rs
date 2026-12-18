@@ -93,6 +93,14 @@ pub(crate) fn pinned_place_effect(context: &Arc<GpuContext>) -> Result<Effect, S
     effect_of(context, MANIFEST, SHADER)
 }
 
+/// [`pinned_place_effect`] writing at the size of a first input, `frame`, that it does not read:
+/// for a picture of another size than the image it is placed on (the canvas of a layer shown
+/// larger than the output put on its parent), since an effect writes at the size of its first input.
+pub(crate) fn sized_pinned_place_effect(context: &Arc<GpuContext>) -> Result<Effect, String> {
+    let manifest = MANIFEST.replace("editor-pinned-place\"", "editor-sized-pinned-place\"").replace(r#""inputs": [{ "name": "picture" }]"#, r#""inputs": [{ "name": "frame" }, { "name": "picture" }]"#);
+    effect_of(context, &manifest, SHADER)
+}
+
 /// The parameters `h0`..`h8` that pin the picture's corners (top-left, top-right, bottom-right,
 /// bottom-left) to `corners`, in parts of the frame: the map from the frame back to the picture,
 /// scaled so its third coordinate is positive inside the picture. Corners the other way round
