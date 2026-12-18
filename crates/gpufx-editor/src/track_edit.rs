@@ -354,7 +354,7 @@ impl EditorState {
             return;
         };
         let Some(follow) = follow_at(self.project(), track_id, reference, at, false, false) else { return };
-        self.run(|project| engine::set_follow(project, key, Some(follow)));
+        self.set_clip_layer_follow(key, Some(follow));
     }
 
     /// Turns following the object's scale (the overlay's size, its distance to the object) or turn
@@ -362,18 +362,18 @@ impl EditorState {
     pub fn set_follow_options(&mut self, key: ClipKey, follow_scale: bool, follow_distance_scale: bool, follow_rotation: bool) {
         let Some(follow) = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).and_then(|clip| clip.follow) else { return };
         let link = TrackLink { follow_scale, follow_rotation, ..follow.link };
-        self.run(|project| engine::set_follow(project, key, Some(Follow { link, follow_distance_scale, ..follow })));
+        self.set_clip_layer_follow(key, Some(Follow { link, follow_distance_scale, ..follow }));
     }
 
     /// Pins overlay `key` to its track's four corners in perspective, or not. One undo step.
     pub fn set_follow_perspective(&mut self, key: ClipKey, perspective: bool) {
         let Some(follow) = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).and_then(|clip| clip.follow) else { return };
-        self.run(|project| engine::set_follow(project, key, Some(Follow { perspective, ..follow })));
+        self.set_clip_layer_follow(key, Some(Follow { perspective, ..follow }));
     }
 
     /// Stops overlay `key` following its track.
     pub fn clear_follow(&mut self, key: ClipKey) {
-        self.run(|project| engine::set_follow(project, key, None));
+        self.set_clip_layer_follow(key, None);
     }
 
     /// Locks the frame of video clip `key` to motion track `track_id`, anchored at the playhead
@@ -404,6 +404,39 @@ impl EditorState {
         }
     }
 
+    /// The command that sets or clears the follow of the layer clip `key` of the view shows,
+    /// through [`engine::layer_edit::set_layer_follow`]: the clip the follow reads, a clip of the
+    /// view, becomes the layer clip it shows. A clip with no layer (a sound clip) is refused, and so
+    /// is a reference with none.
+    pub(crate) fn follow_command(&self, key: ClipKey, follow: Option<Follow>) -> Result<impl FnOnce(&engine::layer::LayerProject) -> Result<engine::layer::LayerProject, engine::layer_edit::EditError>, EditError> {
+        if self.is_track_locked(key.track) {
+            return Err(EditError::TrackLocked { track: key.track });
+        }
+        let (id, _) = self.layer_of(key).ok_or(EditError::ClipNotFound { key })?;
+        // Checked as on the flat view (the motion track, the reference clip and its source...).
+        engine::set_follow(self.project(), key, follow)?;
+        let follow = match follow {
+            None => None,
+            Some(follow) => {
+                let reference = ClipKey { track: follow.ref_track, clip: follow.ref_clip };
+                let (ref_layer, ref_clip) = self.layer_of(reference).ok_or(EditError::ClipNotFound { key: reference })?;
+                Some(engine::layer::LayerFollow { link: follow.link, ref_layer, ref_clip, offset: follow.offset, follow_distance_scale: follow.follow_distance_scale, perspective: follow.perspective })
+            }
+        };
+        Ok(move |layers: &engine::layer::LayerProject| engine::layer_edit::set_layer_follow(layers, id, follow))
+    }
+
+    /// Sets or clears the follow of the layer of clip `key` of the view as one undo step (see
+    /// [`Self::follow_command`]); a refusal goes to the status line.
+    fn set_clip_layer_follow(&mut self, key: ClipKey, follow: Option<Follow>) {
+        match self.follow_command(key, follow) {
+            Ok(command) => {
+                self.run_layers(command);
+            }
+            Err(error) => self.refuse(&error),
+        }
+    }
+
     /// Changes the lock of video clip `key` with `change`, as one undo step.
     pub fn set_lock_options(&mut self, key: ClipKey, change: impl FnOnce(&mut TrackLock)) {
         let Some(mut lock) = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).and_then(|clip| clip.lock) else { return };
@@ -426,7 +459,7 @@ impl EditorState {
     /// Turns the lock of video clip `key` into keyframes, see [`engine::bake_lock`].
     pub fn bake_lock(&mut self, key: ClipKey) {
         let Some(aspect) = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).map(|clip| self.clip_aspect(clip)) else { return };
-        if self.run(|project| engine::bake_lock(project, key, aspect)) {
+        if self.run_clip(key, |project, key| engine::bake_lock(project, key, aspect)) {
             self.status_info(Message::LockBaked);
         }
     }
@@ -522,7 +555,7 @@ impl EditorState {
         let options = engine::ReframeOptions::new(aspect.ratio());
         let output = &self.project().output;
         let size = set_output.then(|| engine::reframe::output_size_for(output.width, output.height, aspect.ratio()));
-        self.run(|project| engine::auto_reframe(project, key, track_id, &options, size));
+        self.run_clip(key, |project, key| engine::auto_reframe(project, key, track_id, &options, size));
     }
 }
 

@@ -203,6 +203,54 @@ impl EditorState {
         }
     }
 
+    /// [`Self::live_clip`] on the layers shown, so an edit not committed yet (a text being typed)
+    /// stays under this one.
+    pub(crate) fn live_clip_shown<F>(&mut self, key: ClipKey, change: F)
+    where
+        F: FnOnce(&engine::Project, ClipKey) -> Result<engine::Project, engine::EditError>,
+    {
+        if let Some(error) = self.locked_row(key) {
+            self.refuse(&error);
+            return;
+        }
+        let Some(command) = self.clip_command(key, change) else {
+            self.refuse(&engine::EditError::ClipNotFound { key });
+            return;
+        };
+        let shown = self.layers_shown().into_owned();
+        self.live_layers(move |_| command(&shown));
+    }
+
+    /// The command that gives row `track` of the view the subtitle style `subtitle` and restyles
+    /// its clips `restyled` (by their index in the row) on the layers: the style goes on the
+    /// subtitle layers of the layer track ([`edit::set_track_subtitle`]), each clip changes
+    /// through [`edit::change_clip_flat`].
+    pub(crate) fn restyle_command(&self, track: usize, subtitle: Option<engine::SubtitleTrack>, restyled: Vec<engine::ClipRestyle>) -> Result<impl FnOnce(&LayerProject) -> Result<LayerProject, LayerError>, engine::EditError> {
+        if self.is_track_locked(track) {
+            return Err(engine::EditError::TrackLocked { track });
+        }
+        let row = self.project().tracks.get(track).ok_or(engine::EditError::TrackNotFound { track })?;
+        let Some(engine::TrackRef::Picture { parent, index }) = row.origin.0 else {
+            return Err(engine::EditError::TrackNotFound { track });
+        };
+        let mut changes = Vec::new();
+        for change in restyled {
+            let key = ClipKey { track, clip: change.clip };
+            let (layer, clip) = row.clips.get(change.clip).and_then(|clip| clip.origin.0).ok_or(engine::EditError::ClipNotFound { key })?;
+            changes.push((edit::ClipKey { layer, clip }, change));
+        }
+        Ok(move |layers: &LayerProject| {
+            let mut next = edit::set_track_subtitle(layers, parent, index, subtitle)?;
+            for (key, change) in changes {
+                next = edit::change_clip_flat(&next, key, |project, flat| {
+                    let style = project.tracks[flat.track].subtitle.clone();
+                    engine::restyle_track(project, flat.track, style, vec![engine::ClipRestyle { clip: flat.clip, ..change }])
+                })?;
+            }
+            Ok(next)
+        })
+    }
+
     /// The shortcut of a clip to the Layer tab of the layer holding it.
     pub fn select_layer_of_selection(&mut self) {
         if let Some((id, _)) = self.selection.and_then(|key| self.layer_of(key)) {
@@ -1022,6 +1070,30 @@ mod tests {
         assert_eq!(state.layers().tracks[0].layers.len(), 1, "the cut was one step");
         state.undo();
         assert_eq!(edit::find_layer(state.layers(), id).unwrap().duration, s(4), "the trim was one step");
+    }
+
+    /// Text, placement and keyframes of a clip set from the inspector run on its layer: a text layer
+    /// keeps its layer effect through them, the placement goes to the layer motion, and each is one
+    /// undo step.
+    #[test]
+    fn text_placement_and_keyframes_of_a_clip_run_on_its_layer() {
+        let text = engine::edit::text_clip(Time::ZERO, Time::from_ticks(4 * engine::TICKS_PER_SECOND), engine::TextContent::new("hi", 40.0));
+        let (p, id) = edit::add_clip_layer(&empty(), LayerKind::Text, None, 0, text, None).unwrap();
+        let p = edit::set_layer_effects(&p, id, vec![engine::Effect { package: "blur".into(), params: Default::default(), keyframes: Default::default(), region: None }]).unwrap();
+        let mut state = EditorState::default();
+        state.history = crate::layer_doc::DocHistory::from_layers(p, 10);
+        let key = ClipKey { track: state.project().tracks.iter().position(|t| !t.clips.is_empty()).unwrap(), clip: 0 };
+        state.select(Some(key));
+        state.live_text(engine::TextContent::new("hello", 40.0));
+        state.commit_live();
+        let layer = edit::find_layer(state.layers(), id).unwrap();
+        assert_eq!(layer.clips[0].clip.text.as_ref().map(|t| t.content.as_str()), Some("hello"));
+        assert_eq!(layer.effects.len(), 1, "the layer effect stays");
+        state.toggle_keyframe(key, engine::KeyframeTarget::Property(engine::ClipProperty::Rotation), 30.0);
+        assert!(edit::find_layer(state.layers(), id).unwrap().motion.keyframes.contains_key(&engine::layer::LayerProperty::Rotation), "the keyframe is the layer's");
+        state.undo();
+        assert!(edit::find_layer(state.layers(), id).unwrap().motion.keyframes.is_empty(), "the keyframe was one step");
+        assert_eq!(edit::find_layer(state.layers(), id).unwrap().clips[0].clip.text.as_ref().map(|t| t.content.as_str()), Some("hello"));
     }
 
     #[test]

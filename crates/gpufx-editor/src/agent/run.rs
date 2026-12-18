@@ -790,7 +790,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let animation = Some(animation).filter(|animation| *animation != found.animation);
             let placement = state.styled_text_placement(key, &text, styled.layout.as_ref());
             state
-                .apply_agent_command(|project| {
+                .apply_agent_clip(key, |project, key| {
                     let next = engine::set_text(project, key, text)?;
                     let next = match animation {
                         Some(animation) => engine::set_animation(&next, key, animation)?,
@@ -814,7 +814,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let next = patched_animation(&state.clip_animation_library, AnimatedClipKind::of(found), &found.animation, &animation)?;
             let mut removed = Vec::new();
             state
-                .apply_agent_command(|project| {
+                .apply_agent_clip(key, |project, key| {
                     engine::set_animation_report(project, key, next).map(|(next, transitions)| {
                         removed = transitions;
                         next
@@ -928,7 +928,8 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let restyled = state.subtitle_restyle(track, &style, all).map_err(refused)?;
             let count = restyled.len();
             let subtitle = Some(engine::SubtitleTrack { style: Some(style.reference.clone()) });
-            state.apply_agent_command(|project| engine::restyle_track(project, track, subtitle, restyled)).map_err(refused)?;
+            let command = state.restyle_command(track, subtitle, restyled).map_err(refused)?;
+            state.apply_agent_layers(command).map_err(refused)?;
             result.insert("track".to_owned(), super::protocol::track_address(state.project(), track));
             result.insert("restyled".to_owned(), json!(count));
         }
@@ -956,16 +957,19 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 result.insert("warnings".to_owned(), json!(["no_effect"]));
             }
         }
-        AgentEdit::ClipFollowSet { clip, track_id, reference, at, follow_scale, follow_distance_scale, follow_rotation, smooth, perspective } => state
-            .apply_agent_command(|project| {
-                let shown = current_clip(project, reference)?;
-                let at = at.unwrap_or(shown.start);
-                let anchor_source_time = shown.source_time_at(at.saturating_sub(shown.start)).max(Time::ZERO);
-                let link = engine::TrackLink { track_id, anchor_source_time, follow_scale, follow_rotation, smooth };
-                engine::set_follow(project, clip.into(), Some(engine::Follow { link, ref_track: reference.track(), ref_clip: reference.clip(), offset: [0.0, 0.0], perspective, follow_distance_scale }))
-            })
-            .map_err(refused)?,
-        AgentEdit::ClipFollowClear { clip } => state.apply_agent_command(|project| engine::set_follow(project, clip.into(), None)).map_err(refused)?,
+        AgentEdit::ClipFollowSet { clip, track_id, reference, at, follow_scale, follow_distance_scale, follow_rotation, smooth, perspective } => {
+            let shown = current_clip(state.project(), reference).map_err(refused)?;
+            let at = at.unwrap_or(shown.start);
+            let anchor_source_time = shown.source_time_at(at.saturating_sub(shown.start)).max(Time::ZERO);
+            let link = engine::TrackLink { track_id, anchor_source_time, follow_scale, follow_rotation, smooth };
+            let follow = engine::Follow { link, ref_track: reference.track(), ref_clip: reference.clip(), offset: [0.0, 0.0], perspective, follow_distance_scale };
+            let command = state.follow_command(clip.into(), Some(follow)).map_err(refused)?;
+            state.apply_agent_layers(command).map_err(refused)?
+        }
+        AgentEdit::ClipFollowClear { clip } => {
+            let command = state.follow_command(clip.into(), None).map_err(refused)?;
+            state.apply_agent_layers(command).map_err(refused)?
+        }
         AgentEdit::ClipLockSet { clip, track_id, at, lock_scale, lock_rotation, zoom, smooth, perspective } => {
             let shown = current_clip(state.project(), clip).map_err(|error| AgentError::from_edit(&error))?;
             let at = at.unwrap_or(shown.start);
@@ -1030,7 +1034,13 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         AgentEdit::TrackSmooth { track_id, smooth } => state.apply_agent_command(|project| engine::set_track_smooth(project, track_id, smooth)).map_err(refused)?,
         AgentEdit::TrackBakeKeyframes { clip } => {
             let (aspect, locked) = current_clip(state.project(), clip).map(|shown| (state.clip_aspect(shown), shown.follow.is_none() && shown.lock.is_some())).map_err(|error| AgentError::from_edit(&error))?;
-            state.apply_agent_command(|project| if locked { engine::bake_lock(project, clip.into(), aspect) } else { engine::bake_follow(project, clip.into(), aspect) }).map_err(refused)?
+            // A lock bakes on the clips of its layer; a follow reads another clip, so it still bakes
+            // through the flat view.
+            if locked {
+                state.apply_agent_clip(clip.into(), |project, key| engine::bake_lock(project, key, aspect)).map_err(refused)?
+            } else {
+                state.apply_agent_command(|project| engine::bake_follow(project, clip.into(), aspect)).map_err(refused)?
+            }
         }
         AgentEdit::AutoReframe { clip, track_id, aspect, set_output } => {
             let aspect = match aspect.as_deref() {
@@ -1153,7 +1163,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             if let Some((field, problem)) = path.as_ref().and_then(engine::MotionPath::problem) {
                 return Err(AgentError::new("invalid_expression", format!("path {}: {problem}", field.name())));
             }
-            state.apply_agent_command(|project| engine::set_motion_path(project, clip.into(), path)).map_err(refused)?;
+            state.apply_agent_clip(clip.into(), |project, key| engine::set_motion_path(project, key, path)).map_err(refused)?;
         }
         AgentEdit::ClipKenBurns { clip, preset, strength, seed } => {
             let flat: ClipKey = clip.into();
@@ -1199,11 +1209,11 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         }
         AgentEdit::KeyframeSet { clip, target, at, value, easing } => {
             check_keyframe_target(state, clip, &target, Some(value))?;
-            state.apply_agent_command(|project| engine::set_keyframe(project, clip.into(), &target, at, value, easing)).map_err(refused)?
+            state.apply_agent_clip(clip.into(), |project, key| engine::set_keyframe(project, key, &target, at, value, easing)).map_err(refused)?
         }
         // No check of the target: a keyframe of a parameter that has since changed kind must still go.
         AgentEdit::KeyframeRemove { clip, target, at } => {
-            state.apply_agent_command(|project| engine::remove_keyframe(project, clip.into(), &target, at)).map_err(refused)?
+            state.apply_agent_clip(clip.into(), |project, key| engine::remove_keyframe(project, key, &target, at)).map_err(refused)?
         }
         AgentEdit::MarkerAdd { at, label, color } => {
             let label = label.unwrap_or_default();

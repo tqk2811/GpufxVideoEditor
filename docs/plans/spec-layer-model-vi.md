@@ -339,7 +339,7 @@ Thứ tự nhóm, mỗi nhóm một commit build/test xanh:
 5. MCP còn lại; bỏ `DocHistory::apply`/`preview`/`apply_then`, `apply_flat`, `rewrite_all` theo khung nhìn.
 6. Viết lại test `from_flat_json` theo layer, bỏ `from_flat`; bỏ khung nhìn và `ClipOrigin`/`TrackOrigin` khi chỗ đọc đã chuyển; gộp `ClipContent` vào `Clip` (đổi định dạng thì tăng `SUPPORTED_VERSION`, sửa file mẫu ở submodule Assets).
 
-Tiến độ ghi ở backlog mục 1.
+Tiến độ (2026-12-19): nhóm 1 xong; nhóm 2 (thời gian) và phần lớn nhóm 3, 4 (chữ, placement, keyframe, censor, path, follow, bake lock, Ken Burns, auto reframe, kiểu phụ đề) chạy qua `change_clip_flat` mở rộng: clip của layer đặt ở thời gian project giữa các clip trần thay cho layer khác cùng track, chỗ đặt ghi lên layer bằng `write_place`, layer một clip đi theo clip. Còn lại ghi ở backlog mục 1.
 
 ## Câu hỏi còn mở
 

@@ -281,6 +281,15 @@ struct LiveEdit {
 
 /// The status after a paste: how many clips took something and, never left out silently, what
 /// was skipped and why (the first few, then how many more).
+/// `project` with clip `key` given `placement` first, when there is one (see
+/// [`EditorState::needed_placement`]).
+fn placed(project: &Project, key: ClipKey, placement: Option<engine::ClipPlacement>) -> Result<Project, EditError> {
+    match placement {
+        Some(placement) => set_placement(project, key, Some(placement)),
+        None => Ok(project.clone()),
+    }
+}
+
 /// The layers that laying out on beats from clip `key` of the view moves (decision 13 of the layer
 /// model: the clips of a picture track are arranged as the layers they sit in): the layers the
 /// clips of that track show from that clip on, in order, each once. `None` for a sound track, whose
@@ -1936,7 +1945,7 @@ impl EditorState {
         // A text goes back to its natural size in the middle, where its font size still counts.
         let text = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).and_then(|clip| clip.text.clone());
         let placement = text.and_then(|text| natural_placement(self.text_pixels(&text), self.output_pixels()));
-        self.run(|project| set_placement(project, key, placement));
+        self.run_clip(key, |project, key| set_placement(project, key, placement));
     }
 
     /// Ticks from the start of clip `key` to the playhead, when the playhead is on it.
@@ -2094,18 +2103,28 @@ impl EditorState {
         set_placement(project, key, Some(placement))
     }
 
+    /// The place [`Self::with_placement`] would give clip `key` of `project`, when it has none
+    /// yet; `None` when it has one.
+    fn needed_placement(&self, project: &Project, key: ClipKey) -> Result<Option<engine::ClipPlacement>, EditError> {
+        if clip_in(project, key)?.placement.is_some() {
+            return Ok(None);
+        }
+        let placed = self.with_placement(project, key)?;
+        Ok(clip_in(&placed, key)?.placement)
+    }
+
     /// Adds a keyframe of `target` at the playhead with the value shown, or removes the one there.
     /// `value` is what the row shows, for a property or parameter of a clip on the screen.
     pub fn toggle_keyframe(&mut self, key: ClipKey, target: KeyframeTarget, value: f64) {
         let Some(at) = self.playhead_offset(key) else { return };
         if let Some(existing) = self.keyframe_at_playhead(key, &target) {
-            self.run(|project| remove_keyframe(project, key, &target, existing.at));
+            self.run_clip(key, |project, key| remove_keyframe(project, key, &target, existing.at));
             return;
         }
         let needs_placement = matches!(&target, KeyframeTarget::Property(property) if property.is_placement());
-        let base = needs_placement.then(|| self.with_placement(self.project(), key));
-        self.run(|project| match base {
-            Some(Ok(placed)) => set_keyframe(&placed, key, &target, at, value, None),
+        let base = needs_placement.then(|| self.needed_placement(self.project(), key));
+        self.run_clip(key, |project, key| match base {
+            Some(Ok(placement)) => set_keyframe(&placed(project, key, placement)?, key, &target, at, value, None),
             Some(Err(error)) => Err(error),
             None => set_keyframe(project, key, &target, at, value, None),
         });
@@ -2114,7 +2133,7 @@ impl EditorState {
     /// Sets how the keyframe of `target` under the playhead moves on to the next one.
     pub fn set_keyframe_easing(&mut self, key: ClipKey, target: KeyframeTarget, easing: Easing) {
         let Some(found) = self.keyframe_at_playhead(key, &target) else { return };
-        self.run(|project| set_keyframe(project, key, &target, found.at, found.value, Some(easing)));
+        self.run_clip(key, |project, key| set_keyframe(project, key, &target, found.at, found.value, Some(easing)));
     }
 
     /// How far from a keyframe the playhead still counts as on it.
@@ -2162,10 +2181,10 @@ impl EditorState {
         // From the project the drag started from: a drag is many edits of one step, and the one that
         // has the place already would no longer say that this one needs it.
         let needs_placement = property.is_placement() && self.history.current().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).is_some_and(|clip| clip.placement.is_none());
-        let base = needs_placement.then(|| self.with_placement(self.history.current(), key));
+        let base = needs_placement.then(|| self.needed_placement(self.history.current(), key));
         let (output_aspect, source_aspect) = self.aspects_of(key);
-        self.live_edit(|project| match base {
-            Some(Ok(placed)) => set_motion_value(&placed, key, property, at, value, output_aspect, source_aspect),
+        self.live_clip(key, |project, key| match base {
+            Some(Ok(placement)) => set_motion_value(&placed(project, key, placement)?, key, property, at, value, output_aspect, source_aspect),
             Some(Err(error)) => Err(error),
             None => set_motion_value(project, key, property, at, value, output_aspect, source_aspect),
         });
@@ -2274,7 +2293,7 @@ impl EditorState {
     /// Sets or removes the motion path of the selected clip, as one undo step.
     pub fn set_motion_path(&mut self, path: Option<engine::MotionPath>) {
         let Some(key) = self.selection else { return };
-        self.run(|project| engine::set_motion_path(project, key, path));
+        self.run_clip(key, |project, key| engine::set_motion_path(project, key, path));
     }
 
     /// Gives the selected still image a slow zoom or pan, see [`engine::set_ken_burns`]: one undo step.
@@ -2283,7 +2302,7 @@ impl EditorState {
         let Some(key) = self.selected_for(ClipAction::Change) else { return };
         let (output_aspect, source_aspect) = self.aspects_of(key);
         let seed = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).map_or(0, |clip| engine::ken_burns_clip_seed(&clip.source, clip.start.ticks()));
-        self.run(|project| engine::set_ken_burns(project, key, preset, strength, seed, output_aspect, source_aspect));
+        self.run_clip(key, |project, key| engine::set_ken_burns(project, key, preset, strength, seed, output_aspect, source_aspect));
     }
 
     /// Moves a slider of the background removal of the selected clip, merged like the other sliders.
@@ -2875,13 +2894,13 @@ impl EditorState {
     /// Changes how the selected censor clip hides, as one undo step.
     pub fn set_censor(&mut self, censor: engine::CensorContent) {
         let Some(key) = self.selection else { return };
-        self.run(|project| engine::set_censor(project, key, censor));
+        self.run_clip(key, |project, key| engine::set_censor(project, key, censor));
     }
 
     /// Moves a slider of the selected censor clip, merged like the other sliders.
     pub fn live_censor(&mut self, censor: engine::CensorContent) {
         let Some(key) = self.selection else { return };
-        self.live_edit(|project| engine::set_censor(project, key, censor));
+        self.live_clip(key, |project, key| engine::set_censor(project, key, censor));
     }
 
     fn add_text_clip_at_playhead(&mut self, text: TextContent, animation: Option<engine::ClipAnimation>, layout: Option<SubtitleLayout>) {
@@ -2927,7 +2946,7 @@ impl EditorState {
             return;
         }
         let rescaled = self.rescaled_text_placement(key, &text);
-        self.live_edit(|project| {
+        self.live_clip_shown(key, |project, key| {
             let next = set_text(project, key, text)?;
             match rescaled {
                 Some(placement) => set_placement(&next, key, Some(placement)),
@@ -2943,10 +2962,9 @@ impl EditorState {
         if self.history.current().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).is_none() {
             return;
         }
-        let shown = self.project().clone();
         let mut removed = false;
-        self.live_edit(|_| {
-            engine::set_animation_report(&shown, key, animation).map(|(next, transitions)| {
+        self.live_clip_shown(key, |project, key| {
+            engine::set_animation_report(project, key, animation).map(|(next, transitions)| {
                 removed = !transitions.is_empty();
                 next
             })
@@ -2967,7 +2985,7 @@ impl EditorState {
         }
         text.font = font;
         let rescaled = self.rescaled_text_placement(key, &text);
-        self.run(|project| {
+        self.run_clip(key, |project, key| {
             let next = set_text(project, key, text)?;
             match rescaled {
                 Some(placement) => set_placement(&next, key, Some(placement)),
@@ -2987,7 +3005,7 @@ impl EditorState {
             engine::TextPaint::Texture(texture) => texture.image = image,
             other => *other = crate::text_clip::texture_paint(image),
         }
-        self.run(|project| set_text(project, key, text));
+        self.run_clip(key, |project, key| set_text(project, key, text));
     }
 
     /// Gives text clip `key` the style `reference` of the library as one undo step: the style's
@@ -3009,7 +3027,7 @@ impl EditorState {
         if text == *current && animation == clip.animation && placement.is_none_or(|placement| clip.placement == Some(placement)) {
             return;
         }
-        self.run(|project| {
+        self.run_clip(key, |project, key| {
             let next = set_text(project, key, text)?;
             let next = if animation == clip.animation { next } else { engine::set_animation(&next, key, animation)? };
             match placement {
@@ -3166,7 +3184,12 @@ impl EditorState {
         }
         let Ok(restyled) = self.subtitle_restyle(track, &style, false) else { return };
         let subtitle = Some(engine::SubtitleTrack { style: Some(style.reference.clone()) });
-        self.run(|project| engine::restyle_track(project, track, subtitle, restyled));
+        match self.restyle_command(track, subtitle, restyled) {
+            Ok(command) => {
+                self.run_layers(command);
+            }
+            Err(error) => self.refuse(&error),
+        }
     }
 
     /// The text clips of `track` as an SRT file. `None` for a track that is not there.

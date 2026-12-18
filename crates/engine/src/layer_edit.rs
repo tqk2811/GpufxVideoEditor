@@ -670,6 +670,19 @@ pub fn move_layer_to(project: &LayerProject, id: LayerId, parent: Option<LayerId
     finish(next)
 }
 
+/// Gives the subtitle layers of track `track` of `parent` the subtitle style `subtitle`, and the
+/// track the same view hint (so a track of subtitles shows it in the flat view).
+pub fn set_track_subtitle(project: &LayerProject, parent: Option<LayerId>, track: usize, subtitle: Option<crate::project::SubtitleTrack>) -> Result<LayerProject, EditError> {
+    parent_writable(project, parent)?;
+    let mut next = project.clone();
+    let row = track_writable(&mut next, parent, track)?;
+    for layer in row.layers.iter_mut().filter(|layer| layer.kind == LayerKind::Subtitle) {
+        layer.subtitle = subtitle.clone();
+    }
+    row.view_hint.subtitle = subtitle;
+    finish(next)
+}
+
 /// Changes one layer by `change`, refused when it is locked.
 fn change_layer(project: &LayerProject, id: LayerId, change: impl FnOnce(&mut Layer) -> Result<(), EditError>) -> Result<LayerProject, EditError> {
     writable(project, id)?;
@@ -1088,9 +1101,25 @@ pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnc
     let [track] = &after.tracks[..] else {
         return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of layer {} adds or removes tracks", key.clip, key.layer) });
     };
+    // The neighbours stay as they were, or all move by one amount each (a hold ripples the clips
+    // after it): that layer moves.
     let others: Vec<&Clip> = track.clips.iter().filter(|clip| clip.origin.0.is_some_and(|(id, _)| id != key.layer)).collect();
-    if others.len() != blockers.len() || others.iter().zip(&blockers).any(|(a, b)| **a != *b || a.origin.0 != b.origin.0) {
-        return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of layer {} changes the layers next to it", key.clip, key.layer) });
+    let changed = || EditError::ViewEdit { problem: format!("the edit of clip {} of layer {} changes the layers next to it", key.clip, key.layer) };
+    if others.len() != blockers.len() {
+        return Err(changed());
+    }
+    let mut shifts: Vec<(LayerId, i64)> = Vec::new();
+    for (now, was) in others.iter().zip(&blockers) {
+        let (Some((id, _)), true) = (now.origin.0, now.origin.0 == was.origin.0) else { return Err(changed()) };
+        if (Clip { start: was.start, ..(*now).clone() }) != *was {
+            return Err(changed());
+        }
+        let delta = now.start.ticks() - was.start.ticks();
+        match shifts.iter().find(|(other, _)| *other == id) {
+            Some(&(_, known)) if known != delta => return Err(changed()),
+            Some(_) => {}
+            None => shifts.push((id, delta)),
+        }
     }
     if let Some(stray) = track.clips.iter().position(|clip| clip.origin.0.is_none()) {
         return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of layer {} adds clip {stray}, which has no place", key.clip, key.layer) });
@@ -1115,6 +1144,8 @@ pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnc
 
     let mut next = project.clone();
     (next.markers, next.beats, next.motion_tracks) = (after.markers.clone(), after.beats.clone(), after.motion_tracks.clone());
+    // An edit may give the output another shape (auto reframe).
+    next.output = after.output.clone();
     if pieces.is_empty() {
         let next = remove_layer(&next, key.layer)?;
         return finish(next);
@@ -1202,6 +1233,11 @@ pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnc
     }
     let row = &mut tracks_mut(&mut next, place.parent)?[place.track];
     row.layers.retain(|other| other.id != key.layer);
+    for (id, delta) in shifts.into_iter().filter(|(_, delta)| *delta != 0) {
+        if let Some(other) = row.layers.iter_mut().find(|other| other.id == id) {
+            other.start = Time::from_ticks(other.start.ticks() + delta);
+        }
+    }
     for piece in made {
         insert_layer(row, piece, place.parent, place.track)?;
     }

@@ -631,3 +631,28 @@ fn a_clip_of_a_layer_of_several_clips_moves_and_cuts_within_its_layer() {
     assert_eq!(pieces.len(), 3);
     assert_eq!((pieces[2].clip.start, pieces[2].content.zoom), (t(9 * S / 2), 2.0), "the right piece keeps the content");
 }
+
+/// A flat edit of the place of a clip (placement, a keyframe of x) run on its layer writes onto
+/// the motion of the layer, as the flat view's write-back did, and keeps what the view leaves out
+/// (a skew); the subtitle style of a track goes on its subtitle layers.
+#[test]
+fn the_place_of_a_clip_set_on_its_layer_goes_to_the_layer_motion() {
+    let (project, id) = one_video();
+    let mut motion = layer(&project, id).motion.clone();
+    motion.skew_x = 12.0;
+    let project = edit::set_layer_motion(&project, id, motion).unwrap();
+    let target = ClipKey { layer: id, clip: 0 };
+    let placement = engine::ClipPlacement { x: 0.1, y: 0.2, width: 0.5 };
+    let placed = edit::change_clip_flat(&project, target, |p, k| engine::set_placement(p, k, Some(placement))).expect("a placement");
+    let moved = &layer(&placed, id).motion;
+    assert_eq!((moved.x, moved.y, moved.scale, moved.skew_x), (0.35, 0.45, 0.5, 12.0), "the anchor (the middle) lands where the placement puts it");
+    assert!(layer(&placed, id).clips[0].clip.placement.is_none(), "the clip keeps no place of its own");
+    let keyed = edit::change_clip_flat(&placed, target, |p, k| engine::set_keyframe(p, k, &engine::KeyframeTarget::Property(engine::ClipProperty::X), t(S), 0.3, None)).expect("a keyframe");
+    assert_eq!(layer(&keyed, id).motion.keyframes[&LayerProperty::X][0].value, 0.3 + 0.5 * 0.5, "a keyframe of the left edge is one of the anchor");
+
+    let (mut text, cue) = edit::add_clip_layer(&empty(), LayerKind::Text, None, 0, engine::edit::text_clip(Time::ZERO, t(S), engine::TextContent::new("a", 40.0)), None).unwrap();
+    let made = edit::walk_mut(&mut text.tracks, cue).unwrap();
+    (made.kind, made.subtitle) = (LayerKind::Subtitle, Some(engine::SubtitleTrack { style: None }));
+    let styled = edit::set_track_subtitle(&text, None, 0, Some(engine::SubtitleTrack { style: Some("bold".into()) })).unwrap();
+    assert_eq!(layer(&styled, cue).subtitle.as_ref().and_then(|s| s.style.as_deref()), Some("bold"));
+}
