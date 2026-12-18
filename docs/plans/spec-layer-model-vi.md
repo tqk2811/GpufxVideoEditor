@@ -318,6 +318,29 @@ Mỗi giai đoạn build và test xanh trước khi sang giai đoạn sau; mỗi
 
 Giai đoạn 2 và 3 chạy song song trên hai nhánh từ giai đoạn 1; 4, 5, 6 chạy song song sau khi 3 (và 2 với 5) xong, merge lần lượt.
 
+### Giai đoạn 9: sửa trực tiếp trên layer
+
+Mục tiêu (backlog "[Cao] Mô hình layer" mục 1, 2): mọi lệnh sửa của editor và MCP chạy thẳng trên `LayerProject` qua `crates/engine/src/layer_edit.rs`, rồi bỏ đường ghi ngược `LayerProject::apply_flat`, `LayerProject::from_flat`, `ClipOrigin`/`TrackOrigin`, và gộp `ClipContent` vào `Clip` nếu được.
+
+Khảo sát (2026-12-19, nhánh `feat/layer-edit-direct`):
+
+- Đường ghi ngược: `DocHistory::apply`, `preview`, `apply_then`, `commit_view`, `rewrite_all` (`crates/gpufx-editor/src/layer_doc.rs`), `clip_attrs::paste` (`crates/gpufx-editor/src/clip_attrs.rs`) và `Project::layer_project` của khung nhìn đã sửa (lưu template, đổi nguồn tương đối).
+- `from_flat` chỉ còn chạy cho project dựng trong bộ nhớ không có gốc layer: thực tế là `Project::from_flat_json` của test (khoảng 90 chỗ trong engine, editor, d3d12-backend).
+- Editor và MCP gọi khoảng 60 lệnh phẳng khác nhau của `crates/engine/src/edit.rs` qua `EditorState::run`, `live_edit`, `apply_agent_command` (nhiều nhất: `set_lock`, `set_follow`, `set_effect_region`, `set_track_sample`, `set_keyframe`, `set_matte`, `set_beats`, audio, chữ/phụ đề, transition, marker, speed/reverse/freeze, track).
+
+Cách làm: mỗi lệnh phẳng đổi sang lệnh `layer_edit` (thêm lệnh còn thiếu), địa chỉ clip phẳng đổi sang layer qua `ClipOrigin` của khung nhìn ngay ở chỗ gọi (`EditorState::layer_of`, `agent::run::layer_key`), chạy bằng `run_layers`/`apply_agent_layers`. Khung nhìn phẳng ở lại làm hình chiếu CHỈ ĐỌC (hàng timeline, inspector đọc, trộn âm thanh) cho tới khi các chỗ đọc đó chuyển hết; vì vậy `ClipOrigin`/`TrackOrigin` còn cần để đổi hàng/clip của khung nhìn sang layer và chỉ bỏ được cùng khung nhìn. (tạm, chờ user duyệt)
+
+Thứ tự nhóm, mỗi nhóm một commit build/test xanh:
+
+1. Lock và xếp theo nhịp (backlog mục 2): `set_layer_lock` (thêm kiểm motion track như `Project::lock_problem`), `arrange_layers_on_beats` (quyết định 13).
+2. Thời gian: kéo/trim/tách/tốc độ/đảo/đóng băng clip.
+3. Trường clip trong inspector (nguồn, âm lượng, fade, effect, region, matte, censor, keyframe).
+4. Chữ/phụ đề, transition, template, marker và track.
+5. MCP còn lại; bỏ `DocHistory::apply`/`preview`/`apply_then`, `apply_flat`, `rewrite_all` theo khung nhìn.
+6. Viết lại test `from_flat_json` theo layer, bỏ `from_flat`; bỏ khung nhìn và `ClipOrigin`/`TrackOrigin` khi chỗ đọc đã chuyển; gộp `ClipContent` vào `Clip` (đổi định dạng thì tăng `SUPPORTED_VERSION`, sửa file mẫu ở submodule Assets).
+
+Tiến độ ghi ở backlog mục 1.
+
 ## Câu hỏi còn mở
 
 ### Lựa chọn tạm chờ user duyệt (gom mọi giai đoạn)
