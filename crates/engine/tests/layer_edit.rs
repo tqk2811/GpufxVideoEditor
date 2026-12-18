@@ -476,6 +476,51 @@ fn moving_the_anchor_keeps_the_frame_where_it_is() {
 }
 
 #[test]
+fn moving_the_anchor_keeps_a_frame_with_keyframed_turn_and_scale_at_every_keyframe() {
+    let (project, id) = one_video();
+    let mut frame = layer(&project, id).frame.clone();
+    frame.width = 0.5;
+    frame.aspect = Some(2.0);
+    let project = edit::set_layer_frame(&project, id, frame).unwrap();
+    let mut motion = layer(&project, id).motion.clone();
+    (motion.x, motion.y) = (0.4, 0.3);
+    // Turn and scale move at times X has no keyframe at; Y has none at all.
+    motion.keyframes.insert(LayerProperty::X, vec![key(0, 0.4), key(2 * S, 0.6)]);
+    motion.keyframes.insert(LayerProperty::Rotation, vec![key(0, 0.0), key(S, 90.0)]);
+    motion.keyframes.insert(LayerProperty::Scale, vec![key(S / 2, 1.0), key(3 * S / 2, 2.0)]);
+    let project = edit::set_layer_motion(&project, id, motion).unwrap();
+    let none = SourceAspects::default();
+    let corners = |project: &LayerProject, at: i64| engine::layer_render::layer_place(layer(project, id), t(at), [1080.0, 1920.0], &SourceAspects::default()).unwrap().corners;
+    let moved = edit::set_layer_anchor(&project, id, [1.0, 0.0], &none).unwrap();
+    for at in [0, S / 2, S, 3 * S / 2, 2 * S] {
+        for (a, b) in corners(&project, at).iter().zip(corners(&moved, at)) {
+            assert!((a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9, "the frame stays at {at}: {a:?} {b:?}");
+        }
+    }
+    let keys = &layer(&moved, id).motion.keyframes;
+    let times = |property| keys[&property].iter().map(|key: &Keyframe| key.at).collect::<Vec<_>>();
+    let all = vec![t(0), t(S / 2), t(S), t(3 * S / 2), t(2 * S)];
+    assert_eq!((times(LayerProperty::X), times(LayerProperty::Y)), (all.clone(), all), "X and Y got a keyframe where the turn and the scale have one");
+    // Undo is one step: the first project is untouched.
+    assert_eq!(layer(&project, id).motion.anchor, [0.5, 0.5]);
+}
+
+#[test]
+fn moving_the_anchor_of_a_frame_a_path_turns_is_refused() {
+    let (project, id) = one_video();
+    let mut motion = layer(&project, id).motion.clone();
+    motion.path = Some(serde_json::from_str(r#"{"x":"0","y":"0","rotation":"t*90"}"#).unwrap());
+    let project = edit::set_layer_motion(&project, id, motion).unwrap();
+    let error = edit::set_layer_anchor(&project, id, [0.0, 0.0], &SourceAspects::default()).unwrap_err().to_string();
+    assert!(error.contains("rotation"), "{error}");
+    // A path that only moves the frame is fine.
+    let mut motion = layer(&project, id).motion.clone();
+    motion.path = Some(serde_json::from_str(r#"{"x":"t","y":"0"}"#).unwrap());
+    let project = edit::set_layer_motion(&project, id, motion).unwrap();
+    assert!(edit::set_layer_anchor(&project, id, [0.0, 0.0], &SourceAspects::default()).is_ok());
+}
+
+#[test]
 fn content_pushes_the_frame_by_default_on_text_and_subtitle_layers_only() {
     let (project, video) = one_video();
     assert!(!layer(&project, video).frame.auto_size);

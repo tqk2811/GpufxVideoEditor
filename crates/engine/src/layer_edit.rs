@@ -689,32 +689,86 @@ pub fn parent_pixels(project: &LayerProject, id: LayerId, sources: &crate::layer
     }
 }
 
+/// The motion properties that turn the frame around its anchor, whose keyframes make the shift of
+/// a new anchor change over time.
+const TURNING: [LayerProperty; 4] = [LayerProperty::Scale, LayerProperty::Rotation, LayerProperty::SkewX, LayerProperty::SkewY];
+
 /// Moves the anchor of layer `id` to `anchor` (in the 0..1 space of its frame) without moving the
-/// frame on screen: `x`, `y` and every keyframe of them move by where the new anchor is from the
-/// old one, through the static scale, skew and turn of the layer (user chốt 2026-12-19). The
-/// keyframes move by that same amount even when scale or turn have keyframes of their own (tạm,
-/// chờ user duyệt). An anchor that is not finite or too far from the frame is refused by the
-/// checks. `sources`: the pictures of the project measured, for the size of a frame its content
-/// pushes out.
+/// frame on screen: `x`, `y` move by where the new anchor is from the old one, through the scale,
+/// skew and turn of the layer (user chốt 2026-12-19), in one step.
+///
+/// With keyframes of scale, turn or skew the shift changes over time: every keyframe of X and Y
+/// moves by the shift at its own time, and X and Y get a keyframe (the value they had, with the
+/// easing of the keyframe found there) at every time one of those has a keyframe, so the frame
+/// stays put at every keyframe; between keyframes it may drift a little, as the turn is not
+/// linear (tạm, chờ user duyệt). A path that scales, skews or turns the frame makes the shift
+/// follow its equations, which no keyframe can carry: refused, as is an anchor that is not finite
+/// or too far from the frame (by the checks). `sources`: the pictures of the project measured,
+/// for the size of a frame its content pushes out.
 pub fn set_layer_anchor(project: &LayerProject, id: LayerId, anchor: [f64; 2], sources: &crate::layer_render::SourceAspects) -> Result<LayerProject, EditError> {
     let parent = parent_pixels(project, id, sources).ok_or(EditError::LayerNotFound { id })?;
     change_layer(project, id, |layer| {
-        let [w, h] = crate::layer_render::frame_size(layer, parent, sources);
-        let motion = &mut layer.motion;
-        let (dx, dy) = ((anchor[0] - motion.anchor[0]) * w * motion.scale, (anchor[1] - motion.anchor[1]) * h * motion.scale);
-        let (kx, ky) = (motion.skew_x.to_radians().tan(), motion.skew_y.to_radians().tan());
-        let (dx, dy) = (dx + kx * dy, ky * dx + dy);
-        let (sine, cosine) = motion.rotation.to_radians().sin_cos();
-        // Not finite (a bad anchor): x, y fail the checks with the anchor, never skipped.
-        let shift = [(cosine * dx - sine * dy) / parent[0], (sine * dx + cosine * dy) / parent[1]];
-        motion.anchor = anchor;
-        motion.x += shift[0];
-        motion.y += shift[1];
-        for (property, delta) in [(LayerProperty::X, shift[0]), (LayerProperty::Y, shift[1])] {
-            for key in motion.keyframes.get_mut(&property).into_iter().flatten() {
-                key.value += delta;
+        if anchor == layer.motion.anchor {
+            return Ok(());
+        }
+        if let Some(path) = &layer.motion.path {
+            let turned = [("rotation", &path.rotation), ("scale_x", &path.scale_x), ("scale_y", &path.scale_y), ("skew_x", &path.skew_x), ("skew_y", &path.skew_y)];
+            if let Some((field, _)) = turned.iter().find(|(_, equation)| equation.is_some()) {
+                return Err(EditError::BadValue { id, field: "motion.anchor".into(), problem: format!("the path turns the frame with its {field} equation, so the frame cannot be kept in place by moving x and y; take that equation off first") });
             }
         }
+        let [w, h] = crate::layer_render::frame_size(layer, parent, sources);
+        let motion = &layer.motion;
+        let offset = [(anchor[0] - motion.anchor[0]) * w, (anchor[1] - motion.anchor[1]) * h];
+        let value = |motion: &LayerMotion, property: LayerProperty, still: f64, at: Option<Time>| at.and_then(|at| motion.keyframes.get(&property).and_then(|keys| sample_keyframes(keys, at))).unwrap_or(still);
+        // The shift of x, y in parts of the parent at `at` (`None`: the static values).
+        let shift = |motion: &LayerMotion, at: Option<Time>| {
+            let scale = value(motion, LayerProperty::Scale, motion.scale, at);
+            let (dx, dy) = (offset[0] * scale, offset[1] * scale);
+            let (kx, ky) = (value(motion, LayerProperty::SkewX, motion.skew_x, at).to_radians().tan(), value(motion, LayerProperty::SkewY, motion.skew_y, at).to_radians().tan());
+            let (dx, dy) = (dx + kx * dy, ky * dx + dy);
+            let (sine, cosine) = value(motion, LayerProperty::Rotation, motion.rotation, at).to_radians().sin_cos();
+            // Not finite (a bad anchor): x, y fail the checks with the anchor, never skipped.
+            [(cosine * dx - sine * dy) / parent[0], (sine * dx + cosine * dy) / parent[1]]
+        };
+        let turning = TURNING.iter().any(|property| motion.keyframes.get(property).is_some_and(|keys| !keys.is_empty()));
+        // The times X and Y need a keyframe at: theirs, and those of the turning properties.
+        let mut times: Vec<(Time, Easing)> = Vec::new();
+        if turning {
+            for property in [LayerProperty::X, LayerProperty::Y].iter().chain(&TURNING) {
+                for key in motion.keyframes.get(property).into_iter().flatten() {
+                    if !times.iter().any(|(at, _)| *at == key.at) {
+                        times.push((key.at, key.easing));
+                    }
+                }
+            }
+            times.sort_by_key(|(at, _)| *at);
+        }
+        let still = shift(motion, None);
+        let mut next = motion.keyframes.clone();
+        for (axis, property, base) in [(0, LayerProperty::X, motion.x), (1, LayerProperty::Y, motion.y)] {
+            let keys = motion.keyframes.get(&property).cloned().unwrap_or_default();
+            let moved: Vec<Keyframe> = if turning {
+                times
+                    .iter()
+                    .map(|(at, easing)| {
+                        let own = keys.iter().find(|key| key.at == *at);
+                        let start = own.map_or_else(|| sample_keyframes(&keys, *at).unwrap_or(base), |key| key.value);
+                        Keyframe { at: *at, value: start + shift(motion, Some(*at))[axis], easing: own.map_or(*easing, |key| key.easing) }
+                    })
+                    .collect()
+            } else {
+                keys.iter().map(|key| Keyframe { value: key.value + still[axis], ..*key }).collect()
+            };
+            if !moved.is_empty() {
+                next.insert(property, moved);
+            }
+        }
+        let motion = &mut layer.motion;
+        motion.keyframes = next;
+        motion.x += still[0];
+        motion.y += still[1];
+        motion.anchor = anchor;
         Ok(())
     })
 }
