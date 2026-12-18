@@ -155,7 +155,7 @@ impl EditorState {
                 let layers = self.layers_shown();
                 let own_lock = engine::layer_edit::find_layer(&layers, layer.layer).and_then(|found| found.motion.lock);
                 let locked_on = motion_track.is_some_and(|id| own_lock.is_some_and(|lock| lock.link.track_id == id));
-                let corners = crate::editor::clip_picture_corners(&layers, layer, at, self.clip_aspect(clip), locked_on)?;
+                let corners = crate::editor::clip_picture_corners(&layers, layer, at, self.clip_aspect(clip), locked_on, &self.source_aspects(&layers))?;
                 let pin = engine::layer_render::frame_map(&corners)?;
                 FrameMapping { rect: engine::PlacedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }, rotation: 0.0, output_aspect: self.project().output_aspect(), pin: Some(pin) }
             }

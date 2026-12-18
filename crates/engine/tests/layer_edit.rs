@@ -6,6 +6,7 @@ mod common;
 use common::{clip, t};
 use engine::layer::{ClipContent, ContentFit, ContentProperty, Layer, LayerFrame, LayerId, LayerKind, LayerMotion, LayerProject, LayerProperty, LayerTransition, Track};
 use engine::layer_edit::{self as edit, ClipKey, Edge, EditError, LayerAttributes, LayerHistory, LayerPose};
+use engine::layer_render::SourceAspects;
 use engine::{Keyframe, Output, Time, SUPPORTED_VERSION};
 
 const S: i64 = engine::TICKS_PER_SECOND;
@@ -457,8 +458,9 @@ fn moving_the_anchor_keeps_the_frame_where_it_is() {
     (motion.x, motion.y, motion.scale, motion.rotation, motion.skew_x) = (0.4, 0.3, 1.5, 30.0, 10.0);
     motion.keyframes.insert(LayerProperty::X, vec![key(0, 0.4), key(S, 0.6)]);
     let project = edit::set_layer_motion(&project, id, motion).unwrap();
-    let corners = |project: &LayerProject, at: i64| engine::layer_render::layer_place(layer(project, id), t(at), [1080.0, 1920.0]).unwrap().corners;
-    let moved = edit::set_layer_anchor(&project, id, [0.0, 1.0]).unwrap();
+    let none = SourceAspects::default();
+    let corners = |project: &LayerProject, at: i64| engine::layer_render::layer_place(layer(project, id), t(at), [1080.0, 1920.0], &SourceAspects::default()).unwrap().corners;
+    let moved = edit::set_layer_anchor(&project, id, [0.0, 1.0], &none).unwrap();
     assert_eq!(layer(&moved, id).motion.anchor, [0.0, 1.0]);
     for at in [0, S] {
         for (a, b) in corners(&project, at).iter().zip(corners(&moved, at)) {
@@ -470,7 +472,7 @@ fn moving_the_anchor_keeps_the_frame_where_it_is() {
     let m = &layer(&moved, id).motion;
     assert!((bottom_left[0] - m.keyframes[&LayerProperty::X][0].value).abs() < 1e-9 && (bottom_left[1] - m.y).abs() < 1e-9, "{bottom_left:?} {m:?}");
     // A bad anchor is refused by the checks, never kept.
-    assert!(edit::set_layer_anchor(&project, id, [f64::NAN, 0.5]).is_err());
+    assert!(edit::set_layer_anchor(&project, id, [f64::NAN, 0.5], &none).is_err());
 }
 
 #[test]

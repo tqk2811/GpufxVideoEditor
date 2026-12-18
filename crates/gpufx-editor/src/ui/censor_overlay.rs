@@ -199,7 +199,8 @@ fn polygon_target(state: &EditorState) -> Option<(ClipKey, engine::CensorContent
     // In a layer, the region fills the frame of the layer on the output, through its groups, skew,
     // follow and lock, as the picture draws it.
     if let Some(layer) = state.layer_clip_key(key) {
-        let quad = crate::editor::tracked_layer_corners(&state.layers_shown(), layer.layer, at, false)?;
+        let layers = state.layers_shown();
+        let quad = crate::editor::tracked_layer_corners(&layers, layer.layer, at, false, &state.source_aspects(&layers))?;
         return Some((key, censor.clone(), bounds(&quad), 0.0, Some(quad)));
     }
     let mut transform = clip.transform_at(at.saturating_sub(clip.start));

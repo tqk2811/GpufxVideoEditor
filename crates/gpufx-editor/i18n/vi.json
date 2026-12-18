@@ -833,6 +833,7 @@
   "layerFrameSection": "Khung",
   "frameAspectOfParent": "Theo khung cha",
   "frameAutoSize": "Nội dung đẩy khung",
+  "frameNotMeasured": "Khung không theo được hình, đang giữ cỡ đặt tay và hình báo lỗi: {detail}",
   "framePadding": "Lề",
   "fieldSkewX": "Xiên X",
   "fieldSkewY": "Xiên Y",

@@ -87,32 +87,47 @@ pub fn measure_text_box(text: &TextContent) -> Option<[f64; 2]> {
     Some(found)
 }
 
-/// The paths of the last compositor made, which [`measure_source_aspect`] resolves sources with.
-static SOURCE_PATHS: Mutex<Option<Arc<ProjectPaths>>> = Mutex::new(None);
-
-/// The shape of the picture of `source` (width over height as shown), for the frame of a video or
-/// sticker layer whose content pushes it out (see [`engine::layer_render::SourceMeasure`]), kept by
-/// the resolved path. Resolved with the paths of the last compositor made (tạm, chờ user duyệt);
-/// a source that cannot be read is not measured, and the layer keeps its frame set by hand.
-pub fn measure_source_aspect(source: &str) -> Option<f64> {
-    static ASPECTS: std::sync::OnceLock<Mutex<HashMap<PathBuf, Option<f64>>>> = std::sync::OnceLock::new();
-    let paths = SOURCE_PATHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()?;
+/// The shape of the picture of `source` (width over height as shown) resolved with `paths`, for
+/// the frame of a video or sticker layer whose content pushes it out (see
+/// [`engine::layer_render::SourceAspects`]). Probes the file's header on the CPU, so it works
+/// without a GPU (the editor's overlay, `--mcp-headless`). A measure is kept by the resolved path,
+/// its size and its modification time, so a file changed on disk is measured again; a failure is
+/// never kept, and says why.
+pub fn measure_source_aspect(paths: &ProjectPaths, source: &str) -> Result<f64, String> {
     let path = paths.source_path(source);
-    let aspects = ASPECTS.get_or_init(Mutex::default);
-    if let Some(found) = aspects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&path) {
-        return *found;
+    if let Some(problem) = paths.asset_problem(source) {
+        return Err(problem.to_string());
     }
-    let found = if engine::is_image_source(source) {
-        crate::still::still_dimensions(&path).ok().filter(|(w, h)| *w > 0 && *h > 0).map(|(w, h)| f64::from(w) / f64::from(h))
+    measure_picture_aspect(&path, engine::is_image_source(source))
+}
+
+/// [`measure_source_aspect`] of the file at `path`, a still picture when `image`.
+pub fn measure_picture_aspect(path: &Path, image: bool) -> Result<f64, String> {
+    static ASPECTS: std::sync::OnceLock<Mutex<HashMap<(PathBuf, u64, Option<SystemTime>), f64>>> = std::sync::OnceLock::new();
+    let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    let aspects = ASPECTS.get_or_init(Mutex::default);
+    if let Some(found) = aspects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+        return Ok(*found);
+    }
+    let found = if image {
+        let (w, h) = crate::still::still_dimensions(path)?;
+        if w == 0 || h == 0 {
+            return Err(format!("{}: the picture is {w} x {h}", path.display()));
+        }
+        f64::from(w) / f64::from(h)
     } else {
-        crate::probe::probe_video_format(&path).ok().map(|format| format.aspect)
+        crate::probe::probe_video_format(path)?.aspect
     };
+    if !(found.is_finite() && found > 0.0) {
+        return Err(format!("{}: its shape {found} is not a width over height", path.display()));
+    }
     let mut aspects = aspects.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if aspects.len() >= MAX_TEXT_SIZES {
         aspects.clear();
     }
-    aspects.insert(path, found);
-    found
+    aspects.insert(key, found);
+    Ok(found)
 }
 
 /// The side of the images a graph is tried on, to see what it does with alpha.
@@ -1013,8 +1028,6 @@ impl D3d12Compositor {
     /// A compositor writing images of `width` x `height`.
     pub fn new(gpu: Arc<Gpu>, paths: Arc<ProjectPaths>, width: u32, height: u32) -> Result<Self, String> {
         engine::layer_render::set_text_measure(measure_text_box);
-        *SOURCE_PATHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(paths.clone());
-        engine::layer_render::set_source_measure(measure_source_aspect);
         let overlay = load_overlay(&gpu.context, &paths)?;
         let placer = load_overlay(&gpu.context, &paths)?;
         Ok(Self { gpu, paths, width, height, images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, cropper: None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: None, stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), fast_preview: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
@@ -2411,6 +2424,10 @@ impl Compositor for D3d12Compositor {
 
     fn composite(&mut self, base: ImageId, top: ImageId, at: FrameContext) -> Result<ImageId, RenderError> {
         self.composite_impl(base, top, at)
+    }
+
+    fn source_aspect(&mut self, source: &str) -> Result<f64, String> {
+        measure_source_aspect(&self.paths, source)
     }
 
     fn censor(&mut self, base: ImageId, region: &CensorRegion, at: FrameContext) -> Result<ImageId, RenderError> {

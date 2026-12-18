@@ -168,6 +168,11 @@ impl ClipVisuals {
     }
 
     /// How sources resolve from now on.
+    /// The paths sources are resolved with, once a project set them.
+    pub fn paths(&self) -> Option<&Arc<ProjectPaths>> {
+        self.paths.as_ref()
+    }
+
     pub fn set_paths(&mut self, paths: Arc<ProjectPaths>) {
         self.paths = Some(paths);
         self.interned.clear();

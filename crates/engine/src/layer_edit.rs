@@ -676,14 +676,15 @@ pub fn set_layer_motion(project: &LayerProject, id: LayerId, motion: LayerMotion
 }
 
 /// The size in pixels of the frame layer `id` sits in: the output, or the frame of its group at
-/// scale 1 (through every group around it). `None` for a layer not in the project.
-pub fn parent_pixels(project: &LayerProject, id: LayerId) -> Option<[f64; 2]> {
+/// scale 1 (through every group around it), with the pictures of the project measured in
+/// `sources`. `None` for a layer not in the project.
+pub fn parent_pixels(project: &LayerProject, id: LayerId, sources: &crate::layer_render::SourceAspects) -> Option<[f64; 2]> {
     let output = [f64::from(project.output.width), f64::from(project.output.height)];
     match layer_place(project, id)?.parent {
         None => Some(output),
         Some(group) => {
-            let around = parent_pixels(project, group)?;
-            Some(crate::layer_render::frame_size(find_layer(project, group)?, around))
+            let around = parent_pixels(project, group, sources)?;
+            Some(crate::layer_render::frame_size(find_layer(project, group)?, around, sources))
         }
     }
 }
@@ -693,11 +694,12 @@ pub fn parent_pixels(project: &LayerProject, id: LayerId) -> Option<[f64; 2]> {
 /// old one, through the static scale, skew and turn of the layer (user chốt 2026-12-19). The
 /// keyframes move by that same amount even when scale or turn have keyframes of their own (tạm,
 /// chờ user duyệt). An anchor that is not finite or too far from the frame is refused by the
-/// checks.
-pub fn set_layer_anchor(project: &LayerProject, id: LayerId, anchor: [f64; 2]) -> Result<LayerProject, EditError> {
-    let parent = parent_pixels(project, id).ok_or(EditError::LayerNotFound { id })?;
+/// checks. `sources`: the pictures of the project measured, for the size of a frame its content
+/// pushes out.
+pub fn set_layer_anchor(project: &LayerProject, id: LayerId, anchor: [f64; 2], sources: &crate::layer_render::SourceAspects) -> Result<LayerProject, EditError> {
+    let parent = parent_pixels(project, id, sources).ok_or(EditError::LayerNotFound { id })?;
     change_layer(project, id, |layer| {
-        let [w, h] = crate::layer_render::frame_size(layer, parent);
+        let [w, h] = crate::layer_render::frame_size(layer, parent, sources);
         let motion = &mut layer.motion;
         let (dx, dy) = ((anchor[0] - motion.anchor[0]) * w * motion.scale, (anchor[1] - motion.anchor[1]) * h * motion.scale);
         let (kx, ky) = (motion.skew_x.to_radians().tan(), motion.skew_y.to_radians().tan());

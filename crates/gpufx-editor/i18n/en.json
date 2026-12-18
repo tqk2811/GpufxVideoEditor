@@ -862,6 +862,7 @@
   "layerFrameSection": "Frame",
   "frameAspectOfParent": "Same as the parent frame",
   "frameAutoSize": "Content pushes the frame",
+  "frameNotMeasured": "The frame cannot follow its picture, it keeps the size set by hand, and the picture shows an error: {detail}",
   "framePadding": "Padding",
   "fieldSkewX": "Skew X",
   "fieldSkewY": "Skew Y",

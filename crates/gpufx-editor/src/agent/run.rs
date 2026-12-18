@@ -583,10 +583,11 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             motion.skew_x = skew_x.unwrap_or(motion.skew_x);
             motion.skew_y = skew_y.unwrap_or(motion.skew_y);
             motion.opacity = opacity.unwrap_or(motion.opacity);
+            let sources = state.source_aspects(state.layers());
             layer_edit_of(state, |layers| {
                 let mut next = engine::layer_edit::set_layer_motion(layers, layer, motion)?;
                 if let Some(anchor) = anchor {
-                    next = engine::layer_edit::set_layer_anchor(&next, layer, anchor)?;
+                    next = engine::layer_edit::set_layer_anchor(&next, layer, anchor, &sources)?;
                 }
                 if x.is_some() || y.is_some() {
                     let mut placed = engine::layer_edit::find_layer(&next, layer).ok_or(engine::layer_edit::EditError::LayerNotFound { id: layer })?.motion.clone();

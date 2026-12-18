@@ -163,23 +163,76 @@ pub fn text_box(text: &TextContent, parent_height: f64) -> Option<[f64; 2]> {
     (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some([w * parent_height, h * parent_height])
 }
 
-/// Measures the shape of a picture source: its width over height as shown (turned by its
-/// orientation), `None` when it cannot be measured now. The source is the clip's `source` as in
-/// the project. The backend that decodes gives it ([`set_source_measure`]).
-pub type SourceMeasure = fn(&str) -> Option<f64>;
+/// The measured shapes of the picture sources of one project (width over height as shown, turned
+/// by their orientation), keyed by the clip's `source` as written in the project, which the frame
+/// of a video or sticker layer with `auto_size` is read from. Whoever holds the project measures
+/// them with its own paths ([`SourceAspects::gather`]): the renderer with its compositor, the
+/// editor and the MCP tools with the project's paths, so all of them get the same frame. A source
+/// that could not be measured keeps its error, which [`frame_problem`] reports; nothing falls back
+/// silently.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SourceAspects(HashMap<String, Result<f64, String>>);
 
-static SOURCE_MEASURE: OnceLock<SourceMeasure> = OnceLock::new();
+impl SourceAspects {
+    /// The picture sources `project` needs measured (those of the video and sticker layers with
+    /// `auto_size`), each measured once by `measure`.
+    pub fn gather(project: &LayerProject, mut measure: impl FnMut(&str) -> Result<f64, String>) -> SourceAspects {
+        fn walk(tracks: &[Track], found: &mut HashMap<String, Result<f64, String>>, measure: &mut dyn FnMut(&str) -> Result<f64, String>) {
+            for layer in tracks.iter().flat_map(|track| &track.layers) {
+                walk(&layer.tracks, found, measure);
+                if natural_picture(layer) {
+                    for held in layer.clips.iter().filter(|held| measured_source(held)) {
+                        if !found.contains_key(&held.clip.source) {
+                            found.insert(held.clip.source.clone(), measure(&held.clip.source));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = HashMap::new();
+        walk(&project.tracks, &mut found, &mut measure);
+        SourceAspects(found)
+    }
 
-/// Gives the engine the measure of picture sources, which the frame of a video or sticker layer
-/// with `auto_size` is read from. The first one given stays.
-pub fn set_source_measure(measure: SourceMeasure) {
-    let _ = SOURCE_MEASURE.set(measure);
+    /// Records the measure of `source`.
+    pub fn insert(&mut self, source: impl Into<String>, aspect: Result<f64, String>) {
+        self.0.insert(source.into(), aspect);
+    }
+
+    /// The shape of `source`, or why it is not known.
+    pub fn get(&self, source: &str) -> Result<f64, String> {
+        match self.0.get(source) {
+            Some(Ok(aspect)) if aspect.is_finite() && *aspect > 0.0 => Ok(*aspect),
+            Some(Ok(aspect)) => Err(format!("its shape {aspect} is not a width over height")),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err("it was not measured".into()),
+        }
+    }
 }
 
-/// The width over height of the source of `clip` inside its crop, `None` without a measure.
-fn source_aspect(clip: &Clip, crop: ContentCrop) -> Option<f64> {
-    let aspect = SOURCE_MEASURE.get()?(&clip.source)? * (crop.right - crop.left) / (crop.bottom - crop.top);
+/// Whether the picture of clip `held` is measured for a frame its content pushes out: a picture
+/// with a source (not a text, nor an empty slot of a template).
+fn measured_source(held: &LayerClip) -> bool {
+    held.clip.text.is_none() && !held.clip.source.is_empty()
+}
+
+/// The width over height of the source of `clip` inside its crop, `None` when not measured.
+fn source_aspect(clip: &Clip, crop: ContentCrop, sources: &SourceAspects) -> Option<f64> {
+    let aspect = sources.get(&clip.source).ok()? * (crop.right - crop.left) / (crop.bottom - crop.top);
     (aspect.is_finite() && aspect > 0.0).then_some(aspect)
+}
+
+/// Why the frame of `layer` cannot be pushed out by its content: a picture of a video or sticker
+/// layer with `auto_size` whose shape could not be measured. The renderer fails the layer with it
+/// and the inspector shows it; the frame meanwhile is the one set by hand. `None` when nothing is
+/// wrong.
+pub fn frame_problem(layer: &Layer, sources: &SourceAspects) -> Option<String> {
+    if !(natural_picture(layer) && takes_auto_size(layer)) {
+        return None;
+    }
+    layer.clips.iter().enumerate().filter(|(_, held)| measured_source(held)).find_map(|(index, held)| {
+        sources.get(&held.clip.source).err().map(|error| format!("clip {index}: the shape of the picture of {:?}, which pushes the frame out, cannot be measured: {error}", held.clip.source))
+    })
 }
 
 /// Whether a layer of `kind` may have its frame pushed out by its content (`auto_size`): text,
@@ -219,12 +272,12 @@ fn largest_content(content: &ClipContent, property: ContentProperty, still: f64)
 /// unturned, in pixels: the box of its text, or for a picture the frame width set by hand with the
 /// shape of the source inside its crop. `None` when it is drawn fitted to the frame or cannot be
 /// measured.
-fn natural_box(layer: &Layer, held: &LayerClip, parent: [f64; 2]) -> Option<[f64; 2]> {
+fn natural_box(layer: &Layer, held: &LayerClip, parent: [f64; 2], sources: &SourceAspects) -> Option<[f64; 2]> {
     if natural_text(layer) {
         return text_box(held.clip.text.as_ref()?, parent[1]);
     }
     if natural_picture(layer) && held.clip.text.is_none() {
-        let aspect = source_aspect(&held.clip, held.content.crop)?;
+        let aspect = source_aspect(&held.clip, held.content.crop, sources)?;
         let width = layer.frame.width * parent[0];
         return Some([width, width / aspect]);
     }
@@ -237,9 +290,9 @@ fn natural_box(layer: &Layer, held: &LayerClip, parent: [f64; 2]) -> Option<[f64
 /// box). Plus the padding on each side. The frame stays the same for the whole layer (decision
 /// 23, user chốt 2026-12-19). Animations that move the content without scaling it and the content
 /// pan are not counted (tạm, chờ user duyệt). `None` when nothing can be measured.
-fn auto_frame(layer: &Layer, parent: [f64; 2]) -> Option<[f64; 2]> {
+fn auto_frame(layer: &Layer, parent: [f64; 2], sources: &SourceAspects) -> Option<[f64; 2]> {
     let boxes = layer.clips.iter().filter_map(|held| {
-        let [w, h] = natural_box(layer, held, parent)?;
+        let [w, h] = natural_box(layer, held, parent, sources)?;
         let content = &held.content;
         let zoom = largest_content(content, ContentProperty::Zoom, content.zoom);
         let grow = crate::clip_animation::animation_max_scale(&held.clip.animation).max(1.0) * zoom.max(f64::MIN_POSITIVE);
@@ -267,15 +320,16 @@ fn hand_frame(layer: &Layer, parent: [f64; 2]) -> [f64; 2] {
     [width, frame.aspect.map_or(frame.width * parent[1], |aspect| width / aspect)]
 }
 
-/// The size in pixels of the frame of `layer` at scale 1 in a parent of `parent` pixels.
+/// The size in pixels of the frame of `layer` at scale 1 in a parent of `parent` pixels, with the
+/// pictures of the project measured in `sources`.
 ///
 /// A layer with `auto_size` has its frame pushed out by its content ([`auto_frame`]); while
-/// nothing can be measured it takes the frame set by hand (a text layer the parent's frame). Every
-/// other layer has the frame set by hand. [`LayerScene`] measures each frame once
-/// ([`LayerScene::frame_size`]).
-pub fn frame_size(layer: &Layer, parent: [f64; 2]) -> [f64; 2] {
+/// nothing can be measured it takes the frame set by hand (a text layer the parent's frame), and a
+/// picture that could not be measured is reported by [`frame_problem`]. Every other layer has the
+/// frame set by hand. [`LayerScene`] measures each frame once ([`LayerScene::frame_size`]).
+pub fn frame_size(layer: &Layer, parent: [f64; 2], sources: &SourceAspects) -> [f64; 2] {
     if layer.frame.auto_size && takes_auto_size(layer) {
-        if let Some(found) = auto_frame(layer, parent) {
+        if let Some(found) = auto_frame(layer, parent, sources) {
             return found;
         }
         if layer.kind == LayerKind::Text {
@@ -290,8 +344,8 @@ pub fn frame_size(layer: &Layer, parent: [f64; 2]) -> [f64; 2] {
 /// a box smaller than the frame sits in it by the anchor of the layer (anchor at the bottom: the
 /// box keeps to the bottom of the frame; the middle: centred) (user chốt 2026-12-19). Nothing when
 /// the layer fits its content to the frame or the content cannot be measured.
-pub fn natural_layout(layer: &Layer, held: &LayerClip, placement: &mut ContentPlacement, parent: [f64; 2]) {
-    let Some([w, h]) = natural_box(layer, held, parent) else { return };
+pub fn natural_layout(layer: &Layer, held: &LayerClip, placement: &mut ContentPlacement, parent: [f64; 2], sources: &SourceAspects) {
+    let Some([w, h]) = natural_box(layer, held, parent, sources) else { return };
     let crop = placement.crop;
     let (w, h) = if held.clip.text.is_some() { (w * (crop.right - crop.left), h * (crop.bottom - crop.top)) } else { (w, h) };
     let fitted = fitted_size(placement.fit, w / h, placement.frame);
@@ -338,7 +392,7 @@ fn max_scale(layer: &Layer) -> f64 {
 /// sharp for that width ([`crate::text_raster_scale`]).
 fn widest_text(layer: &Layer, held: &LayerClip, parent: [f64; 2], scale_around: f64, output_width: f64) -> Option<f64> {
     let text = held.clip.text.as_ref()?;
-    let frame = frame_size(layer, parent);
+    let frame = frame_size(layer, parent, &SourceAspects::default());
     let content = &held.content;
     let zooms = content.keyframes.get(&ContentProperty::Zoom).map_or(&[][..], Vec::as_slice);
     let zoom = zooms.iter().map(|key| key.value.abs()).filter(|value| value.is_finite()).fold(content.zoom.abs(), f64::max);
@@ -390,8 +444,8 @@ fn motion_value(layer: &Layer, property: LayerProperty, still: f64, at: Time) ->
 /// duyệt). The anchor of the path's equations moves the pivot without moving the frame (user chốt
 /// 2026-12-12). A value that is not finite fails with the layer, the field and the time (user chốt
 /// 2026-12-12).
-pub fn layer_place(layer: &Layer, at: Time, parent: [f64; 2]) -> Result<LayerPlace, RenderError> {
-    layer_place_sized(layer, at, parent, frame_size(layer, parent))
+pub fn layer_place(layer: &Layer, at: Time, parent: [f64; 2], sources: &SourceAspects) -> Result<LayerPlace, RenderError> {
+    layer_place_sized(layer, at, parent, frame_size(layer, parent, sources))
 }
 
 /// [`layer_place`] with the frame of the layer already measured: `frame` pixels at scale 1.
@@ -491,23 +545,39 @@ pub struct LayerScene {
     lanes: HashMap<LayerId, FlatTrack>,
     /// The frames of the layers with `auto_size`, measured once, in parts of their parent frame.
     frames: HashMap<LayerId, [f64; 2]>,
+    /// The picture sources measured for the scene.
+    sources: SourceAspects,
+    /// Why the frame of a layer cannot be pushed out by its content ([`frame_problem`]).
+    problems: HashMap<LayerId, String>,
 }
 
 impl LayerScene {
-    pub fn new(project: LayerProject) -> LayerScene {
+    /// The scene of `project`, whose picture sources are measured in `sources` (see
+    /// [`SourceAspects::gather`]).
+    pub fn new(project: LayerProject, sources: SourceAspects) -> LayerScene {
         let (flat, places) = project.flat_view();
         let mut lanes = HashMap::new();
         let mut frames = HashMap::new();
+        let mut problems = HashMap::new();
+        struct Found<'a> {
+            lanes: &'a mut HashMap<LayerId, FlatTrack>,
+            frames: &'a mut HashMap<LayerId, [f64; 2]>,
+            problems: &'a mut HashMap<LayerId, String>,
+            sources: &'a SourceAspects,
+        }
         /// `parent`: the parent frame in pixels; `scale_around`: the largest scale of the groups
         /// around the tracks; `output_width`: the output width in pixels.
-        fn collect(tracks: &[Track], lanes: &mut HashMap<LayerId, FlatTrack>, frames: &mut HashMap<LayerId, [f64; 2]>, parent: [f64; 2], scale_around: f64, output_width: f64) {
+        fn collect(tracks: &[Track], found: &mut Found, parent: [f64; 2], scale_around: f64, output_width: f64) {
             for layer in tracks.iter().flat_map(|track| &track.layers) {
                 if layer.frame.auto_size {
-                    let [w, h] = frame_size(layer, parent);
-                    frames.insert(layer.id, [w / parent[0], h / parent[1]]);
+                    let [w, h] = frame_size(layer, parent, found.sources);
+                    found.frames.insert(layer.id, [w / parent[0], h / parent[1]]);
+                    if let Some(problem) = frame_problem(layer, found.sources) {
+                        found.problems.insert(layer.id, problem);
+                    }
                 }
                 if layer.is_group() {
-                    collect(&layer.tracks, lanes, frames, frame_size(layer, parent), scale_around * max_scale(layer), output_width);
+                    collect(&layer.tracks, found, frame_size(layer, parent, found.sources), scale_around * max_scale(layer), output_width);
                 } else {
                     let mut clips: Vec<Clip> = layer
                         .clips
@@ -528,13 +598,13 @@ impl LayerScene {
                     if let ([clip], Some(slot)) = (clips.as_mut_slice(), &layer.slot) {
                         clip.slot.get_or_insert_with(|| slot.clone());
                     }
-                    lanes.insert(layer.id, FlatTrack { origin: Default::default(), kind: Default::default(), clips, transitions: layer.transitions.clone(), locked: false, hidden: false, subtitle: None });
+                    found.lanes.insert(layer.id, FlatTrack { origin: Default::default(), kind: Default::default(), clips, transitions: layer.transitions.clone(), locked: false, hidden: false, subtitle: None });
                 }
             }
         }
         let output = [f64::from(project.output.width), f64::from(project.output.height)];
-        collect(&project.tracks, &mut lanes, &mut frames, output, 1.0, output[0]);
-        LayerScene { project, flat, places, lanes, frames }
+        collect(&project.tracks, &mut Found { lanes: &mut lanes, frames: &mut frames, problems: &mut problems, sources: &sources }, output, 1.0, output[0]);
+        LayerScene { project, flat, places, lanes, frames, sources, problems }
     }
 
     /// [`frame_size`] of `layer` in a parent of `parent` pixels; a frame pushed out by its content
@@ -542,8 +612,18 @@ impl LayerScene {
     pub fn frame_size(&self, layer: &Layer, parent: [f64; 2]) -> [f64; 2] {
         match self.frames.get(&layer.id) {
             Some([w, h]) => [w * parent[0], h * parent[1]],
-            None => frame_size(layer, parent),
+            None => frame_size(layer, parent, &self.sources),
         }
+    }
+
+    /// The picture sources measured for the scene.
+    pub fn sources(&self) -> &SourceAspects {
+        &self.sources
+    }
+
+    /// Why the frame of layer `id` cannot be pushed out by its content ([`frame_problem`]).
+    pub fn frame_problem(&self, id: LayerId) -> Option<&str> {
+        self.problems.get(&id).map(String::as_str)
     }
 
     /// [`layer_place`] with the frame measured by the scene ([`Self::frame_size`]).
@@ -674,29 +754,29 @@ mod tests {
     fn an_auto_size_frame_is_the_largest_text_box_of_its_clips_and_the_padding() {
         let mut layer = text_layer(&["Hi", "Hello"]);
         layer.frame.padding = 0.01;
-        let [w, h] = frame_size(&layer, [1920.0, 1080.0]);
+        let [w, h] = frame_size(&layer, [1920.0, 1080.0], &SourceAspects::default());
         // "Hello": 5 * 0.05 * 1080 = 270 px wide, 0.12 * 1080 = 129.6 px high, plus 19.2 px each side.
         assert!((w - (270.0 + 38.4)).abs() < 1e-3 && (h - (129.6 + 38.4)).abs() < 1e-3, "{w} {h}");
         // An animation that grows the text grows the frame, so it is not cut.
         layer.clips[1].clip.animation.enter = Some(crate::project::AnimationRef { preset: "zoom-in".into(), duration: Time::from_ticks(100) });
         let grown = crate::clip_animation::animation_max_scale(&layer.clips[1].clip.animation);
-        let [w, _] = frame_size(&layer, [1920.0, 1080.0]);
+        let [w, _] = frame_size(&layer, [1920.0, 1080.0], &SourceAspects::default());
         assert!((w - (270.0 * grown.max(1.0) + 38.4)).abs() < 1e-3, "{w} {grown}");
         // A zoom keyframe grows the frame as the static zoom does, as widest_text counts it.
         layer.clips[1].clip.animation.enter = None;
         layer.clips[1].content.keyframes.insert(ContentProperty::Zoom, vec![crate::Keyframe { at: Time::ZERO, value: 2.0, easing: Default::default() }]);
-        let [w, _] = frame_size(&layer, [1920.0, 1080.0]);
+        let [w, _] = frame_size(&layer, [1920.0, 1080.0], &SourceAspects::default());
         assert!((w - (540.0 + 38.4)).abs() < 1e-3, "{w}");
         // A frame set by hand ignores the text.
         layer.frame.auto_size = false;
-        assert_eq!(frame_size(&layer, [1920.0, 1080.0]), [1920.0, 1080.0]);
+        assert_eq!(frame_size(&layer, [1920.0, 1080.0], &SourceAspects::default()), [1920.0, 1080.0]);
     }
 
     #[test]
     fn the_text_of_an_auto_size_layer_keeps_its_natural_size_in_the_largest_frame() {
         // "Hi" is 108 x 129.6 px; the frame is that of "Hello\nWorld", 270 x 259.2 px.
         let layer = text_layer(&["Hi", "Hello\nWorld"]);
-        let frame = frame_size(&layer, [1920.0, 1080.0]);
+        let frame = frame_size(&layer, [1920.0, 1080.0], &SourceAspects::default());
         let placement = ContentPlacement { frame, ..content(ContentFit::Contain) };
         let short = layer.clips[0].clip.text.as_ref();
         let zoom = natural_zoom(&layer, short, &placement, 1080.0);
@@ -759,7 +839,7 @@ mod tests {
 
     #[test]
     fn a_still_layer_of_the_parent_frame_is_the_fast_path() {
-        let place = layer_place(&layer(), Time::ZERO, [1920.0, 1080.0]).unwrap();
+        let place = layer_place(&layer(), Time::ZERO, [1920.0, 1080.0], &SourceAspects::default()).unwrap();
         assert!(place.is_parent_frame());
         assert_eq!(place.frame, [1920.0, 1080.0]);
     }
@@ -770,7 +850,7 @@ mod tests {
         layer.frame.width = 0.5;
         layer.frame.aspect = Some(1.0);
         layer.motion.rotation = 90.0;
-        let place = layer_place(&layer, Time::ZERO, [1920.0, 1080.0]).unwrap();
+        let place = layer_place(&layer, Time::ZERO, [1920.0, 1080.0], &SourceAspects::default()).unwrap();
         assert!(!place.is_parent_frame());
         // A 960 px square around the middle, turned a quarter clockwise: the top-left corner goes
         // to the top-right.
@@ -784,17 +864,17 @@ mod tests {
         layer.frame.width = 0.5;
         layer.motion.anchor = [0.0, 0.0];
         (layer.motion.x, layer.motion.y) = (0.25, 0.25);
-        let still = layer_place(&layer, Time::ZERO, [1000.0, 1000.0]).unwrap();
+        let still = layer_place(&layer, Time::ZERO, [1000.0, 1000.0], &SourceAspects::default()).unwrap();
         // The top-left corner (the anchor) is at x, y.
         close(still.corners, [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]);
         layer.motion.scale = 2.0;
-        let scaled = layer_place(&layer, Time::ZERO, [1000.0, 1000.0]).unwrap();
+        let scaled = layer_place(&layer, Time::ZERO, [1000.0, 1000.0], &SourceAspects::default()).unwrap();
         // Scaled around the top-left corner, which stays.
         close(scaled.corners, [[0.25, 0.25], [1.25, 0.25], [1.25, 1.25], [0.25, 1.25]]);
         // The default anchor is the middle: x, y are the centre, as before.
         let mut centred = self::layer();
         centred.frame.width = 0.5;
-        close(layer_place(&centred, Time::ZERO, [1000.0, 1000.0]).unwrap().corners, [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]);
+        close(layer_place(&centred, Time::ZERO, [1000.0, 1000.0], &SourceAspects::default()).unwrap().corners, [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]);
     }
 
     #[test]
@@ -806,12 +886,12 @@ mod tests {
             let mut layer = text_layer(texts);
             layer.motion.anchor = [0.5, 1.0];
             layer.motion.y = 0.9;
-            let corners = layer_place(&layer, Time::ZERO, parent).unwrap().corners;
+            let corners = layer_place(&layer, Time::ZERO, parent, &SourceAspects::default()).unwrap().corners;
             assert!((corners[2][1] - 0.9).abs() < 1e-9 && (corners[3][1] - 0.9).abs() < 1e-9, "{corners:?}");
             assert!(((corners[2][0] + corners[3][0]) / 2.0 - 0.5).abs() < 1e-9, "{corners:?}");
             // Turned a quarter, it grows along its own turned axes: the anchor still stays.
             layer.motion.rotation = 90.0;
-            let turned = layer_place(&layer, Time::ZERO, parent).unwrap().corners;
+            let turned = layer_place(&layer, Time::ZERO, parent, &SourceAspects::default()).unwrap().corners;
             let bottom = [(turned[2][0] + turned[3][0]) / 2.0, (turned[2][1] + turned[3][1]) / 2.0];
             assert!((bottom[0] - 0.5).abs() < 1e-9 && (bottom[1] - 0.9).abs() < 1e-9, "{turned:?}");
         }
@@ -822,10 +902,10 @@ mod tests {
         // "Hi" (108 x 129.6 px) in the frame of "Hello\nWorld" (270 x 259.2 px).
         let mut layer = text_layer(&["Hi", "Hello\nWorld"]);
         let parent = [1920.0, 1080.0];
-        let frame = frame_size(&layer, parent);
+        let frame = frame_size(&layer, parent, &SourceAspects::default());
         let lay = |layer: &Layer| {
             let mut placement = ContentPlacement { frame, ..content(ContentFit::Contain) };
-            natural_layout(layer, &layer.clips[0], &mut placement, parent);
+            natural_layout(layer, &layer.clips[0], &mut placement, parent, &SourceAspects::default());
             placement
         };
         let centred = lay(&layer);
@@ -836,59 +916,112 @@ mod tests {
         assert!((corners[2][1] - 1.0).abs() < 1e-6 && (low.pan[0] - 0.5).abs() < 1e-9, "the bottom of the box is the bottom of the frame: {corners:?}");
     }
 
-    /// A measure of sources for the tests: "wide" sources are 2:1, the rest square.
-    fn fake_source(source: &str) -> Option<f64> {
-        Some(if source.contains("wide") { 2.0 } else { 1.0 })
+    /// The sources of `project` measured for the tests: "wide" sources are 2:1, the rest square.
+    fn fake_sources(project: &LayerProject) -> SourceAspects {
+        SourceAspects::gather(project, |source| Ok(if source.contains("wide") { 2.0 } else { 1.0 }))
+    }
+
+    /// A one-track project of `layers` in a 1920 x 1080 output.
+    fn project_of(layers: Vec<Layer>) -> LayerProject {
+        LayerProject { version: crate::project::SUPPORTED_VERSION, output: serde_json::from_str(r#"{"width":1920,"height":1080,"frame_rate":{"num":30,"den":1}}"#).unwrap(), tracks: vec![Track { layers, ..Track::default() }], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
+    }
+
+    /// A video layer with `auto_size` showing `source`, half the parent wide.
+    fn picture_layer(source: &str) -> Layer {
+        let mut layer = layer();
+        let mut clip = crate::project::tests_support::clip();
+        clip.source = source.into();
+        layer.clips.push(LayerClip::new(clip));
+        layer.frame.width = 0.5;
+        layer.frame.auto_size = true;
+        layer
     }
 
     #[test]
     fn a_picture_pushing_its_frame_out_gets_its_turned_and_zoomed_bounding_box() {
-        set_source_measure(fake_source);
         let mut layer = layer();
         let mut clip = crate::project::tests_support::clip();
         clip.source = "wide.mp4".into();
         layer.clips.push(LayerClip::new(clip));
         layer.frame.width = 0.5;
         layer.frame.auto_size = true;
+        let sources = fake_sources(&project_of(vec![layer.clone()]));
         let parent = [1000.0, 1000.0];
         // 500 px wide, 2:1: a 500 x 250 frame, whatever the aspect set by hand.
         layer.frame.aspect = Some(1.0);
-        let [w, h] = frame_size(&layer, parent);
+        let [w, h] = frame_size(&layer, parent, &sources);
         assert!((w - 500.0).abs() < 1e-9 && (h - 250.0).abs() < 1e-9, "{w} {h}");
         // Turned a quarter and zoomed twice: 500 x 1000.
         layer.clips[0].content.rotation = 90.0;
         layer.clips[0].content.zoom = 2.0;
-        let [w, h] = frame_size(&layer, parent);
+        let [w, h] = frame_size(&layer, parent, &sources);
         assert!((w - 500.0).abs() < 1e-6 && (h - 1000.0).abs() < 1e-6, "{w} {h}");
         // The picture is drawn at that natural size in the frame: nothing cut.
         let mut placement = content_placement(&layer, 0, &layer.clips[0].content, Time::ZERO, [w, h]).unwrap().0;
-        natural_layout(&layer, &layer.clips[0], &mut placement, parent);
+        natural_layout(&layer, &layer.clips[0], &mut placement, parent, &sources);
         let corners = placement.box_corners(2.0, &ClipTransform::default());
         for corner in corners {
             assert!(corner.iter().all(|v| (-1e-9..=1.0 + 1e-9).contains(v)), "{corners:?}");
         }
         // Off, the frame is the one set by hand.
         layer.frame.auto_size = false;
-        assert_eq!(frame_size(&layer, parent), [500.0, 500.0]);
+        assert_eq!(frame_size(&layer, parent, &sources), [500.0, 500.0]);
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_measured_is_a_problem_not_a_silent_hand_frame() {
+        let layer = picture_layer("gone.mp4");
+        let project = project_of(vec![layer.clone()]);
+        let sources = SourceAspects::gather(&project, |_| Err("the file is gone".into()));
+        let problem = frame_problem(&layer, &sources).expect("a problem");
+        assert!(problem.contains("gone.mp4") && problem.contains("the file is gone"), "{problem}");
+        // A source nobody measured is a problem too, never the hand frame without a word.
+        assert!(frame_problem(&layer, &SourceAspects::default()).unwrap().contains("not measured"));
+        let scene = LayerScene::new(project.clone(), sources);
+        assert!(scene.frame_problem(layer.id).is_some());
+        // Measured, no problem; a layer without auto_size never has one.
+        let scene = LayerScene::new(project.clone(), fake_sources(&project));
+        assert_eq!(scene.frame_problem(layer.id), None);
+        let mut off = layer.clone();
+        off.frame.auto_size = false;
+        assert_eq!(frame_problem(&off, &SourceAspects::default()), None);
+    }
+
+    #[test]
+    fn the_sources_gathered_are_those_of_pushed_pictures_only() {
+        let mut hand = picture_layer("hand.mp4");
+        hand.id = LayerId(2);
+        hand.frame.auto_size = false;
+        let project = project_of(vec![picture_layer("wide.mp4"), hand]);
+        let mut asked = Vec::new();
+        SourceAspects::gather(&project, |source| {
+            asked.push(source.to_owned());
+            Ok(1.0)
+        });
+        assert_eq!(asked, ["wide.mp4"]);
     }
 
     #[test]
     fn the_scene_measures_a_pushed_frame_once() {
         let layer = text_layer(&["Hello"]);
         let id = layer.id;
-        let project = LayerProject { version: crate::project::SUPPORTED_VERSION, output: serde_json::from_str(r#"{"width":1920,"height":1080,"frame_rate":{"num":30,"den":1}}"#).unwrap(), tracks: vec![Track { layers: vec![layer.clone()], ..Track::default() }], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
-        let scene = LayerScene::new(project);
+        let project = project_of(vec![layer.clone()]);
+        let scene = LayerScene::new(project, SourceAspects::default());
         assert!(scene.frames.contains_key(&id));
         let parent = [960.0, 540.0];
-        let [a, b] = [scene.frame_size(&layer, parent), frame_size(&layer, parent)];
+        let [a, b] = [scene.frame_size(&layer, parent), frame_size(&layer, parent, &SourceAspects::default())];
         assert!((a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9, "{a:?} {b:?}");
+        // A scene of the project with a longer text measures a wider frame.
+        let longer = text_layer(&["Hello, a much longer text"]);
+        let scene = LayerScene::new(project_of(vec![longer.clone()]), SourceAspects::default());
+        assert!(scene.frame_size(&longer, parent)[0] > a[0] + 1.0);
     }
 
     #[test]
     fn skew_leans_the_frame_into_a_parallelogram() {
         let mut layer = layer();
         layer.motion.skew_x = 45.0;
-        let place = layer_place(&layer, Time::ZERO, [1000.0, 1000.0]).unwrap();
+        let place = layer_place(&layer, Time::ZERO, [1000.0, 1000.0], &SourceAspects::default()).unwrap();
         close(place.corners, [[-0.5, 0.0], [0.5, 0.0], [1.5, 1.0], [0.5, 1.0]]);
     }
 
@@ -899,7 +1032,7 @@ mod tests {
         path.scale_x = Some("0.5".into());
         path.anchor_x = Some("0".into());
         layer.motion.path = Some(path);
-        let place = layer_place(&layer, Time::ZERO, [1000.0, 1000.0]).unwrap();
+        let place = layer_place(&layer, Time::ZERO, [1000.0, 1000.0], &SourceAspects::default()).unwrap();
         close(place.corners, [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]);
     }
 
@@ -909,13 +1042,13 @@ mod tests {
         let mut path = crate::MotionPath::new("exp(1000 * t)", "", None);
         path.skew_x = Some("0".into());
         layer.motion.path = Some(path);
-        let error = layer_place(&layer, Time::from_ticks(90_000), [1000.0, 1000.0]).unwrap_err();
+        let error = layer_place(&layer, Time::from_ticks(90_000), [1000.0, 1000.0], &SourceAspects::default()).unwrap_err();
         assert!(error.0.contains("layer 1") && error.0.contains("motion.path.x") && error.0.contains("1.000 s"), "{error}");
         let mut layer = self::layer();
         let mut path = crate::MotionPath::new("", "", None);
         path.scale_y = Some("exp(1000)".into());
         layer.motion.path = Some(path);
-        let error = layer_place(&layer, Time::ZERO, [1000.0, 1000.0]).unwrap_err();
+        let error = layer_place(&layer, Time::ZERO, [1000.0, 1000.0], &SourceAspects::default()).unwrap_err();
         assert!(error.0.contains("motion.path.scale_y"), "{error}");
     }
 
@@ -928,8 +1061,8 @@ mod tests {
         let mut inner = layer();
         inner.frame.width = 0.5;
         inner.motion.x = 0.75;
-        let outer = layer_place(&group, Time::ZERO, [1000.0, 1000.0]).unwrap();
-        let place = layer_place(&inner, Time::ZERO, outer.frame).unwrap();
+        let outer = layer_place(&group, Time::ZERO, [1000.0, 1000.0], &SourceAspects::default()).unwrap();
+        let place = layer_place(&inner, Time::ZERO, outer.frame, &SourceAspects::default()).unwrap();
         let map = frame_map(&outer.corners).unwrap();
         let out = place.corners.map(|c| map.apply(c).unwrap());
         // With no aspect a frame keeps its parent's shape: the group is 500 x 500 px in the left
@@ -941,7 +1074,7 @@ mod tests {
     fn the_fast_path_lays_the_content_where_the_canvas_of_the_full_path_puts_it() {
         // A layer of the parent frame: its canvas lands on the unit square, so content laid on the
         // canvas and taken through it is where it lands laid straight on the parent.
-        let place = layer_place(&layer(), Time::ZERO, [1920.0, 1080.0]).unwrap();
+        let place = layer_place(&layer(), Time::ZERO, [1920.0, 1080.0], &SourceAspects::default()).unwrap();
         let map = frame_map(&place.corners).unwrap();
         let mut placement = content(ContentFit::Contain);
         placement.rotation = 30.0;

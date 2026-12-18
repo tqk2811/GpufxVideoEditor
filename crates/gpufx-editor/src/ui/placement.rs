@@ -177,7 +177,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, pictu
 /// The corners on the output of the frame layer `id` sits in: its group's, or the output.
 fn parent_corners(state: &EditorState, id: LayerId, at: Time) -> [[f64; 2]; 4] {
     let layers = state.layers_shown();
-    edit::layer_place(&layers, id).and_then(|place| place.parent).and_then(|parent| tracked_layer_corners(&layers, parent, at, false)).unwrap_or([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+    let sources = state.source_aspects(&layers);
+    edit::layer_place(&layers, id).and_then(|place| place.parent).and_then(|parent| tracked_layer_corners(&layers, parent, at, false, &sources)).unwrap_or([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
 }
 
 /// Draws and handles the frame of layer `id`: the body moves it, the corners scale it, the round
@@ -186,7 +187,9 @@ fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: 
     let at = state.playhead();
     // Where the picture shows the frame: follow and lock move it (the drag still edits the place
     // they start from).
-    let Some(corners) = tracked_layer_corners(&state.layers_shown(), id, at, false) else { return };
+    let layers = state.layers_shown();
+    let Some(corners) = tracked_layer_corners(&layers, id, at, false, &state.source_aspects(&layers)) else { return };
+    drop(layers);
     let screen = corners_on_screen(&corners, picture);
     let centre = middle(&screen);
     // Scale and turn go around the anchor of the frame (user chốt 2026-12-19).
@@ -255,12 +258,13 @@ fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: 
 fn content_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: Rect, key: edit::ClipKey, view: ClipKey) {
     let at = state.playhead();
     let layers = state.layers_shown().into_owned();
-    let (Some(frame), Some(layer)) = (tracked_layer_corners(&layers, key.layer, at, false), edit::find_layer(&layers, key.layer)) else { return };
+    let sources = state.source_aspects(&layers);
+    let (Some(frame), Some(layer)) = (tracked_layer_corners(&layers, key.layer, at, false, &sources), edit::find_layer(&layers, key.layer)) else { return };
     let Some(offset) = state.content_playhead_offset(key) else { return };
     let Some(clip) = state.project().tracks.get(view.track).and_then(|track| track.clips.get(view.clip)).cloned() else { return };
-    let Some(parent_pixels) = edit::parent_pixels(&layers, key.layer) else { return };
-    let frame_pixels = engine::layer_render::frame_size(layer, parent_pixels);
-    let Some(inside) = content_corners(layer, key.clip, offset, frame_pixels, parent_pixels, state.clip_aspect(&clip)) else { return };
+    let Some(parent_pixels) = edit::parent_pixels(&layers, key.layer, &sources) else { return };
+    let frame_pixels = engine::layer_render::frame_size(layer, parent_pixels, &sources);
+    let Some(inside) = content_corners(layer, key.clip, offset, frame_pixels, parent_pixels, state.clip_aspect(&clip), &sources) else { return };
     let Some(map) = engine::layer_render::frame_map(&frame) else { return };
     let Some(content) = inside.iter().map(|point| map.apply(*point)).collect::<Option<Vec<_>>>() else { return };
     let content: [[f64; 2]; 4] = [content[0], content[1], content[2], content[3]];
@@ -327,7 +331,7 @@ fn path_point_count(seconds: f64) -> usize {
 
 /// Where the middle of the frame of layer `id` is on the output at `count` evenly spaced times of
 /// its length. Empty without a motion path.
-fn motion_path_points(layers: &engine::layer::LayerProject, id: LayerId, count: usize) -> Vec<[f64; 2]> {
+fn motion_path_points(layers: &engine::layer::LayerProject, id: LayerId, count: usize, sources: &engine::layer_render::SourceAspects) -> Vec<[f64; 2]> {
     let (Some(layer), Some(start)) = (edit::find_layer(layers, id), crate::editor::layer_start(layers, id)) else { return Vec::new() };
     if layer.motion.path.is_none() || count < 2 {
         return Vec::new();
@@ -336,7 +340,7 @@ fn motion_path_points(layers: &engine::layer::LayerProject, id: LayerId, count: 
     (0..count)
         .filter_map(|i| {
             let at = start.saturating_add(Time::from_ticks(length.saturating_sub(1).saturating_mul(i as i64) / (count as i64 - 1)));
-            let corners = layer_corners(layers, id, at)?;
+            let corners = layer_corners(layers, id, at, sources)?;
             Some([(corners[0][0] + corners[2][0]) / 2.0, (corners[0][1] + corners[2][1]) / 2.0])
         })
         .collect()
@@ -350,7 +354,7 @@ fn draw_motion_path(ui: &egui::Ui, state: &EditorState, area: Rect, picture: Rec
         return;
     }
     let count = path_point_count(layer.duration.ticks() as f64 / engine::TICKS_PER_SECOND as f64);
-    let points: Vec<Pos2> = motion_path_points(&layers, id, count).into_iter().map(|point| to_screen(point, picture)).collect();
+    let points: Vec<Pos2> = motion_path_points(&layers, id, count, &state.source_aspects(&layers)).into_iter().map(|point| to_screen(point, picture)).collect();
     if points.len() < 2 {
         return;
     }
@@ -456,7 +460,7 @@ mod tests {
         assert!((scale - 2.0).abs() < 1e-3, "{scale}");
         let (mut state, id) = super::tests::state();
         state.select_layer(Some(id));
-        let corners = layer_corners(state.layers(), id, state.playhead()).unwrap();
+        let corners = layer_corners(state.layers(), id, state.playhead(), &engine::layer_render::SourceAspects::default()).unwrap();
         let top = to_screen([(corners[0][0] + corners[1][0]) / 2.0, (corners[0][1] + corners[1][1]) / 2.0], area);
         let knob = top + Vec2::new(0.0, -TURN_HANDLE_DISTANCE);
         // From straight up to straight right of the middle: a quarter turn clockwise.

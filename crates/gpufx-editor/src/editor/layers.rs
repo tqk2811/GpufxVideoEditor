@@ -6,10 +6,23 @@
 use super::{EditorState, LiveEdit, Status};
 use engine::layer::{ClipContent, ContentProperty, Layer, LayerFrame, LayerId, LayerProject, LayerProperty};
 use engine::layer_edit::{self as edit, EditError as LayerError};
+use engine::layer_render::SourceAspects;
 use engine::{ClipKey, Time};
 use std::borrow::Cow;
 
 impl EditorState {
+    /// The picture sources of `layers` measured with the paths of the project, as the renderer
+    /// measures them with its own, so the overlay, the inspector and the MCP tools get the frame
+    /// the render draws (a frame pushed out by its picture). A source that cannot be measured keeps
+    /// why ([`engine::layer_render::frame_problem`]).
+    pub fn source_aspects(&self, layers: &LayerProject) -> SourceAspects {
+        let visuals = self.visuals.borrow();
+        SourceAspects::gather(layers, |source| match visuals.paths() {
+            Some(paths) => d3d12_backend::measure_source_aspect(paths, source),
+            None => d3d12_backend::measure_picture_aspect(std::path::Path::new(source), engine::is_image_source(source)),
+        })
+    }
+
     /// The layer project as shown: during a live edit, its preview.
     pub fn layers_shown(&self) -> Cow<'_, LayerProject> {
         match &self.live {
@@ -548,8 +561,8 @@ pub fn anchor_point(column: usize, row: usize) -> [f64; 2] {
 /// The corners of the frame of layer `id` on the output (0..1), at `at` on the timeline of the
 /// project, through the frames of its groups. Follow and lock are left out: the overlay edits the
 /// place they start from.
-pub fn layer_corners(project: &LayerProject, id: LayerId, at: Time) -> Option<[[f64; 2]; 4]> {
-    layer_place_on_output(project, None, id, at).map(|(corners, _)| corners)
+pub fn layer_corners(project: &LayerProject, id: LayerId, at: Time, sources: &SourceAspects) -> Option<[[f64; 2]; 4]> {
+    layer_place_on_output(project, None, id, at, sources).map(|(corners, _)| corners)
 }
 
 /// The corners of the frame of layer `id` on the output (0..1) at `at`, as the picture shows it:
@@ -557,28 +570,28 @@ pub fn layer_corners(project: &LayerProject, id: LayerId, at: Time) -> Option<[[
 /// and of its groups ([`engine::layer_render::LayerScene::tracked_corners`]). With
 /// `without_lock`, a lock of the layer itself is left out, so a box on the motion track it reads
 /// is not drawn through itself.
-pub fn tracked_layer_corners(project: &LayerProject, id: LayerId, at: Time, without_lock: bool) -> Option<[[f64; 2]; 4]> {
-    tracked_layer_place(project, id, at, without_lock).map(|(corners, _)| corners)
+pub fn tracked_layer_corners(project: &LayerProject, id: LayerId, at: Time, without_lock: bool, sources: &SourceAspects) -> Option<[[f64; 2]; 4]> {
+    tracked_layer_place(project, id, at, without_lock, sources).map(|(corners, _)| corners)
 }
 
 /// The shape (width / height) of the frame of the parent of layer `id`, in pixels: what a frame
 /// with no aspect of its own takes, so unticking "aspect of parent" keeps the frame's shape.
 /// `None` when the layer is not in the project or its frame has an aspect of its own.
-pub fn parent_frame_aspect(project: &LayerProject, id: LayerId) -> Option<f64> {
+pub fn parent_frame_aspect(project: &LayerProject, id: LayerId, sources: &SourceAspects) -> Option<f64> {
     let layer = edit::find_layer(project, id)?;
     if layer.frame.aspect.is_some() {
         return None;
     }
-    let (_, [w, h]) = layer_place_on_output(project, None, id, layer_start(project, id)?)?;
+    let (_, [w, h]) = layer_place_on_output(project, None, id, layer_start(project, id)?, sources)?;
     let aspect = w / h;
     (aspect.is_finite() && aspect > 0.0).then_some(aspect)
 }
 
 /// [`tracked_layer_corners`] with the size of the frame in pixels at scale 1.
-pub fn tracked_layer_place(project: &LayerProject, id: LayerId, at: Time, without_lock: bool) -> Option<([[f64; 2]; 4], [f64; 2])> {
+pub fn tracked_layer_place(project: &LayerProject, id: LayerId, at: Time, without_lock: bool, sources: &SourceAspects) -> Option<([[f64; 2]; 4], [f64; 2])> {
     let tracked = ancestry(project, id)?.iter().any(|layer| layer.motion.follow.is_some() || layer.motion.lock.is_some());
     if !tracked {
-        return layer_place_on_output(project, None, id, at);
+        return layer_place_on_output(project, None, id, at, sources);
     }
     let mut project = project.clone();
     if without_lock {
@@ -586,13 +599,13 @@ pub fn tracked_layer_place(project: &LayerProject, id: LayerId, at: Time, withou
             layer.motion.lock = None;
         }
     }
-    let scene = engine::layer_render::LayerScene::new(project);
-    layer_place_on_output(scene.project(), Some(&scene), id, at)
+    let scene = engine::layer_render::LayerScene::new(project, sources.clone());
+    layer_place_on_output(scene.project(), Some(&scene), id, at, sources)
 }
 
 /// The corners on the output of the frame of layer `id` at `at` and its size in pixels at scale 1,
 /// moved by follow and lock through `scene` when given.
-fn layer_place_on_output(project: &LayerProject, scene: Option<&engine::layer_render::LayerScene>, id: LayerId, at: Time) -> Option<([[f64; 2]; 4], [f64; 2])> {
+fn layer_place_on_output(project: &LayerProject, scene: Option<&engine::layer_render::LayerScene>, id: LayerId, at: Time, sources: &SourceAspects) -> Option<([[f64; 2]; 4], [f64; 2])> {
     const UNIT: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let chain = ancestry(project, id)?;
     let output = [f64::from(project.output.width), f64::from(project.output.height)];
@@ -603,7 +616,7 @@ fn layer_place_on_output(project: &LayerProject, scene: Option<&engine::layer_re
     for layer in chain {
         start = start.saturating_add(layer.start);
         let offset = at.saturating_sub(start).clamp(Time::ZERO, layer.duration.saturating_sub(Time::from_ticks(1)).max(Time::ZERO));
-        let place = engine::layer_render::layer_place(layer, offset, parent).ok()?;
+        let place = engine::layer_render::layer_place(layer, offset, parent, sources).ok()?;
         let mut local = place.corners;
         if let Some(scene) = scene {
             let shown = (!layer.is_group()).then(|| layer.clips.iter().rposition(|held| held.clip.start <= offset)).flatten();
@@ -624,13 +637,13 @@ fn layer_place_on_output(project: &LayerProject, scene: Option<&engine::layer_re
 /// cuts it) at `at` on the project, through the frame of its layer as
 /// [`tracked_layer_place`] gives it and the content's place in that frame. For an overlay that
 /// draws points of the source, such as the boxes of a motion track.
-pub fn clip_picture_corners(project: &LayerProject, key: edit::ClipKey, at: Time, source_aspect: f64, without_lock: bool) -> Option<[[f64; 2]; 4]> {
+pub fn clip_picture_corners(project: &LayerProject, key: edit::ClipKey, at: Time, source_aspect: f64, without_lock: bool, sources: &SourceAspects) -> Option<[[f64; 2]; 4]> {
     let layer = edit::find_layer(project, key.layer)?;
     let held = layer.clips.get(key.clip)?;
-    let (frame_corners, frame) = tracked_layer_place(project, key.layer, at, without_lock)?;
+    let (frame_corners, frame) = tracked_layer_place(project, key.layer, at, without_lock, sources)?;
     let start = crate::timeline::layers::parent_start(project, edit::layer_place(project, key.layer).and_then(|place| place.parent)).saturating_add(layer.start).saturating_add(held.clip.start);
-    let parent = edit::parent_pixels(project, key.layer)?;
-    let content = content_corners(layer, key.clip, at.saturating_sub(start), frame, parent, source_aspect)?;
+    let parent = edit::parent_pixels(project, key.layer, sources)?;
+    let content = content_corners(layer, key.clip, at.saturating_sub(start), frame, parent, source_aspect, sources)?;
     let map = engine::layer_render::frame_map(&frame_corners)?;
     let mut out = [[0.0; 2]; 4];
     for (o, c) in out.iter_mut().zip(content) {
@@ -643,10 +656,10 @@ pub fn clip_picture_corners(project: &LayerProject, key: edit::ClipKey, at: Time
 /// at `offset` from the start of the clip, for a source of `source_aspect`, in a frame of `frame`
 /// pixels in a parent of `parent` pixels; content drawn at its natural size (a frame pushed out by
 /// its content) as the render lays it.
-pub fn content_corners(layer: &Layer, index: usize, offset: Time, frame: [f64; 2], parent: [f64; 2], source_aspect: f64) -> Option<[[f64; 2]; 4]> {
+pub fn content_corners(layer: &Layer, index: usize, offset: Time, frame: [f64; 2], parent: [f64; 2], source_aspect: f64, sources: &SourceAspects) -> Option<[[f64; 2]; 4]> {
     let held = layer.clips.get(index)?;
     let (mut placement, _) = engine::layer_render::content_placement(layer, index, &held.content, offset, frame).ok()?;
-    engine::layer_render::natural_layout(layer, held, &mut placement, parent);
+    engine::layer_render::natural_layout(layer, held, &mut placement, parent, sources);
     Some(placement.box_corners(source_aspect, &engine::ClipTransform::default()))
 }
 
@@ -739,9 +752,9 @@ mod tests {
         let p = edit::set_layer_frame(state.history.layers(), id, LayerFrame { width: 0.5, ..LayerFrame::default() }).unwrap();
         state.history = crate::layer_doc::DocHistory::from_layers(p, 10);
         let at = Time::from_ticks(engine::TICKS_PER_SECOND);
-        let before = layer_corners(state.history.layers(), id, at).unwrap();
-        state.run_layers(|p| edit::set_layer_anchor(p, id, anchor_point(2, 2)));
-        let after = layer_corners(state.history.layers(), id, at).unwrap();
+        let before = layer_corners(state.history.layers(), id, at, &engine::layer_render::SourceAspects::default()).unwrap();
+        state.run_layers(|p| edit::set_layer_anchor(p, id, anchor_point(2, 2), &engine::layer_render::SourceAspects::default()));
+        let after = layer_corners(state.history.layers(), id, at, &engine::layer_render::SourceAspects::default()).unwrap();
         for (a, b) in before.iter().zip(after) {
             assert!(close(*a, b), "{before:?} {after:?}");
         }
@@ -767,12 +780,12 @@ mod tests {
     #[test]
     fn the_aspect_of_the_parent_is_that_of_the_group_frame() {
         let (p, id) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("a.mp4", 0, engine::TICKS_PER_SECOND), None).unwrap();
-        assert!((parent_frame_aspect(&p, id).unwrap() - 16.0 / 9.0).abs() < 1e-9, "a top layer takes the output's");
+        assert!((parent_frame_aspect(&p, id, &engine::layer_render::SourceAspects::default()).unwrap() - 16.0 / 9.0).abs() < 1e-9, "a top layer takes the output's");
         let (p, group) = edit::group_layers(&p, &[id]).unwrap();
         let p = edit::set_layer_frame(&p, group, engine::layer::LayerFrame { width: 0.5, aspect: Some(1.0), ..engine::layer::LayerFrame::default() }).unwrap();
-        let aspect = parent_frame_aspect(&p, id).unwrap();
+        let aspect = parent_frame_aspect(&p, id, &engine::layer_render::SourceAspects::default()).unwrap();
         assert!((aspect - 1.0).abs() < 1e-9, "{aspect}");
-        assert_eq!(parent_frame_aspect(&p, group), None, "a frame with an aspect of its own");
+        assert_eq!(parent_frame_aspect(&p, group, &engine::layer_render::SourceAspects::default()), None, "a frame with an aspect of its own");
     }
 
     fn motion(state: &EditorState, id: LayerId) -> engine::layer::LayerMotion {
@@ -895,13 +908,13 @@ mod tests {
         let mut frame = edit::find_layer(&p, id).unwrap().frame.clone();
         frame.width = 0.5;
         let p = edit::set_layer_frame(&p, id, frame).unwrap();
-        let corners = layer_corners(&p, id, Time::ZERO).unwrap();
+        let corners = layer_corners(&p, id, Time::ZERO, &engine::layer_render::SourceAspects::default()).unwrap();
         assert!(close(corners[0], [0.25, 0.25]) && close(corners[2], [0.75, 0.75]), "{corners:?}");
         let (p, group) = edit::group_layers(&p, &[id]).unwrap();
         let mut motion = edit::find_layer(&p, group).unwrap().motion.clone();
         motion.x = 0.25;
         let p = edit::set_layer_motion(&p, group, motion).unwrap();
-        let corners = layer_corners(&p, id, Time::ZERO).unwrap();
+        let corners = layer_corners(&p, id, Time::ZERO, &engine::layer_render::SourceAspects::default()).unwrap();
         assert!(close(corners[0], [0.0, 0.25]) && close(corners[2], [0.5, 0.75]), "the group moved it a quarter left: {corners:?}");
     }
 
@@ -915,13 +928,13 @@ mod tests {
         let mut motion = edit::find_layer(&p, group).unwrap().motion.clone();
         (motion.x, motion.skew_x) = (0.25, 20.0);
         let p = edit::set_layer_motion(&p, group, motion).unwrap();
-        let frame = layer_corners(&p, id, Time::ZERO).unwrap();
+        let frame = layer_corners(&p, id, Time::ZERO, &engine::layer_render::SourceAspects::default()).unwrap();
         assert!(!close(frame[0], [0.0, 0.25]), "the skew of the group shears the frame: {frame:?}");
         // No follow or lock: the frame the picture shows is the frame the overlay edits.
-        let tracked = tracked_layer_corners(&p, id, Time::ZERO, false).unwrap();
+        let tracked = tracked_layer_corners(&p, id, Time::ZERO, false, &engine::layer_render::SourceAspects::default()).unwrap();
         assert!(tracked.iter().zip(&frame).all(|(a, b)| close(*a, *b)), "{tracked:?}");
         // A source of the frame's shape covers the frame exactly.
-        let picture = clip_picture_corners(&p, edit::ClipKey { layer: id, clip: 0 }, Time::ZERO, 16.0 / 9.0, false).unwrap();
+        let picture = clip_picture_corners(&p, edit::ClipKey { layer: id, clip: 0 }, Time::ZERO, 16.0 / 9.0, false, &engine::layer_render::SourceAspects::default()).unwrap();
         assert!(picture.iter().zip(&frame).all(|(a, b)| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6), "{picture:?} {frame:?}");
     }
 

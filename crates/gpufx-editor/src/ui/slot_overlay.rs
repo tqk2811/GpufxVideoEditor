@@ -37,7 +37,8 @@ pub fn layer_placeholders(project: &LayerProject, t: Time) -> Vec<(u32, [[f64; 2
                     continue;
                 }
                 // As the picture shows it: a follow or lock of the layer or its groups moves it.
-                if let Some(corners) = tracked_layer_corners(project, layer.id, t, false) {
+                // An empty slot has no picture to measure: its frame is the one set by hand.
+                if let Some(corners) = tracked_layer_corners(project, layer.id, t, false, &engine::layer_render::SourceAspects::default()) {
                     out.push((slot.index, corners));
                 }
             }

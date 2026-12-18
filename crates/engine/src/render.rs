@@ -20,7 +20,7 @@ use crate::tracking::{follow_region, RegionBox};
 use std::borrow::Cow;
 use crate::schedule::{frame_count, frame_time, ClipClock, LayerContent, Progress, SourceSample};
 use crate::layer::{Layer, Track};
-use crate::layer_render::{content_placement, frame_map, is_unit, natural_layout, track_show, LayerScene, PictureLayout, TrackShow};
+use crate::layer_render::{content_placement, frame_map, is_unit, natural_layout, track_show, LayerScene, PictureLayout, SourceAspects, TrackShow};
 use crate::tracker::homography::Homography;
 use std::sync::Arc;
 use crate::time::Time;
@@ -125,6 +125,14 @@ pub trait Compositor {
         progress: Progress,
         at: FrameContext,
     ) -> Result<Self::Image, RenderError>;
+
+    /// The shape of the picture of `source` (as written in the project, resolved with the paths
+    /// of this compositor): its width over height as shown, for the frame of a video or sticker
+    /// layer whose content pushes it out. The default cannot measure, so such a layer fails to
+    /// draw with the reason.
+    fn source_aspect(&mut self, _source: &str) -> Result<f64, String> {
+        Err("this compositor does not measure picture sources".to_owned())
+    }
 
     /// Changes `base`, the picture of the tracks below a censor clip, inside `region`, and returns
     /// the result as a new image; the caller still releases `base`. `base` may be the image of
@@ -542,6 +550,11 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
     /// nearest clip.
     fn layer(&mut self, layer: &'s Layer, at: Time, parent: [f64; 2], to_output: &Homography, held: bool) -> Result<Option<C::Image>, RenderError> {
         let local = at.saturating_sub(layer.start);
+        // A frame its content should push out but whose picture cannot be measured is an error,
+        // never the frame set by hand without a word.
+        if let Some(problem) = self.scene.frame_problem(layer.id) {
+            return Err(RenderError(format!("layer {}: {problem}", layer.id)));
+        }
         let mut place = self.scene.layer_place(layer, local, parent)?;
         let content = if layer.is_group() {
             place.corners = self.scene.tracked_corners(layer, None, place.corners, to_output, self.at.time)?;
@@ -606,7 +619,7 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
         let failed = |e: RenderError| RenderError(format!("layer {}, clip {}: {e}", layer.id, sample.clip));
         let held = layer.clips.get(sample.clip).ok_or_else(|| failed(RenderError("not in the layer".into())))?;
         let (mut placement, opacity) = content_placement(layer, sample.clip, &held.content, sample.offset, frame)?;
-        natural_layout(layer, held, &mut placement, parent);
+        natural_layout(layer, held, &mut placement, parent, self.scene.sources());
         sample.transform.layout = Some(PictureLayout::Content(placement));
         sample.transform.opacity *= opacity;
         let key = layer_key(layer, sample.clip);
@@ -628,7 +641,7 @@ pub struct FrameRenderer<C: Compositor> {
     decoders: ClipCache<DecoderSpec, C::Decoder>,
     /// The last project drawn and its scene (or why it has none), made again only when the project
     /// changes: a project whose layers cannot be made is not retried every frame.
-    scene: Option<(Project, Result<Arc<LayerScene>, RenderError>)>,
+    scene: Option<(Project, Arc<LayerScene>)>,
 }
 
 impl<C: Compositor> Default for FrameRenderer<C> {
@@ -663,19 +676,21 @@ impl<C: Compositor> FrameRenderer<C> {
         result
     }
 
-    /// The scene of `project`, kept while the project does not change.
-    fn scene_of(&mut self, project: &Project) -> Result<Arc<LayerScene>, RenderError> {
+    /// The scene of `project`, kept while the project, its layers (which the flat view does not
+    /// all show: skew, anchor, auto_size...) and the measures of its picture sources do not change.
+    /// The sources are measured by `compositor` each time, so a file changed on disk is measured
+    /// again.
+    fn scene_of(&mut self, project: &Project, compositor: &mut C) -> Result<Arc<LayerScene>, RenderError> {
+        let layers = project.layer_project().map_err(|e| RenderError(format!("the layers of the project: {e}")))?;
+        let sources = SourceAspects::gather(&layers, |source| compositor.source_aspect(source));
         if let Some((seen, scene)) = &self.scene {
-            if seen == project {
-                return scene.clone();
+            if seen == project && *scene.project() == *layers && *scene.sources() == sources {
+                return Ok(scene.clone());
             }
         }
-        let scene = project
-            .layer_project()
-            .map(|layers| Arc::new(LayerScene::new(layers.into_owned())))
-            .map_err(|e| RenderError(format!("the layers of the project: {e}")));
+        let scene = Arc::new(LayerScene::new(layers.into_owned(), sources));
         self.scene = Some((project.clone(), scene.clone()));
-        scene
+        Ok(scene)
     }
 
     /// The picture of frame `index` of `project`, or `None` when nothing shows.
@@ -693,7 +708,7 @@ impl<C: Compositor> FrameRenderer<C> {
         let time = frame_time(project, index)
             .ok_or_else(|| RenderError(format!("frame {index}: time overflows")))?;
         let at = FrameContext { index, time };
-        let scene = self.scene_of(project)?;
+        let scene = self.scene_of(project, compositor)?;
         let output = [f64::from(project.output.width), f64::from(project.output.height.max(1))];
         let mut draw = Draw { compositor, decoders: &mut self.decoders, kept, used, scene: &scene, at };
         draw.tracks(&scene.project().tracks, time, output, &Homography::IDENTITY, false)
@@ -1190,6 +1205,31 @@ mod tests {
         // The keys name the layer (from_flat numbers the layers from 1) and the clip in it.
         let key = |track| ClipKey { track, clip: 0 };
         assert_eq!(journal.borrow().ended, [vec![key(1)], vec![key(1), key(2)]]);
+    }
+
+    #[test]
+    fn a_change_of_the_layers_alone_makes_the_scene_again_and_an_unmeasured_picture_fails_loudly() {
+        let (mut compositor, mut renderer, journal) = single_frame_rig();
+        let layers = Project::from_flat_json(TWO_TRACKS).expect("valid json").layer_project().expect("layers").into_owned();
+        let plain = layers.view();
+        renderer.render_frame(&plain, &mut compositor, 0, consume_nothing).expect("frame 0");
+        // The opacity of a layer is not in the flat view either: it shows once changed.
+        let mut faded = layers.clone();
+        faded.tracks[0].layers[0].motion.opacity = 0.5;
+        let faded = faded.view();
+        assert_eq!(faded, plain);
+        renderer.render_frame(&faded, &mut compositor, 0, consume_nothing).expect("faded frame");
+        assert!(journal.borrow().events.iter().any(|event| event.contains("x0.50")), "{:?}", journal.borrow().events);
+        // The content pushes the frame of the first layer: the flat view does not show it, so the
+        // two views compare equal, yet the scene has to be made again.
+        let mut pushed = layers.clone();
+        pushed.tracks[0].layers[0].frame.auto_size = true;
+        let pushed = pushed.view();
+        assert_eq!(pushed, plain, "the flat view does not show auto_size");
+        // The fake compositor cannot measure its pictures: an error naming the layer and the
+        // source, never the frame set by hand without a word.
+        let error = renderer.render_frame(&pushed, &mut compositor, 0, consume_nothing).unwrap_err().to_string();
+        assert!(error.contains("layer 1") && error.contains("\"a\"") && error.contains("does not measure"), "{error}");
     }
 
     #[test]

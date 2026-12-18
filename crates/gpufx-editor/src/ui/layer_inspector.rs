@@ -148,6 +148,10 @@ fn frame_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
             state.live_layer_frame(layer.id, engine::layer::LayerFrame { auto_size: auto, ..frame.clone() });
             state.commit_live();
         }
+        // Never silent: the render fails the layer with the same reason.
+        if let Some(problem) = engine::layer_render::frame_problem(layer, &state.source_aspects(&state.layers_shown())) {
+            ui.add(egui::Label::new(egui::RichText::new(language.t(Message::FrameNotMeasured(problem))).color(theme::refused())).wrap());
+        }
         if frame.auto_size {
             if let Some(padding) = plain_row(ui, &language.t(Message::FramePadding), frame.padding, 0.0..=1.0, 0.002) {
                 state.live_layer_frame(layer.id, engine::layer::LayerFrame { padding, ..frame.clone() });
@@ -168,7 +172,7 @@ fn frame_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
     if ui.checkbox(&mut of_parent, language.t(Message::FrameAspectOfParent)).changed() {
         // Unticked, the frame keeps the shape the parent gave it (a group's frame, not the output).
         let output = &state.project().output;
-        let aspect = (!of_parent).then(|| crate::editor::parent_frame_aspect(state.layers(), layer.id).unwrap_or(f64::from(output.width) / f64::from(output.height)));
+        let aspect = (!of_parent).then(|| crate::editor::parent_frame_aspect(state.layers(), layer.id, &state.source_aspects(state.layers())).unwrap_or(f64::from(output.width) / f64::from(output.height)));
         state.live_layer_frame(layer.id, crate::editor::sized_by_hand(frame, frame.width, aspect));
         state.commit_live();
     }
@@ -217,7 +221,8 @@ fn anchor_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
                 let point = crate::editor::anchor_point(column, row);
                 let on = (point[0] - anchor[0]).abs() < 1e-9 && (point[1] - anchor[1]).abs() < 1e-9;
                 if ui.selectable_label(on, if on { "●" } else { "○" }).clicked() && !on {
-                    state.run_layers(|p| edit::set_layer_anchor(p, id, point));
+                    let sources = state.source_aspects(state.layers());
+                    state.run_layers(|p| edit::set_layer_anchor(p, id, point, &sources));
                 }
             }
             ui.end_row();
@@ -227,7 +232,8 @@ fn anchor_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
         if let Some(value) = plain_row(ui, &language.t(label), anchor[axis], -MAX_LAYER_OFFSET..=MAX_LAYER_OFFSET, 0.005) {
             let mut point = anchor;
             point[axis] = value;
-            state.live_layers(|p| edit::set_layer_anchor(p, id, point));
+            let sources = state.source_aspects(state.layers());
+            state.live_layers(|p| edit::set_layer_anchor(p, id, point, &sources));
         }
     }
 }
