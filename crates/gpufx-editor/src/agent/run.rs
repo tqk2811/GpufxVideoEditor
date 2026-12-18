@@ -402,7 +402,11 @@ fn check_speed(speed: f64) -> Result<(), AgentError> {
 
 /// The clip `clip` refers to, refused like the engine commands refuse a missing one.
 fn current_clip(project: &Project, clip: ClipRef) -> Result<&Clip, engine::EditError> {
-    let key: ClipKey = clip.into();
+    clip_in(project, clip.into())
+}
+
+/// Clip `key` of `project`.
+fn clip_in(project: &Project, key: ClipKey) -> Result<&Clip, engine::EditError> {
     project.tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).ok_or(engine::EditError::ClipNotFound { key })
 }
 
@@ -927,9 +931,9 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         }
         AgentEdit::EffectAdd { clip, package, params } => {
             let params = crate::params::without_clip_clock(state.catalog.params_of(&package), params);
-            state.apply_agent_command(|project| engine::add_effect(project, clip.into(), Effect { package, params, keyframes: Default::default(), region: None })).map_err(refused)?
+            state.apply_agent_clip(clip.into(), |project, key| engine::add_effect(project, key, Effect { package, params, keyframes: Default::default(), region: None })).map_err(refused)?
         }
-        AgentEdit::EffectRemove { clip, effect } => state.apply_agent_command(|project| engine::remove_effect(project, clip.into(), effect)).map_err(refused)?,
+        AgentEdit::EffectRemove { clip, effect } => state.apply_agent_clip(clip.into(), |project, key| engine::remove_effect(project, key, effect)).map_err(refused)?,
         AgentEdit::CensorAdd { parent, track, start, duration, placement, censor } => {
             let placement = placement.unwrap_or_else(|| crate::editor::censor_placement(state.output_pixels(), &censor));
             let aspect = censor.aspect;
@@ -959,29 +963,32 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             })
             .map_err(refused)?,
         AgentEdit::ClipFollowClear { clip } => state.apply_agent_command(|project| engine::set_follow(project, clip.into(), None)).map_err(refused)?,
-        AgentEdit::ClipLockSet { clip, track_id, at, lock_scale, lock_rotation, zoom, smooth, perspective } => state
-            .apply_agent_command(|project| {
-                let shown = current_clip(project, clip)?;
-                let at = at.unwrap_or(shown.start);
-                let anchor_source_time = shown.source_time_at(at.saturating_sub(shown.start)).max(Time::ZERO);
-                let link = engine::TrackLink { track_id, anchor_source_time, follow_scale: lock_scale, follow_rotation: lock_rotation, smooth };
-                engine::set_lock(project, clip.into(), Some(engine::TrackLock { link, zoom: zoom.unwrap_or(1.0), perspective }))
-            })
-            .map_err(refused)?,
+        AgentEdit::ClipLockSet { clip, track_id, at, lock_scale, lock_rotation, zoom, smooth, perspective } => {
+            let shown = current_clip(state.project(), clip).map_err(|error| AgentError::from_edit(&error))?;
+            let at = at.unwrap_or(shown.start);
+            let anchor_source_time = shown.source_time_at(at.saturating_sub(shown.start)).max(Time::ZERO);
+            let link = engine::TrackLink { track_id, anchor_source_time, follow_scale: lock_scale, follow_rotation: lock_rotation, smooth };
+            let id = layer_key(state, clip)?.layer;
+            let lock = engine::TrackLock { link, zoom: zoom.unwrap_or(1.0), perspective };
+            state.apply_agent_layers(|layers| engine::layer_edit::set_layer_lock(layers, id, Some(lock))).map_err(refused)?
+        }
         AgentEdit::EffectRegionSet { clip, effect, region, track_id, at, follow_scale, follow_rotation, perspective } => state
-            .apply_agent_command(|project| {
-                let shown = current_clip(project, clip)?;
+            .apply_agent_clip(clip.into(), |project, key| {
+                let shown = clip_in(project, key)?;
                 let link = track_id.map(|track_id| {
                     let at = at.unwrap_or(shown.start);
                     let anchor_source_time = shown.source_time_at(at.saturating_sub(shown.start)).max(Time::ZERO);
                     engine::TrackLink { track_id, anchor_source_time, follow_scale, follow_rotation, smooth: crate::track_edit::track_smooth(project, track_id) }
                 });
                 let region = engine::EffectRegion { link, perspective: perspective && link.is_some(), corners: None, ..region };
-                engine::set_effect_region(project, clip.into(), effect, Some(region))
+                engine::set_effect_region(project, key, effect, Some(region))
             })
             .map_err(refused)?,
-        AgentEdit::EffectRegionClear { clip, effect } => state.apply_agent_command(|project| engine::set_effect_region(project, clip.into(), effect, None)).map_err(refused)?,
-        AgentEdit::ClipLockClear { clip } => state.apply_agent_command(|project| engine::set_lock(project, clip.into(), None)).map_err(refused)?,
+        AgentEdit::EffectRegionClear { clip, effect } => state.apply_agent_clip(clip.into(), |project, key| engine::set_effect_region(project, key, effect, None)).map_err(refused)?,
+        AgentEdit::ClipLockClear { clip } => {
+            let id = layer_key(state, clip)?.layer;
+            state.apply_agent_layers(|layers| engine::layer_edit::set_layer_lock(layers, id, None)).map_err(refused)?
+        }
         AgentEdit::TrackSetSample { track_id, clip, sample } => {
             let id = match (track_id, clip) {
                 (Some(id), _) => {
@@ -1064,20 +1071,20 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         }
         AgentEdit::ClipSetSpeed { clip, speed } => {
             check_speed(speed)?;
-            state.apply_agent_command(|project| engine::set_speed(project, clip.into(), speed)).map_err(refused)?;
+            state.apply_agent_clip(clip.into(), |project, key| engine::set_speed(project, key, speed)).map_err(refused)?;
         }
         AgentEdit::ClipSetSpeedRamp { clip, ramp } => {
             if let Some(problem) = ramp.as_ref().and_then(engine::SpeedRamp::problem) {
                 return Err(AgentError::new("out_of_range", problem));
             }
-            state.apply_agent_command(|project| engine::set_speed_ramp(project, clip.into(), ramp.clone())).map_err(refused)?;
+            state.apply_agent_clip(clip.into(), |project, key| engine::set_speed_ramp(project, key, ramp.clone())).map_err(refused)?;
         }
         AgentEdit::ClipFreezeFrame { clip, at, length } => {
             state.apply_agent_command(|project| engine::freeze_frame(project, clip.into(), at, length.unwrap_or(engine::FREEZE_FRAME_LENGTH))).map_err(refused)?;
         }
-        AgentEdit::ClipSetGain { clip, gain_db } => state.apply_agent_command(|project| engine::set_gain(project, clip.into(), gain_db)).map_err(refused)?,
-        AgentEdit::ClipSetMuted { clip, muted } => state.apply_agent_command(|project| engine::set_muted(project, clip.into(), muted)).map_err(refused)?,
-        AgentEdit::ClipSetReverse { clip, reverse } => state.apply_agent_command(|project| engine::set_reverse(project, clip.into(), reverse)).map_err(refused)?,
+        AgentEdit::ClipSetGain { clip, gain_db } => state.apply_agent_clip(clip.into(), |project, key| engine::set_gain(project, key, gain_db)).map_err(refused)?,
+        AgentEdit::ClipSetMuted { clip, muted } => state.apply_agent_clip(clip.into(), |project, key| engine::set_muted(project, key, muted)).map_err(refused)?,
+        AgentEdit::ClipSetReverse { clip, reverse } => state.apply_agent_clip(clip.into(), |project, key| engine::set_reverse(project, key, reverse)).map_err(refused)?,
         AgentEdit::ClipPasteAttributes { source, targets, groups } => {
             use crate::clip_attrs::{paste_onto_layers, AttrGroup, AttrGroups, CopiedAttributes};
             let groups = groups
@@ -1101,16 +1108,16 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             result.insert("changed".to_owned(), Value::from(outcome.0));
             result.insert("skipped".to_owned(), json!(outcome.1));
         }
-        AgentEdit::ClipSetFades { clip, fade_in, fade_out } => state.apply_agent_command(|project| engine::set_fades(project, clip.into(), fade_in, fade_out)).map_err(refused)?,
+        AgentEdit::ClipSetFades { clip, fade_in, fade_out } => state.apply_agent_clip(clip.into(), |project, key| engine::set_fades(project, key, fade_in, fade_out)).map_err(refused)?,
         AgentEdit::ClipSetDenoise { clip, mode, strength } => {
             if let Some(strength) = strength.filter(|strength| !(0.0..=1.0).contains(strength)) {
                 return Err(AgentError::new("out_of_range", format!("denoise strength {strength} is outside 0 to 1")));
             }
             state
-                .apply_agent_command(|project| {
-                    let current = current_clip(project, clip)?.denoise;
+                .apply_agent_clip(clip.into(), |project, key| {
+                    let current = clip_in(project, key)?.denoise;
                     let denoise = engine::ClipDenoise { mode: mode.unwrap_or(current.mode), strength: strength.unwrap_or(current.strength) };
-                    engine::set_denoise(project, clip.into(), denoise)
+                    engine::set_denoise(project, key, denoise)
                 })
                 .map_err(refused)?;
         }
@@ -1125,8 +1132,8 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 }
             }
             state
-                .apply_agent_command(|project| {
-                    let current = current_clip(project, clip)?.matte;
+                .apply_agent_clip(clip.into(), |project, key| {
+                    let current = clip_in(project, key)?.matte;
                     let matte = engine::ClipMatte {
                         model: model.unwrap_or(current.model),
                         threshold: threshold.unwrap_or(current.threshold),
@@ -1135,7 +1142,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                         invert: invert.unwrap_or(current.invert),
                         temporal: temporal.unwrap_or(current.temporal),
                     };
-                    engine::set_matte(project, clip.into(), matte)
+                    engine::set_matte(project, key, matte)
                 })
                 .map_err(refused)?;
         }
@@ -1167,16 +1174,16 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 super::audio_filter::check_audio_filter(&state.audio_filter_library, filter)?;
             }
             state
-                .apply_agent_command(|project| {
-                    let current = current_clip(project, clip)?;
+                .apply_agent_clip(clip.into(), |project, key| {
+                    let current = clip_in(project, key)?;
                     let audio_filter = match audio_filter.as_deref() {
                         None => current.audio_filter.clone(),
                         Some("" | "none") => None,
                         Some(filter) => Some(filter.to_owned()),
                     };
                     let voice = engine::ClipVoice { semitones: semitones.unwrap_or(current.voice.semitones) };
-                    let next = engine::set_voice(project, clip.into(), voice)?;
-                    engine::set_audio_filter(&next, clip.into(), audio_filter)
+                    let next = engine::set_voice(project, key, voice)?;
+                    engine::set_audio_filter(&next, key, audio_filter)
                 })
                 .map_err(refused)?;
         }
@@ -1185,7 +1192,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 return Err(AgentError::new("loading", "the audio filter packs are still being read; try again"));
             }
             let table = state.audio_filter_library.table();
-            state.apply_agent_command(|project| engine::set_audio_filter_params(project, clip.into(), params.clone(), &table)).map_err(refused)?;
+            state.apply_agent_clip(clip.into(), |project, key| engine::set_audio_filter_params(project, key, params.clone(), &table)).map_err(refused)?;
         }
         AgentEdit::KeyframeSet { clip, target, at, value, easing } => {
             check_keyframe_target(state, clip, &target, Some(value))?;
@@ -1223,14 +1230,25 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 .map_err(refused)?;
             result.insert("marker".to_owned(), json!(index));
         }
-        AgentEdit::ClipBeatsClear { clip } => state.apply_agent_command(|project| engine::set_beats(project, clip.into(), engine::ClipBeats::default())).map_err(refused)?,
+        AgentEdit::ClipBeatsClear { clip } => state.apply_agent_clip(clip.into(), |project, key| engine::set_beats(project, key, engine::ClipBeats::default())).map_err(refused)?,
         AgentEdit::ClipsArrangeOnBeats { clip, every } => {
             let beats = crate::beats::timeline_beats(state.project(), clip.track());
             if beats.is_empty() {
                 return Err(AgentError::new("invalid_params", "no clip of another track has beats: run beats_detect on a music clip first"));
             }
-            let count = state.project().tracks.get(clip.track()).map_or(0, |track| track.clips.len().saturating_sub(clip.clip()));
-            state.apply_agent_command(|project| engine::arrange_on_beats(project, clip.track(), clip.clip(), &beats, every.unwrap_or(1))).map_err(refused)?;
+            let every = every.unwrap_or(1);
+            let count = match crate::editor::beat_layers(state.project(), clip.into()).map_err(|error| AgentError::from_edit(&error))? {
+                Some(ids) => {
+                    state.apply_agent_layers(|layers| engine::layer_edit::arrange_layers_on_beats(layers, &ids, &beats, every)).map_err(refused)?;
+                    ids.len()
+                }
+                // A sound track has no layers: its clips are laid out on the flat view.
+                None => {
+                    let count = state.project().tracks.get(clip.track()).map_or(0, |track| track.clips.len().saturating_sub(clip.clip()));
+                    state.apply_agent_command(|project| engine::arrange_on_beats(project, clip.track(), clip.clip(), &beats, every)).map_err(refused)?;
+                    count
+                }
+            };
             result.insert("count".to_owned(), json!(count));
         }
     }

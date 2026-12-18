@@ -81,6 +81,61 @@ impl EditorState {
         self.layer_of(key).map(|(layer, clip)| edit::ClipKey { layer, clip })
     }
 
+    /// The command that runs `change`, a flat edit of one clip, straight on the layer project for
+    /// clip `key` of the view: on the clips of its layer ([`edit::change_clip_flat`]), or on its
+    /// sound track ([`edit::change_audio_clip_flat`]). `None` when the view has no such clip.
+    pub(crate) fn clip_command<F>(&self, key: ClipKey, change: F) -> Option<impl FnOnce(&LayerProject) -> Result<LayerProject, LayerError>>
+    where
+        F: FnOnce(&engine::Project, ClipKey) -> Result<engine::Project, engine::EditError>,
+    {
+        let track = self.project().tracks.get(key.track)?;
+        track.clips.get(key.clip)?;
+        let target = match (track.origin.0, track.clips[key.clip].origin.0) {
+            (_, Some((layer, clip))) => Ok(edit::ClipKey { layer, clip }),
+            (Some(engine::TrackRef::Audio(a)), None) => Err(edit::AudioClipKey { track: a, clip: key.clip }),
+            _ => return None,
+        };
+        Some(move |layers: &LayerProject| match target {
+            Ok(clip) => edit::change_clip_flat(layers, clip, change),
+            Err(audio) => edit::change_audio_clip_flat(layers, audio, change),
+        })
+    }
+
+    /// Runs `change`, a flat edit of clip `key` of the view, on the layer project as one undo step
+    /// (see [`Self::clip_command`]). A refusal goes to the status line and the result is false.
+    pub(crate) fn run_clip<F>(&mut self, key: ClipKey, change: F) -> bool
+    where
+        F: FnOnce(&engine::Project, ClipKey) -> Result<engine::Project, engine::EditError>,
+    {
+        match self.clip_command(key, change) {
+            Some(command) => self.run_layers(command),
+            None => {
+                self.refuse(&engine::EditError::ClipNotFound { key });
+                false
+            }
+        }
+    }
+
+    /// [`Self::run_clip`] shown live while a control is dragged; the release makes it one step.
+    pub(crate) fn live_clip<F>(&mut self, key: ClipKey, change: F)
+    where
+        F: FnOnce(&engine::Project, ClipKey) -> Result<engine::Project, engine::EditError>,
+    {
+        match self.clip_command(key, change) {
+            Some(command) => self.live_layers(command),
+            None => self.refuse(&engine::EditError::ClipNotFound { key }),
+        }
+    }
+
+    /// [`Self::run_clip`] for an agent, like [`EditorState::apply_agent_layers`].
+    pub fn apply_agent_clip<F>(&mut self, key: ClipKey, change: F) -> Result<(), engine::EditError>
+    where
+        F: FnOnce(&engine::Project, ClipKey) -> Result<engine::Project, engine::EditError>,
+    {
+        let command = self.clip_command(key, change).ok_or(engine::EditError::ClipNotFound { key })?;
+        self.apply_agent_layers(command)
+    }
+
     /// The shortcut of a clip to the Layer tab of the layer holding it.
     pub fn select_layer_of_selection(&mut self) {
         if let Some((id, _)) = self.selection.and_then(|key| self.layer_of(key)) {
@@ -837,6 +892,34 @@ mod tests {
         state.live_layer_frame(id, next.clone());
         state.commit_live();
         assert_eq!(edit::find_layer(state.layers(), id).unwrap().frame, next);
+    }
+
+    /// A clip field set from the inspector (gain, effects, live sliders) runs on the clips of the
+    /// layer, not through the flat view: what the view leaves out (skew, a layer effect) stays,
+    /// and a slider drag is one undo step.
+    #[test]
+    fn clip_fields_are_set_on_the_layer_and_keep_what_the_view_leaves_out() {
+        let (state, id) = state();
+        let mut motion = edit::find_layer(state.layers(), id).unwrap().motion.clone();
+        motion.skew_x = 12.0;
+        let p = edit::set_layer_motion(state.layers(), id, motion).unwrap();
+        let p = edit::set_layer_effects(&p, id, vec![engine::Effect { package: "blur".into(), params: Default::default(), keyframes: Default::default(), region: None }]).unwrap();
+        let mut state = EditorState::default();
+        state.history = crate::layer_doc::DocHistory::from_layers(p, 10);
+        let key = ClipKey { track: state.project().tracks.iter().position(|t| !t.clips.is_empty()).unwrap(), clip: 0 };
+        state.select(Some(key));
+        state.live_gain(-6.0);
+        state.live_gain(-3.0);
+        state.commit_live();
+        state.add_effect_package("sharpen");
+        let layer = edit::find_layer(state.layers(), id).unwrap();
+        assert_eq!(layer.clips[0].clip.gain_db, -3.0);
+        assert_eq!(layer.clips[0].clip.effects.iter().map(|e| e.package.as_str()).collect::<Vec<_>>(), vec!["sharpen"]);
+        assert_eq!((layer.motion.skew_x, layer.effects.len()), (12.0, 1), "the skew and the layer effect stay");
+        state.undo();
+        assert_eq!(edit::find_layer(state.layers(), id).unwrap().clips[0].clip.gain_db, -3.0, "the effect was one step");
+        state.undo();
+        assert_eq!(edit::find_layer(state.layers(), id).unwrap().clips[0].clip.gain_db, 0.0, "the drag was one step");
     }
 
     #[test]

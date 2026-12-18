@@ -720,7 +720,7 @@ pub fn layer_error_code(error: &engine::layer_edit::EditError) -> &'static str {
         E::NoPose { .. } => "no_pose",
         E::NotImage { .. } => "not_image",
         E::MotionTrackNotFound { .. } => "motion_track_not_found",
-        E::Clip { error, .. } => edit_error_code(error),
+        E::Clip { error, .. } | E::AudioClip { error, .. } => edit_error_code(error),
         E::ViewEdit { .. } => "layer_view_refused",
         E::Invalid(errors) if errors.iter().any(|e| matches!(e, engine::layer::LayerError::GroupTooDeep { .. })) => "group_too_deep",
         E::Invalid(_) => "invalid_project",

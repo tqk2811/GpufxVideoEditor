@@ -281,6 +281,28 @@ struct LiveEdit {
 
 /// The status after a paste: how many clips took something and, never left out silently, what
 /// was skipped and why (the first few, then how many more).
+/// The layers that laying out on beats from clip `key` of the view moves (decision 13 of the layer
+/// model: the clips of a picture track are arranged as the layers they sit in): the layers the
+/// clips of that track show from that clip on, in order, each once. `None` for a sound track, whose
+/// clips have no layer.
+pub(crate) fn beat_layers(view: &Project, key: ClipKey) -> Result<Option<Vec<engine::layer::LayerId>>, EditError> {
+    let track = view.tracks.get(key.track).ok_or(EditError::TrackNotFound { track: key.track })?;
+    if key.clip >= track.clips.len() {
+        return Err(EditError::ClipNotFound { key });
+    }
+    if matches!(track.origin.0, Some(engine::TrackRef::Audio(_))) {
+        return Ok(None);
+    }
+    let mut ids = Vec::new();
+    for (clip, shown) in track.clips.iter().enumerate().skip(key.clip) {
+        let (id, _) = shown.origin.0.ok_or(EditError::ClipNotFound { key: ClipKey { track: key.track, clip } })?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(Some(ids))
+}
+
 pub(crate) fn paste_report(changed: usize, skipped: &[String]) -> Message {
     const SHOWN: usize = 4;
     if skipped.is_empty() {
@@ -345,7 +367,13 @@ fn refusal_message(project: &Project, error: &EditError) -> Message {
         EditError::MarkerNotFound { marker } => Message::EditMarkerNotFound(marker + 1),
         EditError::NotText { .. } | EditError::NotCensor { .. } | EditError::MotionTrackNotFound { .. } | EditError::TrackRunStale { .. } | EditError::NotFollowing { .. } | EditError::BakePerspective { .. } | EditError::NotLocked { .. } | EditError::NotImage { .. } | EditError::KenBurnsStrength { .. } | EditError::AudioFilterParams { .. } => Message::EditInvalid(error.to_string()),
         EditError::Invalid(errors) => Message::EditInvalid(errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")),
-        EditError::Layer(error) => Message::EditLayerRefused(error.to_string()),
+        // A clip edit run on the clips of one layer ([`engine::layer_edit::change_clip_flat`]) says
+        // why as the flat edit did; its clip is named within the layer, so a track label may differ
+        // from the row on screen.
+        EditError::Layer(error) => match error.as_ref() {
+            engine::layer_edit::EditError::Clip { error, .. } | engine::layer_edit::EditError::AudioClip { error, .. } => refusal_message(project, error),
+            error => Message::EditLayerRefused(error.to_string()),
+        },
     }
 }
 
@@ -1332,7 +1360,7 @@ impl EditorState {
         (track.transitions.iter().any(|tr| tr.after_clip == key.after_clip) && key.after_clip + 1 < track.clips.len()).then_some(key)
     }
 
-    fn refuse(&mut self, error: &EditError) {
+    pub(crate) fn refuse(&mut self, error: &EditError) {
         self.status = Status::Refused(refusal_message(self.project(), error));
     }
 
@@ -2140,13 +2168,13 @@ impl EditorState {
     pub fn live_effect_params_shown(&mut self, effect: usize, params: Map<String, Value>) {
         let Some(key) = self.selection else { return };
         let at = self.playhead_offset(key).unwrap_or(Time::ZERO);
-        self.live_edit(|project| set_effect_params_at(project, key, effect, params, at));
+        self.live_clip(key, |project, key| set_effect_params_at(project, key, effect, params, at));
     }
 
     /// Puts effect `effect` of the selected clip back to its defaults, keyframes included.
     pub fn reset_effect(&mut self, effect: usize) {
         let Some(key) = self.selected_for(ClipAction::Change) else { return };
-        self.run(|project| {
+        self.run_clip(key, |project, key| {
             let mut next = set_effect_params(project, key, effect, Map::new())?;
             next.tracks[key.track].clips[key.clip].effects[effect].keyframes.clear();
             Ok(next)
@@ -2179,18 +2207,18 @@ impl EditorState {
 
     pub fn set_muted(&mut self, muted: bool) {
         let Some(key) = self.selected_for(ClipAction::Mute) else { return };
-        self.run(|project| set_muted(project, key, muted));
+        self.run_clip(key, |project, key| set_muted(project, key, muted));
     }
 
     /// Plays the selected clip backwards, or forwards again: one undo step.
     pub fn set_reverse(&mut self, reverse: bool) {
         let Some(key) = self.selected_for(ClipAction::Change) else { return };
-        self.run(|project| engine::set_reverse(project, key, reverse));
+        self.run_clip(key, |project, key| engine::set_reverse(project, key, reverse));
     }
 
     pub fn live_gain(&mut self, gain_db: f64) {
         let Some(key) = self.selection else { return };
-        self.live_edit(|project| set_gain(project, key, gain_db));
+        self.live_clip(key, |project, key| set_gain(project, key, gain_db));
     }
 
     /// Sets the speed of the selected clip, keeping its source range: see [`engine::set_speed`]. A
@@ -2199,13 +2227,13 @@ impl EditorState {
     pub fn live_speed(&mut self, speed: f64) {
         let Some(key) = self.selection else { return };
         let speed = speed_limits(self.history.current(), key).map_or(speed, |(lowest, highest)| speed.max(lowest).min(highest));
-        self.live_edit(|project| set_speed(project, key, speed));
+        self.live_clip(key, |project, key| set_speed(project, key, speed));
     }
 
     /// Sets the noise reduction method of the selected clip, keeping its strength: one undo step.
     pub fn set_denoise_mode(&mut self, mode: engine::DenoiseMode) {
         let Some(key) = self.selection else { return };
-        self.run(|project| {
+        self.run_clip(key, |project, key| {
             let denoise = engine::ClipDenoise { mode, ..clip_in(project, key)?.denoise };
             engine::set_denoise(project, key, denoise)
         });
@@ -2214,7 +2242,7 @@ impl EditorState {
     /// Moves the noise reduction strength of the selected clip, merged like the other sliders.
     pub fn live_denoise_strength(&mut self, strength: f64) {
         let Some(key) = self.selection else { return };
-        self.live_edit(|project| {
+        self.live_clip(key, |project, key| {
             let denoise = engine::ClipDenoise { strength, ..clip_in(project, key)?.denoise };
             engine::set_denoise(project, key, denoise)
         });
@@ -2224,7 +2252,7 @@ impl EditorState {
     /// undo step.
     pub fn set_matte_model(&mut self, model: engine::MatteModel) {
         let Some(key) = self.selection else { return };
-        self.run(|project| {
+        self.run_clip(key, |project, key| {
             let matte = engine::ClipMatte { model, ..clip_in(project, key)?.matte };
             engine::set_matte(project, key, matte)
         });
@@ -2233,7 +2261,7 @@ impl EditorState {
     /// Sets the whole background removal of the selected clip as one undo step (a check box).
     pub fn set_matte(&mut self, matte: engine::ClipMatte) {
         let Some(key) = self.selection else { return };
-        self.run(|project| engine::set_matte(project, key, matte));
+        self.run_clip(key, |project, key| engine::set_matte(project, key, matte));
     }
 
     /// Sets or removes the motion path of the selected clip, as one undo step.
@@ -2254,7 +2282,7 @@ impl EditorState {
     /// Moves a slider of the background removal of the selected clip, merged like the other sliders.
     pub fn live_matte(&mut self, matte: engine::ClipMatte) {
         let Some(key) = self.selection else { return };
-        self.live_edit(|project| engine::set_matte(project, key, matte));
+        self.live_clip(key, |project, key| engine::set_matte(project, key, matte));
     }
 
     /// The file a source of the project reads, as the thumbnails resolve it.
@@ -2444,8 +2472,19 @@ impl EditorState {
             self.status = Status::Info(Message::ArrangeNoBeats);
             return;
         }
-        let count = self.project().tracks.get(key.track).map_or(0, |track| track.clips.len().saturating_sub(key.clip));
-        if self.run(|project| engine::arrange_on_beats(project, key.track, key.clip, &beats, every)) {
+        let arranged = match beat_layers(self.project(), key) {
+            Ok(Some(ids)) => self.run_layers(|layers| engine::layer_edit::arrange_layers_on_beats(layers, &ids, &beats, every)).then_some(ids.len()),
+            // A sound track has no layers: its clips are laid out on the flat view.
+            Ok(None) => {
+                let count = self.project().tracks.get(key.track).map_or(0, |track| track.clips.len().saturating_sub(key.clip));
+                self.run(|project| engine::arrange_on_beats(project, key.track, key.clip, &beats, every)).then_some(count)
+            }
+            Err(error) => {
+                self.refuse(&error);
+                None
+            }
+        };
+        if let Some(count) = arranged {
             self.status = Status::Info(Message::ArrangedOnBeats { count });
         }
     }
@@ -2586,7 +2625,7 @@ impl EditorState {
     /// Takes the beats off the source of clip `key`, so off every clip of it: one undo step.
     pub fn clear_beats(&mut self, key: ClipKey) {
         self.cancel_beats(key);
-        self.run(|project| engine::set_beats(project, key, engine::ClipBeats::default()));
+        self.run_clip(key, |project, key| engine::set_beats(project, key, engine::ClipBeats::default()));
     }
 
     /// Adds a marker at the playhead: one undo step.
@@ -2612,7 +2651,7 @@ impl EditorState {
     /// Gives the selected clip the pitch and audio filter of `preset`: one undo step.
     pub fn apply_voice_preset(&mut self, preset: engine::VoicePreset) {
         let Some(key) = self.selection else { return };
-        self.run(|project| {
+        self.run_clip(key, |project, key| {
             let next = engine::set_voice(project, key, preset.voice())?;
             engine::set_audio_filter(&next, key, preset.audio_filter())
         });
@@ -2622,7 +2661,7 @@ impl EditorState {
     /// sliders.
     pub fn live_pitch(&mut self, semitones: f64) {
         let Some(key) = self.selection else { return };
-        self.live_edit(|project| {
+        self.live_clip(key, |project, key| {
             clip_in(project, key)?;
             engine::set_voice(project, key, engine::ClipVoice { semitones })
         });
@@ -2632,7 +2671,7 @@ impl EditorState {
     /// removes it with `None`, keeping its pitch: one undo step.
     pub fn set_audio_filter(&mut self, filter: Option<String>) {
         let Some(key) = self.selection else { return };
-        self.run(|project| engine::set_audio_filter(project, key, filter.clone()));
+        self.run_clip(key, |project, key| engine::set_audio_filter(project, key, filter.clone()));
     }
 
     /// Moves the value of plugin parameter `id` of the selected clip's audio filter, merged like the
@@ -2640,7 +2679,7 @@ impl EditorState {
     pub fn live_audio_filter_param(&mut self, id: &str, value: f64) {
         let Some(key) = self.selection else { return };
         let table = self.audio_filter_library.table();
-        self.live_edit(|project| {
+        self.live_clip(key, |project, key| {
             let mut params = clip_in(project, key)?.audio_filter_params.clone();
             params.insert(id.to_owned(), value);
             engine::set_audio_filter_params(project, key, params, &table)
@@ -2651,7 +2690,7 @@ impl EditorState {
     pub fn reset_audio_filter_param(&mut self, id: &str) {
         let Some(key) = self.selection else { return };
         let table = self.audio_filter_library.table();
-        self.run(|project| {
+        self.run_clip(key, |project, key| {
             let mut params = clip_in(project, key)?.audio_filter_params.clone();
             params.remove(id);
             engine::set_audio_filter_params(project, key, params, &table)
@@ -2660,12 +2699,12 @@ impl EditorState {
 
     pub fn live_fades(&mut self, fade_in: Time, fade_out: Time) {
         let Some(key) = self.selection else { return };
-        self.live_edit(|project| set_fades(project, key, fade_in, fade_out));
+        self.live_clip(key, |project, key| set_fades(project, key, fade_in, fade_out));
     }
 
     pub fn live_effect_params(&mut self, effect: usize, params: Map<String, Value>) {
         let Some(key) = self.selection else { return };
-        self.live_edit(|project| set_effect_params(project, key, effect, params));
+        self.live_clip(key, |project, key| set_effect_params(project, key, effect, params));
     }
 
     pub fn live_transition(&mut self, track: usize, after_clip: usize, params: Map<String, Value>, duration: Time) {
@@ -3433,7 +3472,7 @@ impl EditorState {
     /// Gives the selected clip a ready-made speed ramp, or takes its ramp away with `None`.
     pub fn set_ramp_preset(&mut self, preset: Option<engine::RampPreset>) {
         let Some(key) = self.selected_for(ClipAction::Change) else { return };
-        self.run(|project| engine::set_speed_ramp(project, key, preset.map(engine::RampPreset::ramp)));
+        self.run_clip(key, |project, key| engine::set_speed_ramp(project, key, preset.map(engine::RampPreset::ramp)));
     }
 
     /// The selected clip, or a status asking for one.
@@ -3448,12 +3487,12 @@ impl EditorState {
     pub fn add_effect_package(&mut self, package: &str) {
         let Some(key) = self.selected_for(ClipAction::AddEffect) else { return };
         let effect = Effect { package: package.to_owned(), params: Map::new(), keyframes: Default::default(), region: None };
-        self.run(|project| add_effect(project, key, effect));
+        self.run_clip(key, |project, key| add_effect(project, key, effect));
     }
 
     pub fn remove_effect_at(&mut self, effect: usize) {
         let Some(key) = self.selected_for(ClipAction::RemoveEffect) else { return };
-        self.run(|project| remove_effect(project, key, effect));
+        self.run_clip(key, |project, key| remove_effect(project, key, effect));
     }
 
     /// Adds transition `package` where the selected clip touches a neighbour on its track.

@@ -533,3 +533,37 @@ fn content_pushes_the_frame_by_default_on_text_and_subtitle_layers_only() {
     assert!(matches!(edit::set_layer_frame(&grouped, group, pushed.clone()), Err(EditError::Invalid(_))), "a group refuses it");
     assert!(edit::set_layer_frame(&project, video, pushed).is_ok(), "a video layer takes it");
 }
+
+/// A lock set on a layer is checked as a lock on a clip was (the editor and MCP now set it on the
+/// layer): an existing motion track of the layer's source, a zoom in range, a planar track for a
+/// lock in perspective; a lock takes the place of a follow, and clearing it leaves none.
+#[test]
+fn a_layer_lock_is_checked_against_the_motion_tracks() {
+    let (mut project, id) = one_video();
+    let lock = engine::TrackLock::new(7, Time::ZERO);
+    let refused = |result: Result<LayerProject, EditError>| matches!(result, Err(EditError::Invalid(errors)) if errors.iter().any(|e| matches!(e, engine::layer::LayerError::Layer { field, .. } if field == "motion.lock")));
+    assert!(refused(edit::set_layer_lock(&project, id, Some(lock))), "no motion track 7 yet");
+    project.motion_tracks.push(engine::MotionTrack { id: 7, media_path: "b.mp4".into(), aspect: 1.0, samples: Vec::new() });
+    assert!(refused(edit::set_layer_lock(&project, id, Some(lock))), "the track is of another file");
+    project.motion_tracks[0].media_path = "a.mp4".into();
+    assert!(refused(edit::set_layer_lock(&project, id, Some(engine::TrackLock { zoom: 50.0, ..lock }))), "zoom out of range");
+    assert!(refused(edit::set_layer_lock(&project, id, Some(engine::TrackLock { perspective: true, ..lock }))), "not a planar track");
+    let locked = edit::set_layer_lock(&project, id, Some(lock)).expect("a valid lock");
+    assert_eq!(layer(&locked, id).motion.lock, Some(lock));
+    let cleared = edit::set_layer_lock(&locked, id, None).unwrap();
+    assert_eq!(layer(&cleared, id).motion.lock, None);
+}
+
+/// Laying layers out on beats moves and trims each, and drops the transitions between them as the
+/// flat arrangement dropped those between its clips.
+#[test]
+fn arranging_layers_on_beats_drops_their_transitions() {
+    let (project, first) = one_video();
+    let (mut project, second) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("b.mp4", 5 * S, 0, 3 * S), None).unwrap();
+    project.tracks[0].transitions.push(LayerTransition { after_layer: first, package: "fade".into(), duration: t(S / 2), params: Default::default() });
+    let beats: Vec<Time> = (0..10).map(|i| t(i * 2 * S)).collect();
+    let arranged = edit::arrange_layers_on_beats(&project, &[first, second], &beats, 1).expect("arranged");
+    assert!(arranged.tracks[0].transitions.is_empty());
+    assert_eq!((layer(&arranged, first).start, layer(&arranged, first).duration), (t(2 * S), t(2 * S)));
+    assert_eq!((layer(&arranged, second).start, layer(&arranged, second).duration), (t(4 * S), t(2 * S)));
+}

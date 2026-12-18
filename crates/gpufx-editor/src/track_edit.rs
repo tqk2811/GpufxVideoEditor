@@ -385,26 +385,42 @@ impl EditorState {
         let time = self.playhead().clamp(clip.start, last);
         let mut lock = TrackLock::new(track_id, clip.source_time_at(time.saturating_sub(clip.start)).max(Time::ZERO));
         lock.link.smooth = track_smooth(self.project(), track_id);
-        self.run(|project| engine::set_lock(project, key, Some(lock)));
+        self.set_clip_layer_lock(key, Some(lock), false);
+    }
+
+    /// Sets or clears the lock of the layer clip `key` of the view shows, through
+    /// [`engine::layer_edit::set_layer_lock`]: one undo step, or a live edit while a slider is
+    /// dragged. A clip with no layer (a sound clip) is refused on the status line.
+    fn set_clip_layer_lock(&mut self, key: ClipKey, lock: Option<TrackLock>, live: bool) {
+        let Some((id, _)) = self.layer_of(key) else {
+            self.refuse(&EditError::ClipNotFound { key });
+            return;
+        };
+        let command = move |layers: &engine::layer::LayerProject| engine::layer_edit::set_layer_lock(layers, id, lock);
+        if live {
+            self.live_layers(command);
+        } else {
+            self.run_layers(command);
+        }
     }
 
     /// Changes the lock of video clip `key` with `change`, as one undo step.
     pub fn set_lock_options(&mut self, key: ClipKey, change: impl FnOnce(&mut TrackLock)) {
         let Some(mut lock) = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).and_then(|clip| clip.lock) else { return };
         change(&mut lock);
-        self.run(|project| engine::set_lock(project, key, Some(lock)));
+        self.set_clip_layer_lock(key, Some(lock), false);
     }
 
     /// Moves the extra zoom of the lock of video clip `key` while a slider is dragged.
     pub fn live_lock_zoom(&mut self, key: ClipKey, zoom: f64) {
         let Some(mut lock) = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).and_then(|clip| clip.lock) else { return };
         lock.zoom = zoom.clamp(engine::MIN_LOCK_ZOOM, engine::MAX_LOCK_ZOOM);
-        self.live_edit(|project| engine::set_lock(project, key, Some(lock)));
+        self.set_clip_layer_lock(key, Some(lock), true);
     }
 
     /// Ends the lock of video clip `key`.
     pub fn clear_lock(&mut self, key: ClipKey) {
-        self.run(|project| engine::set_lock(project, key, None));
+        self.set_clip_layer_lock(key, None, false);
     }
 
     /// Turns the lock of video clip `key` into keyframes, see [`engine::bake_lock`].
@@ -470,13 +486,13 @@ impl EditorState {
     /// Limits effect `effect` of the selected clip to `region`, or gives it the whole picture.
     pub fn set_effect_region(&mut self, effect: usize, region: Option<EffectRegion>) {
         let Some(key) = self.selection() else { return };
-        self.run(|project| engine::set_effect_region(project, key, effect, region));
+        self.run_clip(key, |project, key| engine::set_effect_region(project, key, effect, region));
     }
 
     /// Moves a slider of the region of effect `effect` of the selected clip.
     pub fn live_effect_region(&mut self, effect: usize, region: EffectRegion) {
         let Some(key) = self.selection() else { return };
-        self.live_edit(|project| engine::set_effect_region(project, key, effect, Some(region)));
+        self.live_clip(key, |project, key| engine::set_effect_region(project, key, effect, Some(region)));
     }
 
     /// Makes the region of effect `effect` of the selected clip move with motion track `track_id`
@@ -492,7 +508,7 @@ impl EditorState {
             let anchor_source_time = clip.source_time_at(time.saturating_sub(clip.start)).max(Time::ZERO);
             TrackLink { track_id, anchor_source_time, follow_scale: false, follow_rotation: false, smooth: track_smooth(self.project(), track_id) }
         });
-        self.run(|project| engine::set_effect_region(project, key, effect, Some(region)));
+        self.run_clip(key, |project, key| engine::set_effect_region(project, key, effect, Some(region)));
     }
 
     fn status_info(&mut self, message: Message) {
