@@ -41,7 +41,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 mod layers;
-pub use layers::{acts_on_nothing, ancestry, clip_picture_corners, content_corners, tracked_layer_corners, tracked_layer_place, in_frame_axes, layer_corners, layer_start, moved_position, panned, parent_frame_aspect, scaled_by_grip, sized_by_hand, takes_auto_size, turned_by_handle, wheel_zoomed, with_content_value as content_with_value, with_layer_value as layers_with_value, WHEEL_ZOOM_STEP};
+pub use layers::{acts_on_nothing, ancestry, anchor_point, clip_picture_corners, content_corners, tracked_layer_corners, tracked_layer_place, in_frame_axes, layer_corners, layer_start, moved_position, panned, parent_frame_aspect, scaled_by_grip, sized_by_hand, takes_auto_size, turned_by_handle, wheel_zoomed, with_content_value as content_with_value, with_layer_value as layers_with_value, WHEEL_ZOOM_STEP};
 
 #[path = "editor_layers.rs"]
 mod timeline_layers;
@@ -3081,14 +3081,15 @@ impl EditorState {
         Some((track, notes))
     }
 
-    /// Adds `clips` as a new subtitle track, as one undo step, its layer framed by `layout`
-    /// (decision 24): as wide as the output, as high as `max_lines` lines of its cues, its middle
-    /// at `anchor_y`. The cues are drawn at the natural size of their text in that frame.
+    /// Adds `clips` as a new subtitle track, as one undo step. Its layer has its frame pushed out by
+    /// the largest cue (`auto_size`, fixed over the layer), anchored at the middle, which sits at
+    /// `anchor_y` of `layout` (user chốt 2026-12-19, backlog item 5); shorter cues sit in the frame
+    /// by the anchor. The lines of the cues are broken by the style for the output width, never by
+    /// the frame.
     pub(crate) fn add_subtitle_layer(&mut self, subtitle: engine::SubtitleTrack, clips: Vec<engine::Clip>, layout: &SubtitleLayout) -> Result<(), EditError> {
-        let frame = self.subtitle_frame(&clips, layout);
         let before = self.history.layers().clone();
         let anchor_y = layout.anchor_y;
-        self.history.apply_then(|project| engine::add_subtitle_track(project, subtitle, clips), |next| frame_new_subtitle_layers(&before, next, frame, anchor_y))?;
+        self.history.apply_then(|project| engine::add_subtitle_track(project, subtitle, clips), |next| frame_new_subtitle_layers(&before, next, anchor_y))?;
         if *self.history.layers() != before {
             self.revision += 1;
             self.audio_revision = self.revision;
@@ -3096,20 +3097,6 @@ impl EditorState {
         }
         self.status = Status::Idle;
         Ok(())
-    }
-
-    /// The frame of a subtitle layer of `clips` in `layout`: the output width, and the height of
-    /// `max_lines` lines, a line as high as the highest line of the cues.
-    fn subtitle_frame(&self, clips: &[engine::Clip], layout: &SubtitleLayout) -> engine::layer::LayerFrame {
-        let (width, _) = self.output_pixels();
-        let line = clips
-            .iter()
-            .filter_map(|clip| clip.text.as_ref())
-            .map(|text| f64::from(self.text_pixels(text).1) / text.content.lines().count().max(1) as f64)
-            .fold(0.0, f64::max);
-        let height = line * f64::from(layout.max_lines.max(1));
-        let aspect = (height > 0.0 && width > 0).then(|| f64::from(width) / height).filter(|aspect| aspect.is_finite());
-        engine::layer::LayerFrame { width: 1.0, aspect, ..engine::layer::LayerFrame::default() }
     }
 
     /// Reads the SRT file at `path` and imports it as [`Self::import_subtitles`] does, with no
@@ -3605,9 +3592,9 @@ const TEXT_NAME_CHARS: usize = 40;
 
 /// The name shown for `clip`: the file name of its source, or for a text clip the first line of
 /// its text, cut short with an ellipsis.
-/// `next` with each subtitle layer that is not in `before` given `frame` and its middle at
-/// `anchor_y` (decision 24).
-fn frame_new_subtitle_layers(before: &engine::layer::LayerProject, next: &engine::layer::LayerProject, frame: engine::layer::LayerFrame, anchor_y: f64) -> Result<engine::layer::LayerProject, engine::layer_edit::EditError> {
+/// `next` with each subtitle layer that is not in `before` given a frame pushed out by its largest
+/// cue and its anchor (the middle) at `anchor_y` (decision 24, user chốt 2026-12-19).
+fn frame_new_subtitle_layers(before: &engine::layer::LayerProject, next: &engine::layer::LayerProject, anchor_y: f64) -> Result<engine::layer::LayerProject, engine::layer_edit::EditError> {
     fn subtitles(tracks: &[engine::layer::Track], found: &mut Vec<engine::layer::LayerId>) {
         for layer in tracks.iter().flat_map(|track| &track.layers) {
             if layer.kind == engine::layer::LayerKind::Subtitle {
@@ -3621,7 +3608,8 @@ fn frame_new_subtitle_layers(before: &engine::layer::LayerProject, next: &engine
     subtitles(&next.tracks, &mut new);
     let mut out = next.clone();
     for id in new.into_iter().filter(|id| !old.contains(id)) {
-        out = engine::layer_edit::set_layer_frame(&out, id, frame.clone())?;
+        let frame = engine::layer::LayerFrame { auto_size: true, ..engine::layer::LayerFrame::default() };
+        out = engine::layer_edit::set_layer_frame(&out, id, frame)?;
         let mut motion = engine::layer_edit::find_layer(&out, id).map(|layer| layer.motion.clone()).unwrap_or_default();
         motion.y = anchor_y;
         out = engine::layer_edit::set_layer_motion(&out, id, motion)?;
@@ -6033,14 +6021,13 @@ second line")), "Title…");
         assert_eq!(added.subtitle, Some(engine::SubtitleTrack { style: None }));
         let cues: Vec<(i64, i64, &str)> = added.clips.iter().map(|clip| (clip.start.ticks(), clip.duration.ticks(), clip.text.as_ref().unwrap().content.as_str())).collect();
         assert_eq!(cues, vec![(90_000, 90_000, "One"), (270_000, 135_000, "Two\nlines")]);
-        // The cues have no place of their own: the frame of the subtitle layer places them, as
-        // wide as the output, two lines high, its middle at the anchor of the layout (decision 24).
+        // The cues have no place of their own: the frame of the subtitle layer places them. The
+        // largest cue pushes it out (backlog item 5), its anchor (the middle) at the anchor of the
+        // layout (decision 24, user chốt 2026-12-19).
         let layer = subtitle_layer(&state);
         assert!((layer.motion.x - 0.5).abs() < 1e-9 && (layer.motion.y - DEFAULT_SUBTITLE_LAYOUT.anchor_y).abs() < 1e-9, "{:?}", layer.motion);
-        assert_eq!(layer.frame.width, 1.0);
-        let aspect = layer.frame.aspect.expect("as high as its lines");
-        let line = f64::from(state.text_pixels(added.clips[0].text.as_ref().unwrap()).1);
-        assert!((f64::from(state.project().output.width) / aspect - 2.0 * line).abs() < 1.0, "{aspect} {line}");
+        assert!(layer.frame.auto_size && layer.frame.aspect.is_none(), "{:?}", layer.frame);
+        assert_eq!(layer.motion.anchor, [0.5, 0.5]);
         assert_eq!(state.status, Status::Info(Message::SubtitlesImported { cues: 2, skipped: 1 }));
         assert_eq!(state.subtitle_srt(track).unwrap(), "1\r\n00:00:01,000 --> 00:00:02,000\r\nOne\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,500\r\nTwo\r\nlines\r\n\r\n");
         state.undo();

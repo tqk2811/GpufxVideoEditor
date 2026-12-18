@@ -4,7 +4,7 @@
 //! drags. See `docs/designs/LayerRules-vi.md`, sections "Inspector" and "Overlay player".
 
 use super::{EditorState, LiveEdit, Status};
-use engine::layer::{ClipContent, ContentProperty, Layer, LayerFrame, LayerId, LayerKind, LayerProject, LayerProperty};
+use engine::layer::{ClipContent, ContentProperty, Layer, LayerFrame, LayerId, LayerProject, LayerProperty};
 use engine::layer_edit::{self as edit, EditError as LayerError};
 use engine::{ClipKey, Time};
 use std::borrow::Cow;
@@ -530,9 +530,16 @@ pub fn sized_by_hand(frame: &LayerFrame, width: f64, aspect: Option<f64>) -> Lay
     LayerFrame { width, aspect, auto_size: false, ..frame.clone() }
 }
 
-/// Whether layer kind `kind` may fit its frame to its text.
-pub fn takes_auto_size(kind: LayerKind) -> bool {
-    kind == LayerKind::Text
+/// Whether `layer` may have its frame pushed out by its content (see
+/// [`engine::layer_render::takes_auto_size`]).
+pub fn takes_auto_size(layer: &Layer) -> bool {
+    engine::layer_render::takes_auto_size(layer)
+}
+
+/// The anchor of a frame at one of the nine points of the picker: `column` and `row` 0, 1 or 2
+/// (left/top, middle, right/bottom).
+pub fn anchor_point(column: usize, row: usize) -> [f64; 2] {
+    [column.min(2) as f64 / 2.0, row.min(2) as f64 / 2.0]
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -622,7 +629,8 @@ pub fn clip_picture_corners(project: &LayerProject, key: edit::ClipKey, at: Time
     let held = layer.clips.get(key.clip)?;
     let (frame_corners, frame) = tracked_layer_place(project, key.layer, at, without_lock)?;
     let start = crate::timeline::layers::parent_start(project, edit::layer_place(project, key.layer).and_then(|place| place.parent)).saturating_add(layer.start).saturating_add(held.clip.start);
-    let content = content_corners(layer, key.clip, at.saturating_sub(start), frame, source_aspect)?;
+    let parent = edit::parent_pixels(project, key.layer)?;
+    let content = content_corners(layer, key.clip, at.saturating_sub(start), frame, parent, source_aspect)?;
     let map = engine::layer_render::frame_map(&frame_corners)?;
     let mut out = [[0.0; 2]; 4];
     for (o, c) in out.iter_mut().zip(content) {
@@ -632,10 +640,13 @@ pub fn clip_picture_corners(project: &LayerProject, key: edit::ClipKey, at: Time
 }
 
 /// Where the content of clip `index` of `layer` lies, as corners in the 0..1 space of the frame,
-/// at `offset` from the start of the clip, for a source of `source_aspect`.
-pub fn content_corners(layer: &Layer, index: usize, offset: Time, frame: [f64; 2], source_aspect: f64) -> Option<[[f64; 2]; 4]> {
+/// at `offset` from the start of the clip, for a source of `source_aspect`, in a frame of `frame`
+/// pixels in a parent of `parent` pixels; content drawn at its natural size (a frame pushed out by
+/// its content) as the render lays it.
+pub fn content_corners(layer: &Layer, index: usize, offset: Time, frame: [f64; 2], parent: [f64; 2], source_aspect: f64) -> Option<[[f64; 2]; 4]> {
     let held = layer.clips.get(index)?;
-    let (placement, _) = engine::layer_render::content_placement(layer, index, &held.content, offset, frame).ok()?;
+    let (mut placement, _) = engine::layer_render::content_placement(layer, index, &held.content, offset, frame).ok()?;
+    engine::layer_render::natural_layout(layer, held, &mut placement, parent);
     Some(placement.box_corners(source_aspect, &engine::ClipTransform::default()))
 }
 
@@ -702,7 +713,7 @@ pub fn wheel_zoomed(start: f64, notches: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine::layer::Track;
+    use engine::layer::{LayerKind, Track};
     use engine::{Output, SUPPORTED_VERSION};
 
     fn clip(source: &str, start: i64, duration: i64) -> engine::Clip {
@@ -720,6 +731,36 @@ mod tests {
         state.history = crate::layer_doc::DocHistory::from_layers(p, 10);
         state.select_layer(Some(id));
         (state, id)
+    }
+
+    #[test]
+    fn picking_an_anchor_keeps_the_frame_on_screen_as_one_undo_step() {
+        let (mut state, id) = state();
+        let p = edit::set_layer_frame(state.history.layers(), id, LayerFrame { width: 0.5, ..LayerFrame::default() }).unwrap();
+        state.history = crate::layer_doc::DocHistory::from_layers(p, 10);
+        let at = Time::from_ticks(engine::TICKS_PER_SECOND);
+        let before = layer_corners(state.history.layers(), id, at).unwrap();
+        state.run_layers(|p| edit::set_layer_anchor(p, id, anchor_point(2, 2)));
+        let after = layer_corners(state.history.layers(), id, at).unwrap();
+        for (a, b) in before.iter().zip(after) {
+            assert!(close(*a, b), "{before:?} {after:?}");
+        }
+        let motion = &edit::find_layer(state.history.layers(), id).unwrap().motion;
+        assert!(motion.anchor == [1.0, 1.0] && close([motion.x, motion.y], [0.75, 0.75]), "the anchor is the bottom-right corner: {motion:?}");
+        state.undo();
+        assert_eq!(edit::find_layer(state.history.layers(), id).unwrap().motion.anchor, [0.5, 0.5], "one undo step");
+    }
+
+    #[test]
+    fn content_pushing_the_frame_is_offered_by_kind_and_content() {
+        let (state, id) = state();
+        assert!(takes_auto_size(edit::find_layer(state.history.layers(), id).unwrap()), "a video layer");
+        let mut censor = edit::find_layer(state.history.layers(), id).unwrap().clone();
+        censor.clips[0].clip.censor = Some(Default::default());
+        assert!(!takes_auto_size(&censor), "a censor layer: its frame is its region");
+        censor.kind = engine::layer::LayerKind::Group;
+        censor.clips.clear();
+        assert!(!takes_auto_size(&censor), "a group (tạm, chờ user duyệt)");
     }
 
     /// A layer in a square group takes the group's shape, not the output's.

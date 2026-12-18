@@ -21,6 +21,8 @@ const GRIP_HIT_SIZE: f32 = 14.0;
 /// How far the turn handle stands out from the middle of the top side, in points.
 const TURN_HANDLE_DISTANCE: f32 = 24.0;
 const TURN_HANDLE_RADIUS: f32 = 5.0;
+/// The radius of the mark of the anchor of a layer frame.
+const ANCHOR_RADIUS: f32 = 4.0;
 /// Points of wheel scroll that count as one notch of zoom.
 const WHEEL_POINTS_PER_NOTCH: f32 = 50.0;
 
@@ -187,6 +189,9 @@ fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: 
     let Some(corners) = tracked_layer_corners(&state.layers_shown(), id, at, false) else { return };
     let screen = corners_on_screen(&corners, picture);
     let centre = middle(&screen);
+    // Scale and turn go around the anchor of the frame (user chốt 2026-12-19).
+    let anchor = edit::find_layer(&state.layers_shown(), id).map_or([0.5, 0.5], |layer| layer.motion.anchor);
+    let pivot = engine::layer_render::frame_map(&corners).and_then(|map| map.apply(anchor)).map_or(centre, |point| corners_on_screen(&[point; 4], picture)[0]);
     let scope = ui.scope_id();
     let value = |state: &EditorState, property| state.layer_value(id, property).unwrap_or_default();
     // The body.
@@ -195,7 +200,7 @@ fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: 
     let over = ui.ctx().pointer_hover_pos().is_some_and(|point| inside_corners(screen, point));
     let body_rect = if body_in_hand || over { handle_rect(Rect::from_points(&screen), area, body_in_hand) } else { Rect::NOTHING };
     let body = ui.interact(body_rect, body_id, Sense::drag());
-    let start = Start { values: [value(state, LayerProperty::X), value(state, LayerProperty::Y)], frame: parent_corners(state, id, at), centre: as_array(centre) };
+    let start = Start { values: [value(state, LayerProperty::X), value(state, LayerProperty::Y)], frame: parent_corners(state, id, at), centre: as_array(pivot) };
     drag(ui, state, picture, &body, start, move |state, start, _, _, moved| {
         let Some([x, y]) = moved_position(start.values, &start.frame, moved) else { return };
         let offset = state.layer_playhead_offset(id);
@@ -208,7 +213,11 @@ fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: 
     let painter = ui.painter_at(area);
     let outline = Stroke::new(FRAME_WIDTH, Color32::RED);
     painter.add(egui::Shape::closed_line(screen.to_vec(), outline));
-    // The corners scale around the middle.
+    // The anchor: a small cross in a circle.
+    painter.circle_stroke(pivot, ANCHOR_RADIUS, outline);
+    painter.line_segment([pivot - Vec2::new(ANCHOR_RADIUS * 1.6, 0.0), pivot + Vec2::new(ANCHOR_RADIUS * 1.6, 0.0)], outline);
+    painter.line_segment([pivot - Vec2::new(0.0, ANCHOR_RADIUS * 1.6), pivot + Vec2::new(0.0, ANCHOR_RADIUS * 1.6)], outline);
+    // The corners scale around the anchor.
     for (index, corner) in screen.into_iter().enumerate() {
         let grip_id = handle_id(scope, "grip", index);
         let hit = handle_rect(Rect::from_center_size(corner, Vec2::splat(GRIP_HIT_SIZE)), area, in_hand(ui.ctx(), grip_id));
@@ -249,10 +258,9 @@ fn content_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture
     let (Some(frame), Some(layer)) = (tracked_layer_corners(&layers, key.layer, at, false), edit::find_layer(&layers, key.layer)) else { return };
     let Some(offset) = state.content_playhead_offset(key) else { return };
     let Some(clip) = state.project().tracks.get(view.track).and_then(|track| track.clips.get(view.clip)).cloned() else { return };
-    let parent = parent_corners(state, key.layer, at);
-    let parent_pixels = [f64::from(state.project().output.width) * side(&parent, 1), f64::from(state.project().output.height) * side(&parent, 3)];
+    let Some(parent_pixels) = edit::parent_pixels(&layers, key.layer) else { return };
     let frame_pixels = engine::layer_render::frame_size(layer, parent_pixels);
-    let Some(inside) = content_corners(layer, key.clip, offset, frame_pixels, state.clip_aspect(&clip)) else { return };
+    let Some(inside) = content_corners(layer, key.clip, offset, frame_pixels, parent_pixels, state.clip_aspect(&clip)) else { return };
     let Some(map) = engine::layer_render::frame_map(&frame) else { return };
     let Some(content) = inside.iter().map(|point| map.apply(*point)).collect::<Option<Vec<_>>>() else { return };
     let content: [[f64; 2]; 4] = [content[0], content[1], content[2], content[3]];
@@ -309,10 +317,6 @@ fn content_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture
     }
 }
 
-/// The length of side `to` (1: the top side, 3: the left side) of `corners`, in parts of the output.
-fn side(corners: &[[f64; 2]; 4], to: usize) -> f64 {
-    (corners[to][0] - corners[0][0]).hypot(corners[to][1] - corners[0][1])
-}
 
 /// How many points the drawn path of a layer `seconds` long has: [`PATH_POINTS_PER_SECOND`] a
 /// second, from [`MIN_PATH_POINTS`] to [`MAX_PATH_POINTS`].

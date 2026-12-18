@@ -304,11 +304,11 @@ pub fn paste_onto_layers(layers: &LayerProject, view: &Project, copied: &CopiedA
                 pasted.skipped.push(format!("{}: layer_motion (its layer is the one copied from)", target_name(key)));
                 continue;
             }
-            let kind = edit::find_layer(&next, id).ok_or(LayerError::LayerNotFound { id })?.kind;
+            let takes = engine::layer_render::takes_auto_size(edit::find_layer(&next, id).ok_or(LayerError::LayerNotFound { id })?);
             let mut frame = source.frame.clone();
-            if frame.auto_size && kind != engine::layer::LayerKind::Text {
+            if frame.auto_size && !takes {
                 frame.auto_size = false;
-                pasted.skipped.push(format!("{}: frame.auto_size (only a text layer fits its frame to its text)", target_name(key)));
+                pasted.skipped.push(format!("{}: frame.auto_size (only a text, subtitle, video or sticker layer has its frame pushed out by its content)", target_name(key)));
             }
             let mut motion = source.motion.clone();
             if motion.follow.is_some_and(|follow| follow.ref_layer == id) {
@@ -480,9 +480,9 @@ mod tests {
         let layer = edit::find_layer(&next, b).unwrap();
         assert_eq!((layer.clips[0].content.zoom, layer.clips[0].content.pan), (1.5, [0.4, 0.5]), "Transform is the content");
         assert_eq!((layer.motion.rotation, layer.motion.skew_x), (15.0, 5.0), "the layer motion with its skew");
-        assert!(!layer.frame.auto_size && layer.frame.padding == 0.02, "the frame without auto_size");
+        assert!(layer.frame.auto_size && layer.frame.padding == 0.02, "a video layer takes a frame pushed out by its content (user chốt 2026-12-19)");
         let skipped = pasted.skipped.join("\n");
-        assert!(skipped.contains("frame.auto_size (only a text layer fits its frame to its text)"), "{skipped}");
+        assert!(!skipped.contains("frame.auto_size"), "{skipped}");
         assert!(skipped.contains("layer_motion (its layer is the one copied from)"), "{skipped}");
         assert_eq!(pasted.changed, 2);
         assert_eq!(crate::editor::paste_report(pasted.changed, &pasted.skipped), crate::i18n::Message::AttributesPastedSkipped { changed: 2, skipped: pasted.skipped.join("; ") });

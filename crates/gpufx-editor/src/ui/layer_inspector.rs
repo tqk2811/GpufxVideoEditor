@@ -9,7 +9,7 @@ use super::theme;
 use crate::editor::{acts_on_nothing, EditorState};
 use crate::i18n::{Language, Message};
 use crate::packages::short_name;
-use engine::layer::{ClipContent, ContentCrop, ContentFit, ContentProperty, Layer, LayerId, LayerProperty, MAX_LAYER_OFFSET, MAX_SKEW};
+use engine::layer::{ClipContent, ContentCrop, ContentFit, ContentProperty, Layer, LayerId, LayerKind, LayerProperty, MAX_LAYER_OFFSET, MAX_SKEW};
 use engine::layer_edit as edit;
 use engine::{Easing, MotionPath, Time, MAX_ROTATION};
 
@@ -136,12 +136,13 @@ fn layer_body(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
     follow_rows(ui, state, layer);
 }
 
-/// The size of the frame: by hand (width, aspect or that of the parent), or fitted to the text.
+/// The size of the frame: by hand (width, aspect or that of the parent), or pushed out by its
+/// content ("Content pushes the frame", user chốt 2026-12-19).
 fn frame_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
     let language = state.language();
     let frame = &layer.frame;
     ui.label(language.t(Message::LayerFrameSection));
-    if crate::editor::takes_auto_size(layer.kind) {
+    if crate::editor::takes_auto_size(layer) {
         let mut auto = frame.auto_size;
         if ui.checkbox(&mut auto, language.t(Message::FrameAutoSize)).changed() {
             state.live_layer_frame(layer.id, engine::layer::LayerFrame { auto_size: auto, ..frame.clone() });
@@ -150,6 +151,12 @@ fn frame_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
         if frame.auto_size {
             if let Some(padding) = plain_row(ui, &language.t(Message::FramePadding), frame.padding, 0.0..=1.0, 0.002) {
                 state.live_layer_frame(layer.id, engine::layer::LayerFrame { padding, ..frame.clone() });
+            }
+            // A picture keeps the width it is shown at; its frame takes the shape of the picture.
+            if matches!(layer.kind, LayerKind::Video | LayerKind::Sticker) {
+                if let Some(width) = plain_row(ui, &language.t(Message::FieldWidth), frame.width, 0.01..=MAX_LAYER_OFFSET, 0.005) {
+                    state.live_layer_frame(layer.id, engine::layer::LayerFrame { width, ..frame.clone() });
+                }
             }
             return;
         }
@@ -193,10 +200,34 @@ fn motion_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
             }
         }
     }
+    anchor_rows(ui, state, layer);
+}
+
+/// The anchor point of the frame: a picker of nine points (corners, middles of the sides, the
+/// middle) and its two numbers. Moving it moves x, y so the frame stays on screen, one undo step
+/// (user chốt 2026-12-19).
+fn anchor_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
+    let language = state.language();
     let anchor = layer.motion.anchor;
+    let id = layer.id;
+    ui.colored_label(theme::text_dim(), language.t(Message::LayerAnchorSection));
+    egui::Grid::new(("layer-anchor", id)).spacing([2.0, 2.0]).show(ui, |ui| {
+        for row in 0..3 {
+            for column in 0..3 {
+                let point = crate::editor::anchor_point(column, row);
+                let on = (point[0] - anchor[0]).abs() < 1e-9 && (point[1] - anchor[1]).abs() < 1e-9;
+                if ui.selectable_label(on, if on { "●" } else { "○" }).clicked() && !on {
+                    state.run_layers(|p| edit::set_layer_anchor(p, id, point));
+                }
+            }
+            ui.end_row();
+        }
+    });
     for (axis, label) in [(0, Message::FieldAnchorX), (1, Message::FieldAnchorY)] {
         if let Some(value) = plain_row(ui, &language.t(label), anchor[axis], -MAX_LAYER_OFFSET..=MAX_LAYER_OFFSET, 0.005) {
-            state.live_layer_motion(layer.id, |motion| motion.anchor[axis] = value);
+            let mut point = anchor;
+            point[axis] = value;
+            state.live_layers(|p| edit::set_layer_anchor(p, id, point));
         }
     }
 }

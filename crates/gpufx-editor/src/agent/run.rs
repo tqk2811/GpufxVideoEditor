@@ -575,16 +575,27 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             layer_edit_of(state, |layers| engine::layer_edit::set_layer_frame(layers, layer, frame))?;
         }
         AgentEdit::LayerSetTransform { layer, x, y, scale, rotation, skew_x, skew_y, anchor, opacity } => {
+            // Scale, turn, skew and opacity first; then the anchor moves without moving the frame
+            // (x, y follow it); then x, y given place the new anchor (user chốt 2026-12-19).
             let mut motion = layer_of(state, layer)?.motion;
-            motion.x = x.unwrap_or(motion.x);
-            motion.y = y.unwrap_or(motion.y);
             motion.scale = scale.unwrap_or(motion.scale);
             motion.rotation = rotation.unwrap_or(motion.rotation);
             motion.skew_x = skew_x.unwrap_or(motion.skew_x);
             motion.skew_y = skew_y.unwrap_or(motion.skew_y);
-            motion.anchor = anchor.unwrap_or(motion.anchor);
             motion.opacity = opacity.unwrap_or(motion.opacity);
-            layer_edit_of(state, |layers| engine::layer_edit::set_layer_motion(layers, layer, motion))?;
+            layer_edit_of(state, |layers| {
+                let mut next = engine::layer_edit::set_layer_motion(layers, layer, motion)?;
+                if let Some(anchor) = anchor {
+                    next = engine::layer_edit::set_layer_anchor(&next, layer, anchor)?;
+                }
+                if x.is_some() || y.is_some() {
+                    let mut placed = engine::layer_edit::find_layer(&next, layer).ok_or(engine::layer_edit::EditError::LayerNotFound { id: layer })?.motion.clone();
+                    placed.x = x.unwrap_or(placed.x);
+                    placed.y = y.unwrap_or(placed.y);
+                    next = engine::layer_edit::set_layer_motion(&next, layer, placed)?;
+                }
+                Ok(next)
+            })?;
         }
         AgentEdit::LayerKeyframeSet { layer, property, at, value, easing } => layer_edit_of(state, |layers| engine::layer_edit::set_layer_keyframe(layers, layer, property, at, value, easing))?,
         AgentEdit::LayerEffectAdd { layer, package, params, index } => {
