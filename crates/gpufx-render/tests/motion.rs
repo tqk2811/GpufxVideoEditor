@@ -582,3 +582,65 @@ fn a_text_layer_scaled_past_the_output_keeps_sharp_edges() {
     let sharpest = rows.iter().copied().fold(f64::INFINITY, f64::min);
     assert!(sharpest <= 1.6, "sharp edges: {sharpest} soft pixels per edge, rows {rows:?}");
 }
+
+/// Review 1 and 2: a layer scaled again and again (a drag of its scale) does not grow the pool
+/// nor the transparent images without end: canvas sizes come in steps, and a size no longer
+/// asked goes back to the pool.
+#[test]
+fn a_canvas_resized_again_and_again_does_not_grow_the_pool() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let scratch = Scratch::new("canvas-pool");
+    let white = white(&scratch);
+    let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
+    let mut compositor = D3d12Compositor::new(gpu.clone(), paths, WIDTH, HEIGHT).expect("compositor");
+    let mut renderer = FrameRenderer::default();
+    let mut draw = |compositor: &mut D3d12Compositor, scale: f64| {
+        let layer = sticker_layer(1, &white, 1, &format!(r#""motion":{{"scale":{scale},"opacity":0.9}}"#));
+        let project = parse_layers(&layer_project_json(&format!(r#"{{"layers":[{layer}]}}"#)));
+        renderer.render_frame(&project, compositor, 0, |_, _| Ok(())).expect("frame");
+    };
+    // A drag through many scales: the steps of an eighth of the output give few sizes.
+    let scales: Vec<f64> = (0..200).map(|step| 1.0 + f64::from(step) / 200.0).collect();
+    for &scale in &scales {
+        draw(&mut compositor, scale);
+    }
+    let after_one = compositor.pool_images();
+    for _ in 0..3 {
+        for &scale in &scales {
+            draw(&mut compositor, scale);
+        }
+    }
+    assert_eq!(compositor.pool_images(), after_one, "the same drag again makes no new images");
+    assert!(after_one <= 40, "{after_one} pool images for 200 scales");
+    assert!(compositor.transparent_images() <= 3, "{} transparent images", compositor.transparent_images());
+}
+
+/// Review 7: a group shown larger than the output with a layer in it shown larger again: both
+/// draw on canvases larger than the output, each put on its parent through the sized pinner, and
+/// the picture lands where the frames say.
+#[test]
+fn nested_canvases_larger_than_the_output_land_where_their_frames_say() {
+    let _lock = gpu_lock();
+    let Some(gpu) = gpu() else { return };
+    let scratch = Scratch::new("nested-canvas");
+    let white = white(&scratch);
+    let red = scratch.png("red.png", (WIDTH, HEIGHT), |_, _| [255, 0, 0, 255]);
+    let filling = sticker_layer(2, &white, 2, "");
+    // The size of the group, centred on its bottom-right corner, 1.25 times: in the group it
+    // covers x 24..104, y 13.5..58.5, cut to the group at x 24..64, y 13.5..36.
+    let corner = sticker_layer(3, &red, 2, r#""frame":{"width":1.0},"motion":{"x":1.0,"y":1.0,"scale":1.25}"#);
+    // The group at 1.5 around the middle of the output: group x 24 is output x 20, y 13.5 is 11.25.
+    let group = format!(r#"{{"id":1,"kind":"group","start":0,"duration":{},"motion":{{"scale":1.5}},"tracks":[{{"layers":[{filling}]}},{{"layers":[{corner}]}}]}}"#, 2 * FRAME);
+    let frames = run(&gpu, &parse_layers(&layer_project_json(&format!(r#"{{"layers":[{group}]}}"#))), None);
+    let frame = frames.frame(1);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            if (19..=21).contains(&x) || (10..=12).contains(&y) {
+                continue;
+            }
+            let expected = if x > 20 && y > 11 { [255, 0, 0] } else { [255, 255, 255] };
+            assert_near(pixel(frame, x, y), expected, 8, &format!("({x}, {y})"));
+        }
+    }
+}

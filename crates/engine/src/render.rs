@@ -20,7 +20,7 @@ use crate::tracking::{follow_region, RegionBox};
 use std::borrow::Cow;
 use crate::schedule::{frame_count, frame_time, ClipClock, LayerContent, Progress, SourceSample};
 use crate::layer::{Layer, Track};
-use crate::layer_render::{content_placement, frame_map, is_unit, natural_layout, track_show, LayerScene, PictureLayout, SourceAspects, TrackShow};
+use crate::layer_render::{content_placement, frame_map, is_unit, natural_layout, track_show, LayerScene, PictureLayout, SourceAspects, TrackShow, within_side};
 use crate::tracker::homography::Homography;
 use std::sync::Arc;
 use crate::time::Time;
@@ -170,6 +170,13 @@ pub trait Compositor {
     /// size, for a backend that cannot make others: its canvases are then as sharp as before.
     fn set_image_size(&mut self, _size: Option<[u32; 2]>) -> Result<(), RenderError> {
         Ok(())
+    }
+
+    /// The largest side of an image this compositor makes, `None` when it has no limit of its own
+    /// below [`crate::layer_render::MAX_CANVAS_SIDE`]. A layer canvas is clamped to it
+    /// ([`crate::layer_render::within_side`]).
+    fn max_image_side(&self) -> Option<u32> {
+        None
     }
 
     /// Draws `top` over `base`.
@@ -430,6 +437,8 @@ struct Draw<'a, 's, C: Compositor> {
     at: FrameContext,
     /// The size of the images being made ([`Compositor::set_image_size`]): the canvas being drawn.
     size: Option<[u32; 2]>,
+    /// [`Compositor::max_image_side`], read once per frame.
+    most_side: Option<u32>,
 }
 
 /// The key of clip `clip` of layer `layer` for the caches of the decoders and the compositor; the
@@ -608,7 +617,8 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
         let effects = effects_at(&layer.effects, local);
         // The fast path: the layer is its parent's frame, so its canvas is the parent's.
         let fast = place.is_parent_frame() && effects.is_empty();
-        let size = if fast { self.size } else { self.scene.canvas_size(layer.id) };
+        let output = &self.scene.project().output;
+        let size = if fast { self.size } else { within_side(self.scene.canvas_size(layer.id), self.most_side, [output.width, output.height.max(1)]) };
         let content = self.sized(size, |draw| match clips {
             None => draw.tracks(&layer.tracks, local, place.frame, &to_output.after(&map), true),
             Some(content) => draw.clips(layer, content, place.frame, parent).map(Some),
@@ -749,7 +759,8 @@ impl<C: Compositor> FrameRenderer<C> {
         let at = FrameContext { index, time };
         let scene = self.scene_of(project, compositor)?;
         let output = [f64::from(project.output.width), f64::from(project.output.height.max(1))];
-        let mut draw = Draw { compositor, decoders: &mut self.decoders, kept, used, scene: &scene, at, size: None };
+        let most_side = compositor.max_image_side();
+        let mut draw = Draw { compositor, decoders: &mut self.decoders, kept, used, scene: &scene, at, size: None, most_side };
         draw.tracks(&scene.project().tracks, time, output, &Homography::IDENTITY, false)
             .map_err(|e| RenderError(format!("frame {index}, {e}")))
     }
@@ -847,6 +858,8 @@ mod tests {
         ended: Vec<Vec<ClipKey>>,
         /// `prepare_clip` fails on this track.
         failing_track: Option<usize>,
+        /// What `max_image_side` answers.
+        most_side: Option<u32>,
     }
 
     struct FakeDecoder {
@@ -981,6 +994,10 @@ mod tests {
             let size = size.map_or("output".to_owned(), |[w, h]| format!("{w}x{h}"));
             self.journal.borrow_mut().events.push(format!("size {size}"));
             Ok(())
+        }
+
+        fn max_image_side(&self) -> Option<u32> {
+            self.journal.borrow().most_side
         }
 
         fn blank(&mut self) -> Result<usize, RenderError> {
@@ -1473,8 +1490,13 @@ mod tests {
 
     /// [`run`] of a layer project file (version 2).
     fn run_layers(json: &str) -> Journal {
+        run_layers_within(json, None)
+    }
+
+    /// [`run_layers`] on a compositor that makes images of at most `most_side` on each side.
+    fn run_layers_within(json: &str, most_side: Option<u32>) -> Journal {
         let project = Project::from_json(json).expect("a valid layer project");
-        let journal = Rc::new(RefCell::new(Journal::default()));
+        let journal = Rc::new(RefCell::new(Journal { most_side, ..Journal::default() }));
         let mut compositor = FakeCompositor { journal: journal.clone() };
         let mut sink = CountSink(0);
         render(&project, &mut compositor, &mut sink).expect("fake render never fails");
@@ -1569,6 +1591,10 @@ mod tests {
         // Five times is past the cap of twice the output.
         let capped = run_layers(&FRAMED_TRANSITION.replace(r#""motion":{"x":0.25,"opacity":0.5}"#, r#""motion":{"x":0.25,"opacity":0.5,"scale":5}"#));
         assert!(capped.events.iter().any(|event| event == "size 32x32"), "{:?}", capped.events);
+        // Review 3: a compositor that makes less clamps the canvas, and the frame still draws.
+        let clamped = run_layers_within(&FRAMED_TRANSITION.replace(r#""motion":{"x":0.25,"opacity":0.5}"#, r#""motion":{"x":0.25,"opacity":0.5,"scale":5}"#), Some(20));
+        assert!(clamped.events.iter().any(|event| event == "size 20x20"), "{:?}", clamped.events);
+        assert!(!clamped.events.iter().any(|event| event == "size 32x32"), "{:?}", clamped.events);
         assert_eq!(journal.acquired, journal.released);
         // Unscaled, the canvas is the output's, and the size is never set.
         assert!(!run_layers(FRAMED_TRANSITION).events.iter().any(|event| event.starts_with("size")));
@@ -1577,7 +1603,7 @@ mod tests {
             {"layers":[{"id":1,"kind":"group","start":0,"duration":100,"motion":{"scale":1.5},"tracks":[
                 {"layers":[{"id":2,"kind":"video","start":0,"duration":100,"motion":{"scale":1.2},"clips":[{"source":"a","start":0,"source_in":0,"duration":100}]}]}]}]}]}"#;
         let sizes: Vec<String> = run_layers(nested).events.into_iter().filter(|event| event.starts_with("size")).collect();
-        assert_eq!(sizes, vec!["size 150x150", "size 180x180", "size 150x150", "size output"], "group, layer in it, back to the group, back to the output");
+        assert_eq!(sizes, vec!["size 152x152", "size 191x191", "size 152x152", "size output"], "group, layer in it, back to the group, back to the output");
     }
 
     #[test]

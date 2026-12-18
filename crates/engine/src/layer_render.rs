@@ -411,23 +411,48 @@ fn max_path_scale(layer: &Layer) -> f64 {
         .unwrap_or(1.0)
 }
 
-/// The largest side of a layer canvas, the texture limit every Direct3D 12 GPU has.
+/// The largest side of a layer canvas, the texture limit every Direct3D 12 GPU has. A backend
+/// that makes less clamps the canvas further ([`within_side`]).
 pub const MAX_CANVAS_SIDE: u32 = 16384;
 /// A layer canvas is at most this many times the output on each side (tạm, chờ user duyệt).
 pub const MAX_CANVAS_OUTPUTS: f64 = 2.0;
+/// A side of a layer canvas larger than the output grows in steps of this part of the output
+/// side, so layers of near sizes share pool images and a drag of the scale makes few sizes
+/// (tạm, chờ user duyệt).
+pub const CANVAS_STEPS_PER_OUTPUT: u32 = 8;
+
+/// The most a side of a layer canvas takes for an output side of `out` pixels.
+fn canvas_side_cap(out: u32) -> f64 {
+    (f64::from(out) * MAX_CANVAS_OUTPUTS).min(f64::from(MAX_CANVAS_SIDE)).floor().max(f64::from(out))
+}
 
 /// The size in pixels of the canvas of a layer whose frame is `frame` pixels at scale 1 and takes
 /// at most scale `scale` on the output (its own and its groups'), for an output of `output`
 /// pixels: the frame's largest size on the output, so a frame shown larger than the output stays
-/// sharp, never less than the output (as before) and at most [`MAX_CANVAS_OUTPUTS`] times it and
+/// sharp, never less than the output (as before), rounded up to a step of
+/// 1/[`CANVAS_STEPS_PER_OUTPUT`] of the output, and at most [`MAX_CANVAS_OUTPUTS`] times it and
 /// [`MAX_CANVAS_SIDE`] on each side. `None` when that is the output size.
 pub fn canvas_size(frame: [f64; 2], scale: f64, output: [u32; 2]) -> Option<[u32; 2]> {
     let side = |length: f64, out: u32| -> u32 {
-        let most = (f64::from(out) * MAX_CANVAS_OUTPUTS).min(f64::from(MAX_CANVAS_SIDE)).floor();
+        let most = canvas_side_cap(out);
         let wanted = (length * scale).ceil();
-        if wanted.is_finite() { wanted.clamp(f64::from(out), most.max(f64::from(out))) as u32 } else { out }
+        if !wanted.is_finite() || wanted <= f64::from(out) {
+            return out;
+        }
+        let step = f64::from(out.div_ceil(CANVAS_STEPS_PER_OUTPUT).max(1));
+        let stepped = f64::from(out) + ((wanted - f64::from(out)) / step).ceil() * step;
+        stepped.min(most) as u32
     };
     let size = [side(frame[0], output[0]), side(frame[1], output[1])];
+    (size != output).then_some(size)
+}
+
+/// `size`, a canvas of [`canvas_size`] (`None` for the output size), with no side past `most`,
+/// the largest image side the compositor makes, nor below the output side: a sharper canvas is a
+/// best effort, so a GPU that makes less only draws it less sharp. `None` when that is the output.
+pub fn within_side(size: Option<[u32; 2]>, most: Option<u32>, output: [u32; 2]) -> Option<[u32; 2]> {
+    let (Some(size), Some(most)) = (size, most) else { return size };
+    let size = [size[0].min(most).max(output[0]), size[1].min(most).max(output[1])];
     (size != output).then_some(size)
 }
 
@@ -443,7 +468,11 @@ fn widest_text(layer: &Layer, held: &LayerClip, parent: [f64; 2], scale_around: 
     let zooms = content.keyframes.get(&ContentProperty::Zoom).map_or(&[][..], Vec::as_slice);
     let zoom = zooms.iter().map(|key| key.value.abs()).filter(|value| value.is_finite()).fold(content.zoom.abs(), f64::max);
     let width = natural_text(layer).then(|| text_box(text, parent[1])).flatten().map_or(frame[0], |[w, _]| w);
-    let widest = width * zoom * max_scale(layer) * scale_around / output_width;
+    // Past the canvas cap the frame is only stretched, so a larger raster adds nothing.
+    let scale = max_scale(layer) * scale_around;
+    let canvas = (frame[0] * scale).clamp(output_width, canvas_side_cap(output_width as u32));
+    let scale = if frame[0] > 0.0 { scale.min(canvas / frame[0]) } else { scale };
+    let widest = width * zoom * scale / output_width;
     (widest.is_finite() && widest > 0.0).then_some(widest)
 }
 
@@ -796,10 +825,26 @@ mod tests {
         assert_eq!(canvas_size([1920.0, 1080.0], 1.0, [1920, 1080]), None, "the output size");
         assert_eq!(canvas_size([960.0, 540.0], 1.5, [1920, 1080]), None, "smaller than the output keeps the output size");
         assert_eq!(canvas_size([1920.0, 540.0], 1.5, [1920, 1080]), Some([2880, 1080]), "each side on its own");
+        assert_eq!(canvas_size([1920.0, 1080.0], 1.01, [1920, 1080]), Some([2160, 1215]), "rounded up to an eighth of the output");
+        assert_eq!(canvas_size([1920.0, 1080.0], 1.1, [1920, 1080]), canvas_size([1920.0, 1080.0], 1.12, [1920, 1080]), "near scales share a size");
         assert_eq!(canvas_size([1920.0, 1080.0], 10.0, [1920, 1080]), Some([3840, 2160]), "twice the output at most");
         assert_eq!(canvas_size([10000.0, 10000.0], 1.0, [10000, 10000]), None, "an output past the cap keeps its size");
         assert_eq!(canvas_size([8000.0, 100.0], 4.0, [8000, 100]), Some([16000, 200]), "twice the output on each side");
         assert_eq!(canvas_size([9000.0, 100.0], 4.0, [9000, 100]), Some([MAX_CANVAS_SIDE, 200]), "the texture limit");
+        assert_eq!(canvas_size([1920.0, 1080.0], 1e9, [1920, 1080]), Some([3840, 2160]), "a huge scale stops at the cap");
+    }
+
+    /// Review 3: a canvas past what the GPU makes is clamped to it, never below the output, so a
+    /// 5K or 8K project scaled up still draws on a GPU limited to 8192.
+    #[test]
+    fn a_canvas_past_the_gpu_limit_is_clamped_to_it() {
+        let output = [7680, 4320];
+        let size = canvas_size([7680.0, 4320.0], 2.0, output);
+        assert_eq!(size, Some([15360, 8640]));
+        assert_eq!(within_side(size, Some(8192), output), Some([8192, 8192]));
+        assert_eq!(within_side(size, None, output), size, "no limit known");
+        assert_eq!(within_side(Some([9000, 4320]), Some(7680), output), None, "clamped to the output is the output");
+        assert_eq!(within_side(None, Some(4096), output), None, "the output size stays, its own limit is checked elsewhere");
         assert_eq!(canvas_size([1920.0, 1080.0], f64::NAN, [1920, 1080]), None, "a scale that is not a number");
     }
 

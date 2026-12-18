@@ -341,6 +341,9 @@ Render:
 - Đổi điểm neo bù X/Y theo scale/xoay/skew tại từng keyframe (thêm keyframe X/Y ở thời điểm của chúng, giữa hai keyframe có thể lệch chút), path xoay/scale/skew thì từ chối; nội dung đẩy khung của video/sticker không tính `pan` và animation chỉ dời, `fit` bị bỏ qua (vẽ như contain); tỉ lệ nguồn đo theo từng project (render bằng compositor, editor/MCP bằng đường dẫn project), đo không được thì render báo lỗi và inspector cảnh báo; nhóm chưa bật được nội dung đẩy khung; ô "Rộng" của video/sticker đang bật không tắt tuỳ chọn ([LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Khung, chuyển động, nội dung"). (tạm, chờ user duyệt)
 - Khung lật vẽ như gương; khung dẹt không vẽ gì; layer censor/adjustment không nhận transition ([LayerRules-vi.md:85](../designs/LayerRules-vi.md#L85)). (tạm, chờ user duyệt)
 - Chữ raster sắc theo bề rộng lớn nhất trên khung xuất, chưa tính hệ số scale của path ([LayerRules-vi.md:79](../designs/LayerRules-vi.md#L79)). (tạm, chờ user duyệt)
+- Cỡ canvas theo cỡ lớn nhất khung hiện trên khung xuất: không nhỏ hơn khung xuất, tối đa 2 lần mỗi chiều, làm tròn theo bước 1/8 cạnh khung xuất, kẹp theo cạnh ảnh lớn nhất GPU làm được ([LayerRules-vi.md:76](../designs/LayerRules-vi.md#L76)). (tạm, chờ user duyệt)
+- Tham số effect đo bằng pixel (mô tả manifest chứa "pixels") nhân theo tỉ lệ canvas/khung xuất trên canvas lớn hơn khung xuất ([LayerRules-vi.md:77](../designs/LayerRules-vi.md#L77)). (tạm, chờ user duyệt)
+- Ảnh trong suốt của cỡ khác khung xuất: giữ tối đa 2, rảnh 120 khung thì trả pool ([LayerRules-vi.md:78](../designs/LayerRules-vi.md#L78)). (tạm, chờ user duyệt)
 
 Thao tác sửa (engine):
 
@@ -378,6 +381,7 @@ Inspector:
 
 Overlay player:
 
+- Tay xoay đọc cỡ khung cha một lần khi bắt đầu kéo; không xoay được (layer không còn, nhóm cha dẹt) thì báo lý do trên thanh trạng thái ([LayerRules-vi.md:141](../designs/LayerRules-vi.md#L141)). (tạm, chờ user duyệt)
 - Khung tính follow/lock, kéo vẫn sửa chuyển động gốc ([LayerRules-vi.md:123](../designs/LayerRules-vi.md#L123)). (tạm, chờ user duyệt)
 - Lăn chuột zoom nội dung mỗi nấc 1.1 lần, mỗi nấc một bước undo; phần bị cắt chỉ tô mờ; pan/zoom bỏ qua clip chữ ([LayerRules-vi.md:125](../designs/LayerRules-vi.md#L125)). (tạm, chờ user duyệt)
 - Overlay tracking của clip trong layer lock theo chính motion track đang sửa: bỏ lock của layer khỏi phép tính ([LayerRules-vi.md:126](../designs/LayerRules-vi.md#L126)). (tạm, chờ user duyệt)

@@ -140,6 +140,52 @@ const IMAGE_IDLE_FRAMES: u64 = 120;
 /// the project or far from the playhead.
 const GRAPH_IDLE_FRAMES: u64 = 120;
 
+/// How many transparent images of other sizes than the output are kept at most: a layer canvas
+/// being scaled asks for a new size often (see [`D3d12Compositor::forget_transparent`]).
+const MAX_SIZED_TRANSPARENT: usize = 2;
+
+/// A parameter of a package measured in pixels: a number whose description says "pixels"
+/// (tạm, chờ user duyệt: packages declare no unit).
+#[derive(Debug, Clone, PartialEq)]
+struct PixelParam {
+    name: String,
+    int: bool,
+    default: Option<f64>,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+/// The parameters of `manifest` measured in pixels ([`PixelParam`]).
+fn pixel_params_of(manifest: &gpufx_core::Manifest) -> Vec<PixelParam> {
+    use gpufx_core::manifest::ParamType;
+    manifest
+        .params
+        .iter()
+        .filter(|param| matches!(param.kind, ParamType::Float | ParamType::Int) && param.description.to_lowercase().contains("pixels"))
+        .map(|param| PixelParam { name: param.name.clone(), int: matches!(param.kind, ParamType::Int), default: param.default.as_ref().and_then(Value::as_f64), min: param.min, max: param.max })
+        .collect()
+}
+
+/// `params` with each of `pixels` (its value, else its default) times `factor`, rounded for a
+/// whole number and kept within the bounds the package declares.
+fn scale_pixel_params(params: &mut Map<String, Value>, pixels: &[PixelParam], factor: f64) {
+    for param in pixels {
+        let Some(value) = params.get(&param.name).map_or(param.default, Value::as_f64) else { continue };
+        let mut scaled = value * factor;
+        if param.int {
+            scaled = scaled.round();
+        }
+        if let Some(max) = param.max {
+            scaled = scaled.min(max);
+        }
+        if let Some(min) = param.min {
+            scaled = scaled.max(min);
+        }
+        let number = if param.int { serde_json::Number::from(scaled as i64) } else { serde_json::Number::from_f64(scaled).unwrap_or_else(|| serde_json::Number::from(0)) };
+        params.insert(param.name.clone(), Value::Number(number));
+    }
+}
+
 /// The images of the pool, by stable index. A slot whose image was destroyed stays empty
 /// until an acquire needs a new image, so indices handed out never move.
 struct ImageSlots<T> {
@@ -949,9 +995,14 @@ pub struct D3d12Compositor {
     /// The size of the output frame. `width` and `height` are the size of the images being made,
     /// larger for the canvas of a layer shown larger than the output ([`Compositor::set_image_size`]).
     output: (u32, u32),
-    /// A fully transparent image of each size asked, only ever read. Not in the pool, whose images
-    /// hold old pictures.
-    transparent: Vec<ImageId>,
+    /// A fully transparent image of each size asked lately, only ever read, with the frame it was
+    /// last asked in. Not in the pool, whose images hold old pictures. The one of the output size
+    /// stays; one of another size (a layer canvas) goes back to the pool once unused for
+    /// [`IMAGE_IDLE_FRAMES`] frames or when more than [`MAX_SIZED_TRANSPARENT`] others are kept.
+    transparent: Vec<(ImageId, u64)>,
+    /// The parameters measured in pixels of each package opened, scaled on a layer canvas larger
+    /// than the output ([`Self::with_pixels_scaled`]).
+    pixel_params: HashMap<String, Arc<[PixelParam]>>,
     stills: HashMap<StillKey, CachedStill>,
     stills_used: u64,
     /// How many times an image file was read and decoded.
@@ -1046,7 +1097,7 @@ impl D3d12Compositor {
         let overlay = load_overlay(&gpu.context, &paths)?;
         let placer = load_overlay(&gpu.context, &paths)?;
         Ok(Self { gpu, paths, width, height, output: (width, height), images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, sized_pinner: None, cropper:
- None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: Vec::new(), stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), fast_preview: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
+ None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: Vec::new(), pixel_params: HashMap::new(), stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), fast_preview: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
     }
 
     /// Why matting models could not be used, once per model: missing or failing to load. A clip
@@ -1323,7 +1374,10 @@ impl D3d12Compositor {
         // the answer is not kept, so the call below would compute it again outside the gate.
         {
             let _gate = gpu.lock_submits();
-            graph.output_size(0, &pads).map_err(|e| format!("computing the output size failed: {e}"))?;
+            let size = graph.output_size(0, &pads).map_err(|e| format!("computing the output size failed: {e}"))?;
+            // A graph writes at the size of the image it is given: a canvas of another size than
+            // the images being made goes through a graph that says so (the sized pinner).
+            debug_assert_eq!(size, (outputs[0].width, outputs[0].height), "a graph writes {size:?} into an image of {} x {}", outputs[0].width, outputs[0].height);
         }
         // SAFETY: the resources and fences are live objects of the shared device, in COMMON once
         // their fences reach the values passed, and not reused by others before the fences signal.
@@ -1680,15 +1734,84 @@ impl D3d12Compositor {
         }
     }
 
-    /// The transparent image. A new committed resource is zeroed, and nothing ever writes to it.
+    /// The transparent image of the size being made. A new committed resource is zeroed, and
+    /// nothing ever writes to it while it is one.
     fn transparent_image(&mut self) -> Result<ImageId, String> {
         let size = (self.width, self.height);
-        if let Some(image) = self.transparent.iter().copied().find(|image| (self.images[image.0].width, self.images[image.0].height) == size) {
-            return Ok(image);
+        let frame = self.frames;
+        let images = &self.images;
+        if let Some((image, used)) = self.transparent.iter_mut().find(|(image, _)| (images[image.0].width, images[image.0].height) == size) {
+            *used = frame;
+            return Ok(*image);
         }
         let image = ImageId(self.images.push(Image::create(&self.gpu, size.0, size.1)?));
-        self.transparent.push(image);
+        self.transparent.push((image, frame));
+        self.forget_transparent(|_| false);
         Ok(image)
+    }
+
+    /// Gives the transparent images of other sizes than the output back to the pool (where they
+    /// are written and dropped as any other) when `old` says so of the frame they were last asked
+    /// in, and the least lately asked past [`MAX_SIZED_TRANSPARENT`].
+    fn forget_transparent(&mut self, old: impl Fn(u64) -> bool) {
+        let output = self.output;
+        let images = &self.images;
+        let (mut sized, kept): (Vec<_>, Vec<_>) = self.transparent.drain(..).partition(|(image, _)| (images[image.0].width, images[image.0].height) != output);
+        sized.sort_by_key(|(_, used)| std::cmp::Reverse(*used));
+        let mut gone = Vec::new();
+        self.transparent = kept;
+        for (rank, (image, used)) in sized.into_iter().enumerate() {
+            if rank >= MAX_SIZED_TRANSPARENT || old(used) {
+                gone.push(image);
+            } else {
+                self.transparent.push((image, used));
+            }
+        }
+        for image in gone {
+            self.images.release(image.0);
+        }
+    }
+
+    /// How many transparent images are kept, of any size. For tests and diagnostics.
+    pub fn transparent_images(&self) -> usize {
+        self.transparent.len()
+    }
+
+    /// The factor a parameter measured in pixels takes on images of the size being made: 1 at the
+    /// output size, more on a layer canvas larger than the output, so an effect looks as it did on
+    /// a canvas of the output size (tạm, chờ user duyệt). The geometric mean of the two sides.
+    fn pixel_factor(&self) -> f64 {
+        if (self.width, self.height) == self.output {
+            return 1.0;
+        }
+        let across = f64::from(self.width) / f64::from(self.output.0.max(1));
+        let down = f64::from(self.height) / f64::from(self.output.1.max(1));
+        (across * down).sqrt()
+    }
+
+    /// `effects` with their parameters measured in pixels ([`pixel_params_of`]) times
+    /// [`Self::pixel_factor`]; borrowed as they are at the output size. An effect limited to a
+    /// region is left alone: its region is already measured on the image (see [`region_of`]).
+    fn with_pixels_scaled<'e>(&mut self, effects: &'e [ProjectEffect]) -> Result<Cow<'e, [ProjectEffect]>, String> {
+        let factor = self.pixel_factor();
+        if factor == 1.0 || effects.iter().all(|effect| effect.region.is_some()) {
+            return Ok(Cow::Borrowed(effects));
+        }
+        let mut scaled = effects.to_vec();
+        for effect in scaled.iter_mut().filter(|effect| effect.region.is_none()) {
+            let params = match self.pixel_params.get(&effect.package) {
+                Some(params) => params.clone(),
+                None => {
+                    let path = package_path(&self.paths, &effect.package)?;
+                    let package = Package::open(&path).map_err(|e| format!("package {}: {e}", effect.package))?;
+                    let params: Arc<[PixelParam]> = pixel_params_of(&package.manifest).into();
+                    self.pixel_params.insert(effect.package.clone(), params.clone());
+                    params
+                }
+            };
+            scale_pixel_params(&mut effect.params, &params, factor);
+        }
+        Ok(Cow::Owned(scaled))
     }
 
     /// Draws `picture`, a full-frame image of a source of display aspect `source_aspect` (width over height, sample aspect ratio applied), where `transform` says, on a
@@ -2079,10 +2202,18 @@ impl D3d12Compositor {
         let mut through_alpha = through_alpha;
         if let Some(cut) = resolved.cut {
             let cut = pin_params(&cut, aspect).ok_or_else(|| format!("the crop of the source gives no picture: {cut:?}"))?;
-            picture = self.place_pinned(picture, cut, 1.0, info)?;
+            // A picture of another size (a layer canvas placed on its parent) is cut at its own
+            // size, so it is brought down to the parent's once, by the pass below.
+            let made = (self.width, self.height);
+            (self.width, self.height) = (self.images[picture.0].width, self.images[picture.0].height);
+            let cut_picture = self.place_pinned(picture, cut, 1.0, info);
+            (self.width, self.height) = made;
+            picture = cut_picture?;
             through_alpha = true;
         }
-        if engine::layer_render::is_unit(&resolved.corners) && opacity >= 1.0 && !through_alpha {
+        // The fast path gives the picture back as it is, so only when it is of the size being made.
+        let same_size = (self.images[picture.0].width, self.images[picture.0].height) == (self.width, self.height);
+        if same_size && engine::layer_render::is_unit(&resolved.corners) && opacity >= 1.0 && !through_alpha {
             return Ok(picture);
         }
         self.place_pinned(picture, params, opacity, info)
@@ -2094,7 +2225,6 @@ impl D3d12Compositor {
         // A picture of another size (a layer canvas larger than its parent's images) is written at
         // the size of the images being made through a first input of that size.
         let sized = (self.images[picture.0].width, self.images[picture.0].height) != (self.width, self.height);
-        let frame = if sized { Some(self.transparent_image()?) } else { None };
         let slot = if sized { &mut self.sized_pinner } else { &mut self.pinner };
         let pinner = match slot {
             Some(pinner) => pinner,
@@ -2104,15 +2234,25 @@ impl D3d12Compositor {
             pinner.set_param(&format!("h{index}"), &[*value]).map_err(|e| format!("pinned place.h{index}: {e}"))?;
         }
         pinner.set_param("opacity", &[opacity]).map_err(|e| format!("pinned place.opacity: {e}"))?;
-        let output = self.acquire()?;
+        // The first input is only read for its size, so any pool image of that size does.
+        let frame = if sized { Some(self.acquire()?) } else { None };
+        let output = match self.acquire() {
+            Ok(output) => output,
+            Err(message) => {
+                frame.into_iter().for_each(|frame| self.release_image(frame));
+                return Err(message);
+            }
+        };
         let pinner = if sized { self.sized_pinner.as_mut() } else { self.pinner.as_mut() }.expect("built above");
         let mut inputs: Vec<D3d12Frame> = frame.iter().chain([&picture]).map(|image| self.images[image.0].frame()).collect();
-        if let Err(message) = Self::run_graph(&self.gpu, pinner, &mut inputs, &mut self.images, output, info) {
+        let result = Self::run_graph(&self.gpu, pinner, &mut inputs, &mut self.images, output, info);
+        if let Some(frame) = frame {
+            self.images[frame.0].fence_value = self.images[frame.0].fence_value.max(inputs[0].fence_value);
+            self.release_image(frame);
+        }
+        if let Err(message) = result {
             self.release_image(output);
             return Err(message);
-        }
-        if let Some(frame) = frame {
-            self.images[frame.0].fence_value = inputs[0].fence_value;
         }
         self.images[picture.0].fence_value = inputs[inputs.len() - 1].fence_value;
         self.images[output.0].premultiplied = true;
@@ -2501,6 +2641,10 @@ impl Compositor for D3d12Compositor {
         placed
     }
 
+    fn max_image_side(&self) -> Option<u32> {
+        Some(self.gpu.device.limits().max_texture_dimension_2d)
+    }
+
     fn set_image_size(&mut self, size: Option<[u32; 2]>) -> Result<(), RenderError> {
         let (width, height) = size.map_or(self.output, |[width, height]| (width, height));
         let most = self.gpu.device.limits().max_texture_dimension_2d;
@@ -2570,6 +2714,9 @@ impl D3d12Compositor {
         // picture the graph made, before the picture is placed, so the region is in parts of the
         // picture and stays on the clip. Mixing through a shape after the graph is the one step
         // every hiding effect shares, and it is the step censor clips already take.
+        // On a layer canvas larger than the output, a parameter in pixels grows with it.
+        let all_effects = self.with_pixels_scaled(all_effects).map_err(RenderError)?;
+        let all_effects: &[ProjectEffect] = &all_effects;
         let regional: Vec<CensorRegion> = all_effects.iter().filter_map(|effect| Some(region_of(effect, effect.region?, self.height))).collect();
         // The graph's picture is the source (with its margin) stretched over the project frame.
         let (regional, stretch) = picture_regions(regional, frame.display_aspect(), frame.margin(), self.width, self.height);
@@ -2793,10 +2940,12 @@ impl D3d12Compositor {
         self.matte_leads.retain(|key| seen.contains_key(&key));
         self.matte_neighbours.retain(|key, _| seen.contains_key(key));
         self.transition_graphs.retain(|_, built| frames - built.last_used <= GRAPH_IDLE_FRAMES);
+        self.forget_transparent(|used| frames - used > IMAGE_IDLE_FRAMES);
         self.images.end_frame(IMAGE_IDLE_FRAMES, Image::idle);
     }
 
     fn trim_impl(&mut self) {
+        self.forget_transparent(|_| true);
         self.images.trim(Image::idle);
         self.spares.clear();
         self.matte_neighbours.clear();
@@ -2813,6 +2962,33 @@ mod tests {
     use std::cell::Cell;
     use std::sync::Barrier;
     use std::time::Instant;
+
+    /// Review 5: on a layer canvas larger than the output, a parameter in pixels (its value, or its
+    /// default when not set) grows with the canvas within its bounds; others stay.
+    #[test]
+    fn parameters_in_pixels_grow_with_the_canvas() {
+        let manifest: gpufx_core::Manifest = serde_json::from_value(json!({
+            "api": 1, "id": "t", "name": "t", "used_for": ["gpufx"], "version": "1.0.0", "inputs": [{ "name": "src" }],
+            "params": [
+                { "name": "radius", "type": "int", "default": 2, "min": 0, "max": 64, "description": "Horizontal radius in pixels" },
+                { "name": "sigma", "type": "float", "default": 1.0, "min": 0.0, "max": 10.0, "description": "Sigma, in pixels" },
+                { "name": "strength", "type": "float", "default": 1.0, "description": "How much a pixel changes" },
+                { "name": "on", "type": "bool", "default": true, "description": "Whether pixels change" }
+            ],
+            "groups": [{ "passes": [{ "shader": "a.wgsl", "inputs": ["src"], "outputs": ["out"] }] }]
+        }))
+        .expect("a manifest");
+        let pixels = pixel_params_of(&manifest);
+        assert_eq!(pixels.iter().map(|param| param.name.as_str()).collect::<Vec<_>>(), ["radius", "sigma"], "numbers said to be in pixels");
+        let mut params = serde_json::from_value::<Map<String, Value>>(json!({ "radius": 5, "strength": 2.0 })).expect("params");
+        scale_pixel_params(&mut params, &pixels, 1.5);
+        assert_eq!(params["radius"], json!(8), "rounded");
+        assert_eq!(params["sigma"], json!(1.5), "the default scaled");
+        assert_eq!(params["strength"], json!(2.0), "not in pixels");
+        let mut params = serde_json::from_value::<Map<String, Value>>(json!({ "radius": 60, "sigma": 9.0 })).expect("params");
+        scale_pixel_params(&mut params, &pixels, 2.0);
+        assert_eq!((params["radius"].clone(), params["sigma"].clone()), (json!(64), json!(10.0)), "kept within the bounds");
+    }
 
     fn params(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
