@@ -1275,7 +1275,7 @@ fn tidy(value: f64) -> f64 {
 /// The clip of the flat view for clip `held` of `layer`, whose times count from `offset` (see
 /// [`LayerProject::flat_view`]); its follow is set by the caller. What the flat model cannot show
 /// is left out of the view (the picture is drawn from the layer model).
-fn flat_clip_of_layer(layer: &Layer, held: &LayerClip, offset: Time) -> Clip {
+pub(crate) fn flat_clip_of_layer(layer: &Layer, held: &LayerClip, offset: Time) -> Clip {
     let (frame, motion, content) = (&layer.frame, &layer.motion, &held.content);
     let mut clip = held.clip.clone();
     clip.start = offset.saturating_add(layer.start).saturating_add(clip.start);

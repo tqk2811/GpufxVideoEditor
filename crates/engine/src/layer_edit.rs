@@ -20,9 +20,9 @@
 use crate::edit::EditError as FlatEditError;
 use crate::keyframe::{sample_keyframes, upsert_keyframe, Easing, Keyframe};
 use crate::ken_burns::{plan as ken_burns_plan, KenBurnsPreset, MAX_KEN_BURNS_STRENGTH};
-use crate::layer::{validate_layers, AudioTrack, ClipContent, ContentFit, ContentProperty, Layer, LayerClip, LayerError, LayerFollow, LayerFrame, LayerId, LayerKind, LayerMotion, LayerProject, LayerProperty, Track};
+use crate::layer::{validate_layers, AudioTrack, ClipContent, ContentFit, ContentProperty, Layer, LayerClip, LayerError, LayerFollow, LayerTransition, LayerFrame, LayerId, LayerKind, LayerMotion, LayerProject, LayerProperty, Track};
 use crate::motion_path::MotionPath;
-use crate::project::{Clip, Effect, Output, Project, Track as FlatTrack, TrackKind, SUPPORTED_VERSION};
+use crate::project::{Clip, ClipOrigin, Effect, Output, Project, Track as FlatTrack, TrackKind, SUPPORTED_VERSION};
 use crate::render::ClipKey as FlatClipKey;
 use crate::time::{Time, TICKS_PER_SECOND};
 use crate::tracking::TrackLock;
@@ -654,6 +654,22 @@ pub fn move_layer_time(project: &LayerProject, id: LayerId, start: Time, track: 
     finish(next)
 }
 
+/// Moves layer `id` (not a group) onto track `track` of `parent` at `start` (a time of that
+/// parent), dropping the transitions touching it, as the flat timeline did with a clip moved to
+/// another track. Refused when the layer would overlap another one there.
+pub fn move_layer_to(project: &LayerProject, id: LayerId, parent: Option<LayerId>, track: usize, start: Time) -> Result<LayerProject, EditError> {
+    let place = writable(project, id)?;
+    if layer_ref(project, id)?.is_group() {
+        return Err(EditError::IsGroup { id });
+    }
+    parent_writable(project, parent)?;
+    let mut next = project.clone();
+    let mut layer = take_layer(&mut next, place)?;
+    layer.start = start;
+    insert_layer(track_writable(&mut next, parent, track)?, layer, parent, track)?;
+    finish(next)
+}
+
 /// Changes one layer by `change`, refused when it is locked.
 fn change_layer(project: &LayerProject, id: LayerId, change: impl FnOnce(&mut Layer) -> Result<(), EditError>) -> Result<LayerProject, EditError> {
     writable(project, id)?;
@@ -987,20 +1003,31 @@ pub fn set_clip_speed(project: &LayerProject, key: ClipKey, speed: f64) -> Resul
     finish(next)
 }
 
-/// Runs `change`, an edit of the flat model on one clip, on clip `key` of its layer: the clips of
-/// the layer are laid on a one-track flat project (with the project's markers, beats and motion
-/// tracks, and the layer's transitions) and put back after, with their contents. For the fields a
-/// clip keeps in both models (effects, sound, matte, censor, beats, reverse, ramp, text). A change
-/// that adds or removes clips is refused ([`EditError::ViewEdit`]): their contents would have no
-/// place. A field the layer model keeps on the layer or the content (placement, motion, follow,
-/// lock, crop, opacity) set by `change` fails the validation of the layers, never dropped. The
-/// clip has the room it had on the flat timeline: up to the first clip of the next layer of the
-/// track, which `change` sees as a clip of one tick (so a slower clip is refused with
-/// [`FlatEditError::SpeedOverlap`] as before). A clip that now lasts past its layer grows the
-/// layer without moving the later layers (no ripple, as the flat timeline did; unlike
-/// [`set_clip_speed`]).
+/// Runs `change`, an edit of the flat model on one clip, on clip `key` of its layer, as the flat
+/// timeline did: the clips of the layer are laid on a one-track flat project at their project
+/// times, between the clips of the other layers of its track (each a bare clip of the same span)
+/// and with the transitions of the layer and those joining it to its neighbours, plus the
+/// project's markers, beats and motion tracks; what the change leaves is put back after. The
+/// neighbours give the room the flat timeline gave and must come out unchanged
+/// ([`EditError::ViewEdit`] otherwise).
+///
+/// A clip cut in pieces (split, freeze frame) gives each piece a copy of its content; a removed
+/// clip takes its content with it. The content keyframes of a piece that starts later on its
+/// source, or of every piece after the first, shift so they keep their place on the project.
+///
+/// A layer of one clip that fills it follows its clip, as the flat timeline showed it: it moves,
+/// grows and shrinks with it (its keyframes and path shift when the clip starts elsewhere on its
+/// source), a clip cut in pieces makes one layer per piece (the right ones copies with new ids,
+/// the last taking the transition after the layer), and a removed clip removes the layer. A
+/// layer of several clips only grows to hold its clips (no ripple), at the start too (what is
+/// inside keeps its place on the project).
+///
+/// For the fields a clip keeps in both models and the timeline edits (move on its row, trim,
+/// split, freeze, delete, source in). A field the layer model keeps on the layer or the content
+/// (placement, motion, follow, lock, crop, opacity) set by `change` fails the validation of the
+/// layers, never dropped.
 pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnce(&Project, FlatClipKey) -> Result<Project, FlatEditError>) -> Result<LayerProject, EditError> {
-    writable(project, key.layer)?;
+    let place = writable(project, key.layer)?;
     let layer = layer_ref(project, key.layer)?;
     if layer.is_group() {
         return Err(EditError::IsGroup { id: key.layer });
@@ -1008,48 +1035,243 @@ pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnc
     if key.clip >= layer.clips.len() {
         return Err(EditError::ClipNotFound { key });
     }
+    let offset = parent_start(project, place.parent);
+    let row = &tracks_of(project, place.parent)?[place.track];
     let mut temp = clip_project(&project.output, layer);
     (temp.markers, temp.beats, temp.motion_tracks) = (project.markers.clone(), project.beats.clone(), project.motion_tracks.clone());
-    let blocker = next_layer_blocker(project, key.layer, layer)?;
-    if let Some(blocker) = &blocker {
-        temp.tracks[0].clips.push(blocker.clone());
-    }
-    let mut after = change(&temp, flat_key(key.clip)).map_err(clip_error(key.layer))?;
-    let extra = usize::from(blocker.is_some());
-    if after.tracks.len() != 1 || after.tracks[0].clips.len() != layer.clips.len() + extra {
-        return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of layer {} adds or removes clips", key.clip, key.layer) });
-    }
-    if let Some(blocker) = blocker {
-        if after.tracks[0].clips.pop().as_ref() != Some(&blocker) {
-            return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of layer {} changes the next layer", key.clip, key.layer) });
+    // The clips of the row in project time, each named by its layer and index.
+    let mut clips: Vec<Clip> = Vec::new();
+    let mut own_first = 0;
+    let mut views: Vec<Clip> = Vec::new();
+    for other in &row.layers {
+        if other.id == key.layer {
+            own_first = clips.len();
+            for (index, held) in layer.clips.iter().enumerate() {
+                // As the flat view shows it, so an edit of the place writes onto the layer.
+                let shown = Clip { origin: ClipOrigin(Some((key.layer, index))), follow: None, ..crate::layer::flat_clip_of_layer(layer, held, offset) };
+                views.push(shown.clone());
+                clips.push(shown);
+            }
+            continue;
+        }
+        let spans: Vec<(Time, Time)> = if other.is_group() || other.clips.is_empty() {
+            vec![(other.start, other.duration)]
+        } else {
+            other.clips.iter().map(|held| (other.start.saturating_add(held.clip.start), held.clip.duration)).collect()
+        };
+        for (index, (start, duration)) in spans.into_iter().enumerate() {
+            clips.push(Clip { origin: ClipOrigin(Some((other.id, index))), ..bare_clip(layer, start.saturating_add(offset), duration) });
         }
     }
-    let contents = layer.clips.iter().map(|held| held.content.clone()).collect();
+    let blockers: Vec<Clip> = clips.iter().filter(|clip| clip.origin.0.is_some_and(|(id, _)| id != key.layer)).cloned().collect();
+    // The transitions of the layer, then those joining it to the layer before or after it.
+    let mut transitions: Vec<crate::project::Transition> = layer.transitions.iter().map(|tr| crate::project::Transition { after_clip: tr.after_clip + own_first, ..tr.clone() }).collect();
+    let position = place.index;
+    for tr in &row.transitions {
+        let Some(left) = row.layers.iter().position(|other| other.id == tr.after_layer) else { continue };
+        if left + 1 != position && left != position {
+            continue;
+        }
+        let Some(right) = row.layers.get(left + 1) else { continue };
+        let last_of_left = clips.iter().rposition(|clip| clip.origin.0.is_some_and(|(id, _)| id == tr.after_layer));
+        let first_of_right = clips.iter().position(|clip| clip.origin.0.is_some_and(|(id, _)| id == right.id));
+        if let (Some(a), Some(b)) = (last_of_left, first_of_right) {
+            if a + 1 == b {
+                transitions.push(crate::project::Transition { after_clip: a, package: tr.package.clone(), duration: tr.duration, params: tr.params.clone() });
+            }
+        }
+    }
+    transitions.sort_by_key(|tr| tr.after_clip);
+    temp.tracks[0].clips = clips;
+    temp.tracks[0].transitions = transitions;
+    let after = change(&temp, flat_key(own_first + key.clip)).map_err(clip_error(key.layer))?;
+    let [track] = &after.tracks[..] else {
+        return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of layer {} adds or removes tracks", key.clip, key.layer) });
+    };
+    let others: Vec<&Clip> = track.clips.iter().filter(|clip| clip.origin.0.is_some_and(|(id, _)| id != key.layer)).collect();
+    if others.len() != blockers.len() || others.iter().zip(&blockers).any(|(a, b)| **a != *b || a.origin.0 != b.origin.0) {
+        return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of layer {} changes the layers next to it", key.clip, key.layer) });
+    }
+    if let Some(stray) = track.clips.iter().position(|clip| clip.origin.0.is_none()) {
+        return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of layer {} adds clip {stray}, which has no place", key.clip, key.layer) });
+    }
+
+    // The pieces of the layer's clips, in order, with their contents.
+    let mut pieces: Vec<(usize, Clip, ClipContent)> = Vec::new();
+    let mut seen: Vec<usize> = Vec::new();
+    let mut index_of: Vec<Option<usize>> = vec![None; track.clips.len()];
+    for (at, clip) in track.clips.iter().enumerate() {
+        let Some((_, from)) = clip.origin.0.filter(|(id, _)| *id == key.layer) else { continue };
+        let old = &layer.clips[from];
+        let old_start = old.clip.start.saturating_add(layer.start).saturating_add(offset);
+        let mut content = old.content.clone();
+        if seen.contains(&from) || clip.source_in != old.clip.source_in {
+            shift_content(&mut content, old_start.saturating_sub(clip.start));
+        }
+        seen.push(from);
+        index_of[at] = Some(pieces.len());
+        pieces.push((from, Clip { start: clip.start.saturating_sub(offset), origin: ClipOrigin::default(), ..clip.clone() }, content));
+    }
+
     let mut next = project.clone();
     (next.markers, next.beats, next.motion_tracks) = (after.markers.clone(), after.beats.clone(), after.motion_tracks.clone());
-    let target = layer_mut(&mut next, key.layer)?;
-    clips_back(target, after, contents);
-    let end = target.clips.iter().filter_map(|held| held.clip.end()).max().unwrap_or(Time::ZERO);
-    target.duration = target.duration.max(end);
+    if pieces.is_empty() {
+        let next = remove_layer(&next, key.layer)?;
+        return finish(next);
+    }
+    let single = one_filling_clip(layer);
+    // A subtitle cue has no place of its own: the subtitle layer places every cue.
+    let placed = layer.kind != LayerKind::Subtitle;
+    // A layer of one clip keeps its slot on the layer, as the flat view shows it on the clip.
+    let slot_on_layer = placed && layer.clips.len() == 1;
+    let mut follows: Vec<(LayerId, Option<crate::tracking::Follow>)> = Vec::new();
+    // The layer each piece goes to, and the layers made.
+    let mut made: Vec<Layer> = Vec::new();
+    let mut piece_layer: Vec<LayerId> = Vec::new();
+    if single {
+        let mut next_id = next.max_layer_id() + 1;
+        for (n, (from, clip, content)) in pieces.iter().enumerate() {
+            let mut piece = layer.clone();
+            if n > 0 {
+                piece.id = LayerId(next_id);
+                next_id += 1;
+            }
+            let delta = layer.start.saturating_sub(clip.start);
+            if n > 0 || clip.source_in != layer.clips[0].clip.source_in {
+                shift_motion(&mut piece.motion, delta, clip.duration);
+                shift_effects(&mut piece.effects, delta);
+            }
+            piece.start = clip.start;
+            piece.duration = clip.duration;
+            let mut content = content.clone();
+            if placed {
+                crate::layer_view::write_place(&mut piece, &mut content, &views[*from], &Clip { start: clip.start.saturating_add(offset), ..clip.clone() }, &mut follows);
+            }
+            let mut inner = placeless(clip, Time::ZERO);
+            piece.slot = if n == 0 && slot_on_layer { inner.slot.take() } else { None };
+            inner.slot = inner.slot.filter(|_| !slot_on_layer);
+            piece.clips = vec![LayerClip { clip: inner, content }];
+            piece.transitions.clear();
+            piece_layer.push(piece.id);
+            made.push(piece);
+        }
+    } else {
+        let mut grown = layer.clone();
+        let low = pieces.iter().map(|(_, clip, _)| clip.start).min().unwrap_or(grown.start);
+        if low < grown.start {
+            let delta = grown.start.saturating_sub(low);
+            shift_motion(&mut grown.motion, delta, grown.duration);
+            shift_effects(&mut grown.effects, delta);
+            grown.duration = grown.duration.saturating_add(delta);
+            grown.start = low;
+        }
+        let mut held = Vec::new();
+        for (from, clip, content) in &pieces {
+            let mut content = content.clone();
+            if placed {
+                crate::layer_view::write_place(&mut grown, &mut content, &views[*from], &Clip { start: clip.start.saturating_add(offset), ..clip.clone() }, &mut follows);
+            }
+            let mut inner = placeless(clip, clip.start.saturating_sub(grown.start));
+            if slot_on_layer && pieces.len() == 1 {
+                grown.slot = inner.slot.take();
+            }
+            held.push(LayerClip { clip: inner, content });
+        }
+        grown.clips = held;
+        let end = grown.clips.iter().filter_map(|held| held.clip.end()).max().unwrap_or(Time::ZERO);
+        grown.duration = grown.duration.max(end);
+        // Transitions between two clips of the layer.
+        grown.transitions = track
+            .transitions
+            .iter()
+            .filter_map(|tr| {
+                let (a, b) = (index_of.get(tr.after_clip).copied().flatten()?, index_of.get(tr.after_clip + 1).copied().flatten()?);
+                (b == a + 1).then(|| crate::project::Transition { after_clip: a, ..tr.clone() })
+            })
+            .collect();
+        piece_layer = vec![grown.id; pieces.len()];
+        made.push(grown);
+    }
+    for (id, follow) in follows {
+        if follow.is_some() {
+            return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of layer {} sets a follow, which goes on the layer", key.clip, key.layer) });
+        }
+        if let Some(piece) = made.iter_mut().find(|piece| piece.id == id) {
+            piece.motion.follow = None;
+        }
+    }
+    let row = &mut tracks_mut(&mut next, place.parent)?[place.track];
+    row.layers.retain(|other| other.id != key.layer);
+    for piece in made {
+        insert_layer(row, piece, place.parent, place.track)?;
+    }
+    // Which layer each clip of the flat row ends in.
+    let owners: Vec<Option<LayerId>> = track.clips.iter().enumerate().map(|(at, clip)| match index_of[at] {
+        Some(piece) => Some(piece_layer[piece]),
+        None => clip.origin.0.map(|(id, _)| id),
+    }).collect();
+    let ids: Vec<LayerId> = piece_layer.iter().copied().fold(Vec::new(), |mut ids, id| {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+        ids
+    });
+    rejoin_with(&mut next, place.parent, place.track, &ids, key.layer, track, &owners)?;
     finish(next)
 }
 
-/// The room [`change_clip_flat`] leaves a clip of `layer`: a clip of one tick (a copy of the
-/// layer's last clip) at the first clip of the next layer of its track, in project time; `None`
-/// when no layer follows.
-fn next_layer_blocker(project: &LayerProject, id: LayerId, layer: &Layer) -> Result<Option<Clip>, EditError> {
-    let place = layer_place(project, id).ok_or(EditError::LayerNotFound { id })?;
-    let Some(following) = tracks_of(project, place.parent)?[place.track].layers.get(place.index + 1) else {
-        return Ok(None);
-    };
-    let Some(last) = layer.clips.last() else {
-        return Ok(None);
-    };
-    let first = following.clips.first().map_or(Time::ZERO, |held| held.clip.start);
-    // A bare clip of the same source (text, censor) as the last one, so the track still takes it.
-    let mut blocker = crate::edit::text_clip(following.start.saturating_add(first), Time::from_ticks(1), crate::TextContent::new(" ", 40.0));
-    (blocker.source, blocker.text, blocker.censor) = (last.clip.source.clone(), last.clip.text.clone(), last.clip.censor.clone());
-    Ok(Some(blocker))
+/// Puts back the transitions between layers of track `track` of `parent` that touch layer `old`
+/// (now the layers `ids`): those of the flat row `flat` joining clips of two layers, whose owners
+/// are `owners`. The other transitions of the track stay.
+fn rejoin_with(project: &mut LayerProject, parent: Option<LayerId>, track: usize, ids: &[LayerId], old: LayerId, flat: &FlatTrack, owners: &[Option<LayerId>]) -> Result<(), EditError> {
+    let row = tracks_mut(project, parent)?.get_mut(track).ok_or(EditError::TrackNotFound { parent, track })?;
+    let touched: Vec<LayerId> = ids.iter().copied().chain([old]).collect();
+    // A transition touching the layer was in the flat row; drop those and add the row's back.
+    let order: Vec<LayerId> = row.layers.iter().map(|layer| layer.id).collect();
+    row.transitions.retain(|tr| {
+        let left = tr.after_layer;
+        let right = order.iter().position(|id| *id == left).and_then(|at| order.get(at + 1)).copied();
+        !touched.contains(&left) && right.is_none_or(|right| !touched.contains(&right))
+    });
+    for tr in &flat.transitions {
+        let (Some(Some(a)), Some(Some(b))) = (owners.get(tr.after_clip), owners.get(tr.after_clip + 1)) else { continue };
+        if a == b || !(touched.contains(a) || touched.contains(b)) {
+            continue;
+        }
+        if !row.transitions.iter().any(|kept| kept.after_layer == *a) {
+            row.transitions.push(LayerTransition { after_layer: *a, package: tr.package.clone(), duration: tr.duration, params: tr.params.clone() });
+        }
+    }
+    let order: Vec<LayerId> = row.layers.iter().map(|layer| layer.id).collect();
+    row.transitions.sort_by_key(|tr| order.iter().position(|id| *id == tr.after_layer));
+    Ok(())
+}
+
+/// `clip` of the flat view as a clip of a layer starting at `start` in it: its place (placement,
+/// crop, motion, follow, lock) is on the layer and the content.
+fn placeless(clip: &Clip, start: Time) -> Clip {
+    Clip { start, placement: None, crop: None, follow: None, lock: None, motion: Default::default(), origin: ClipOrigin::default(), ..clip.clone() }
+}
+
+/// Where the timeline of `parent` starts on the project: the starts of the groups around it.
+fn parent_start(project: &LayerProject, mut parent: Option<LayerId>) -> Time {
+    let mut start = Time::ZERO;
+    while let Some(group) = parent {
+        let Some(layer) = find_layer(project, group) else { break };
+        start = start.saturating_add(layer.start);
+        parent = layer_place(project, group).and_then(|place| place.parent);
+    }
+    start
+}
+
+/// A bare clip of `layer`'s kind (the source, text and censor of its last clip, so a flat track
+/// of its clips still takes it) at `start` for `duration`, standing for a clip of another layer.
+fn bare_clip(layer: &Layer, start: Time, duration: Time) -> Clip {
+    let mut clip = crate::edit::text_clip(start, duration, crate::TextContent::new(" ", 40.0));
+    if let Some(last) = layer.clips.last() {
+        (clip.source, clip.text, clip.censor) = (last.clip.source.clone(), last.clip.text.clone(), last.clip.censor.clone());
+    }
+    clip
 }
 
 /// [`change_clip_flat`] for clip `key` of a sound track: the track is laid on a one-track flat

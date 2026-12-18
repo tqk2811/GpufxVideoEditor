@@ -8,7 +8,7 @@ use crate::i18n::Message;
 use crate::timeline::layers::{apply_layer_command, layer_blocks, layer_drag_command, layer_snap_points, rows, LayerBlock, LayerCommand, LayerDrag, LayerZone};
 use crate::timeline::snap::snap_tolerance;
 use crate::timeline::view::Row;
-use engine::layer::LayerId;
+use engine::layer::{LayerId, LayerProject};
 use engine::layer_edit;
 use engine::Time;
 
@@ -90,27 +90,24 @@ impl EditorState {
             // The flat command says why it cannot land.
             return false;
         };
-        let held = old.clips[index].clone();
-        let mut clip = held.clip.clone();
-        clip.start = span.start.saturating_sub(crate::timeline::layers::parent_start(self.history.layers(), parent));
-        let mut motion = old.motion.clone();
-        motion.keyframes.clear();
-        (motion.path, motion.follow, motion.lock) = (None, None, None);
+        let start = span.start.saturating_sub(crate::timeline::layers::parent_start(self.history.layers(), parent));
         let mut moved = None;
         let done = self.run_layers(|layers| {
-            let next = layer_edit::remove_clip(layers, layer_edit::ClipKey { layer: id, clip: index })?;
-            let (next, new_id) = layer_edit::add_clip_layer(&next, old.kind, parent, target, clip, None)?;
-            let next = layer_edit::set_layer_frame(&next, new_id, old.frame.clone())?;
-            let next = layer_edit::set_layer_motion(&next, new_id, motion)?;
+            let (next, new_id) = clip_to_own_layer(layers, id, index, parent, target, start)?;
             moved = Some(new_id);
-            layer_edit::set_clip_content(&next, layer_edit::ClipKey { layer: new_id, clip: 0 }, held.content.clone())
+            Ok(next)
         });
         // The view is rebuilt after the edit, so its track indexes may have moved: select the
         // clip by its new layer.
         if let Some(new_id) = moved.filter(|_| done) {
-            self.selection = self.project().tracks.iter().enumerate().find_map(|(track, row)| row.clips.iter().position(|clip| clip.origin.0 == Some((new_id, 0))).map(|clip| engine::ClipKey { track, clip }));
+            self.select_first_clip_of(new_id);
         }
         true
+    }
+
+    /// Selects the first clip of layer `id` in the view.
+    pub(super) fn select_first_clip_of(&mut self, id: LayerId) {
+        self.selection = self.project().tracks.iter().enumerate().find_map(|(track, row)| row.clips.iter().position(|clip| clip.origin.0 == Some((id, 0))).map(|clip| engine::ClipKey { track, clip }));
     }
 
     /// Drops the selected layers the project no longer has.
@@ -231,6 +228,27 @@ impl EditorState {
         }
         true
     }
+}
+
+/// Takes clip `index` out of layer `id` (of several clips) into a layer of its own on track
+/// `target` of `parent` at `start` (a time of that parent): the new layer takes the frame and the
+/// still motion of the old one (its keyframes, path, follow and lock stay behind) and the clip
+/// keeps its content. Returns the project and the new layer.
+pub(crate) fn clip_to_own_layer(layers: &LayerProject, id: LayerId, index: usize, parent: Option<LayerId>, target: usize, start: Time) -> Result<(LayerProject, LayerId), layer_edit::EditError> {
+    let old = layer_edit::find_layer(layers, id).ok_or(layer_edit::EditError::LayerNotFound { id })?;
+    let held = old.clips.get(index).ok_or(layer_edit::EditError::ClipNotFound { key: layer_edit::ClipKey { layer: id, clip: index } })?.clone();
+    let mut clip = held.clip.clone();
+    clip.start = start;
+    let mut motion = old.motion.clone();
+    motion.keyframes.clear();
+    (motion.path, motion.follow, motion.lock) = (None, None, None);
+    let (kind, frame) = (old.kind, old.frame.clone());
+    let next = layer_edit::remove_clip(layers, layer_edit::ClipKey { layer: id, clip: index })?;
+    let (next, new_id) = layer_edit::add_clip_layer(&next, kind, parent, target, clip, None)?;
+    let next = layer_edit::set_layer_frame(&next, new_id, frame)?;
+    let next = layer_edit::set_layer_motion(&next, new_id, motion)?;
+    let next = layer_edit::set_clip_content(&next, layer_edit::ClipKey { layer: new_id, clip: 0 }, held.content)?;
+    Ok((next, new_id))
 }
 
 #[cfg(test)]

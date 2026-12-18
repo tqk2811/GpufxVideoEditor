@@ -81,6 +81,12 @@ impl EditorState {
         self.layer_of(key).map(|(layer, clip)| edit::ClipKey { layer, clip })
     }
 
+    /// A refusal of an edit of clip `key` of the view on a locked row, named by that row as the
+    /// flat timeline named it (a layer edit names the track of the layer).
+    fn locked_row(&self, key: ClipKey) -> Option<engine::EditError> {
+        self.is_track_locked(key.track).then_some(engine::EditError::TrackLocked { track: key.track })
+    }
+
     /// The command that runs `change`, a flat edit of one clip, straight on the layer project for
     /// clip `key` of the view: on the clips of its layer ([`edit::change_clip_flat`]), or on its
     /// sound track ([`edit::change_audio_clip_flat`]). `None` when the view has no such clip.
@@ -107,6 +113,10 @@ impl EditorState {
     where
         F: FnOnce(&engine::Project, ClipKey) -> Result<engine::Project, engine::EditError>,
     {
+        if let Some(error) = self.locked_row(key) {
+            self.refuse(&error);
+            return false;
+        }
         match self.clip_command(key, change) {
             Some(command) => self.run_layers(command),
             None => {
@@ -121,6 +131,10 @@ impl EditorState {
     where
         F: FnOnce(&engine::Project, ClipKey) -> Result<engine::Project, engine::EditError>,
     {
+        if let Some(error) = self.locked_row(key) {
+            self.refuse(&error);
+            return;
+        }
         match self.clip_command(key, change) {
             Some(command) => self.live_layers(command),
             None => self.refuse(&engine::EditError::ClipNotFound { key }),
@@ -132,8 +146,61 @@ impl EditorState {
     where
         F: FnOnce(&engine::Project, ClipKey) -> Result<engine::Project, engine::EditError>,
     {
+        if let Some(error) = self.locked_row(key) {
+            return Err(error);
+        }
         let command = self.clip_command(key, change).ok_or(engine::EditError::ClipNotFound { key })?;
         self.apply_agent_layers(command)
+    }
+
+    /// The command that runs a timeline command of clip `key` of the view on the layer project. On
+    /// its own row it runs on the clips of its layer or sound track ([`Self::clip_command`]): a
+    /// layer of one clip that fills it follows its clip. A move to another row lands at `landing`,
+    /// where the flat timeline puts it: a layer of one clip moves there whole
+    /// ([`edit::move_layer_to`]), a clip of a layer of several clips leaves it for a layer of its
+    /// own there ([`crate::editor::timeline_layers::clip_to_own_layer`]), a sound clip goes to that sound
+    /// track.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn timeline_command(&self, command: crate::timeline::drag::EditCommand, landing: Option<crate::timeline::drag::ClipSpan>) -> Result<Box<dyn FnOnce(&LayerProject) -> Result<LayerProject, LayerError>>, engine::EditError> {
+        let key = command.key();
+        let view = self.project();
+        if let Some(error) = self.locked_row(key) {
+            return Err(error);
+        }
+        let crate::timeline::drag::EditCommand::Move { track, .. } = command else {
+            return self.clip_command(key, move |project, key| command.for_clip(key).apply(project)).map(|command| Box::new(command) as Box<_>).ok_or(engine::EditError::ClipNotFound { key });
+        };
+        if track == key.track {
+            return self.clip_command(key, move |project, key| command.for_clip(key).apply(project)).map(|command| Box::new(command) as Box<_>).ok_or(engine::EditError::ClipNotFound { key });
+        }
+        // The flat command says why a move cannot land.
+        let Some(span) = landing else {
+            return Err(command.apply(view).err().unwrap_or(engine::EditError::ClipNotFound { key }));
+        };
+        let row = view.tracks.get(key.track).ok_or(engine::EditError::TrackNotFound { track: key.track })?;
+        let clip = row.clips.get(key.clip).ok_or(engine::EditError::ClipNotFound { key })?;
+        let target = view.tracks.get(track).ok_or(engine::EditError::TrackNotFound { track })?.origin.0;
+        match (row.origin.0, clip.origin.0, target) {
+            (Some(engine::TrackRef::Audio(from)), None, Some(engine::TrackRef::Audio(to))) => {
+                let moved = engine::Clip { start: span.start, origin: Default::default(), ..clip.clone() };
+                Ok(Box::new(move |layers: &LayerProject| {
+                    let next = edit::remove_audio_clip(layers, edit::AudioClipKey { track: from, clip: key.clip })?;
+                    edit::add_audio_clip(&next, to, moved)
+                }))
+            }
+            (_, Some((id, index)), Some(engine::TrackRef::Picture { parent, index: to })) => {
+                let layers = self.history.layers();
+                let layer = edit::find_layer(layers, id).ok_or(engine::EditError::ClipNotFound { key })?;
+                let start = span.start.saturating_sub(crate::timeline::layers::parent_start(layers, parent));
+                if layer.clips.len() != 1 {
+                    return Ok(Box::new(move |layers: &LayerProject| crate::editor::timeline_layers::clip_to_own_layer(layers, id, index, parent, to, start).map(|(next, _)| next)));
+                }
+                // The layer keeps where its clip sits in it.
+                let start = start.saturating_sub(layer.clips[0].clip.start);
+                Ok(Box::new(move |layers: &LayerProject| edit::move_layer_to(layers, id, parent, to, start)))
+            }
+            _ => Err(engine::EditError::TrackKindMismatch { from: row.kind, to: view.tracks[track].kind }),
+        }
     }
 
     /// The shortcut of a clip to the Layer tab of the layer holding it.
@@ -920,6 +987,41 @@ mod tests {
         assert_eq!(edit::find_layer(state.layers(), id).unwrap().clips[0].clip.gain_db, -3.0, "the effect was one step");
         state.undo();
         assert_eq!(edit::find_layer(state.layers(), id).unwrap().clips[0].clip.gain_db, 0.0, "the drag was one step");
+    }
+
+    /// The timeline edits of a clip (drag, trim, split, delete) run on its layer, not through the
+    /// flat view: what the view leaves out (a skew) stays on every layer they make, and each is
+    /// one undo step.
+    #[test]
+    fn timeline_edits_of_a_clip_run_on_its_layer() {
+        let (state, id) = state();
+        let mut motion = edit::find_layer(state.layers(), id).unwrap().motion.clone();
+        motion.skew_x = 12.0;
+        let p = edit::set_layer_motion(state.layers(), id, motion).unwrap();
+        let mut state = EditorState::default();
+        state.history = crate::layer_doc::DocHistory::from_layers(p, 10);
+        let s = |n: i64| Time::from_ticks(n * engine::TICKS_PER_SECOND);
+        let row = state.project().tracks.iter().position(|t| !t.clips.is_empty()).unwrap();
+        let key = ClipKey { track: row, clip: 0 };
+        state.finish_drag(crate::timeline::drag::EditCommand::Move { key, track: row, desired_start: s(3) });
+        let moved = edit::find_layer(state.layers(), id).unwrap();
+        assert_eq!((moved.start, moved.motion.skew_x), (s(3), 12.0), "the layer moves with its clip and keeps its skew");
+        state.finish_drag(crate::timeline::drag::EditCommand::TrimEnd { key, new_end: s(6) });
+        assert_eq!(edit::find_layer(state.layers(), id).unwrap().duration, s(3));
+        state.playhead = s(4);
+        state.select(Some(key));
+        state.split_selected();
+        let layers: Vec<&engine::layer::Layer> = state.layers().tracks[0].layers.iter().collect();
+        assert_eq!(layers.len(), 2, "the cut makes a layer");
+        assert!(layers.iter().all(|layer| layer.motion.skew_x == 12.0), "both keep the skew");
+        state.select(Some(ClipKey { track: row, clip: 1 }));
+        state.delete_selected();
+        assert_eq!(state.layers().tracks[0].layers.len(), 1, "deleting the clip deletes its layer");
+        state.undo();
+        state.undo();
+        assert_eq!(state.layers().tracks[0].layers.len(), 1, "the cut was one step");
+        state.undo();
+        assert_eq!(edit::find_layer(state.layers(), id).unwrap().duration, s(4), "the trim was one step");
     }
 
     #[test]

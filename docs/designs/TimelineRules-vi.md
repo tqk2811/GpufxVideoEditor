@@ -17,7 +17,7 @@ Trạng thái: giai đoạn 8. Mỗi hàng vẫn là một track của khung nh�
 ## Thả media và kéo clip
 
 - Thả media vào thân một khối layer (không phải nhóm) trên hàng hình: clip vào chính layer đó, đặt ở chỗ trống gần nhất của hàng, layer dài ra nếu cần (`add_clip`); thả lên chỗ trống của hàng hoặc dưới các hàng thì tạo layer mới như cũ. Một bước undo; layer từ chối (track khoá, sai kiểu nguồn…) thì báo lý do ([editor_layers.rs:57](../../crates/gpufx-editor/src/editor_layers.rs#L57)) (spec, mục "Thả media").
-- Kéo clip của layer nhiều clip sang hàng hình khác: clip rời layer cũ thành layer riêng ở hàng đích (`remove_clip` + `add_clip_layer`), mang khung và chuyển động tĩnh của layer cũ (keyframe, path, follow, lock ở lại), giữ nội dung clip. Các kéo/trim khác vẫn đi qua khung nhìn phẳng (`apply_flat`) ([editor_layers.rs:78](../../crates/gpufx-editor/src/editor_layers.rs#L78)). (tạm, chờ user duyệt)
+- Kéo clip của layer nhiều clip sang hàng hình khác: clip rời layer cũ thành layer riêng ở hàng đích (`remove_clip` + `add_clip_layer`), mang khung và chuyển động tĩnh của layer cũ (keyframe, path, follow, lock ở lại), giữ nội dung clip. Các kéo/trim/tách/đóng băng/xoá clip khác chạy thẳng trên layer (`timeline_command`, `change_clip_flat`, xem `LayerRules-vi.md` giai đoạn 9), không qua `apply_flat` ([editor_layers.rs:78](../../crates/gpufx-editor/src/editor_layers.rs#L78), [layers.rs:147](../../crates/gpufx-editor/src/editor/layers.rs#L147)). (tạm, chờ user duyệt)
 
 ## Nhóm
 

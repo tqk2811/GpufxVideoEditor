@@ -413,7 +413,7 @@ fn shift_content(content: &mut crate::layer::ClipContent, delta: Time) {
 /// Writes the change of the place of a clip in the view (`before` to `after`) onto its layer and
 /// content: only what changed, so what the view leaves out (skew, anchor, the frame equations of
 /// a path, frame aspect...) stays. The inverse of how [`LayerProject::flat_view`] shows them.
-fn write_place(layer: &mut Layer, content: &mut crate::layer::ClipContent, before: &Clip, after: &Clip, follows: &mut Vec<(LayerId, Option<crate::tracking::Follow>)>) {
+pub(crate) fn write_place(layer: &mut Layer, content: &mut crate::layer::ClipContent, before: &Clip, after: &Clip, follows: &mut Vec<(LayerId, Option<crate::tracking::Follow>)>) {
     let motion = &mut layer.motion;
     let frame_width = layer.frame.width.max(f64::MIN_POSITIVE);
     let width = after.placement.map_or(frame_width * motion.scale, |placement| placement.width);

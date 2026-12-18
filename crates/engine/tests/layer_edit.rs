@@ -567,3 +567,67 @@ fn arranging_layers_on_beats_drops_their_transitions() {
     assert_eq!((layer(&arranged, first).start, layer(&arranged, first).duration), (t(2 * S), t(2 * S)));
     assert_eq!((layer(&arranged, second).start, layer(&arranged, second).duration), (t(4 * S), t(2 * S)));
 }
+
+/// The timeline edits of a clip run on its layer (phase 9): a layer of one clip that fills it
+/// follows its clip. A move keeps its keyframes on the layer, a start trim shifts them so they keep
+/// their place on the project, a cut makes a second layer that takes the transition after the
+/// first, and deleting the clip deletes the layer with its transitions.
+#[test]
+fn a_layer_of_one_clip_follows_the_timeline_edits_of_its_clip() {
+    let (project, first) = one_video();
+    let (project, second) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("b.mp4", 5 * S, 0, 3 * S), None).unwrap();
+    let mut project = edit::set_layer_keyframe(&project, first, LayerProperty::X, t(2 * S), 0.25, None).unwrap();
+    project.tracks[0].transitions.push(LayerTransition { after_layer: first, package: "fade".into(), duration: t(S / 2), params: Default::default() });
+    let target = ClipKey { layer: first, clip: 0 };
+
+    let trimmed = edit::change_clip_flat(&project, target, |p, k| engine::trim_start(p, k, t(2 * S))).expect("a start trim");
+    let trimmed_layer = layer(&trimmed, first);
+    assert_eq!((trimmed_layer.start, trimmed_layer.duration), (t(2 * S), t(3 * S)), "the layer follows its clip");
+    assert_eq!(trimmed_layer.motion.keyframes[&LayerProperty::X][0].at, t(S), "the keyframe keeps its place on the project");
+    assert_eq!(trimmed_layer.clips[0].clip.source_in, t(3 * S));
+    assert_eq!(trimmed.tracks[0].transitions.len(), 1, "the transition after it stays");
+
+    let cut = edit::change_clip_flat(&project, target, |p, k| engine::split_clip(p, k, t(3 * S))).expect("a cut");
+    assert_eq!(cut.tracks[0].layers.len(), 3, "the cut makes a layer");
+    let right = cut.tracks[0].layers[1].clone();
+    assert_ne!(right.id, first);
+    assert_eq!((right.start, right.duration, right.clips[0].clip.start), (t(3 * S), t(2 * S), Time::ZERO));
+    assert_eq!(right.motion.keyframes[&LayerProperty::X][0].at, Time::ZERO, "the right part's keyframe keeps its place");
+    assert_eq!(cut.tracks[0].transitions.iter().map(|tr| tr.after_layer).collect::<Vec<_>>(), vec![right.id], "the right part takes the transition after the layer");
+
+    let deleted = edit::change_clip_flat(&project, ClipKey { layer: second, clip: 0 }, engine::delete_clip).expect("a delete");
+    assert!(edit::find_layer(&deleted, second).is_none(), "deleting its clip deletes the layer");
+    assert!(deleted.tracks[0].transitions.is_empty(), "with its transitions");
+}
+
+/// A clip of a layer of several clips moved on its row stays in its layer, which grows to hold it
+/// (at the start, what is inside keeps its place on the project); the next layer on the row gives
+/// the room the flat timeline gave; a cut keeps both pieces in the layer with the content.
+#[test]
+fn a_clip_of_a_layer_of_several_clips_moves_and_cuts_within_its_layer() {
+    let (project, id) = one_video();
+    let project = edit::add_clip(&project, id, clip("a.mp4", 4 * S, 0, S)).unwrap();
+    let (project, _next) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("b.mp4", 7 * S, 0, S), None).unwrap();
+    let project = edit::set_layer_keyframe(&project, id, LayerProperty::X, t(S), 0.25, None).unwrap();
+    let mut content = layer(&project, id).clips[1].content.clone();
+    content.zoom = 2.0;
+    let project = edit::set_clip_content(&project, ClipKey { layer: id, clip: 1 }, content).unwrap();
+    let second = ClipKey { layer: id, clip: 1 };
+
+    // The second clip (project 5 s..6 s) to 0 s: before the layer, which now starts there.
+    let moved = edit::change_clip_flat(&project, second, |p, k| engine::move_clip(p, k, k.track, Time::ZERO)).expect("a move");
+    let grown = layer(&moved, id);
+    assert_eq!((grown.start, grown.duration), (Time::ZERO, t(6 * S)));
+    assert_eq!(grown.clips.iter().map(|held| (held.clip.start, held.content.zoom)).collect::<Vec<_>>(), vec![(Time::ZERO, 2.0), (t(S), 1.0)], "the clips in order, each with its content");
+    assert_eq!(grown.motion.keyframes[&LayerProperty::X][0].at, t(2 * S), "the keyframe keeps its place on the project");
+
+    // Past the next layer (7 s..8 s): the flat timeline puts the clip after it, but its layer
+    // would then hold the next layer's time, so the move is refused.
+    let past = edit::change_clip_flat(&project, second, |p, k| engine::move_clip(p, k, k.track, t(7 * S + 2 * S / 5)));
+    assert!(matches!(past, Err(EditError::Overlap { .. })), "{past:?}");
+
+    let cut = edit::change_clip_flat(&project, second, |p, k| engine::split_clip(p, k, t(11 * S / 2))).expect("a cut");
+    let pieces = &layer(&cut, id).clips;
+    assert_eq!(pieces.len(), 3);
+    assert_eq!((pieces[2].clip.start, pieces[2].content.zoom), (t(9 * S / 2), 2.0), "the right piece keeps the content");
+}

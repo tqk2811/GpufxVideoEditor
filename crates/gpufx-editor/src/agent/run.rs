@@ -829,23 +829,26 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         AgentEdit::ClipMove { clip, track, start } => {
             let track = track.flat();
             let landing = landing_start(state.project(), clip, track, start);
-            state.apply_agent_command(|project| engine::move_clip(project, clip.into(), track, start)).map_err(refused)?;
+            let command = crate::timeline::drag::EditCommand::Move { key: clip.into(), track, desired_start: start };
+            let span = landing.map(|start| crate::timeline::drag::ClipSpan { track, start, end: start });
+            let command = state.timeline_command(command, span).map_err(refused)?;
+            state.apply_agent_layers(command).map_err(refused)?;
             result.insert("clip".to_owned(), clip_json(landing.and_then(|start| clip_at(state.project(), track, start))));
         }
         AgentEdit::ClipTrimStart { clip, start } => {
-            state.apply_agent_command(|project| engine::trim_start(project, clip.into(), start)).map_err(refused)?;
+            state.apply_agent_clip(clip.into(), |project, key| engine::trim_start(project, key, start)).map_err(refused)?;
             // A trim keeps the order of the clips, and at another speed lands near `start`.
             result.insert("clip".to_owned(), json!(clip));
         }
         AgentEdit::ClipTrimEnd { clip, end } => {
-            state.apply_agent_command(|project| engine::trim_end(project, clip.into(), end)).map_err(refused)?;
+            state.apply_agent_clip(clip.into(), |project, key| engine::trim_end(project, key, end)).map_err(refused)?;
             result.insert("clip".to_owned(), json!(clip));
         }
         AgentEdit::ClipSplit { clip, at } => {
-            state.apply_agent_command(|project| engine::split_clip(project, clip.into(), at)).map_err(refused)?;
+            state.apply_agent_clip(clip.into(), |project, key| engine::split_clip(project, key, at)).map_err(refused)?;
             result.insert("clip".to_owned(), json!(ClipRef::Flat { track: clip.track(), clip: clip.clip() + 1 }));
         }
-        AgentEdit::ClipDelete { clip } => state.apply_agent_command(|project| engine::delete_clip(project, clip.into())).map_err(refused)?,
+        AgentEdit::ClipDelete { clip } => state.apply_agent_clip(clip.into(), |project, key| engine::delete_clip(project, key)).map_err(refused)?,
         AgentEdit::SubtitleImport { path, content, style_id } => {
             let srt = match (path, content) {
                 (Some(path), None) => read_subtitle_file(&path).map_err(|reason| AgentError::new("invalid_path", format!("{}: {reason}", path.display())))?,
@@ -1080,7 +1083,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             state.apply_agent_clip(clip.into(), |project, key| engine::set_speed_ramp(project, key, ramp.clone())).map_err(refused)?;
         }
         AgentEdit::ClipFreezeFrame { clip, at, length } => {
-            state.apply_agent_command(|project| engine::freeze_frame(project, clip.into(), at, length.unwrap_or(engine::FREEZE_FRAME_LENGTH))).map_err(refused)?;
+            state.apply_agent_clip(clip.into(), |project, key| engine::freeze_frame(project, key, at, length.unwrap_or(engine::FREEZE_FRAME_LENGTH))).map_err(refused)?;
         }
         AgentEdit::ClipSetGain { clip, gain_db } => state.apply_agent_clip(clip.into(), |project, key| engine::set_gain(project, key, gain_db)).map_err(refused)?,
         AgentEdit::ClipSetMuted { clip, muted } => state.apply_agent_clip(clip.into(), |project, key| engine::set_muted(project, key, muted)).map_err(refused)?,
@@ -1324,8 +1327,8 @@ fn scenes_detect<H: AgentHost>(host: &mut H, expected: u64, clip: ClipRef, marke
                     state.apply_agent_command(|project| times.iter().try_fold(project.clone(), |next, &at| engine::add_marker(&next, engine::Marker::at(at)))).map_err(|error| AgentError::from_edit(&error))?;
                 } else {
                     state
-                        .apply_agent_command(|project| {
-                            engine::split_clip_at_times(project, clip.into(), &times).map(|(next, made)| {
+                        .apply_agent_clip(clip.into(), |project, key| {
+                            engine::split_clip_at_times(project, key, &times).map(|(next, made)| {
                                 count = made;
                                 next
                             })

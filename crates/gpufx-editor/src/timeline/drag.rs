@@ -129,6 +129,16 @@ impl EditCommand {
         }
     }
 
+    /// This command for clip `key` of another project (the clips of one layer on a flat row, see
+    /// `engine::layer_edit::change_clip_flat`); a move stays on the row of `key`.
+    pub fn for_clip(&self, key: ClipKey) -> EditCommand {
+        match *self {
+            EditCommand::Move { desired_start, .. } => EditCommand::Move { key, track: key.track, desired_start },
+            EditCommand::TrimStart { new_start, .. } => EditCommand::TrimStart { key, new_start },
+            EditCommand::TrimEnd { new_end, .. } => EditCommand::TrimEnd { key, new_end },
+        }
+    }
+
     pub fn key(&self) -> ClipKey {
         match *self {
             EditCommand::Move { key, .. } | EditCommand::TrimStart { key, .. } | EditCommand::TrimEnd { key, .. } => key,

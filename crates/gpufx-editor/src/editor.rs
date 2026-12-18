@@ -31,7 +31,7 @@ use crate::text_clip::{default_text, natural_placement, rescaled_placement};
 use crate::beats::{BeatDetector, BeatStatus};
 use engine::{
     keyframe_neighbors, keyframe_tolerance, nearest_keyframe_inside, sample_keyframes, Keyframe, remove_keyframe, set_effect_params_at, set_keyframe, set_motion_value, ClipPlacement, ClipProperty, Easing, KeyframeTarget, PlacedRect,
-    add_clip, add_effect, add_track, remove_track, add_transition_report, audio_sample_count, clip_at, delete_clip, move_clip, nearest_free_start, remove_effect, remove_transition, set_effect_params, set_fades, set_gain, set_frame_rate, set_muted, set_output_size, set_placement, set_speed,
+    add_clip, add_effect, add_track, remove_track, add_transition_report, audio_sample_count, clip_at, delete_clip, nearest_free_start, remove_effect, remove_transition, set_effect_params, set_fades, set_gain, set_frame_rate, set_muted, set_output_size, set_placement, set_speed,
     add_text_clip, set_text, TextContent, set_track_hidden, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, AudioOutput, Clip, ClipKey, EditError, Effect, FrameRate, Output, Project, Time, TrackKind, Transition, SUPPORTED_VERSION,
 };
 use d3d12_backend::{MediaProbe, ProjectPaths};
@@ -1894,7 +1894,14 @@ impl EditorState {
         if self.move_clip_out_of_its_layer(command, landing) {
             return;
         }
-        if self.run(|project| command.apply(project)) {
+        let moved = match self.timeline_command(command, landing) {
+            Ok(command) => self.run_layers(command),
+            Err(error) => {
+                self.refuse(&error);
+                false
+            }
+        };
+        if moved {
             self.selection = landing.and_then(|span| clip_at(self.project(), span.track, span.start));
         }
     }
@@ -1906,7 +1913,7 @@ impl EditorState {
         let command = match field {
             ClipField::SourceIn(seconds) => {
                 if let Some(source_in) = clamp_source_in(self.project(), key, crate::timecode::from_seconds(seconds)) {
-                    self.run(|project| trim_source_in(project, key, source_in));
+                    self.run_clip(key, |project, key| trim_source_in(project, key, source_in));
                 }
                 return;
             }
@@ -2450,7 +2457,7 @@ impl EditorState {
         } else {
             let mut count = 0;
             let key = request.key;
-            if self.run(|project| engine::split_clip_at_times(project, key, &times).map(|(next, made)| {
+            if self.run_clip(key, |project, key| engine::split_clip_at_times(project, key, &times).map(|(next, made)| {
                 count = made;
                 next
             })) {
@@ -2722,7 +2729,7 @@ impl EditorState {
             self.status = Status::Info(Message::NothingAtPlayhead);
             return;
         }
-        if self.run(|project| trim_start(project, key, at)) {
+        if self.run_clip(key, |project, key| trim_start(project, key, at)) {
             // A trim keeps the order of the clips, and at another speed lands near `at`, not on it.
             self.selection = Some(key);
         }
@@ -2736,7 +2743,7 @@ impl EditorState {
             self.status = Status::Info(Message::NothingAtPlayhead);
             return;
         }
-        self.run(|project| trim_end(project, key, at));
+        self.run_clip(key, |project, key| trim_end(project, key, at));
     }
 
     fn playhead_inside(&self, key: ClipKey) -> bool {
@@ -3363,10 +3370,48 @@ impl EditorState {
             }
         }
         self.drag = None;
-        let Some(kind) = self.project().tracks.get(key.track).map(|track| track.kind) else { return };
-        let track = self.project().tracks.len();
-        if self.run(|project| move_clip(&add_track(project, kind)?, key, track, desired_start)) {
-            self.selection = clip_at(self.project(), track, desired_start);
+        let Some(row) = self.project().tracks.get(key.track) else { return };
+        let Some(clip) = row.clips.get(key.clip).cloned() else { return };
+        // On the layers: a new picture track on top for a clip of a layer, a new sound track for a
+        // sound clip; the clip lands where it is free there, so at `desired_start`.
+        match (row.origin.0, clip.origin.0) {
+            (_, Some((id, index))) => {
+                let Some(layer) = engine::layer_edit::find_layer(self.history.layers(), id) else { return };
+                let (single, inner) = (layer.clips.len() == 1, layer.clips[index].clip.start);
+                // The new track shows as the next row, of the kind of the row the clip left.
+                let hint = engine::layer::ViewHint { position: Some(self.project().tracks.len()), kind: Some(row.kind), subtitle: None };
+                let mut moved = None;
+                if self.run_layers(|layers| {
+                    let (mut next, track) = engine::layer_edit::add_track(layers, None)?;
+                    next.tracks[track].view_hint = hint;
+                    if single {
+                        moved = Some(id);
+                        return engine::layer_edit::move_layer_to(&next, id, None, track, desired_start.saturating_sub(inner));
+                    }
+                    let (next, new_id) = crate::editor::timeline_layers::clip_to_own_layer(&next, id, index, None, track, desired_start)?;
+                    moved = Some(new_id);
+                    Ok(next)
+                }) {
+                    if let Some(id) = moved {
+                        self.select_first_clip_of(id);
+                    }
+                }
+            }
+            (Some(engine::TrackRef::Audio(from)), None) => {
+                let moved = Clip { start: desired_start, origin: Default::default(), ..clip };
+                let mut added = None;
+                if self.run_layers(|layers| {
+                    let next = engine::layer_edit::remove_audio_clip(layers, engine::layer_edit::AudioClipKey { track: from, clip: key.clip })?;
+                    let (next, track) = engine::layer_edit::add_audio_track(&next)?;
+                    added = Some(track);
+                    engine::layer_edit::add_audio_clip(&next, track, moved)
+                }) {
+                    // The new sound track is the last row.
+                    let track = self.project().tracks.len().saturating_sub(1);
+                    self.selection = added.and_then(|_| clip_at(self.project(), track, desired_start));
+                }
+            }
+            _ => self.refuse(&EditError::ClipNotFound { key }),
         }
     }
 
@@ -3453,7 +3498,7 @@ impl EditorState {
             return;
         };
         let at = self.playhead;
-        if self.run(|project| split_clip(project, key, at)) {
+        if self.run_clip(key, |project, key| split_clip(project, key, at)) {
             self.selection = Some(ClipKey { track: key.track, clip: key.clip + 1 });
         }
     }
@@ -3464,7 +3509,7 @@ impl EditorState {
         let Some(key) = self.selected_for(ClipAction::Change) else { return };
         let at = self.playhead;
         let starts_there = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).is_some_and(|clip| at <= clip.start);
-        if self.run(|project| engine::freeze_frame(project, key, at, engine::FREEZE_FRAME_LENGTH)) {
+        if self.run_clip(key, |project, key| engine::freeze_frame(project, key, at, engine::FREEZE_FRAME_LENGTH)) {
             self.selection = Some(ClipKey { track: key.track, clip: if starts_there { key.clip } else { key.clip + 1 } });
         }
     }
@@ -3537,7 +3582,7 @@ impl EditorState {
             self.status = Status::Info(Message::SelectClip(ClipAction::Delete));
             return;
         };
-        if self.run(|project| delete_clip(project, key)) {
+        if self.run_clip(key, |project, key| delete_clip(project, key)) {
             self.selection = None;
         }
     }
