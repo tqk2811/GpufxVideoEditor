@@ -74,13 +74,14 @@ Khung chính là layer: hình chữ nhật cắt mọi thứ bên trong. Chỉ c
 
 - **Đặt tay**: `width` (phần chiều rộng của khung cha — khung xuất, hoặc khung nhóm chứa nó) và `aspect` (rộng/cao). Layer mới tạo mặc định bằng đúng khung cha (`width: 1`, `aspect` của khung cha); muốn ô nhỏ thì kéo nhỏ lại. Áp cho video, ảnh, sticker, nhóm, ô collage, ô template.
 - **Tự co theo chữ** (`auto_size: true`, chỉ layer chữ, mặc định bật): kích thước gốc tính từ chữ, font, cỡ chữ cộng lề `padding`. Kéo tay kích thước thì tự tắt `auto_size` và chuyển sang đặt tay. Khi chữ có animation (phình ra, bay ra ngoài hộp tĩnh), khung ôm **hộp lớn nhất của cả animation** để chữ không bị cắt (user chốt 2026-12-12).
+- **Nội dung đẩy khung** (user chốt 2026-12-19): `auto_size` mở rộng thành tuỳ chọn của mọi layer chữ, phụ đề, video, sticker (mặc định bật cho chữ và phụ đề, tắt cho video/ảnh/sticker; censor/adjustment không có; nhóm chưa cho). Khung nở quanh **điểm neo**. Luật chi tiết ở [LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Khung, chuyển động, nội dung".
 - **Zoom của layer áp sau kích thước gốc**: khung và nội dung cùng to/nhỏ theo một tỉ lệ, nên zoom không bao giờ làm khung cắt chữ. Đổi cỡ chữ là sửa nội dung (kích thước gốc tính lại); zoom layer chỉ phóng to khi hiển thị. Chữ được vẽ ở độ phân giải cuối cùng trên khung xuất (zoom 200% thì vẽ cỡ chữ gấp đôi thật), không phóng ảnh chữ nhỏ lên, để không mờ (user chốt 2026-12-12).
 - Layer phụ đề: rộng bằng khung xuất, cao vừa dải chữ ở đáy, không nhảy kích thước theo từng câu (user chốt 2026-12-12).
 - `clip_content: bool` luôn true trong bản đầu (không có tuỳ chọn tắt cắt); giữ ý nghĩa cắt cho rõ ràng.
 
 ### LayerMotion
 
-- Tĩnh: `x`, `y` (tâm khung trong hệ 0..1 của khung cha; `0.5, 0.5` = giữa), `scale`, `rotation` (độ, chiều kim đồng hồ), `skew_x`, `skew_y` (độ kéo xiên khung thành hình bình hành, mặc định 0; user chốt 2026-12-12), `anchor` (điểm xoay trong hệ 0..1 của khung layer, mặc định `0.5, 0.5` = tâm).
+- Tĩnh: `x`, `y` (vị trí **điểm neo** của khung trong hệ 0..1 của khung cha; `0.5, 0.5` = giữa; neo mặc định ở giữa khung nên khi đó là tâm khung, user chốt 2026-12-19), `scale`, `rotation` (độ, chiều kim đồng hồ), `skew_x`, `skew_y` (độ kéo xiên khung thành hình bình hành, mặc định 0; user chốt 2026-12-12), `anchor` (điểm neo trong hệ 0..1 của khung layer, mặc định `0.5, 0.5` = tâm: điểm `x`, `y` đặt, điểm scale/skew/xoay quanh, điểm đứng yên khi nội dung đẩy khung; một điểm neo duy nhất như After Effects, user chọn, user chốt 2026-12-19).
 - `keyframes: BTreeMap<LayerProperty, Vec<Keyframe>>` với `LayerProperty = X | Y | Scale | Rotation | SkewX | SkewY | Opacity`; dùng lại `Keyframe`, `sample_keyframes`, `upsert_keyframe` ([keyframe.rs:66](../../crates/engine/src/keyframe.rs#L66), [keyframe.rs:76](../../crates/engine/src/keyframe.rs#L76), [keyframe.rs:126](../../crates/engine/src/keyframe.rs#L126)). Thời gian keyframe tính từ đầu layer (user chốt 2026-12-12).
 - `path: Option<MotionPath>` ([motion_path.rs:35](../../crates/engine/src/motion_path.rs#L35)): biến `t` là giây từ đầu layer, `d` là `duration` của layer. Path là bộ **phương trình** theo `t`/`d`/`p` (biểu thức `gpufx-expr` như hiện nay) cho cả khung:
   - `x`, `y`: độ dời của khung (phần khung cha, 1 = cả cạnh khung cha), cộng lên vị trí tĩnh/keyframe.
@@ -297,7 +298,7 @@ Các chỗ spec chưa rõ, tìm ra khi khảo sát code trước lúc làm (user
 21. Layer bản đầu chưa có `hidden`/`locked` riêng; dùng track hoặc track con.
 22. Dán thuộc tính: thêm nhóm "Chuyển động layer" (motion, frame, effect layer) dán giữa các layer; nhóm Transform của clip thành `ClipContent`; mục bị bỏ qua thì báo rõ.
 23. Layer chữ `auto_size`: khung theo hộp lớn nhất của mọi clip trong layer, cố định suốt layer.
-24. Phụ đề: khung rộng bằng khung xuất, cao đủ `max_lines`, `y` lấy từ `anchor_y` của style.
+24. Phụ đề: khung rộng bằng khung xuất, cao đủ `max_lines`, `y` lấy từ `anchor_y` của style. Thay bằng (user chốt 2026-12-19): layer phụ đề bật nội dung đẩy khung, khung bọc câu lớn nhất, neo giữa, `y` từ `anchor_y`; câu ngắn nằm trong khung theo điểm neo.
 25. Layer có `opacity` tĩnh; tham số effect của layer có keyframe, thời gian từ đầu layer.
 
 ## Kế hoạch theo giai đoạn
@@ -337,7 +338,7 @@ Render:
 - Thứ tự biến đổi khung: scale, skew, xoay quanh tâm xoay; path cộng/nhân vào giá trị tĩnh ([LayerRules-vi.md:68](../designs/LayerRules-vi.md#L68)). (tạm, chờ user duyệt)
 - Lock trên nhóm bị từ chối (nhóm không có clip để đọc vật thể) ([LayerRules-vi.md:76](../designs/LayerRules-vi.md#L76)). (tạm, chờ user duyệt)
 - Hộp chữ `auto_size` đo theo chiều cao khung cha, font của clip (font gói/tệp tương đối đo bằng font mặc định), animation chỉ tính độ phình; không có hàm đo thì khung bằng khung cha ([LayerRules-vi.md:77](../designs/LayerRules-vi.md#L77)). (tạm, chờ user duyệt)
-- Chữ layer `auto_size`/phụ đề vẽ cỡ tự nhiên, giữa khung; khung phụ đề đặt một lần lúc tạo, đổi style sau đó không đặt lại ([LayerRules-vi.md:78](../designs/LayerRules-vi.md#L78)). (tạm, chờ user duyệt)
+- Đổi điểm neo bù keyframe X/Y theo scale/xoay tĩnh; nội dung đẩy khung của video/sticker không tính `pan` và animation chỉ dời, tỉ lệ nguồn đo bằng `ProjectPaths` của compositor sau cùng; nhóm chưa bật được nội dung đẩy khung; ô "Rộng" của video/sticker đang bật không tắt tuỳ chọn ([LayerRules-vi.md](../designs/LayerRules-vi.md) mục "Khung, chuyển động, nội dung"). (tạm, chờ user duyệt)
 - Khung lật vẽ như gương; khung dẹt không vẽ gì; layer censor/adjustment không nhận transition ([LayerRules-vi.md:85](../designs/LayerRules-vi.md#L85)). (tạm, chờ user duyệt)
 - Chữ raster sắc theo bề rộng lớn nhất trên khung xuất, chưa tính hệ số scale của path ([LayerRules-vi.md:79](../designs/LayerRules-vi.md#L79)). (tạm, chờ user duyệt)
 

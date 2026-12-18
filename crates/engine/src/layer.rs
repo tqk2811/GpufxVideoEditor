@@ -293,22 +293,26 @@ impl LayerClip {
 }
 
 /// The frame of a layer: the rectangle that cuts everything drawn in it. Its size at scale 1 is set
-/// by hand (`width`, `aspect`) or, on a text layer with `auto_size`, from the text.
+/// by hand (`width`, `aspect`) or, with `auto_size`, pushed out by its content.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayerFrame {
     /// Width in parts of the width of the frame the layer sits in (the output, or its group);
-    /// 1 is as wide. Ignored while `auto_size` is on.
+    /// 1 is as wide. With `auto_size` on a video or sticker layer: the width of its picture before
+    /// the content zoom; ignored on a text or subtitle layer.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub width: f64,
     /// Width over height. Absent: that of the frame the layer sits in, so a new output size keeps
     /// a background layer filling it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect: Option<f64>,
-    /// Only on text layers: the size comes from the largest box of the text over every clip of the
-    /// layer and its animation, plus `padding`.
+    /// "Content pushes the frame": the size comes from the content, the largest over every clip of
+    /// the layer and its animation, plus `padding` (text and subtitle: the box of the text; video
+    /// and sticker: the bounding box of the picture at its natural size, zoomed and turned), and
+    /// grows around the anchor. Text, subtitle, video and sticker layers only; never a group or a
+    /// censor or adjustment layer (user chốt 2026-12-19).
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto_size: bool,
-    /// The margin around the text of an `auto_size` frame, in parts of the parent frame width.
+    /// The margin around the content of an `auto_size` frame, in parts of the parent frame width.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub padding: f64,
     /// Whether what falls outside the frame is cut. Always true in this version.
@@ -373,7 +377,8 @@ impl LayerProperty {
 /// the 0..1 UV space of the parent frame (top left 0, 0; y down); angles in clockwise degrees.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayerMotion {
-    /// The centre of the frame; 0.5, 0.5 is the middle of the parent.
+    /// Where the anchor of the frame is; 0.5, 0.5 is the middle of the parent. With the default
+    /// anchor (the middle of the frame) it is the centre of the frame.
     #[serde(default = "half", skip_serializing_if = "is_half")]
     pub x: f64,
     #[serde(default = "half", skip_serializing_if = "is_half")]
@@ -388,7 +393,9 @@ pub struct LayerMotion {
     pub skew_x: f64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skew_y: f64,
-    /// The point turned, scaled and skewed around, in the 0..1 space of the frame itself.
+    /// The anchor point of the frame, in the 0..1 space of the frame itself: the point placed at
+    /// `x`, `y`, turned, scaled and skewed around, and that stays put when the frame grows (user
+    /// chốt 2026-12-19). Default the middle.
     #[serde(default = "centre", skip_serializing_if = "is_centre")]
     pub anchor: [f64; 2],
     /// Opacity of the whole layer, times that of its clips and of its groups.
@@ -768,8 +775,10 @@ fn validate_layer(layer: &Layer, path: &mut Vec<LayerId>, ids: &mut HashSet<Laye
     if frame.aspect.is_some_and(|aspect| !FRAME_ASPECT_RANGE.contains(&aspect)) {
         push_layer_error(errors, id, "frame.aspect", "must be a width over height within 0.01..100");
     }
-    if frame.auto_size && layer.kind != LayerKind::Text {
-        push_layer_error(errors, id, "frame.auto_size", "only a text layer fits its frame to its text");
+    if frame.auto_size && !crate::layer_render::kind_takes_auto_size(layer.kind) {
+        push_layer_error(errors, id, "frame.auto_size", "only a text, subtitle, video or sticker layer has its frame pushed out by its content");
+    } else if frame.auto_size && !crate::layer_render::takes_auto_size(layer) {
+        push_layer_error(errors, id, "frame.auto_size", "the frame of a censor or adjustment layer is the region it acts on, so its content cannot push it out");
     }
     if !(0.0..=MAX_FRAME_PADDING).contains(&frame.padding) {
         push_layer_error(errors, id, "frame.padding", "must be within 0..1 of the parent frame width");
@@ -995,6 +1004,8 @@ impl LayerProject {
                 let end = track.clips.iter().filter_map(Clip::end).max().unwrap_or(start);
                 let mut layer = Layer::new(ids.get(&(t, 0)).map_or(LayerId(next_id), |id| id.0), LayerKind::Subtitle, start, end.saturating_sub(start).max(Time::from_ticks(1)));
                 layer.subtitle = Some(subtitle.clone());
+                // The largest sentence pushes the frame out (user chốt 2026-12-19).
+                layer.frame.auto_size = true;
                 layer.clips = track.clips.iter().map(|clip| LayerClip::new(Clip { start: clip.start.saturating_sub(start), ..clip.clone() })).collect();
                 layer.transitions = track.transitions.clone();
                 if layer.clips.is_empty() {
@@ -1272,8 +1283,11 @@ fn flat_clip_of_layer(layer: &Layer, held: &LayerClip, offset: Time) -> Clip {
         clip.slot = clip.slot.take().or_else(|| layer.slot.clone());
     }
     let width = frame.width * motion.scale;
-    let moved = motion.x != 0.5 || motion.y != 0.5 || width != 1.0 || motion.keyframes.contains_key(&LayerProperty::X) || motion.keyframes.contains_key(&LayerProperty::Y) || motion.keyframes.contains_key(&LayerProperty::Scale);
-    clip.placement = moved.then(|| ClipPlacement { x: tidy(motion.x - width / 2.0), y: tidy(motion.y - width / 2.0), width: tidy(width) });
+    // x, y are where the anchor of the frame is (user chốt 2026-12-19); the placement of the flat
+    // model is the top left corner of the unturned frame.
+    let [ax, ay] = motion.anchor;
+    let moved = motion.x != 0.5 || motion.y != 0.5 || motion.anchor != [0.5, 0.5] || width != 1.0 || motion.keyframes.contains_key(&LayerProperty::X) || motion.keyframes.contains_key(&LayerProperty::Y) || motion.keyframes.contains_key(&LayerProperty::Scale);
+    clip.placement = moved.then(|| ClipPlacement { x: tidy(motion.x - width * ax), y: tidy(motion.y - width * ay), width: tidy(width) });
     let path = motion.path.as_ref().map(|path| {
         let mut path = path.fresh();
         (path.anchor_x, path.anchor_y, path.scale_x, path.scale_y, path.skew_x, path.skew_y) = (None, None, None, None, None, None);
@@ -1283,8 +1297,8 @@ fn flat_clip_of_layer(layer: &Layer, held: &LayerClip, offset: Time) -> Clip {
     for (property, keys) in &motion.keyframes {
         let shifted = |offset: f64, factor: f64| keys.iter().map(|key| Keyframe { value: tidy(key.value * factor + offset), ..key.clone() }).collect::<Vec<_>>();
         let (property, keys) = match property {
-            LayerProperty::X => (ClipProperty::X, shifted(-width / 2.0, 1.0)),
-            LayerProperty::Y => (ClipProperty::Y, shifted(-width / 2.0, 1.0)),
+            LayerProperty::X => (ClipProperty::X, shifted(-width * ax, 1.0)),
+            LayerProperty::Y => (ClipProperty::Y, shifted(-width * ay, 1.0)),
             LayerProperty::Scale => (ClipProperty::Width, shifted(0.0, frame.width)),
             LayerProperty::Rotation => (ClipProperty::Rotation, keys.clone()),
             LayerProperty::SkewX | LayerProperty::SkewY | LayerProperty::Opacity => continue,

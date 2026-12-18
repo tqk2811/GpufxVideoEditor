@@ -253,6 +253,8 @@ impl LayerProject {
                 let mut layer = Layer::new(LayerId(next_id), LayerKind::Subtitle, start, clip.duration);
                 next_id += 1;
                 layer.subtitle = flat.subtitle.clone();
+                // The largest sentence pushes the frame out (user chốt 2026-12-19).
+                layer.frame.auto_size = true;
                 let mut inner = Clip { origin: ClipOrigin::default(), start: Time::ZERO, ..clip.clone() };
                 (inner.placement, inner.crop, inner.follow, inner.lock) = (None, None, None, None);
                 inner.motion = Default::default();
@@ -415,15 +417,17 @@ fn write_place(layer: &mut Layer, content: &mut crate::layer::ClipContent, befor
     let motion = &mut layer.motion;
     let frame_width = layer.frame.width.max(f64::MIN_POSITIVE);
     let width = after.placement.map_or(frame_width * motion.scale, |placement| placement.width);
+    // x, y are where the anchor is (user chốt 2026-12-19), the placement the top left corner.
+    let [ax, ay] = motion.anchor;
     if before.placement != after.placement {
         match after.placement {
             Some(placement) => {
-                motion.x = placement.x + placement.width / 2.0;
-                motion.y = placement.y + placement.width / 2.0;
+                motion.x = placement.x + placement.width * ax;
+                motion.y = placement.y + placement.width * ay;
                 motion.scale = placement.width / frame_width;
             }
             None => {
-                (motion.x, motion.y) = (0.5, 0.5);
+                (motion.x, motion.y) = (ax, ay);
                 motion.scale = 1.0 / frame_width;
             }
         }
@@ -443,7 +447,8 @@ fn write_place(layer: &mut Layer, content: &mut crate::layer::ClipContent, befor
             }
             Some(keys) => {
                 let keys = match flat {
-                    ClipProperty::X | ClipProperty::Y => shifted(keys, width / 2.0, 1.0),
+                    ClipProperty::X => shifted(keys, width * ax, 1.0),
+                    ClipProperty::Y => shifted(keys, width * ay, 1.0),
                     ClipProperty::Width => shifted(keys, 0.0, 1.0 / frame_width),
                     _ => keys.clone(),
                 };

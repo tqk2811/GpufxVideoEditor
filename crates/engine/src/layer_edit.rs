@@ -557,7 +557,9 @@ pub fn add_layer(project: &LayerProject, kind: LayerKind, parent: Option<LayerId
     parent_writable(project, parent)?;
     let id = next_layer_id(project);
     let mut layer = Layer::new(id, kind, start, duration);
-    layer.frame.auto_size = kind == LayerKind::Text;
+    // Content pushes the frame by default on text and subtitle layers, not on pictures (user
+    // chốt 2026-12-19).
+    layer.frame.auto_size = matches!(kind, LayerKind::Text | LayerKind::Subtitle);
     let mut next = project.clone();
     insert_layer(track_writable(&mut next, parent, track)?, layer, parent, track)?;
     Ok((finish(next)?, id))
@@ -669,6 +671,48 @@ pub fn set_layer_frame(project: &LayerProject, id: LayerId, frame: LayerFrame) -
 pub fn set_layer_motion(project: &LayerProject, id: LayerId, motion: LayerMotion) -> Result<LayerProject, EditError> {
     change_layer(project, id, |layer| {
         layer.motion = motion;
+        Ok(())
+    })
+}
+
+/// The size in pixels of the frame layer `id` sits in: the output, or the frame of its group at
+/// scale 1 (through every group around it). `None` for a layer not in the project.
+pub fn parent_pixels(project: &LayerProject, id: LayerId) -> Option<[f64; 2]> {
+    let output = [f64::from(project.output.width), f64::from(project.output.height)];
+    match layer_place(project, id)?.parent {
+        None => Some(output),
+        Some(group) => {
+            let around = parent_pixels(project, group)?;
+            Some(crate::layer_render::frame_size(find_layer(project, group)?, around))
+        }
+    }
+}
+
+/// Moves the anchor of layer `id` to `anchor` (in the 0..1 space of its frame) without moving the
+/// frame on screen: `x`, `y` and every keyframe of them move by where the new anchor is from the
+/// old one, through the static scale, skew and turn of the layer (user chốt 2026-12-19). The
+/// keyframes move by that same amount even when scale or turn have keyframes of their own (tạm,
+/// chờ user duyệt). An anchor that is not finite or too far from the frame is refused by the
+/// checks.
+pub fn set_layer_anchor(project: &LayerProject, id: LayerId, anchor: [f64; 2]) -> Result<LayerProject, EditError> {
+    let parent = parent_pixels(project, id).ok_or(EditError::LayerNotFound { id })?;
+    change_layer(project, id, |layer| {
+        let [w, h] = crate::layer_render::frame_size(layer, parent);
+        let motion = &mut layer.motion;
+        let (dx, dy) = ((anchor[0] - motion.anchor[0]) * w * motion.scale, (anchor[1] - motion.anchor[1]) * h * motion.scale);
+        let (kx, ky) = (motion.skew_x.to_radians().tan(), motion.skew_y.to_radians().tan());
+        let (dx, dy) = (dx + kx * dy, ky * dx + dy);
+        let (sine, cosine) = motion.rotation.to_radians().sin_cos();
+        // Not finite (a bad anchor): x, y fail the checks with the anchor, never skipped.
+        let shift = [(cosine * dx - sine * dy) / parent[0], (sine * dx + cosine * dy) / parent[1]];
+        motion.anchor = anchor;
+        motion.x += shift[0];
+        motion.y += shift[1];
+        for (property, delta) in [(LayerProperty::X, shift[0]), (LayerProperty::Y, shift[1])] {
+            for key in motion.keyframes.get_mut(&property).into_iter().flatten() {
+                key.value += delta;
+            }
+        }
         Ok(())
     })
 }
@@ -1579,7 +1623,7 @@ pub struct PasteSkip {
 
 /// Copies the chosen attributes of layer `from` onto layers `to`, in one step. What a target
 /// cannot take is left out and reported, never silently: the frame's `auto_size` on a layer that
-/// is no text layer (the rest of the frame is copied), a follow of the target itself (the rest of
+/// cannot have it (see [`crate::layer_render::takes_auto_size`]; the rest of the frame is copied), a follow of the target itself (the rest of
 /// the motion is copied), and the source itself as a target.
 pub fn paste_layer_attributes(project: &LayerProject, from: LayerId, to: &[LayerId], parts: LayerAttributes) -> Result<(LayerProject, Vec<PasteSkip>), EditError> {
     let source = layer_ref(project, from)?.clone();
@@ -1594,9 +1638,9 @@ pub fn paste_layer_attributes(project: &LayerProject, from: LayerId, to: &[Layer
         let target = layer_mut(&mut next, *id)?;
         if parts.frame {
             let mut frame = source.frame.clone();
-            if frame.auto_size && target.kind != LayerKind::Text {
+            if frame.auto_size && !crate::layer_render::takes_auto_size(target) {
                 frame.auto_size = false;
-                skipped.push(PasteSkip { id: *id, part: "frame.auto_size", reason: "only a text layer fits its frame to its text" });
+                skipped.push(PasteSkip { id: *id, part: "frame.auto_size", reason: "only a text, subtitle, video or sticker layer has its frame pushed out by its content" });
             }
             target.frame = frame;
         }

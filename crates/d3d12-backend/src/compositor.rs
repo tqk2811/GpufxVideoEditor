@@ -86,6 +86,35 @@ pub fn measure_text_box(text: &TextContent) -> Option<[f64; 2]> {
     boxes.insert(key, found);
     Some(found)
 }
+
+/// The paths of the last compositor made, which [`measure_source_aspect`] resolves sources with.
+static SOURCE_PATHS: Mutex<Option<Arc<ProjectPaths>>> = Mutex::new(None);
+
+/// The shape of the picture of `source` (width over height as shown), for the frame of a video or
+/// sticker layer whose content pushes it out (see [`engine::layer_render::SourceMeasure`]), kept by
+/// the resolved path. Resolved with the paths of the last compositor made (tạm, chờ user duyệt);
+/// a source that cannot be read is not measured, and the layer keeps its frame set by hand.
+pub fn measure_source_aspect(source: &str) -> Option<f64> {
+    static ASPECTS: std::sync::OnceLock<Mutex<HashMap<PathBuf, Option<f64>>>> = std::sync::OnceLock::new();
+    let paths = SOURCE_PATHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()?;
+    let path = paths.source_path(source);
+    let aspects = ASPECTS.get_or_init(Mutex::default);
+    if let Some(found) = aspects.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&path) {
+        return *found;
+    }
+    let found = if engine::is_image_source(source) {
+        crate::still::still_dimensions(&path).ok().filter(|(w, h)| *w > 0 && *h > 0).map(|(w, h)| f64::from(w) / f64::from(h))
+    } else {
+        crate::probe::probe_video_format(&path).ok().map(|format| format.aspect)
+    };
+    let mut aspects = aspects.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if aspects.len() >= MAX_TEXT_SIZES {
+        aspects.clear();
+    }
+    aspects.insert(path, found);
+    found
+}
+
 /// The side of the images a graph is tried on, to see what it does with alpha.
 const ALPHA_PROBE_SIDE: u32 = 16;
 
@@ -984,6 +1013,8 @@ impl D3d12Compositor {
     /// A compositor writing images of `width` x `height`.
     pub fn new(gpu: Arc<Gpu>, paths: Arc<ProjectPaths>, width: u32, height: u32) -> Result<Self, String> {
         engine::layer_render::set_text_measure(measure_text_box);
+        *SOURCE_PATHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(paths.clone());
+        engine::layer_render::set_source_measure(measure_source_aspect);
         let overlay = load_overlay(&gpu.context, &paths)?;
         let placer = load_overlay(&gpu.context, &paths)?;
         Ok(Self { gpu, paths, width, height, images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, cropper: None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: None, stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), fast_preview: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })

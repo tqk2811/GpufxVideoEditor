@@ -391,10 +391,13 @@ fn pasting_layer_attributes_reports_what_it_leaves_out() {
     let (project, text) = edit::add_layer(&project, LayerKind::Text, None, 1, t(4 * S), t(S)).unwrap();
     let parts = LayerAttributes { motion: true, frame: true, effects: true };
     let (pasted, skipped) = edit::paste_layer_attributes(&project, text, &[video, text], parts).unwrap();
-    assert!(!layer(&pasted, video).frame.auto_size);
-    assert_eq!(skipped.len(), 2, "{skipped:?}");
-    assert_eq!((skipped[0].id, skipped[0].part), (video, "frame.auto_size"));
-    assert_eq!((skipped[1].id, skipped[1].part), (text, "all"));
+    assert!(layer(&pasted, video).frame.auto_size, "a video layer takes a frame pushed out by its content (user chốt 2026-12-19)");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!((skipped[0].id, skipped[0].part), (text, "all"));
+    let (with_group, group) = edit::group_layers(&project, &[sticker]).unwrap();
+    let (pasted, skipped) = edit::paste_layer_attributes(&with_group, text, &[group], LayerAttributes { frame: true, ..Default::default() }).unwrap();
+    assert!(!layer(&pasted, group).frame.auto_size);
+    assert_eq!((skipped[0].id, skipped[0].part), (group, "frame.auto_size"));
     let (pasted, _) = edit::paste_layer_attributes(&project, sticker, &[video], LayerAttributes { motion: true, ..Default::default() }).unwrap();
     assert_eq!(layer(&pasted, video).motion, layer(&project, sticker).motion);
     let content = ClipContent { zoom: 2.0, ..ClipContent::default() };
@@ -441,4 +444,45 @@ fn a_layer_whose_end_overflows_in_a_group_is_refused_by_name() {
         Err(EditError::BadValue { id: bad, field, .. }) => assert_eq!((bad, field.as_str()), (id, "duration")),
         other => panic!("expected the overflowing layer to be named, got {other:?}"),
     }
+}
+
+#[test]
+fn moving_the_anchor_keeps_the_frame_where_it_is() {
+    let (project, id) = one_video();
+    let mut frame = layer(&project, id).frame.clone();
+    frame.width = 0.5;
+    frame.aspect = Some(2.0);
+    let project = edit::set_layer_frame(&project, id, frame).unwrap();
+    let mut motion = layer(&project, id).motion.clone();
+    (motion.x, motion.y, motion.scale, motion.rotation, motion.skew_x) = (0.4, 0.3, 1.5, 30.0, 10.0);
+    motion.keyframes.insert(LayerProperty::X, vec![key(0, 0.4), key(S, 0.6)]);
+    let project = edit::set_layer_motion(&project, id, motion).unwrap();
+    let corners = |project: &LayerProject, at: i64| engine::layer_render::layer_place(layer(project, id), t(at), [1080.0, 1920.0]).unwrap().corners;
+    let moved = edit::set_layer_anchor(&project, id, [0.0, 1.0]).unwrap();
+    assert_eq!(layer(&moved, id).motion.anchor, [0.0, 1.0]);
+    for at in [0, S] {
+        for (a, b) in corners(&project, at).iter().zip(corners(&moved, at)) {
+            assert!((a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9, "the frame stays at {at}: {a:?} {b:?}");
+        }
+    }
+    // The anchor is now the bottom-left corner of the frame, at x, y (at the start).
+    let bottom_left = corners(&moved, 0)[3];
+    let m = &layer(&moved, id).motion;
+    assert!((bottom_left[0] - m.keyframes[&LayerProperty::X][0].value).abs() < 1e-9 && (bottom_left[1] - m.y).abs() < 1e-9, "{bottom_left:?} {m:?}");
+    // A bad anchor is refused by the checks, never kept.
+    assert!(edit::set_layer_anchor(&project, id, [f64::NAN, 0.5]).is_err());
+}
+
+#[test]
+fn content_pushes_the_frame_by_default_on_text_and_subtitle_layers_only() {
+    let (project, video) = one_video();
+    assert!(!layer(&project, video).frame.auto_size);
+    let (project, text) = edit::add_layer(&project, LayerKind::Text, None, 0, t(6 * S), t(S)).unwrap();
+    let (project, sticker) = edit::add_layer(&project, LayerKind::Sticker, None, 0, t(10 * S), t(S)).unwrap();
+    assert!(layer(&project, text).frame.auto_size && !layer(&project, sticker).frame.auto_size);
+    // A group cannot have it.
+    let (grouped, group) = edit::group_layers(&project, &[sticker]).unwrap();
+    let pushed = LayerFrame { auto_size: true, ..LayerFrame::default() };
+    assert!(matches!(edit::set_layer_frame(&grouped, group, pushed.clone()), Err(EditError::Invalid(_))), "a group refuses it");
+    assert!(edit::set_layer_frame(&project, video, pushed).is_ok(), "a video layer takes it");
 }

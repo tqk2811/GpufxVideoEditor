@@ -20,7 +20,7 @@ use crate::tracking::{follow_region, RegionBox};
 use std::borrow::Cow;
 use crate::schedule::{frame_count, frame_time, ClipClock, LayerContent, Progress, SourceSample};
 use crate::layer::{Layer, Track};
-use crate::layer_render::{content_placement, frame_map, is_unit, layer_place, natural_zoom, track_show, LayerScene, PictureLayout, TrackShow};
+use crate::layer_render::{content_placement, frame_map, is_unit, natural_layout, track_show, LayerScene, PictureLayout, TrackShow};
 use crate::tracker::homography::Homography;
 use std::sync::Arc;
 use crate::time::Time;
@@ -510,7 +510,7 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
         let failed = |e: RenderError| RenderError(format!("layer {}, clip {}: {e}", layer.id, sample.clip));
         let changed = (|| {
             let local = at.saturating_sub(layer.start);
-            let mut place = layer_place(layer, local, parent)?;
+            let mut place = self.scene.layer_place(layer, local, parent)?;
             place.corners = self.scene.tracked_corners(layer, Some(sample.clip), place.corners, to_output, self.at.time)?;
             let (_, opacity) = content_placement(layer, sample.clip, &layer.clips[sample.clip].content, sample.offset, place.frame)?;
             let opacity = (place.opacity * opacity * sample.transform.opacity).clamp(0.0, 1.0);
@@ -542,7 +542,7 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
     /// nearest clip.
     fn layer(&mut self, layer: &'s Layer, at: Time, parent: [f64; 2], to_output: &Homography, held: bool) -> Result<Option<C::Image>, RenderError> {
         let local = at.saturating_sub(layer.start);
-        let mut place = layer_place(layer, local, parent)?;
+        let mut place = self.scene.layer_place(layer, local, parent)?;
         let content = if layer.is_group() {
             place.corners = self.scene.tracked_corners(layer, None, place.corners, to_output, self.at.time)?;
             // A frame scaled to nothing (flat) draws nothing, as at scale 0 nothing shows.
@@ -558,7 +558,7 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
             if frame_map(&place.corners).is_none() {
                 return Ok(None);
             }
-            Some(self.clips(layer, content, place.frame, parent[1])?)
+            Some(self.clips(layer, content, place.frame, parent)?)
         };
         let Some(content) = content else { return Ok(None) };
         let effects = effects_at(&layer.effects, local);
@@ -577,13 +577,13 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
     }
 
     /// The clips `content` of `layer` (one, or two in a transition) laid in a frame of `frame`
-    /// pixels, in a parent `parent_height` pixels high.
-    fn clips(&mut self, layer: &'s Layer, content: LayerContent<'s>, frame: [f64; 2], parent_height: f64) -> Result<C::Image, RenderError> {
+    /// pixels, in a parent of `parent` pixels.
+    fn clips(&mut self, layer: &'s Layer, content: LayerContent<'s>, frame: [f64; 2], parent: [f64; 2]) -> Result<C::Image, RenderError> {
         match content {
-            LayerContent::Clip(sample) => self.clip(layer, sample, frame, parent_height),
+            LayerContent::Clip(sample) => self.clip(layer, sample, frame, parent),
             LayerContent::Transition { package, params, from, to, progress } => {
-                let first = self.clip(layer, from, frame, parent_height)?;
-                let second = match self.clip(layer, to, frame, parent_height) {
+                let first = self.clip(layer, from, frame, parent)?;
+                let second = match self.clip(layer, to, frame, parent) {
                     Ok(image) => image,
                     Err(e) => {
                         self.compositor.release(first);
@@ -599,13 +599,14 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
     }
 
     /// Clip `sample` of `layer` decoded and laid in a frame of `frame` pixels by its content, in a
-    /// parent `parent_height` pixels high. The text of a text layer with `auto_size` or of a
-    /// subtitle layer keeps its natural size in the frame ([`natural_zoom`]).
-    fn clip(&mut self, layer: &'s Layer, mut sample: SourceSample<'s>, frame: [f64; 2], parent_height: f64) -> Result<C::Image, RenderError> {
+    /// parent of `parent` pixels. The text of a text layer with `auto_size` or of a
+    /// subtitle layer, or the picture of a video or sticker layer with `auto_size`, keeps its natural
+    /// size in the frame ([`natural_layout`]).
+    fn clip(&mut self, layer: &'s Layer, mut sample: SourceSample<'s>, frame: [f64; 2], parent: [f64; 2]) -> Result<C::Image, RenderError> {
         let failed = |e: RenderError| RenderError(format!("layer {}, clip {}: {e}", layer.id, sample.clip));
         let held = layer.clips.get(sample.clip).ok_or_else(|| failed(RenderError("not in the layer".into())))?;
         let (mut placement, opacity) = content_placement(layer, sample.clip, &held.content, sample.offset, frame)?;
-        placement.zoom *= natural_zoom(layer, held.clip.text.as_ref(), &placement, parent_height);
+        natural_layout(layer, held, &mut placement, parent);
         sample.transform.layout = Some(PictureLayout::Content(placement));
         sample.transform.opacity *= opacity;
         let key = layer_key(layer, sample.clip);

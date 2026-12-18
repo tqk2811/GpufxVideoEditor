@@ -168,9 +168,12 @@ fn a_path_expression_that_does_not_parse_names_the_layer_and_the_field() {
 fn what_a_layer_holds_depends_on_its_kind() {
     let mut group = video_layer(1, 0, 100);
     group.kind = LayerKind::Group;
+    // A group's frame is not pushed out by what it holds (tạm, chờ user duyệt).
+    group.frame.auto_size = true;
     let mut plain = video_layer(2, 0, 100);
     plain.tracks.push(track(Vec::new()));
     plain.collapsed = true;
+    // A video layer may have its frame pushed out by its picture (user chốt 2026-12-19).
     plain.frame.auto_size = true;
     let mut subtitle = video_layer(3, 0, 100);
     subtitle.kind = LayerKind::Subtitle;
@@ -179,9 +182,10 @@ fn what_a_layer_holds_depends_on_its_kind() {
         LayerError::Layer { id, field, .. } => Some((id.0, field.clone())),
         _ => None,
     }).collect();
-    for expected in [(1, "clips"), (2, "tracks"), (2, "collapsed"), (2, "frame.auto_size"), (3, "subtitle")] {
+    for expected in [(1, "clips"), (1, "frame.auto_size"), (2, "tracks"), (2, "collapsed"), (3, "subtitle")] {
         assert!(fields.contains(&(expected.0, expected.1.to_owned())), "{expected:?} in {fields:?}");
     }
+    assert!(!fields.contains(&(2, "frame.auto_size".to_owned())), "{fields:?}");
 }
 
 #[test]
