@@ -503,14 +503,25 @@ impl EditorState {
             return FaceReport { clip, layer, outcome: "done", faces: 0, track_ids: Vec::new(), message: None };
         }
         let pixels = self.output_pixels();
-        let mut made = Vec::new();
-        let mut skipped = 0;
-        let written = self.run(|project| {
-            let added = add_face_censors(project, clip, result, &tracks, pixels)?;
-            made = added.ids;
-            skipped = added.skipped;
-            Ok(added.project)
-        });
+        // The regions are worked out on the view as before, then go onto the layers: the video
+        // layer and a censor layer per face in a new group (decision 4, user chốt 2026-12-13).
+        let added = match (add_face_censors(self.project(), clip, result, &tracks, pixels), self.layer_of(clip)) {
+            (Ok(added), Some(video)) => Ok((added, video)),
+            (Err(error), _) => Err(error.to_string()),
+            (Ok(_), None) => Err(EditError::ClipNotFound { key: clip }.to_string()),
+        };
+        let (made, skipped, written) = match added {
+            Ok((added, (video, video_clip))) => {
+                let motion_tracks: Vec<engine::MotionTrack> = added.project.motion_tracks.iter().filter(|track| added.ids.contains(&track.id)).cloned().collect();
+                let censors: Vec<engine::Clip> = added.project.tracks.iter().flat_map(|row| &row.clips).filter(|shown| shown.is_censor() && shown.origin.0.is_none() && shown.follow.is_some_and(|follow| added.ids.contains(&follow.link.track_id))).cloned().collect();
+                let written = added.ids.is_empty() || self.run_layers(move |layers| engine::layer_edit::add_flat_censor_group(layers, video, video_clip, motion_tracks, censors).map(|(next, _, _)| next));
+                (added.ids, added.skipped, written)
+            }
+            Err(message) => {
+                self.report_error(Message::FaceCensorFailed(message.clone()));
+                return FaceReport { clip, layer, outcome: "failed", faces: 0, track_ids: Vec::new(), message: Some(message) };
+            }
+        };
         if !written {
             return FaceReport { clip, layer, outcome: "failed", faces: 0, track_ids: Vec::new(), message: Some("the censor regions could not be added".to_owned()) };
         }
@@ -584,6 +595,12 @@ mod tests {
     #[test]
     fn a_job_finds_faces_and_writes_one_censor_per_face_as_one_step() {
         let (mut state, key) = rigged();
+        // The video layer is dressed: it goes into the group as it is.
+        let (video, _) = state.layer_of(key).expect("a layer");
+        state.change_layer_motion(video, |motion| motion.skew_x = 7.0);
+        let effect: engine::Effect = serde_json::from_value(serde_json::json!({ "package": "blur" })).unwrap();
+        state.set_layer_effects(video, vec![effect]);
+        let dressed = engine::layer_edit::find_layer(state.layers(), video).cloned().unwrap();
         let id = state.faces.start(request(key), || Ok(Box::new(Moving) as Box<dyn FrameSource>), || Ok(Box::new(Told) as Box<dyn FaceFinder>)).unwrap();
         state.faces.wait(id);
         let Some(FaceState::Finished(result)) = state.faces.status(id) else { panic!("{:?}", state.faces.status(id)) };
@@ -609,6 +626,17 @@ mod tests {
         assert!((placement.width - 0.1 * CENSOR_MARGIN).abs() < 1e-6);
         assert_eq!(clip.start, Time::ZERO);
         assert_eq!(clip.duration, Time::from_ticks(TICKS_PER_SECOND * 2));
+        // On the layers: a group of the video layer and one censor layer above it, following it
+        // (decision 4).
+        let layers = state.layers();
+        let place = engine::layer_edit::layer_place(layers, video).unwrap();
+        let group = engine::layer_edit::find_layer(layers, place.parent.expect("the video is grouped")).unwrap();
+        assert_eq!((group.kind, group.tracks.len()), (engine::layer::LayerKind::Group, 2));
+        assert_eq!(engine::layer_edit::find_layer(layers, video), Some(&dressed), "the dressed video layer is untouched");
+        let censor = &group.tracks[1].layers[0];
+        assert!(censor.clips[0].clip.is_censor());
+        let follow = censor.motion.follow.as_ref().expect("the censor follows the face");
+        assert_eq!((follow.ref_layer, follow.ref_clip, follow.link.track_id), (video, 0, 1));
         state.undo();
         assert_eq!(*state.project(), before, "one undo step");
     }
@@ -716,9 +744,10 @@ mod tests {
         assert_eq!(error, EditError::TrackLocked { track: 0 }.to_string());
     }
 
-    /// The regions go on a sticker track that is not locked or hidden, even when that one has room.
+    /// The regions go into the group of the video (decision 4), never onto another sticker track,
+    /// locked, hidden or not.
     #[test]
-    fn regions_skip_locked_and_hidden_sticker_tracks() {
+    fn regions_go_into_the_group_of_the_video_not_onto_other_sticker_tracks() {
         for hide in [false, true] {
             let (mut state, key) = rigged();
             state.add_track(engine::TrackKind::Sticker);
@@ -733,8 +762,10 @@ mod tests {
             state.faces.wait(id);
             state.poll_face_censor();
             assert_eq!(state.faces.reports[&id].faces, 1);
-            assert!(state.project().tracks[1].clips.is_empty(), "hidden {hide}");
-            assert_eq!(state.project().tracks.len(), 3);
+            let layers = state.layers();
+            assert_eq!(layers.tracks.len(), 2, "hidden {hide}: no new top track");
+            assert!(layers.tracks[1].layers.is_empty(), "hidden {hide}: the sticker track stays empty");
+            assert!(layers.tracks[0].layers[0].is_group());
         }
     }
 

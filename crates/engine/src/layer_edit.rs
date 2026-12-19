@@ -2157,6 +2157,48 @@ pub fn add_censor_group(project: &LayerProject, video: LayerId, censors: Vec<Cen
     Ok((finish(next)?, group, ids))
 }
 
+/// [`add_censor_group`] from censor clips of the flat model: `censors` (times of the project, each
+/// placed on the output and following clip `video_clip` of video layer `video`, as
+/// [`crate::edit::add_censor_clip`] and [`crate::edit::set_follow`] make them) become censor layers
+/// framed and moved as their placement says, following the video layer; `motion_tracks` (the
+/// motion tracks they follow) are added to the project first. The group is as large as the parent
+/// frame, so the placements hold as they are only when that frame is the output (a video layer at
+/// the top level). Returns the project, the group id and the censor layer ids.
+pub fn add_flat_censor_group(project: &LayerProject, video: LayerId, video_clip: usize, motion_tracks: Vec<crate::tracking::MotionTrack>, censors: Vec<Clip>) -> Result<(LayerProject, LayerId, Vec<LayerId>), EditError> {
+    let place = writable(project, video)?;
+    let video_start = parent_start(project, place.parent).saturating_add(layer_ref(project, video)?.start);
+    let mut next = project.clone();
+    for track in motion_tracks {
+        if next.motion_tracks.iter().any(|known| known.id == track.id) {
+            return Err(EditError::ViewEdit { problem: format!("motion track {} is already in the project", track.id) });
+        }
+        next.motion_tracks.push(track);
+    }
+    let mut layers = Vec::new();
+    let mut follows = Vec::new();
+    for clip in &censors {
+        if !clip.is_censor() {
+            return Err(EditError::WrongLayerKind { id: video, kind: LayerKind::Sticker, source: clip.source.clone() });
+        }
+        if clip.start < video_start {
+            return Err(EditError::OutsideLayer { id: video, at: clip.start });
+        }
+        let start = clip.start.saturating_sub(video_start);
+        let bare = Clip { origin: ClipOrigin::default(), follow: None, start, ..clip.clone() };
+        let layer = crate::layer::layer_of_flat_clip(video, LayerKind::Sticker, &bare, |_| None).map_err(|error| EditError::Invalid(vec![error]))?;
+        let held = layer.clips[0].clip.clone();
+        layers.push(CensorLayer { clip: Clip { start, ..held }, frame: layer.frame, motion: layer.motion });
+        follows.push(clip.follow.map(|follow| LayerFollow { link: follow.link, ref_layer: video, ref_clip: video_clip, offset: follow.offset, follow_distance_scale: follow.follow_distance_scale, perspective: follow.perspective }));
+    }
+    let (mut next, group, ids) = add_censor_group(&next, video, layers)?;
+    for (id, follow) in ids.iter().zip(follows) {
+        if follow.is_some() {
+            next = set_layer_follow(&next, *id, follow)?;
+        }
+    }
+    Ok((finish(next)?, group, ids))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Content motion: Ken Burns and auto reframe.
 
