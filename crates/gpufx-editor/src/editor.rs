@@ -32,7 +32,7 @@ use crate::beats::{BeatDetector, BeatStatus};
 use engine::{
     keyframe_neighbors, keyframe_tolerance, nearest_keyframe_inside, sample_keyframes, Keyframe, remove_keyframe, set_effect_params_at, set_keyframe, set_motion_value, ClipPlacement, ClipProperty, Easing, KeyframeTarget, PlacedRect,
     add_effect, add_track, add_transition_report, audio_sample_count, clip_at, delete_clip, nearest_free_start, remove_effect, remove_transition, set_effect_params, set_fades, set_gain, set_muted, set_placement, set_speed,
-    add_text_clip, set_text, TextContent, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, AudioOutput, Clip, ClipKey, EditError, Effect, FrameRate, Output, Project, Time, TrackKind, Transition, SUPPORTED_VERSION,
+    add_text_clip, set_text, TextContent, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, AudioOutput, Clip, ClipKey, EditError, Effect, FrameRate, Output, Project, Time, TrackKind, Transition,
 };
 use d3d12_backend::{MediaProbe, ProjectPaths};
 use serde_json::{Map, Value};
@@ -94,8 +94,6 @@ pub struct EditorState {
     /// Counts the projects opened or started, so work begun for one is not applied to the next.
     project_generation: u64,
     preview_error: Option<String>,
-    /// Why the preview of a live edit shows the committed layers instead (set while it does).
-    layers_fault: RefCell<Option<String>>,
     playing: bool,
     transport: Vec<TransportCommand>,
     /// Where a held ruler press last sought to, so holding it does not seek every frame.
@@ -272,9 +270,10 @@ pub struct AgentExport {
     pub empty_slots: Vec<crate::export::EmptySlot>,
 }
 
-/// One held control: the project shows `shown` while `history` stays where it was, and the release
-/// makes it one undo step.
+/// One held control: the project shows `layers` (and `shown`, their view) while `history` stays
+/// where it was, and the release makes it one undo step.
 struct LiveEdit {
+    layers: engine::layer::LayerProject,
     shown: Project,
     /// Whether the project was clean when the drag began.
     was_clean: bool,
@@ -768,18 +767,7 @@ fn clip_in(project: &Project, key: ClipKey) -> Result<&Clip, EditError> {
 }
 
 pub(crate) fn default_project() -> Project {
-    Project {
-        version: SUPPORTED_VERSION,
-        output: Output {
-            width: 1920,
-            height: 1080,
-            frame_rate: FrameRate::whole(30),
-            audio: Some(AudioOutput { sample_rate: 48_000, channels: 2, bitrate: 192_000 }),
-        },
-        tracks: Vec::new(),
-        markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None,
-        layer_origin: Default::default(),
-    }
+    engine::layer::LayerProject::empty(Output { width: 1920, height: 1080, frame_rate: FrameRate::whole(30), audio: Some(AudioOutput { sample_rate: 48_000, channels: 2, bitrate: 192_000 }) }, 0).view()
 }
 
 impl Default for EditorState {
@@ -859,7 +847,6 @@ impl EditorState {
             copied_attributes: None,
             layer_selection: Vec::new(),
             layer_drag: None,
-            layers_fault: RefCell::new(None),
         })
     }
 
@@ -892,10 +879,6 @@ impl EditorState {
         self.revision
     }
 
-    /// Why the live preview of the layers cannot be shown, while that is so.
-    pub fn layers_fault(&self) -> Option<String> {
-        self.layers_fault.borrow().clone()
-    }
 
     pub fn preview_error(&self) -> Option<&str> {
         self.preview_error.as_deref()
@@ -936,20 +919,21 @@ impl EditorState {
         if relocated.is_empty() {
             return;
         }
-        self.rewrite_everywhere(|layers| crate::project_bundle::relocate_layers(layers, relocated), |view| crate::project_bundle::relocate_flat(view, relocated));
+        self.rewrite_everywhere(|layers| crate::project_bundle::relocate_layers(layers, relocated));
         self.library.relocate(relocated);
     }
 
-    /// Writes `change` onto the layer project of every undo step, and `on_view` onto the view a
-    /// live edit shows ([`Self::relocate_files`]).
-    fn rewrite_everywhere(&mut self, change: impl FnMut(&mut engine::layer::LayerProject), on_view: impl FnOnce(&mut Project)) {
+    /// Writes `change` onto the layer project of every undo step and of a live edit
+    /// ([`Self::relocate_files`]).
+    fn rewrite_everywhere(&mut self, mut change: impl FnMut(&mut engine::layer::LayerProject)) {
         let mut clean = !self.is_dirty();
-        if let Err(error) = self.history.rewrite_all(change) {
+        if let Err(error) = self.history.rewrite_all(&mut change) {
             self.refuse(&error);
             clean = false;
         }
         if let Some(live) = self.live.as_mut() {
-            on_view(&mut live.shown);
+            change(&mut live.layers);
+            live.shown = live.layers.view();
         }
         self.revision += 1;
         self.audio_revision = self.revision;
@@ -1403,45 +1387,6 @@ impl EditorState {
         true
     }
 
-    /// Runs a command on an unblocked state. The revisions follow only a real change.
-    /// Test only: every edit of the editor and of an agent goes to the layers (layer model phase 9),
-    /// so the flat write-back is kept for the tests that set a project up through the view.
-    #[cfg(test)]
-    fn apply_command<F>(&mut self, command: F) -> Result<(), EditError>
-    where
-        F: FnOnce(&Project) -> Result<Project, EditError>,
-    {
-        let before = self.history.layers().clone();
-        self.history.apply(command)?;
-        if *self.history.layers() != before {
-            self.revision += 1;
-            self.audio_revision = self.revision;
-            self.extra_selection.clear();
-        }
-        self.status = Status::Idle;
-        Ok(())
-    }
-
-    /// Runs a command. A refusal goes to the status line and the result is false.
-    /// Test only: every edit of the editor and of an agent goes to the layers (layer model phase 9),
-    /// so the flat write-back is kept for the tests that set a project up through the view.
-    #[cfg(test)]
-    pub(crate) fn run<F>(&mut self, command: F) -> bool
-    where
-        F: FnOnce(&Project) -> Result<Project, EditError>,
-    {
-        if self.edits_blocked() {
-            return false;
-        }
-        match self.apply_command(command) {
-            Ok(()) => true,
-            Err(error) => {
-                self.refuse(&error);
-                false
-            }
-        }
-    }
-
     /// Whether an edit from an agent has to wait, the same rule as [`Self::edits_blocked`] for a
     /// person, and why.
     pub fn agent_busy_reason(&self) -> Option<&'static str> {
@@ -1452,25 +1397,6 @@ impl EditorState {
         } else {
             None
         }
-    }
-
-    /// Runs a command of an agent through the path a person's edit takes. The selection is dropped
-    /// after a real change, because clip keys name clips of one project.
-    /// Test only: every edit of the editor and of an agent goes to the layers (layer model phase 9),
-    /// so the flat write-back is kept for the tests that set a project up through the view.
-    #[cfg(test)]
-    pub fn apply_agent_command<F>(&mut self, command: F) -> Result<(), EditError>
-    where
-        F: FnOnce(&Project) -> Result<Project, EditError>,
-    {
-        let revision = self.revision;
-        self.apply_command(command)?;
-        if self.revision != revision {
-            self.selection = None;
-            self.transition_selection = None;
-            self.library.adopt_project_media(self.history.current());
-        }
-        Ok(())
     }
 
     /// [`EditorState::add_subtitle_layer`] for an agent, like [`EditorState::apply_agent_command`].
@@ -1819,47 +1745,11 @@ impl EditorState {
         self.audio_revision
     }
 
-    /// Shows the result of `command` on the project before the drag, without touching the history.
-    /// A refused step goes to the status line and the last good one stays shown.
-    /// Test only: every edit of the editor and of an agent goes to the layers (layer model phase 9),
-    /// so the flat write-back is kept for the tests that set a project up through the view.
-    #[cfg(test)]
-    pub fn live_edit<F>(&mut self, command: F)
-    where
-        F: FnOnce(&Project) -> Result<Project, EditError>,
-    {
-        if self.hold_cancelled {
-            return;
-        }
-        if self.live.is_none() && (self.export.is_some() || self.drag.is_some()) {
-            self.edits_blocked();
-            return;
-        }
-        match self.history.preview(command) {
-            Ok(shown) => {
-                let changed = shown != *self.project();
-                let was_clean = self.live.as_ref().map_or(!self.is_dirty(), |live| live.was_clean);
-                self.live = Some(LiveEdit { shown, was_clean });
-                if changed {
-                    self.revision += 1;
-                }
-                if !self.shows_hold_refusal() {
-                    self.status = Status::Idle;
-                }
-            }
-            Err(error) => self.refuse(&error),
-        }
-    }
-
     /// Ends the live edit, leaving at most one undo step.
     pub fn commit_live(&mut self) {
         let Some(live) = self.live.take() else { return };
-        let unchanged = live.shown == *self.history.current();
-        if let Err(error) = self.history.commit_view(&live.shown) {
-            self.revision += 1;
-            self.refuse(&error);
-            return;
-        }
+        let unchanged = live.layers == *self.history.layers();
+        self.history.commit_layers(live.layers);
         self.revision += 1;
         self.audio_revision = self.revision;
         if unchanged && live.was_clean {
@@ -4028,7 +3918,7 @@ pub(crate) mod tests {
     fn the_playhead_a_tick_off_a_keyframe_is_on_it() {
         let mut state = state_with_clip();
         let target = KeyframeTarget::Property(ClipProperty::Opacity);
-        state.run(|project| engine::set_keyframe(project, key(0), &target, Time::from_ticks(3_003), 0.5, None));
+        state.run_clip(key(0), |project, k| engine::set_keyframe(project, k, &target, Time::from_ticks(3_003), 0.5, None));
         state.set_playhead(Time::from_ticks(3_004));
         assert_eq!(state.keyframe_at_playhead(key(0), &target).map(|keyframe| keyframe.at), Some(Time::from_ticks(3_003)));
         state.live_motion_value(key(0), ClipProperty::Opacity, 0.25);
@@ -4046,7 +3936,7 @@ pub(crate) mod tests {
         let mut state = state_with_clip();
         let target = KeyframeTarget::Property(ClipProperty::Opacity);
         for at in [10_000, 30_000] {
-            state.run(|project| engine::set_keyframe(project, key(0), &target, Time::from_ticks(at), 0.5, None));
+            state.run_clip(key(0), |project, k| engine::set_keyframe(project, k, &target, Time::from_ticks(at), 0.5, None));
         }
         let start = state.project().tracks[0].clips[0].start;
         state.set_playhead(start.saturating_add(Time::from_ticks(20_000)));
@@ -4081,11 +3971,10 @@ pub(crate) mod tests {
     fn a_keyframe_before_the_clip_is_not_the_one_under_the_playhead() {
         let mut state = state_with_clip();
         let target = KeyframeTarget::Property(ClipProperty::Opacity);
-        state.run(|project| {
-            let mut next = project.clone();
-            next.tracks[0].clips[0].motion.keyframes.insert(ClipProperty::Opacity, vec![Keyframe { at: Time::from_ticks(-10), value: 0.5, easing: Easing::Linear }]);
-            Ok(next)
-        });
+        let clip = state.layer_clip_key(key(0)).unwrap();
+        let mut content = engine::layer_edit::find_layer(state.layers(), clip.layer).unwrap().clips[clip.clip].content.clone();
+        content.keyframes.insert(engine::layer::ContentProperty::Opacity, vec![Keyframe { at: Time::from_ticks(-10), value: 0.5, easing: Easing::Linear }]);
+        assert!(state.run_layers(|p| engine::layer_edit::set_clip_content(p, clip, content)));
         let start = state.project().tracks[0].clips[0].start;
         state.set_playhead(start.saturating_add(Time::from_ticks(100)));
         assert_eq!(state.keyframe_at_playhead(key(0), &target), None);
@@ -4096,7 +3985,7 @@ pub(crate) mod tests {
         let mut state = state_with_clip();
         let target = KeyframeTarget::Property(ClipProperty::Opacity);
         for (at, value) in [(3_003, 0.5), (9_003, 1.0)] {
-            state.run(|project| engine::set_keyframe(project, key(0), &target, Time::from_ticks(at), value, None));
+            state.run_clip(key(0), |project, k| engine::set_keyframe(project, k, &target, Time::from_ticks(at), value, None));
         }
         let start = state.project().tracks[0].clips[0].start;
         state.set_playhead(start.saturating_add(Time::from_ticks(3_004)));
@@ -6066,7 +5955,7 @@ pub(crate) mod tests {
         let mut state = state_with_clip();
         state.select(Some(key(0)));
         let placed = Some(engine::ClipPlacement { x: 0.1, y: 0.2, width: 0.5 });
-        assert!(state.run(|project| set_placement(project, key(0), placed)));
+        assert!(state.run_clip(key(0), |project, k| set_placement(project, k, placed)));
         state.reset_placement();
         assert_eq!(state.project().tracks[0].clips[0].placement, None);
         state.undo();
@@ -6080,7 +5969,7 @@ pub(crate) mod tests {
         let mut state = state_with_clip();
         state.select(Some(key(0)));
         let placed = Some(engine::ClipPlacement { x: 0.1, y: 0.2, width: 0.5 });
-        assert!(state.run(|project| set_placement(project, key(0), placed)));
+        assert!(state.run_clip(key(0), |project, k| set_placement(project, k, placed)));
         state.toggle_track_locked(0);
         let before = state.project().clone();
         state.reset_placement();
@@ -6099,7 +5988,8 @@ pub(crate) mod tests {
         state.apply_clip_field(ClipField::SourceIn(2.0));
         let end = state.project().tracks[0].clips[0].end().unwrap();
         let second = new_clip("b.mp4", end.saturating_add(seconds(1)), seconds(1));
-        assert!(state.run(|project| engine::add_clip(project, 0, second)));
+        let command = state.add_clip_command(0, None, second).unwrap();
+        assert!(state.run_layers(command));
         state.apply_clip_field(ClipField::SourceIn(0.0));
         let clip = &state.project().tracks[0].clips[0];
         assert_eq!(clip.source_in, seconds(1), "only the gap of one second can be given back");
@@ -6109,7 +5999,7 @@ pub(crate) mod tests {
     #[test]
     fn the_duration_field_counts_source_time_at_another_speed() {
         let mut state = state_with_clip();
-        assert!(state.run(|project| set_speed(project, key(0), 2.0)));
+        assert!(state.run_clip(key(0), |project, k| set_speed(project, k, 2.0)));
         state.apply_clip_field(ClipField::Duration(4.0));
         assert_eq!(state.project().tracks[0].clips[0].duration, seconds(2));
     }
@@ -6128,12 +6018,14 @@ pub(crate) mod tests {
     #[test]
     fn a_text_clip_has_no_source_left_even_if_the_library_knows_its_source_name() {
         let mut state = state_with_clip();
-        let mut project = state.project().clone();
-        let clip = &mut project.tracks[0].clips[0];
-        clip.source = engine::TEXT_SOURCE.to_owned();
-        clip.source_in = Time::ZERO;
-        clip.text = Some(engine::TextContent::new("Hi", 0.1));
-        assert!(state.run(|_| Ok(project)));
+        assert!(state.run_clip(key(0), |project, k| {
+            let mut project = project.clone();
+            let clip = &mut project.tracks[k.track].clips[k.clip];
+            clip.source = engine::TEXT_SOURCE.to_owned();
+            clip.source_in = Time::ZERO;
+            clip.text = Some(engine::TextContent::new("Hi", 0.1));
+            Ok(project)
+        }));
         state.library.add(crate::media::MediaItem { source: engine::TEXT_SOURCE.to_owned(), name: "t".to_owned(), kind: crate::media::MediaKind::Video, duration: Some(seconds(20)), estimated: false });
         assert_eq!(state.source_remaining(key(0)), None);
     }
@@ -6142,7 +6034,7 @@ pub(crate) mod tests {
     fn the_source_in_field_reaches_the_first_frame_at_a_speed_off_the_grid() {
         let mut state = state_with_clip();
         state.apply_clip_field(ClipField::SourceIn(2.0));
-        assert!(state.run(|project| set_speed(project, key(0), 1.237)));
+        assert!(state.run_clip(key(0), |project, k| set_speed(project, k, 1.237)));
         state.apply_clip_field(ClipField::SourceIn(0.0));
         assert_eq!(state.project().tracks[0].clips[0].source_in, Time::ZERO);
     }
@@ -6731,7 +6623,7 @@ lines"));
     fn resetting_the_place_of_a_text_brings_back_its_natural_size() {
         let (mut state, key) = added_text_state();
         let natural = state.project().tracks[key.track].clips[key.clip].placement;
-        assert!(state.run(|project| set_placement(project, key, Some(ClipPlacement { x: 0.0, y: 0.0, width: 0.9 }))));
+        assert!(state.run_clip(key, |project, k| set_placement(project, k, Some(ClipPlacement { x: 0.0, y: 0.0, width: 0.9 }))));
         state.reset_placement();
         assert_eq!(state.project().tracks[key.track].clips[key.clip].placement, natural);
     }
@@ -6795,7 +6687,7 @@ lines"));
         // Clip b (at 20 s, source from 0) gets a beat at source 1 s, so at 21 s.
         let beats = engine::ClipBeats { tempo: 60.0, beats: vec![engine::Beat { at: seconds(1), downbeat: true }] };
         let b = key(1);
-        state.history.apply(|project| engine::set_beats(project, b, beats)).unwrap();
+        assert!(state.run_extras(|project| engine::set_beats(project, b, beats)));
         let hit = ClipHit { key: b, zone: crate::timeline::hit::ClipZone::StartEdge };
         let trim = begin_drag(state.project(), hit, seconds(20)).unwrap();
         let snapped = state.snapped_drag(&trim, seconds(21).saturating_add(nudge()), Some(0), false);
@@ -6841,7 +6733,7 @@ lines"));
         state.apply_scene_cuts(&request, &[seconds(2)]);
         assert_eq!(state.project().markers.iter().map(|marker| marker.at).collect::<Vec<_>>(), vec![seconds(2)]);
         assert_eq!(state.project().tracks[0].clips.len(), 1);
-        state.history.apply(|project| engine::trim_end(project, key(0), seconds(3))).unwrap();
+        assert!(state.run_clip(key(0), |project, k| engine::trim_end(project, k, seconds(3))));
         let markers = state.project().markers.len();
         state.apply_scene_cuts(&scene_request_of(request), &[seconds(1)]);
         assert_eq!(state.status(), &Status::Info(Message::ScenesStale));
@@ -6857,11 +6749,12 @@ lines"));
         let mut state = state_with_two_clips();
         let mut song: Clip = serde_json::from_str(r#"{"source":"C:/media/song.mp3","start":0,"source_in":0,"duration":1}"#).unwrap();
         song.duration = seconds(30);
-        state.history.apply(|project| engine::add_clip(project, 1, song)).unwrap();
+        let command = state.add_clip_command(1, None, song).unwrap();
+        assert!(state.run_layers(command));
         state.arrange_on_beats(key(0), 1);
         assert_eq!(state.status(), &Status::Info(Message::ArrangeNoBeats), "no beats yet");
         let beats = engine::ClipBeats { tempo: 30.0, beats: (0..15).map(|i| engine::Beat { at: seconds(i * 2), downbeat: false }).collect() };
-        state.history.apply(|project| engine::set_beats(project, ClipKey { track: 1, clip: 0 }, beats)).unwrap();
+        assert!(state.run_extras(|project| engine::set_beats(project, ClipKey { track: 1, clip: 0 }, beats)));
         let before = state.project().clone();
         state.arrange_on_beats(key(0), 1);
         assert_eq!(state.status(), &Status::Info(Message::ArrangedOnBeats { count: 2 }));
@@ -6919,7 +6812,7 @@ lines"));
 
         let (mut state, id) = state_with_a_finished_run();
         // The user moved the start box while the run went.
-        assert!(state.run(|project| engine::set_track_sample(project, 3, box_at(Time::ZERO, 0.4, true))));
+        assert!(state.run_extras(|project| engine::set_track_sample(project, 3, box_at(Time::ZERO, 0.4, true))));
         state.poll_tracking();
         assert_eq!(state.track_reports[&id].outcome, "stale");
         assert_eq!(state.project().motion_track(3).unwrap().samples, vec![box_at(Time::ZERO, 0.4, true)], "nothing of the run is written");
@@ -6927,7 +6820,7 @@ lines"));
         let (mut state, id) = state_with_a_finished_run();
         // A box placed by hand inside the run's span cuts the run there.
         let placed = box_at(Time::from_ticks(engine::TICKS_PER_SECOND / 3), 0.6, true);
-        assert!(state.run(|project| engine::set_track_sample(project, 3, placed)));
+        assert!(state.run_extras(|project| engine::set_track_sample(project, 3, placed)));
         state.poll_tracking();
         let report = &state.track_reports[&id];
         assert_eq!((report.outcome, report.count), ("done", 9));
@@ -6957,12 +6850,6 @@ lines"));
         assert_eq!(state.track_reports.keys().next(), Some(&7));
     }
 
-    /// A live view whose layers cannot be made (a clip with no length), as a drag would never give.
-    pub(crate) fn unwritable_live_view(state: &mut EditorState) {
-        let mut shown = state.project().clone();
-        shown.tracks[0].clips[0].duration = Time::ZERO;
-        state.live = Some(LiveEdit { shown, was_clean: !state.is_dirty() });
-    }
 
     #[test]
     fn pasting_effects_runs_on_the_clips_of_the_layers_and_leaves_a_dressed_layer_alone() {
@@ -7029,7 +6916,7 @@ lines"));
         state.mark_saved(PathBuf::from("p.json"));
         assert!(!state.is_dirty());
         // A clip with no length is refused when written onto the layers.
-        state.rewrite_everywhere(|layers| layers.for_each_clip_mut(|clip| clip.duration = Time::ZERO), |_| {});
+        state.rewrite_everywhere(|layers| layers.for_each_clip_mut(|clip| clip.duration = Time::ZERO));
         assert!(matches!(state.status(), Status::Refused(_)), "{:?}", state.status());
         assert!(state.is_dirty(), "the project and its file differ now");
         let moved = std::collections::BTreeMap::from([("C:/media/a.mp4".to_owned(), "D:/media/a.mp4".to_owned())]);

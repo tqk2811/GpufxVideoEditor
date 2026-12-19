@@ -25,28 +25,7 @@ impl EditorState {
 
     /// The layer project as shown: during a live edit, its preview.
     pub fn layers_shown(&self) -> Cow<'_, LayerProject> {
-        match &self.live {
-            // The view of a preview is made from its layers (`DocHistory::preview`), so they come back
-            // whole; one that cannot (edited since) shows the committed layers and refuses to commit.
-            Some(live) => match live.shown.layer_project() {
-                Ok(layers) => {
-                    self.layers_fault.replace(None);
-                    layers
-                }
-                Err(error) => {
-                    // Shown in the status line while it lasts, once, not on every call.
-                    let text = error.to_string();
-                    if self.layers_fault.borrow().as_deref() != Some(text.as_str()) {
-                        self.layers_fault.replace(Some(text));
-                    }
-                    Cow::Borrowed(self.history.layers())
-                }
-            },
-            None => {
-                self.layers_fault.replace(None);
-                Cow::Borrowed(self.history.layers())
-            }
-        }
+        Cow::Borrowed(self.live.as_ref().map_or_else(|| self.history.layers(), |live| &live.layers))
     }
 
     /// The selected layer when exactly one layer is selected and it is still in the project: the
@@ -484,8 +463,8 @@ impl EditorState {
         }
     }
 
-    /// Shows the result of `command` on the layer project before the drag, as [`Self::live_edit`]
-    /// does for the view; the release makes it one undo step.
+    /// Shows the result of `command` on the layer project before the drag; the release makes it one
+    /// undo step.
     pub fn live_layers(&mut self, command: impl FnOnce(&LayerProject) -> Result<LayerProject, LayerError>) {
         if self.hold_cancelled {
             return;
@@ -499,7 +478,7 @@ impl EditorState {
                 // A change the view does not show (a skew, a layer effect) still has to redraw.
                 let changed = *self.layers_shown() != next;
                 let was_clean = self.live.as_ref().map_or(!self.is_dirty(), |live| live.was_clean);
-                self.live = Some(LiveEdit { shown: next.view(), was_clean });
+                self.live = Some(LiveEdit { shown: next.view(), layers: next, was_clean });
                 if changed {
                     self.revision += 1;
                 }
@@ -1521,21 +1500,6 @@ mod tests {
     fn the_wheel_zooms_the_content_by_steps() {
         assert!((wheel_zoomed(1.0, 1.0) - WHEEL_ZOOM_STEP).abs() < 1e-12);
         assert!((wheel_zoomed(1.0, -2.0) - 1.0 / (WHEEL_ZOOM_STEP * WHEEL_ZOOM_STEP)).abs() < 1e-12);
-    }
-
-    #[test]
-    fn a_live_view_that_cannot_be_shown_says_why_and_falls_back_to_the_committed_layers() {
-        let mut state = EditorState::default();
-        state.add_track(engine::TrackKind::Video);
-        state.add_clip_from_file(0, std::path::Path::new("C:/media/a.mp4"));
-        assert_eq!(state.layers_fault(), None);
-        crate::editor::tests::unwritable_live_view(&mut state);
-        let shown = state.layers_shown().into_owned();
-        assert_eq!(&shown, state.layers(), "the committed layers are shown");
-        assert!(state.layers_fault().is_some(), "and the reason is kept for the status line");
-        state.cancel_live();
-        let _ = state.layers_shown();
-        assert_eq!(state.layers_fault(), None, "gone with the live edit");
     }
 }
 

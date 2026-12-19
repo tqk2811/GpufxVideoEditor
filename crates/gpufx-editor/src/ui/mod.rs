@@ -428,7 +428,6 @@ fn status_summary(state: &EditorState) -> String {
         Status::Refused(message) => lines.push(language.t(Message::RefusedLine(language.text(message)))),
     }
     lines.extend(state.preview_error().map(|message| language.t(Message::PreviewLine(message.to_owned()))));
-    lines.extend(state.layers_fault().map(|message| language.t(Message::EditLayerRefused(message))));
     lines.extend(state.playback_message().map(|message| language.t(Message::AudioLine(message.to_owned()))));
     lines.extend(state.no_sound().map(|reason| language.t(Message::NoSoundLine(reason.to_owned()))));
     if state.silence_ms() > 0 {
@@ -474,10 +473,6 @@ fn status_line(ui: &mut egui::Ui, state: &EditorState) {
         if let Some(message) = state.preview_error() {
             ui.separator();
             ui.colored_label(theme::refused(), language.t(Message::PreviewLine(message.to_owned())));
-        }
-        if let Some(message) = state.layers_fault() {
-            ui.separator();
-            ui.colored_label(theme::refused(), language.t(Message::EditLayerRefused(message)));
         }
         if let Some(message) = state.playback_message() {
             ui.separator();
@@ -567,8 +562,8 @@ mod tests {
         state.add_clip_from_file(0, Path::new("c.mp4"));
         assert_eq!(state.project().tracks[0].clips.len(), 3);
         let effect = engine::Effect { package: "io.github.tqk2811.gaussian-blur".to_owned(), params: Default::default(), keyframes: Default::default(), region: None };
-        assert!(state.run(|project| engine::add_effect(project, ClipKey { track: 0, clip: 0 }, effect)));
-        assert!(state.run(|project| engine::set_rotation(project, ClipKey { track: 0, clip: 0 }, 45.0)));
+        assert!(state.run_clip(ClipKey { track: 0, clip: 0 }, |project, k| engine::add_effect(project, k, effect)));
+        assert!(state.run_clip(ClipKey { track: 0, clip: 0 }, |project, k| engine::set_rotation(project, k, 45.0)));
         let before = state.project().clone();
 
         press(&mut state, Key::V, Modifiers::COMMAND | Modifiers::ALT);

@@ -57,31 +57,6 @@ impl DocHistory {
         !self.redo.is_empty()
     }
 
-    /// The view after `command` (an edit of the view), written onto the layers, without recording
-    /// it: for a drag shown live. Commit it with [`DocHistory::commit_view`].
-    pub fn preview(&self, command: impl FnOnce(&Project) -> Result<Project, EditError>) -> Result<Project, EditError> {
-        let after = command(&self.view)?;
-        if after == self.view {
-            return Ok(self.view.clone());
-        }
-        Ok(self.current.apply_flat(&self.view, &after)?.view())
-    }
-
-    /// Runs `command` on the view and records the result, written onto the layers, as one step.
-    /// A refused command changes nothing, and neither does one that changes nothing.
-    /// Test only: every edit of the editor and of an agent goes to the layers (layer model phase 9),
-    /// so the flat write-back is kept for the tests that set a project up through the view.
-    #[cfg(test)]
-    pub fn apply(&mut self, command: impl FnOnce(&Project) -> Result<Project, EditError>) -> Result<&Project, EditError> {
-        let after = command(&self.view)?;
-        if after == self.view {
-            return Ok(&self.view);
-        }
-        let next = self.current.apply_flat(&self.view, &after)?;
-        self.push(next);
-        Ok(&self.view)
-    }
-
     /// Runs `command`, an edit of the layer project, and records the result as one step.
     pub fn apply_layers(&mut self, command: impl FnOnce(&LayerProject) -> Result<LayerProject, engine::layer_edit::EditError>) -> Result<&Project, EditError> {
         let next = command(&self.current)?;
@@ -89,13 +64,10 @@ impl DocHistory {
         Ok(&self.view)
     }
 
-    /// Records a view made by [`DocHistory::preview`] as one step: the layer project the preview
-    /// computed (the view's origin), or, for a view changed since, that change written onto it. A
-    /// change the layers cannot take is refused and records nothing.
-    pub fn commit_view(&mut self, shown: &Project) -> Result<(), EditError> {
-        let next = shown.layer_project()?.into_owned();
+    /// Records `next`, a layer project a live edit made from the current one, as one step (none
+    /// when it is the same).
+    pub fn commit_layers(&mut self, next: LayerProject) {
         self.push(next);
-        Ok(())
     }
 
     fn push(&mut self, next: LayerProject) {
@@ -259,11 +231,12 @@ mod tests {
     }
 
     #[test]
-    fn a_flat_edit_saves_and_loads_with_its_ids_group_and_skew() {
+    fn a_clip_edit_saves_and_loads_with_its_ids_group_and_skew() {
         let (layers, b, group) = grouped();
         let mut history = DocHistory::from_layers(layers.clone(), 10);
         let key = history.current().tracks.iter().enumerate().find_map(|(track, flat)| flat.clips.iter().position(|clip| clip.source == "b.mp4").map(|clip| engine::ClipKey { track, clip })).unwrap();
-        history.apply(|view| engine::set_gain(view, key, -3.0)).unwrap();
+        let (layer, clip) = history.current().tracks[key.track].clips[key.clip].origin.0.unwrap();
+        history.apply_layers(|p| edit::change_clip_flat(p, edit::ClipKey { layer, clip }, |view, key| engine::set_gain(view, key, -3.0))).unwrap();
         let saved = history.current().to_json().unwrap();
         let read = LayerProject::from_json(&saved).unwrap();
         assert_eq!(&read, history.layers(), "save and load give the same layers");
@@ -272,23 +245,6 @@ mod tests {
         assert!(edit::find_layer(&read, group).is_some_and(|g| g.is_group()));
         assert!(history.undo());
         assert_eq!(history.layers(), &layers, "one undo step");
-    }
-
-    /// Drops the track that holds the group from a view: an edit the layers cannot take.
-    fn drop_group_track(view: &mut Project) {
-        view.tracks.retain(|track| track.origin.0 != Some(TrackRef::Picture { parent: None, index: 1 }));
-    }
-
-    #[test]
-    fn committing_a_preview_the_layers_cannot_take_is_refused_and_keeps_the_group() {
-        let (layers, _, group) = grouped();
-        let mut history = DocHistory::from_layers(layers.clone(), 10);
-        let mut shown = history.preview(|view| Ok(view.clone())).unwrap();
-        drop_group_track(&mut shown);
-        assert!(history.commit_view(&shown).is_err(), "refused");
-        assert_eq!(history.layers(), &layers, "nothing recorded");
-        assert!(edit::find_layer(history.layers(), group).is_some());
-        assert!(!history.can_undo());
     }
 
     #[test]

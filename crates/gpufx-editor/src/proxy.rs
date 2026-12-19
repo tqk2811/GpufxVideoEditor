@@ -26,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use d3d12_backend::{probe_keyframe_gap, probe_media, probe_video_format, EncoderChoice, ExportJob, ProjectPaths, ProxyFile, ProxyTiming, VideoCodec, VideoFormat};
-use engine::{ClipPlacement, Output, Project, Time, Track, TrackKind, FrameRate, SUPPORTED_VERSION};
+use engine::{ClipPlacement, Output, Project, Time, FrameRate};
 
 use crate::visuals::worker::FileStamp;
 
@@ -265,17 +265,10 @@ pub fn proxy_project(original: &Path, format: &VideoFormat, duration: Time) -> P
     let mut clip = crate::editor::new_clip(&original.to_string_lossy(), Time::ZERO, duration);
     clip.placement = Some(covering_placement(format, width, height));
     clip.muted = true;
-    Project {
-        version: SUPPORTED_VERSION,
-        // The proxy keeps whole-tick frames so its frames line up with [`ProxyTiming`].
-        output: Output { width, height, frame_rate: FrameRate::from_frame_duration(frame_duration).unwrap_or(FrameRate::whole(30)), audio: None },
-        tracks: vec![Track { origin: Default::default(), kind: TrackKind::Video, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
-        markers: Vec::new(),
-        beats: Default::default(),
-        motion_tracks: Vec::new(),
-        template: None,
-        layer_origin: Default::default(),
-    }
+    // The proxy keeps whole-tick frames so its frames line up with [`ProxyTiming`].
+    let output = Output { width, height, frame_rate: FrameRate::from_frame_duration(frame_duration).unwrap_or(FrameRate::whole(30)), audio: None };
+    // A plain clip always makes a layer; a refusal would be a bug, and it says so.
+    engine::layer::LayerProject::of_clip(output, clip).unwrap_or_else(|error| panic!("the proxy project of {}: {error}", original.display())).view()
 }
 
 /// Where the proxy of one source stands.

@@ -948,6 +948,17 @@ impl LayerProject {
         }
     }
 
+    /// A project of `output` with `picture_tracks` empty picture tracks and nothing else.
+    pub fn empty(output: crate::Output, picture_tracks: usize) -> LayerProject {
+        LayerProject { version: SUPPORTED_VERSION, output, tracks: (0..picture_tracks).map(|_| Track::default()).collect(), audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
+    }
+
+    /// A project of `output` that shows `clip` (of the flat model, on a video row) as the one layer
+    /// of its one track: the projects the editor makes in memory (a preview, a proxy).
+    pub fn of_clip(output: crate::Output, clip: Clip) -> Result<LayerProject, crate::layer_edit::EditError> {
+        crate::layer_edit::add_flat_clip(&LayerProject::empty(output, 1), None, 0, clip, TrackKind::Video, None).map(|(project, _)| project)
+    }
+
     /// Reads a project file. Refuses a file of another version than [`SUPPORTED_VERSION`] (version
     /// 1, the track/clip format, has no conversion) and a project [`validate_layers`] finds
     /// problems in.
