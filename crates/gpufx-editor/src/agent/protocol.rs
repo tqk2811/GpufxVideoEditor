@@ -718,6 +718,7 @@ pub fn layer_error_code(error: &engine::layer_edit::EditError) -> &'static str {
         E::NotFollowing { .. } => "not_following",
         E::BakePerspective { .. } => "bake_perspective",
         E::NoPose { .. } => "no_pose",
+        E::BakeDistorts { .. } => "bake_distorts",
         E::NotImage { .. } => "not_image",
         E::MotionTrackNotFound { .. } => "motion_track_not_found",
         E::Clip { error, .. } | E::AudioClip { error, .. } | E::Extras(error) => edit_error_code(error),

@@ -291,7 +291,7 @@ impl EditorState {
 
     /// Removes motion track `id`; what followed it stays where it was placed. One undo step.
     pub fn delete_motion_track(&mut self, id: u32) {
-        if self.run(|project| engine::remove_motion_track(project, id)) && self.ui.motion_track == Some(id) {
+        if self.run_layers(|layers| engine::layer_edit::remove_motion_track(layers, id)) && self.ui.motion_track == Some(id) {
             self.ui.motion_track = None;
         }
     }
@@ -340,7 +340,7 @@ impl EditorState {
 
     /// Moves the smoothing slider of motion track `id`, for everything that follows it.
     pub fn live_track_smooth(&mut self, id: u32, smooth: f64) {
-        self.live_edit(|project| engine::set_track_smooth(project, id, smooth));
+        self.live_layers(|layers| engine::layer_edit::set_track_smooth(layers, id, smooth));
     }
 
     /// Makes overlay `key` follow motion track `track_id`, seen through the clip of its file at

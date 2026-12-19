@@ -292,7 +292,7 @@ pub fn build_folder(project: &Project, paths: &ProjectPaths, info: &TemplateInfo
     }
     fs::remove_dir_all(&bundle).map_err(|e| io(&bundle.display().to_string(), e))?;
     let mut stored = project.clone();
-    crate::project_bundle::relocate(&mut stored, &relocated);
+    crate::project_bundle::relocate(&mut stored, &relocated).map_err(|e| format!("the files of the project cannot be pointed into the template: {e}"))?;
     let stored = crate::project_file::with_relative_sources(&stored, &folder.join(PROJECT_FILE));
     let text = stored.to_json().map_err(|e| format!("the project cannot be written: {e}"))?;
     fs::write(folder.join(PROJECT_FILE), text).map_err(|e| io(PROJECT_FILE, e))?;

@@ -102,6 +102,9 @@ pub enum EditError {
     BakePerspective { id: LayerId },
     /// The pose of the follow is unknown at this time (layer-local).
     NoPose { id: LayerId, at: Time },
+    /// At this time (layer-local) the follow does more to the frame than move, scale and turn it
+    /// (it stretches or skews it), which the keyframes of the layer cannot hold.
+    BakeDistorts { id: LayerId, at: Time },
     /// Ken Burns moves a still image, not video, text or a censor box.
     NotImage { key: ClipKey },
     /// The Ken Burns strength is not from 0 to [`MAX_KEN_BURNS_STRENGTH`].
@@ -159,6 +162,7 @@ impl fmt::Display for EditError {
             EditError::NotFollowing { id } => write!(f, "layer {id}: follows no motion track"),
             EditError::BakePerspective { id } => write!(f, "layer {id}: a follow in perspective has no keyframes"),
             EditError::NoPose { id, at } => write!(f, "layer {id}: the follow has no pose at {at}"),
+            EditError::BakeDistorts { id, at } => write!(f, "layer {id}: at {at} the follow stretches or skews the frame, which keyframes of position, scale and rotation cannot hold"),
             EditError::NotImage { key } => write!(f, "layer {}, clip {}: Ken Burns moves a still image", key.layer, key.clip),
             EditError::KenBurnsStrength { strength } => write!(f, "Ken Burns strength {strength} is not within 0..{MAX_KEN_BURNS_STRENGTH}"),
             EditError::MotionTrackNotFound { id } => write!(f, "motion track {id}: not found on the source of the clip"),
@@ -589,26 +593,117 @@ pub fn set_output(project: &LayerProject, output: Output) -> Result<LayerProject
 }
 
 /// Runs `change`, a flat edit of what the project holds beside its tracks (markers, the beats of
-/// sources, motion tracks and their samples), on a flat project of those alone, and takes them
-/// back: the tracks and layers are not touched. An edit that would change a track (a flat edit of
-/// clips) is a mistake of the caller and refused as [`EditError::ViewEdit`].
+/// sources, motion tracks and their samples), on the flat view of the project, and takes them
+/// back: the tracks and layers are not touched. The command sees the clips of the view (read only),
+/// so its checks against them hold: a motion track a clip or layer still follows, the beats of a
+/// source in use. An edit that would change a track (a flat edit of clips) is a mistake of the
+/// caller and refused as [`EditError::ViewEdit`].
 pub fn change_extras_flat(project: &LayerProject, change: impl FnOnce(&Project) -> Result<Project, FlatEditError>) -> Result<LayerProject, EditError> {
-    let bare = Project {
-        version: SUPPORTED_VERSION,
-        output: project.output.clone(),
-        tracks: Vec::new(),
-        markers: project.markers.clone(),
-        beats: project.beats.clone(),
-        motion_tracks: project.motion_tracks.clone(),
-        template: project.template.clone(),
-        layer_origin: Default::default(),
-    };
+    let bare = project.to_flat();
     let after = change(&bare).map_err(EditError::Extras)?;
-    if !after.tracks.is_empty() || after.output != bare.output || after.template != bare.template {
-        return Err(EditError::ViewEdit { problem: "an edit of the markers, beats or motion tracks changed something else".to_owned() });
+    // A flat command repairs the follows of the clips it sees; only a change past that is the
+    // command's own.
+    let mut kept = bare.clone();
+    kept.repair_follows(&bare);
+    if after.tracks != kept.tracks || after.output != bare.output || after.template != bare.template {
+        return Err(EditError::ViewEdit { problem: "an edit of the markers, beats or motion tracks would change clips or layers (a follow, lock or region link to a motion track, for one); use the command of the layers".to_owned() });
     }
     let mut next = project.clone();
     (next.markers, next.beats, next.motion_tracks) = (after.markers, after.beats, after.motion_tracks);
+    finish(next)
+}
+
+/// What [`change_links`] does to the links to one motion track.
+#[derive(Clone, Copy)]
+enum LinkChange {
+    /// Sets their smoothing.
+    Smooth(f64),
+    /// Drops the follows, locks and effect region links.
+    Drop,
+}
+
+/// Applies `change` to every follow, lock and effect region link to motion track `id`, of layers
+/// and of their clips, at every depth.
+fn change_links(tracks: &mut [Track], id: u32, change: LinkChange) {
+    fn link(link: &mut crate::tracking::TrackLink, change: LinkChange) {
+        if let LinkChange::Smooth(smooth) = change {
+            link.smooth = smooth;
+        }
+    }
+    fn drop_it(change: LinkChange) -> bool {
+        matches!(change, LinkChange::Drop)
+    }
+    fn effects(effects: &mut [Effect], id: u32, change: LinkChange) {
+        for region in effects.iter_mut().filter_map(|effect| effect.region.as_mut()) {
+            if region.link.is_some_and(|known| known.track_id == id) {
+                if drop_it(change) {
+                    region.link = None;
+                } else if let Some(known) = region.link.as_mut() {
+                    link(known, change);
+                }
+            }
+        }
+    }
+    for layer in tracks.iter_mut().flat_map(|track| &mut track.layers) {
+        if layer.motion.follow.is_some_and(|follow| follow.link.track_id == id) {
+            if drop_it(change) {
+                layer.motion.follow = None;
+            } else if let Some(follow) = layer.motion.follow.as_mut() {
+                link(&mut follow.link, change);
+            }
+        }
+        if layer.motion.lock.as_ref().is_some_and(|lock| lock.link.track_id == id) {
+            if drop_it(change) {
+                layer.motion.lock = None;
+            } else if let Some(lock) = layer.motion.lock.as_mut() {
+                link(&mut lock.link, change);
+            }
+        }
+        effects(&mut layer.effects, id, change);
+        for held in &mut layer.clips {
+            let clip = &mut held.clip;
+            if clip.follow.is_some_and(|follow| follow.link.track_id == id) {
+                if drop_it(change) {
+                    clip.follow = None;
+                } else if let Some(follow) = clip.follow.as_mut() {
+                    link(&mut follow.link, change);
+                }
+            }
+            if clip.lock.as_ref().is_some_and(|lock| lock.link.track_id == id) {
+                if drop_it(change) {
+                    clip.lock = None;
+                } else if let Some(lock) = clip.lock.as_mut() {
+                    link(&mut lock.link, change);
+                }
+            }
+            effects(&mut clip.effects, id, change);
+        }
+        change_links(&mut layer.tracks, id, change);
+    }
+}
+
+/// Sets the smoothing of everything that follows motion track `id`, `smooth` seconds of source
+/// time (0 is off): the follows and locks of layers and of their clips, and the effect regions of
+/// layers and clips linked to it, at every depth. Like the flat [`crate::edit::set_track_smooth`],
+/// it reaches locked tracks too, since it is a setting of the motion track. A value out of its
+/// limits is refused by the validation of the links it is written on.
+pub fn set_track_smooth(project: &LayerProject, id: u32, smooth: f64) -> Result<LayerProject, EditError> {
+    if !project.motion_tracks.iter().any(|track| track.id == id) {
+        return Err(EditError::MotionTrackNotFound { id });
+    }
+    let mut next = project.clone();
+    change_links(&mut next.tracks, id, LinkChange::Smooth(smooth));
+    finish(next)
+}
+
+/// Removes motion track `id`; what followed it stays where it was placed: the follows, locks and
+/// effect region links to it are dropped, as the flat [`crate::edit::remove_motion_track`] drops
+/// them, on locked tracks too.
+pub fn remove_motion_track(project: &LayerProject, id: u32) -> Result<LayerProject, EditError> {
+    let mut next = project.clone();
+    let index = next.motion_tracks.iter().position(|track| track.id == id).ok_or(EditError::MotionTrackNotFound { id })?;
+    next.motion_tracks.remove(index);
+    change_links(&mut next.tracks, id, LinkChange::Drop);
     finish(next)
 }
 
@@ -674,7 +769,9 @@ pub fn add_clip_layer(project: &LayerProject, kind: LayerKind, parent: Option<La
 
 /// Adds an empty picture track on top of the project for a new row of `kind` of the flat view at
 /// row `position`, which the row keeps while it is empty (`view_hint`). Returns the project and
-/// the index of the new track.
+/// the index of the new track. The track always goes on top: `position` is only where the view
+/// shows it, so a caller adding a row between others first pins the rows shown now
+/// ([`pin_view_order`]), else the other rows could move in the view.
 pub fn add_view_track(project: &LayerProject, kind: TrackKind, position: usize) -> Result<(LayerProject, usize), EditError> {
     let mut next = project.clone();
     next.tracks.push(Track { view_hint: crate::layer::ViewHint { position: Some(position), kind: Some(kind), subtitle: None }, ..Track::default() });
@@ -714,6 +811,9 @@ pub fn add_flat_clip(project: &LayerProject, parent: Option<LayerId>, track: usi
         }
         LayerKind::Text => {
             layer.frame.auto_size = true;
+            // With `auto_size` the text keeps its natural size and `fit` has no effect (LayerRules);
+            // it gets the fit of a new text layer of [`add_clip_layer`], which shows once the
+            // user turns `auto_size` off.
             if let Some(held) = layer.clips.first_mut() {
                 held.content.fit = ContentFit::Cover;
             }
@@ -748,10 +848,7 @@ pub fn add_subtitle_layer(project: &LayerProject, subtitle: crate::project::Subt
     clips.sort_by_key(|clip| clip.start);
     let start = clips.first().map_or(Time::ZERO, |clip| clip.start);
     let end = clips.iter().filter_map(Clip::end).max().unwrap_or(start);
-    let mut layer = Layer::new(id, LayerKind::Subtitle, start, end.saturating_sub(start).max(Time::from_ticks(1)));
-    layer.subtitle = Some(subtitle.clone());
-    layer.frame = LayerFrame { auto_size: true, ..LayerFrame::default() };
-    layer.motion.y = anchor_y;
+    let mut layer = new_subtitle_layer(id, subtitle.clone(), start, end.saturating_sub(start), anchor_y);
     layer.clips = clips.iter().map(|clip| LayerClip::new(subtitle_cue(clip, clip.start.saturating_sub(start)))).collect();
     let (mut next, track) = add_view_track(project, TrackKind::Text, position)?;
     next.tracks[track].view_hint.subtitle = Some(subtitle);
@@ -759,10 +856,22 @@ pub fn add_subtitle_layer(project: &LayerProject, subtitle: crate::project::Subt
     Ok((finish(next)?, track, id))
 }
 
+/// A subtitle layer of `subtitle` with no cues yet, from `start` for `duration` (at least a tick):
+/// its frame pushed out by the largest cue (`auto_size`), anchored at the middle, the middle at
+/// `anchor_y` of the frame of its parent (user chốt 2026-12-19).
+fn new_subtitle_layer(id: LayerId, subtitle: crate::project::SubtitleTrack, start: Time, duration: Time, anchor_y: f64) -> Layer {
+    let mut layer = Layer::new(id, LayerKind::Subtitle, start, duration.max(Time::from_ticks(1)));
+    layer.subtitle = Some(subtitle);
+    layer.frame = LayerFrame { auto_size: true, ..LayerFrame::default() };
+    layer.motion.y = anchor_y;
+    layer
+}
+
 /// Adds `clips` (texts, times of `parent`) as cues of the subtitle layer on track `track` of
 /// `parent`, which grows to hold them; with no subtitle layer there, a new one of the subtitle
-/// style the row shows (`view_hint`). Returns the project and the id of the subtitle layer.
-pub fn add_subtitle_cues(project: &LayerProject, parent: Option<LayerId>, track: usize, clips: Vec<Clip>) -> Result<(LayerProject, LayerId), EditError> {
+/// style the row shows (`view_hint`), made as [`add_subtitle_layer`] makes it with its middle at
+/// `anchor_y`. Returns the project and the id of the subtitle layer.
+pub fn add_subtitle_cues(project: &LayerProject, parent: Option<LayerId>, track: usize, clips: Vec<Clip>, anchor_y: f64) -> Result<(LayerProject, LayerId), EditError> {
     parent_writable(project, parent)?;
     let fresh = next_layer_id(project);
     if let Some(clip) = clips.iter().find(|clip| !clip.is_text()) {
@@ -775,9 +884,7 @@ pub fn add_subtitle_cues(project: &LayerProject, parent: Option<LayerId>, track:
         None => {
             let subtitle = row.view_hint.subtitle.clone().ok_or_else(|| EditError::ViewEdit { problem: format!("track {track} holds no subtitle layer and is not a subtitle row") })?;
             let start = clips.iter().map(|clip| clip.start).min().unwrap_or(Time::ZERO);
-            let mut layer = Layer::new(fresh, LayerKind::Subtitle, start, Time::from_ticks(1));
-            layer.subtitle = Some(subtitle);
-            layer.frame.auto_size = true;
+            let layer = new_subtitle_layer(fresh, subtitle, start, Time::ZERO, anchor_y);
             insert_layer(row, layer, parent, track)?;
             fresh
         }
@@ -2189,18 +2296,27 @@ pub fn add_censor_group(project: &LayerProject, video: LayerId, censors: Vec<Cen
 /// placed on the output and following clip `video_clip` of video layer `video`, as
 /// [`crate::edit::add_censor_clip`] and [`crate::edit::set_follow`] make them) become censor layers
 /// framed and moved as their placement says, following the video layer; `motion_tracks` (the
-/// motion tracks they follow) are added to the project first. The group is as large as the parent
-/// frame, so the placements hold as they are only when that frame is the output (a video layer at
-/// the top level). Returns the project, the group id and the censor layer ids.
+/// motion tracks they follow) are added to the project first; one already there with the same
+/// content is kept, one with the same id and other content is refused. The group is as large as
+/// the parent frame, so the placements (made on the output) hold only when that frame is the
+/// output: a video layer inside a group is refused rather than its censors misplaced (tạm, chờ user
+/// duyệt), as is a censor starting before or ending after the video layer. Returns the project,
+/// the group id and the censor layer ids.
 pub fn add_flat_censor_group(project: &LayerProject, video: LayerId, video_clip: usize, motion_tracks: Vec<crate::tracking::MotionTrack>, censors: Vec<Clip>) -> Result<(LayerProject, LayerId, Vec<LayerId>), EditError> {
     let place = writable(project, video)?;
-    let video_start = parent_start(project, place.parent).saturating_add(layer_ref(project, video)?.start);
+    if let Some(parent) = place.parent {
+        return Err(EditError::ViewEdit { problem: format!("layer {video} lies inside group {parent}: censors are placed on the output, so the video layer must be at the top level") });
+    }
+    let video_layer = layer_ref(project, video)?;
+    let video_start = video_layer.start;
+    let video_end = video_layer.end().ok_or_else(|| EditError::BadValue { id: video, field: "duration".to_owned(), problem: "the end of the layer overflows".to_owned() })?;
     let mut next = project.clone();
     for track in motion_tracks {
-        if next.motion_tracks.iter().any(|known| known.id == track.id) {
-            return Err(EditError::ViewEdit { problem: format!("motion track {} is already in the project", track.id) });
+        match next.motion_tracks.iter().find(|known| known.id == track.id) {
+            Some(known) if *known == track => {}
+            Some(_) => return Err(EditError::ViewEdit { problem: format!("motion track {} is already in the project with other content", track.id) }),
+            None => next.motion_tracks.push(track),
         }
-        next.motion_tracks.push(track);
     }
     let mut layers = Vec::new();
     let mut follows = Vec::new();
@@ -2210,6 +2326,10 @@ pub fn add_flat_censor_group(project: &LayerProject, video: LayerId, video_clip:
         }
         if clip.start < video_start {
             return Err(EditError::OutsideLayer { id: video, at: clip.start });
+        }
+        let clip_end = clip.start.checked_add(clip.duration).ok_or_else(|| EditError::BadValue { id: video, field: "duration".to_owned(), problem: "the end of the censor overflows".to_owned() })?;
+        if clip_end > video_end {
+            return Err(EditError::OutsideLayer { id: video, at: clip_end });
         }
         let start = clip.start.saturating_sub(video_start);
         let bare = Clip { origin: ClipOrigin::default(), follow: None, start, ..clip.clone() };
@@ -2350,7 +2470,7 @@ pub struct LayerPose {
 /// layer; then the follow goes. The keyframes replace those of the same properties. A follow in
 /// perspective is refused. `pose` comes from the schedule of the layer model (phase 2); a time it
 /// has no pose for is refused with that time.
-pub fn bake_layer_follow(project: &LayerProject, id: LayerId, pose: impl Fn(Time) -> Option<LayerPose>) -> Result<LayerProject, EditError> {
+pub fn bake_layer_follow(project: &LayerProject, id: LayerId, pose: impl Fn(Time) -> Result<LayerPose, EditError>) -> Result<LayerProject, EditError> {
     writable(project, id)?;
     let layer = layer_ref(project, id)?;
     let follow = layer.motion.follow.ok_or(EditError::NotFollowing { id })?;
@@ -2371,7 +2491,7 @@ pub fn bake_layer_follow(project: &LayerProject, id: LayerId, pose: impl Fn(Time
     times.dedup();
     let mut baked: [Vec<Keyframe>; 4] = Default::default();
     for at in times {
-        let pose = pose(at).ok_or(EditError::NoPose { id, at })?;
+        let pose = pose(at)?;
         let values = [
             pose.x.clamp(-crate::layer::MAX_LAYER_OFFSET, crate::layer::MAX_LAYER_OFFSET),
             pose.y.clamp(-crate::layer::MAX_LAYER_OFFSET, crate::layer::MAX_LAYER_OFFSET),

@@ -288,6 +288,19 @@ fn placed(project: &Project, key: ClipKey, placement: Option<engine::ClipPlaceme
     }
 }
 
+/// The command that lays out the clips of sound row `key.track` of the view from clip `key.clip`
+/// on `beats`, a cut every `every` beats, on the sound track alone
+/// ([`engine::layer_edit::change_audio_clip_flat`]): a sound track holds no layers, and the
+/// command sees only its clips.
+pub(crate) fn audio_beats_command(view: &Project, key: ClipKey, beats: Vec<Time>, every: usize) -> Result<impl FnOnce(&engine::layer::LayerProject) -> Result<engine::layer::LayerProject, engine::layer_edit::EditError>, EditError> {
+    let track = view.tracks.get(key.track).ok_or(EditError::TrackNotFound { track: key.track })?;
+    let Some(engine::TrackRef::Audio(index)) = track.origin.0 else {
+        return Err(EditError::TrackNotFound { track: key.track });
+    };
+    let audio = engine::layer_edit::AudioClipKey { track: index, clip: key.clip };
+    Ok(move |layers: &engine::layer::LayerProject| engine::layer_edit::change_audio_clip_flat(layers, audio, |project, at| engine::arrange_on_beats(project, at.track, at.clip, &beats, every)))
+}
+
 /// The layers that laying out on beats from clip `key` of the view moves (decision 13 of the layer
 /// model: the clips of a picture track are arranged as the layers they sit in): the layers the
 /// clips of that track show from that clip on, in order, each once. `None` for a sound track, whose
@@ -1390,6 +1403,9 @@ impl EditorState {
     }
 
     /// Runs a command on an unblocked state. The revisions follow only a real change.
+    /// Test only: every edit of the editor and of an agent goes to the layers (layer model phase 9),
+    /// so the flat write-back is kept for the tests that set a project up through the view.
+    #[cfg(test)]
     fn apply_command<F>(&mut self, command: F) -> Result<(), EditError>
     where
         F: FnOnce(&Project) -> Result<Project, EditError>,
@@ -1406,6 +1422,9 @@ impl EditorState {
     }
 
     /// Runs a command. A refusal goes to the status line and the result is false.
+    /// Test only: every edit of the editor and of an agent goes to the layers (layer model phase 9),
+    /// so the flat write-back is kept for the tests that set a project up through the view.
+    #[cfg(test)]
     pub(crate) fn run<F>(&mut self, command: F) -> bool
     where
         F: FnOnce(&Project) -> Result<Project, EditError>,
@@ -1436,6 +1455,9 @@ impl EditorState {
 
     /// Runs a command of an agent through the path a person's edit takes. The selection is dropped
     /// after a real change, because clip keys name clips of one project.
+    /// Test only: every edit of the editor and of an agent goes to the layers (layer model phase 9),
+    /// so the flat write-back is kept for the tests that set a project up through the view.
+    #[cfg(test)]
     pub fn apply_agent_command<F>(&mut self, command: F) -> Result<(), EditError>
     where
         F: FnOnce(&Project) -> Result<Project, EditError>,
@@ -1798,6 +1820,9 @@ impl EditorState {
 
     /// Shows the result of `command` on the project before the drag, without touching the history.
     /// A refused step goes to the status line and the last good one stays shown.
+    /// Test only: every edit of the editor and of an agent goes to the layers (layer model phase 9),
+    /// so the flat write-back is kept for the tests that set a project up through the view.
+    #[cfg(test)]
     pub fn live_edit<F>(&mut self, command: F)
     where
         F: FnOnce(&Project) -> Result<Project, EditError>,
@@ -2538,10 +2563,16 @@ impl EditorState {
         }
         let arranged = match beat_layers(self.project(), key) {
             Ok(Some(ids)) => self.run_layers(|layers| engine::layer_edit::arrange_layers_on_beats(layers, &ids, &beats, every)).then_some(ids.len()),
-            // A sound track has no layers: its clips are laid out on the flat view.
+            // A sound track has no layers: its clips are laid out on the track alone.
             Ok(None) => {
                 let count = self.project().tracks.get(key.track).map_or(0, |track| track.clips.len().saturating_sub(key.clip));
-                self.run(|project| engine::arrange_on_beats(project, key.track, key.clip, &beats, every)).then_some(count)
+                match audio_beats_command(self.project(), key, beats, every) {
+                    Ok(command) => self.run_layers(command).then_some(count),
+                    Err(error) => {
+                        self.refuse(&error);
+                        None
+                    }
+                }
             }
             Err(error) => {
                 self.refuse(&error);
@@ -2983,7 +3014,8 @@ impl EditorState {
             None => project.clone(),
         };
         let next = add_text_clip(&with_track, track, start, duration, text)?;
-        let key = clip_at(&next, track, start).ok_or(EditError::TrackNotFound { track })?;
+        // The text was just added at `start`: not finding it there names the clip it should be.
+        let key = clip_at(&next, track, start).ok_or_else(|| EditError::ClipNotFound { key: ClipKey { track, clip: next.tracks.get(track).map_or(0, |row| row.clips.partition_point(|clip| clip.start < start)) } })?;
         let next = match animation {
             Some(animation) => engine::set_animation(&next, key, animation)?,
             None => next,
@@ -3625,6 +3657,22 @@ impl EditorState {
         self.run_clip(key, |project, key| remove_effect(project, key, effect));
     }
 
+    /// The command adding `transition` on row `track` of the view, and the holds on its cut it turns
+    /// into plain animations (keys of the view): the flat edit runs once on the view, and those
+    /// holds are the ones it reports there.
+    pub(crate) fn add_transition_command(&self, track: usize, transition: Transition) -> Result<(layers::LayerCommand, Vec<engine::ReleasedHold>), EditError> {
+        let report = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = report.clone();
+        let command = self.transition_command(track, transition.after_clip, move |project, track, after_clip| {
+            let (next, holds) = add_transition_report(project, track, Transition { after_clip, ..transition.clone() })?;
+            // The first run is on the view; the later one, on the layer of the clip, has its keys.
+            seen.borrow_mut().get_or_insert(holds);
+            Ok(next)
+        })?;
+        let holds = report.borrow_mut().take().unwrap_or_default();
+        Ok((command, holds))
+    }
+
     /// Adds transition `package` where the selected clip touches a neighbour on its track.
     pub fn add_transition_package(&mut self, package: &str) {
         let Some(key) = self.selected_for(ClipAction::AddTransition) else { return };
@@ -3633,20 +3681,14 @@ impl EditorState {
             return;
         };
         let transition = Transition { after_clip, package: package.to_owned(), duration: DEFAULT_TRANSITION_DURATION, params: Map::new() };
-        let released = match add_transition_report(self.project(), key.track, transition.clone()) {
-            Ok((_, holds)) => !holds.is_empty(),
+        let added = match self.add_transition_command(key.track, transition) {
+            Ok((command, holds)) => self.run_layers(command).then_some(holds),
             Err(error) => {
                 self.refuse(&error);
-                return;
+                None
             }
         };
-        let added = match self.transition_command(key.track, after_clip, move |project, track, after_clip| add_transition_report(project, track, Transition { after_clip, ..transition.clone() }).map(|(next, _)| next)) {
-            Ok(command) => self.run_layers(command),
-            Err(error) => {
-                self.refuse(&error);
-                false
-            }
-        };
+        let (added, released) = (added.is_some(), added.is_some_and(|holds| !holds.is_empty()));
         // The holds on the cut became plain animations in the same undo step; say so.
         if added && released {
             self.status = Status::Warning(Message::TransitionReleasedHold);
@@ -4321,6 +4363,39 @@ pub(crate) mod tests {
         state.set_layer_effects(id, vec![effect]);
         state.group_layers(&[id]);
         engine::layer_edit::layer_place(state.layers(), id).and_then(|place| place.parent).expect("grouped")
+    }
+
+    #[test]
+    fn edits_of_the_extras_and_of_motion_tracks_leave_a_dressed_layer_alone() {
+        let mut state = state_with_clip();
+        let (id, _) = state.layer_of(key(0)).expect("a layer");
+        let group = dress_layer(&mut state, id);
+        let mut frame = engine::layer_edit::find_layer(state.layers(), id).unwrap().frame.clone();
+        frame.auto_size = true;
+        assert!(state.run_layers(|layers| engine::layer_edit::set_layer_frame(layers, id, frame)));
+        let dressed = |state: &EditorState| (engine::layer_edit::find_layer(state.layers(), id).cloned(), engine::layer_edit::find_layer(state.layers(), group).map(|g| (g.frame.clone(), g.motion.clone(), g.effects.clone())));
+        let before = dressed(&state);
+        let source = engine::layer_edit::find_layer(state.layers(), id).unwrap().clips[0].clip.source.clone();
+        let track = engine::MotionTrack { id: 5, media_path: source, aspect: 16.0 / 9.0, samples: Vec::new() };
+        assert!(state.run_extras(|project| engine::set_motion_track(project, track)));
+        state.set_playhead(Time::from_ticks(engine::TICKS_PER_SECOND));
+        state.add_marker_at_playhead();
+        assert_eq!(state.layers().markers.len(), 1);
+        state.live_track_smooth(5, 0.5);
+        state.commit_live();
+        state.delete_motion_track(5);
+        assert!(state.layers().motion_tracks.is_empty(), "{:?}", state.status);
+        // Rows, other layers and the output.
+        let rows = state.project().tracks.len();
+        state.add_track(TrackKind::Video);
+        assert_eq!(state.project().tracks.len(), rows + 1, "{:?}", state.status);
+        state.selection = None;
+        state.add_text_at_playhead();
+        state.toggle_track_hidden(rows);
+        state.set_frame_rate(FrameRate::whole(25));
+        state.remove_marker(0);
+        assert!(state.layers().markers.is_empty(), "{:?}", state.status);
+        assert_eq!(dressed(&state), before, "the dressed layer and its group are untouched");
     }
 
     #[test]

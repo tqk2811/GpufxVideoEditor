@@ -1033,7 +1033,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             result.insert("track_id".to_owned(), Value::from(id));
             result.insert("source_time".to_owned(), Value::from(source_time.ticks()));
         }
-        AgentEdit::TrackSmooth { track_id, smooth } => state.apply_agent_command(|project| engine::set_track_smooth(project, track_id, smooth)).map_err(refused)?,
+        AgentEdit::TrackSmooth { track_id, smooth } => state.apply_agent_layers(|layers| engine::layer_edit::set_track_smooth(layers, track_id, smooth)).map_err(refused)?,
         AgentEdit::TrackBakeKeyframes { clip } => {
             let (aspect, locked) = current_clip(state.project(), clip).map(|shown| (state.clip_aspect(shown), shown.follow.is_none() && shown.lock.is_some())).map_err(|error| AgentError::from_edit(&error))?;
             // A lock bakes on the clips of its layer; a follow bakes into the motion of the layer.
@@ -1068,8 +1068,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         AgentEdit::TransitionAdd { after, package, duration, params } => {
             let ClipKey { track, clip: after_clip } = after.into();
             let transition = Transition { after_clip, package, duration: duration.unwrap_or(DEFAULT_TRANSITION_DURATION), params };
-            let (_, released) = engine::add_transition_report(state.project(), track, transition.clone()).map_err(refused)?;
-            let command = state.transition_command(track, after_clip, move |project, track, after_clip| engine::add_transition_report(project, track, Transition { after_clip, ..transition.clone() }).map(|(next, _)| next)).map_err(refused)?;
+            let (command, released) = state.add_transition_command(track, transition).map_err(refused)?;
             state.apply_agent_layers(command).map_err(refused)?;
             // The holds on the cut became plain animations; say which.
             let released: Vec<Value> = released
@@ -1256,10 +1255,11 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                     state.apply_agent_layers(|layers| engine::layer_edit::arrange_layers_on_beats(layers, &ids, &beats, every)).map_err(refused)?;
                     ids.len()
                 }
-                // A sound track has no layers: its clips are laid out on the flat view.
+                // A sound track has no layers: its clips are laid out on the track alone.
                 None => {
                     let count = state.project().tracks.get(clip.track()).map_or(0, |track| track.clips.len().saturating_sub(clip.clip()));
-                    state.apply_agent_command(|project| engine::arrange_on_beats(project, clip.track(), clip.clip(), &beats, every)).map_err(refused)?;
+                    let command = crate::editor::audio_beats_command(state.project(), clip.into(), beats, every).map_err(|error| AgentError::from_edit(&error))?;
+                    state.apply_agent_layers(command).map_err(refused)?;
                     count
                 }
             };
@@ -2310,7 +2310,7 @@ mod tests {
 
         let mut host = FakeHost::new("live");
         let (clips, _) = host.state.subtitle_clips("1\n00:00:01,000 --> 00:00:02,000\nOne\n", None);
-        host.state.apply_agent_command(|project| engine::add_subtitle_track(project, engine::SubtitleTrack { style: None }, clips)).unwrap();
+        host.state.add_agent_subtitle_layer(engine::SubtitleTrack { style: None }, clips, &crate::subtitle_track::DEFAULT_SUBTITLE_LAYOUT).unwrap();
         assert_eq!(code(host.run(AgentRequest::SubtitleExport { track: TrackAddr::Flat(0), path: Some(PathBuf::from("out.srt")), overwrite: false })), "invalid_params");
     }
 

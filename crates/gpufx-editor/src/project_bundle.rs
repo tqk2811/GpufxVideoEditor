@@ -343,17 +343,21 @@ pub fn relocate_layers(project: &mut LayerProject, relocated: &BTreeMap<String, 
 }
 
 /// [`relocate_layers`] on a view: on the layer project behind it when it has one
-/// ([`Project::with_layers_changed`]), else (a project made in memory, or a view whose layers cannot
-/// be had, which saving reports) on the flat project itself.
-pub fn relocate(project: &mut Project, relocated: &BTreeMap<String, String>) {
+/// ([`Project::with_layers_changed`]), else (a project made in memory) on the flat project itself.
+/// A view whose layers cannot be had, or do not validate once moved, is the error and is left as
+/// it was, rather than moved on its flat view alone (which would leave the layers behind).
+pub fn relocate(project: &mut Project, relocated: &BTreeMap<String, String>) -> Result<(), engine::EditError> {
     if relocated.is_empty() {
-        return;
+        return Ok(());
     }
-    if let Some(Ok(view)) = project.with_layers_changed(|layers| relocate_layers(layers, relocated)) {
-        *project = view;
-        return;
+    match project.with_layers_changed(|layers| {
+        relocate_layers(layers, relocated);
+        Ok(())
+    }) {
+        Some(view) => *project = view?,
+        None => relocate_flat(project, relocated),
     }
-    relocate_flat(project, relocated);
+    Ok(())
 }
 
 /// [`relocate`] on the flat project itself, leaving the layers behind it: for a view shown during a
@@ -398,6 +402,18 @@ mod tests {
     }
 
     #[test]
+    fn a_view_whose_layers_cannot_be_had_is_not_relocated_on_its_flat_view_alone() {
+        let layers = LayerProject::from_flat(&project(vec![clip("a.mp4")])).unwrap();
+        let mut view = layers.view();
+        // A clip of no length: the layers behind the view cannot hold it.
+        view.tracks[0].clips[0].duration = Time::ZERO;
+        let before = view.clone();
+        let relocated = BTreeMap::from([("a.mp4".to_owned(), "b.mp4".to_owned())]);
+        assert!(relocate(&mut view, &relocated).is_err(), "the error is told, not hidden");
+        assert_eq!(view, before, "the view is left as it was");
+    }
+
+    #[test]
     fn files_are_sorted_into_folders_by_extension() {
         assert_eq!(media_subfolder(Path::new("a.MP4")), "video");
         assert_eq!(media_subfolder(Path::new("a.wav")), "audio");
@@ -431,7 +447,7 @@ mod tests {
         assert_eq!(fs::read(media.join("fonts/f.ttf")).unwrap(), b"font");
         assert!(!report.relocated.keys().any(|from| from.starts_with("asset:")));
 
-        relocate(&mut project, &report.relocated);
+        relocate(&mut project, &report.relocated).unwrap();
         let clips = &project.tracks[0].clips;
         assert_eq!(Path::new(&clips[0].source), std::path::absolute(media.join("video/clip.mp4")).unwrap());
         assert_eq!(clips[0].source, clips[1].source);
@@ -529,7 +545,7 @@ mod tests {
         let file = dir.join("work/film.json");
         let mut project = project(vec![clip(&a)]);
         let report = bundle_media(&project, &file);
-        relocate(&mut project, &report.relocated);
+        relocate(&mut project, &report.relocated).unwrap();
         assert!(files_outside_bundle(&project, &file).is_empty(), "everything is in the bundle");
         let late = write(&dir.join("in/late.wav"), b"added meanwhile");
         project.tracks[0].clips.push(clip(&late));

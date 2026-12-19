@@ -133,6 +133,7 @@ fn with_paths_mapped(project: &Project, mut on_clip: impl FnMut(&mut engine::Cli
     let on_layers = |layers: &mut engine::layer::LayerProject| {
         layers.for_each_clip_mut(&mut on_clip);
         layers.motion_tracks.iter_mut().for_each(&mut on_motion);
+        Ok(())
     };
     if let Some(Ok(view)) = project.with_layers_changed(on_layers) {
         return view;

@@ -69,6 +69,9 @@ impl DocHistory {
 
     /// Runs `command` on the view and records the result, written onto the layers, as one step.
     /// A refused command changes nothing, and neither does one that changes nothing.
+    /// Test only: every edit of the editor and of an agent goes to the layers (layer model phase 9),
+    /// so the flat write-back is kept for the tests that set a project up through the view.
+    #[cfg(test)]
     pub fn apply(&mut self, command: impl FnOnce(&Project) -> Result<Project, EditError>) -> Result<&Project, EditError> {
         let after = command(&self.view)?;
         if after == self.view {

@@ -1846,13 +1846,18 @@ impl Project {
 
     /// For a view with a layer project behind it ([`Self::layer_project`]): that layer project
     /// changed by `change`, as its view. `None` for a project with no layers behind it (one made
-    /// in memory), which the caller then changes itself.
-    pub fn with_layers_changed(&self, change: impl FnOnce(&mut crate::layer::LayerProject)) -> Option<Result<Project, crate::EditError>> {
+    /// in memory), which the caller then changes itself. A refusal of `change`, or a result that
+    /// does not validate ([`crate::layer::validate_layers`]), is the error.
+    pub fn with_layers_changed(&self, change: impl FnOnce(&mut crate::layer::LayerProject) -> Result<(), crate::EditError>) -> Option<Result<Project, crate::EditError>> {
         self.layer_origin.0.as_ref()?;
-        Some(self.layer_project().map(|layers| {
+        Some(self.layer_project().and_then(|layers| {
             let mut layers = layers.into_owned();
-            change(&mut layers);
-            layers.view()
+            change(&mut layers)?;
+            let errors = crate::layer::validate_layers(&layers);
+            if !errors.is_empty() {
+                return Err(crate::layer_edit::EditError::Invalid(errors).into());
+            }
+            Ok(layers.view())
         }))
     }
 

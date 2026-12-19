@@ -283,11 +283,15 @@ impl EditorState {
     /// refuses them.
     pub(crate) fn add_cues_command(&self, track: usize, clips: Vec<engine::Clip>) -> Result<LayerCommand, engine::EditError> {
         clips.iter().try_fold(self.project().clone(), |next, clip| engine::add_clip(&next, track, clip.clone()))?;
-        match self.project().tracks[track].origin.0 {
+        let row = &self.project().tracks[track];
+        // A new subtitle layer of the row sits where the style of the row puts it.
+        let style = row.subtitle.as_ref().and_then(|subtitle| subtitle.style.as_deref()).and_then(|reference| self.text_style_library.find(reference));
+        let anchor_y = style.and_then(|style| style.layout).unwrap_or(crate::subtitle_track::DEFAULT_SUBTITLE_LAYOUT).anchor_y;
+        match row.origin.0 {
             Some(engine::TrackRef::Picture { parent, index }) => {
                 let offset = crate::timeline::layers::parent_start(self.history.layers(), parent);
                 let clips: Vec<engine::Clip> = clips.into_iter().map(|clip| engine::Clip { start: clip.start.saturating_sub(offset), ..clip }).collect();
-                Ok(Box::new(move |layers: &LayerProject| edit::add_subtitle_cues(layers, parent, index, clips).map(|(next, _)| next)))
+                Ok(Box::new(move |layers: &LayerProject| edit::add_subtitle_cues(layers, parent, index, clips, anchor_y).map(|(next, _)| next)))
             }
             _ => Err(engine::EditError::TrackNotFound { track }),
         }

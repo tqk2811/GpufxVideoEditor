@@ -358,6 +358,110 @@ fn face_censors_come_in_a_group_with_their_video() {
 }
 
 #[test]
+fn flat_censors_are_refused_off_the_top_level_or_past_the_video_and_reuse_an_equal_motion_track() {
+    // The video layer runs from 1 s to 5 s of the project.
+    let (project, video) = one_video();
+    let censor = |start: i64, duration: i64| {
+        let mut censor = clip(engine::CENSOR_SOURCE, start, 0, duration);
+        censor.censor = Some(engine::CensorContent::default());
+        censor
+    };
+    let track = engine::tracking::MotionTrack { id: 7, media_path: "a.mp4".into(), aspect: 1.0, samples: Vec::new() };
+    let mut with_track = project.clone();
+    with_track.motion_tracks.push(track.clone());
+    // The same motion track again is kept, one with other content refused.
+    assert!(edit::add_flat_censor_group(&with_track, video, 0, vec![track.clone()], vec![censor(S, S)]).is_ok());
+    let other = engine::tracking::MotionTrack { aspect: 2.0, ..track.clone() };
+    assert!(matches!(edit::add_flat_censor_group(&with_track, video, 0, vec![other], vec![censor(S, S)]), Err(EditError::ViewEdit { .. })));
+    // A censor ending after the video layer.
+    assert_eq!(edit::add_flat_censor_group(&project, video, 0, Vec::new(), vec![censor(4 * S, 2 * S)]).map(|_| ()), Err(EditError::OutsideLayer { id: video, at: t(6 * S) }));
+    // A video layer inside a group: the placements on the output would not hold.
+    let (nested, _) = edit::group_layers(&project, &[video]).unwrap();
+    assert!(matches!(edit::add_flat_censor_group(&nested, video, 0, Vec::new(), vec![censor(S, S)]), Err(EditError::ViewEdit { .. })));
+}
+
+#[test]
+fn subtitle_cues_make_their_layer_as_a_subtitle_track_does_and_refuse_overlaps() {
+    let cue = |start: i64, duration: i64| engine::edit::text_clip(t(start), t(duration), engine::TextContent::new("hi", 40.0));
+    let subtitle = engine::SubtitleTrack { style: None };
+    let (project, track, first) = edit::add_subtitle_layer(&empty(), subtitle, vec![cue(0, S)], 1, 0.7).unwrap();
+    assert_eq!(layer(&project, first).motion.y, 0.7);
+    // A cue over another cue of the layer is refused.
+    assert!(edit::add_subtitle_cues(&project, None, track, vec![cue(S / 2, S)], 0.7).is_err(), "over the cue at 0 s");
+    // With the layer gone, the row still shows the style: a new layer sits where the new subtitle
+    // track would put it.
+    let emptied = edit::remove_layer(&project, first).unwrap();
+    let (again, second) = edit::add_subtitle_cues(&emptied, None, track, vec![cue(2 * S, S)], 0.6).unwrap();
+    let made = layer(&again, second);
+    assert_eq!((made.motion.y, made.frame.auto_size, made.start), (0.6, true, t(2 * S)));
+    // A layer of the row in the way of the new subtitle layer is refused.
+    let mut blocked = emptied.clone();
+    let (with_text, text) = edit::add_layer(&blocked, LayerKind::Text, None, track, t(2 * S), t(S)).unwrap();
+    blocked = with_text;
+    assert!(edit::find_layer(&blocked, text).is_some());
+    assert!(edit::add_subtitle_cues(&blocked, None, track, vec![cue(2 * S, S)], 0.6).is_err(), "over the text layer of the row");
+}
+
+/// A video of a.mp4 with motion track 1 and a sticker in a group following it.
+fn followed_sticker() -> (LayerProject, LayerId) {
+    let (project, video) = one_video();
+    let mut project = project;
+    project.motion_tracks.push(engine::MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: 1.0, samples: Vec::new() });
+    let (project, track) = edit::add_track(&project, None).unwrap();
+    let (project, sticker) = edit::add_clip_layer(&project, LayerKind::Sticker, None, track, clip("s.png", S, 0, 2 * S), Some(1.0)).unwrap();
+    let (project, _) = edit::group_layers(&project, &[sticker]).unwrap();
+    // The video plays a.mp4 from 2 s.
+    let link = engine::TrackLink { track_id: 1, anchor_source_time: t(2 * S), follow_scale: false, follow_rotation: false, smooth: 0.0 };
+    let follow = engine::layer::LayerFollow { link, ref_layer: video, ref_clip: 0, offset: [0.0, 0.0], follow_distance_scale: false, perspective: false };
+    (edit::set_layer_follow(&project, sticker, Some(follow)).unwrap(), sticker)
+}
+
+#[test]
+fn an_extras_edit_sees_the_clips_so_a_followed_motion_track_stays() {
+    let (project, sticker) = followed_sticker();
+    // A flat removal of a motion track a layer follows would drop the follow of its clip in the
+    // view: refused, the layer command does it.
+    let error = edit::change_extras_flat(&project, |flat| engine::remove_motion_track(flat, 1)).expect_err("the sticker still follows motion track 1");
+    assert!(matches!(&error, EditError::ViewEdit { problem } if problem.contains("follow")), "{error:?}");
+    let removed = edit::remove_motion_track(&project, 1).unwrap();
+    assert!(removed.motion_tracks.is_empty() && layer(&removed, sticker).motion.follow.is_none(), "what followed it stays where it was placed");
+    assert_eq!(edit::remove_motion_track(&removed, 1), Err(EditError::MotionTrackNotFound { id: 1 }));
+    // A motion track nothing follows goes.
+    let mut spare = project.clone();
+    spare.motion_tracks.push(engine::MotionTrack { id: 2, media_path: "a.mp4".into(), aspect: 1.0, samples: Vec::new() });
+    let removed = edit::change_extras_flat(&spare, |flat| engine::remove_motion_track(flat, 2)).unwrap();
+    assert_eq!(removed.motion_tracks.len(), 1);
+    assert_eq!(removed.tracks, spare.tracks, "the layers are not touched");
+}
+
+#[test]
+fn track_smoothing_reaches_a_follow_inside_a_group() {
+    let (project, sticker) = followed_sticker();
+    let smoothed = edit::set_track_smooth(&project, 1, 0.5).unwrap();
+    assert_eq!(layer(&smoothed, sticker).motion.follow.map(|follow| follow.link.smooth), Some(0.5));
+    assert_eq!(edit::set_track_smooth(&project, 9, 0.5), Err(EditError::MotionTrackNotFound { id: 9 }));
+    assert!(edit::set_track_smooth(&project, 1, 99.0).is_err(), "out of its limits");
+}
+
+#[test]
+fn changing_the_layers_behind_a_view_refuses_a_change_that_does_not_validate() {
+    let (project, id) = one_video();
+    let view = project.view();
+    let moved = view.with_layers_changed(|layers| {
+        edit::walk_mut(&mut layers.tracks, id).unwrap().clips[0].clip.source = "b.mp4".into();
+        Ok(())
+    });
+    assert_eq!(moved.unwrap().unwrap().tracks[0].clips[0].source, "b.mp4");
+    let broken = view.with_layers_changed(|layers| {
+        edit::walk_mut(&mut layers.tracks, id).unwrap().motion.opacity = 7.0;
+        Ok(())
+    });
+    assert!(broken.unwrap().is_err(), "an opacity of 7 does not validate");
+    let refused = view.with_layers_changed(|_| Err(engine::EditError::TrackNotFound { track: 3 }));
+    assert_eq!(refused.unwrap().unwrap_err(), engine::EditError::TrackNotFound { track: 3 });
+}
+
+#[test]
 fn ken_burns_becomes_content_keyframes() {
     let (project, id) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("photo.jpg", 0, 0, 3 * S), None).unwrap();
     let k = ClipKey { layer: id, clip: 0 };
@@ -378,12 +482,12 @@ fn baking_a_follow_writes_layer_keyframes() {
     let link = engine::TrackLink { track_id: 1, anchor_source_time: Time::ZERO, follow_scale: false, follow_rotation: true, smooth: 0.0 };
     let follow = engine::layer::LayerFollow { link, ref_layer: id, ref_clip: 0, offset: [0.0, 0.0], follow_distance_scale: false, perspective: false };
     let project = edit::set_layer_follow(&project, id, Some(follow)).unwrap();
-    let baked = edit::bake_layer_follow(&project, id, |at| Some(LayerPose { x: 0.5 + at.ticks() as f64 / (100.0 * S as f64), y: 0.4, scale: 1.0, rotation: 5.0 })).unwrap();
+    let baked = edit::bake_layer_follow(&project, id, |at| Ok(LayerPose { x: 0.5 + at.ticks() as f64 / (100.0 * S as f64), y: 0.4, scale: 1.0, rotation: 5.0 })).unwrap();
     let motion = &layer(&baked, id).motion;
     assert!(motion.follow.is_none());
     assert_eq!(motion.keyframes[&LayerProperty::X].len(), 120, "a keyframe per output frame of the 4 s layer");
     assert!(motion.keyframes.contains_key(&LayerProperty::Rotation) && !motion.keyframes.contains_key(&LayerProperty::Scale));
-    assert_eq!(edit::bake_layer_follow(&baked, id, |_| None), Err(EditError::NotFollowing { id }));
+    assert_eq!(edit::bake_layer_follow(&baked, id, |at| Err(EditError::NoPose { id, at })), Err(EditError::NotFollowing { id }));
 }
 
 #[test]
@@ -810,6 +914,33 @@ fn followed_corners(project: &LayerProject, id: LayerId, at: Time) -> [[f64; 2];
     let map = engine::layer_render::frame_map(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]).unwrap();
     let group_start = edit::layer_place(project, id).and_then(|place| place.parent).map_or(Time::ZERO, |group| layer(project, group).start);
     scene.tracked_corners(target, Some(0), place.corners, &map, group_start.saturating_add(target.start).saturating_add(at)).unwrap()
+}
+
+#[test]
+fn baking_a_follow_that_stretches_the_frame_is_refused() {
+    // The object turns; a sticker follows it inside a skewed group, so on the frame of the group
+    // the turn of the output is a turn and a skew of the sticker.
+    const A: f64 = 9.0 / 16.0;
+    let quad = |x: f64, y: f64, w: f64, h: f64| [[x, y], [x + w, y], [x + w, y + h / A], [x, y + h / A]];
+    let (project, video) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("a.mp4", 0, 0, 2 * S), None).unwrap();
+    let samples = vec![engine::TrackSample::from_quad(Time::ZERO, quad(0.3, 0.3, 0.2, 0.2), A, 1.0, false), engine::TrackSample::from_quad(t(2 * S), quad(0.3, 0.3, 0.2, 0.2), A, 1.0, false)];
+    let mut samples = samples;
+    samples[1].angle = 45.0;
+    let mut project = project;
+    project.motion_tracks.push(engine::MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: A, samples });
+    let (project, track) = edit::add_track(&project, None).unwrap();
+    let (project, sticker) = edit::add_clip_layer(&project, LayerKind::Sticker, None, track, clip("s.png", 0, 0, 2 * S), Some(1.0)).unwrap();
+    let (project, group) = edit::group_layers(&project, &[sticker]).unwrap();
+    let mut motion = layer(&project, group).motion.clone();
+    motion.skew_x = 30.0;
+    let project = edit::set_layer_motion(&project, group, motion).unwrap();
+    let link = engine::TrackLink { track_id: 1, anchor_source_time: Time::ZERO, follow_scale: true, follow_rotation: true, smooth: 0.0 };
+    let follow = engine::layer::LayerFollow { link, ref_layer: video, ref_clip: 0, offset: [0.0, 0.0], follow_distance_scale: false, perspective: false };
+    let project = edit::set_layer_follow(&project, sticker, Some(follow)).unwrap();
+    let scene = engine::layer_render::LayerScene::new(project.clone(), SourceAspects::default());
+    assert!(engine::layer_render::follow_pose(&scene, sticker, Time::ZERO).is_ok(), "nothing moves yet");
+    let error = edit::bake_layer_follow(&project, sticker, |at| engine::layer_render::follow_pose(&scene, sticker, at)).expect_err("a turn inside a skewed group skews the sticker");
+    assert!(matches!(error, EditError::BakeDistorts { id, .. } if id == sticker), "{error:?}");
 }
 
 #[test]

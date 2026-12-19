@@ -728,9 +728,39 @@ fn corner_point(corners: &[[f64; 2]; 4], [u, v]: [f64; 2]) -> [f64; 2] {
 /// Scale and Rotation that draw the frame there without the follow: the anchor moves by as much as
 /// the follow moves it, the scale by the ratio of the top edge, the rotation by the turn of the top
 /// edge (in pixels of the parent frame). For [`crate::layer_edit::bake_layer_follow`]. The groups
-/// around the layer keep their own follow. `None` when the layer is not in the scene, the motion
-/// track has no box then, or the frame is flat.
-pub fn follow_pose(scene: &LayerScene, id: LayerId, at: Time) -> Option<crate::layer_edit::LayerPose> {
+/// around the layer keep their own follow; a group is placed at the time clamped into it, which
+/// only matters at its very end, since a layer always lies inside its group. Refused as
+/// [`crate::layer_edit::EditError::NoPose`] when the layer is not in the scene, the motion track
+/// has no box then, or the frame is flat, and as [`crate::layer_edit::EditError::BakeDistorts`]
+/// when the followed frame is not the frame moved, scaled and turned (a corner off by more than
+/// [`BAKE_TOLERANCE`] of the top edge): the bake would distort it.
+pub fn follow_pose(scene: &LayerScene, id: LayerId, at: Time) -> Result<crate::layer_edit::LayerPose, crate::layer_edit::EditError> {
+    let (pose, before, after) = follow_pose_parts(scene, id, at).ok_or(crate::layer_edit::EditError::NoPose { id, at })?;
+    let (place, moved, parent, anchor_before, anchor_after, turn, ratio) = (before.0, after, before.1, before.2, before.3, pose.1, pose.2);
+    let (sine, cosine) = turn.to_radians().sin_cos();
+    let px = |p: [f64; 2]| [p[0] * parent[0], p[1] * parent[1]];
+    let (from, to) = (px(anchor_before), px(anchor_after));
+    let top = { let e = [(moved[1][0] - moved[0][0]) * parent[0], (moved[1][1] - moved[0][1]) * parent[1]]; e[0].hypot(e[1]) };
+    for (c0, c1) in place.iter().zip(&moved) {
+        let (d, got) = (px(*c0), px(*c1));
+        let (dx, dy) = ((d[0] - from[0]) * ratio, (d[1] - from[1]) * ratio);
+        let want = [to[0] + cosine * dx - sine * dy, to[1] + sine * dx + cosine * dy];
+        if (want[0] - got[0]).hypot(want[1] - got[1]) > BAKE_TOLERANCE * top.max(1.0) {
+            return Err(crate::layer_edit::EditError::BakeDistorts { id, at });
+        }
+    }
+    Ok(pose.0)
+}
+
+/// How far (in parts of the top edge) a corner of a followed frame may sit from where moving,
+/// scaling and turning the frame puts it, for [`follow_pose`] to bake it.
+pub const BAKE_TOLERANCE: f64 = 0.01;
+
+type PoseParts = ((crate::layer_edit::LayerPose, f64, f64), ([[f64; 2]; 4], [f64; 2], [f64; 2], [f64; 2]), [[f64; 2]; 4]);
+
+/// [`follow_pose`]: the pose, the turn and the scale ratio; the frame before the follow, the size
+/// of the parent in pixels and the anchor before and after; the frame after the follow.
+fn follow_pose_parts(scene: &LayerScene, id: LayerId, at: Time) -> Option<PoseParts> {
     fn walk<'a>(tracks: &'a [Track], id: LayerId, path: &mut Vec<&'a Layer>) -> bool {
         for layer in tracks.iter().flat_map(|track| &track.layers) {
             path.push(layer);
@@ -781,7 +811,7 @@ pub fn follow_pose(scene: &LayerScene, id: LayerId, at: Time) -> Option<crate::l
         scale: value(LayerProperty::Scale) * l1 / l0,
         rotation: value(LayerProperty::Rotation) + turn,
     };
-    [pose.x, pose.y, pose.scale, pose.rotation].iter().all(|v| v.is_finite()).then_some(pose)
+    [pose.x, pose.y, pose.scale, pose.rotation].iter().all(|v| v.is_finite()).then_some(((pose, turn, l1 / l0), (place.corners, parent, before, after), moved))
 }
 
 #[cfg(test)]

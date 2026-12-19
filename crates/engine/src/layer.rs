@@ -824,6 +824,12 @@ fn validate_layer(layer: &Layer, path: &mut Vec<LayerId>, ids: &mut HashSet<Laye
     if motion.follow.is_some() && motion.lock.is_some() {
         errors.push(LayerError::Layer { id, field: "motion.lock".to_owned(), problem: "a layer cannot both follow and lock".to_owned() });
     }
+    let links = [("motion.follow.link", motion.follow.map(|follow| follow.link)), ("motion.lock.link", motion.lock.as_ref().map(|lock| lock.link))];
+    for (field, link) in links {
+        if let Some(problem) = link.and_then(|link| link.problem()) {
+            errors.push(LayerError::Layer { id, field: field.to_owned(), problem });
+        }
+    }
     for (e, effect) in layer.effects.iter().enumerate() {
         if effect.package.trim().is_empty() {
             errors.push(LayerError::Layer { id, field: format!("effects[{e}].package"), problem: "names no package".to_owned() });
