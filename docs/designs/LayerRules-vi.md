@@ -107,7 +107,7 @@ Tạm thời, bỏ ở giai đoạn 4-6 khi editor chuyển sang `LayerProject` 
 
 ## Khung nhìn phẳng của editor (giai đoạn 6)
 
-Editor giữ `LayerProject` làm trạng thái: lịch sử undo, lưu, autosave, khôi phục, export và render đều đọc `LayerProject`; nhiều màn hình và lệnh cũ vẫn đọc/sửa khung nhìn phẳng của nó. Đây là chỗ chuyển DUY NHẤT giữa hai mô hình, thay cho việc lưu qua `from_flat` (giai đoạn 2).
+Editor giữ `LayerProject` làm trạng thái: lịch sử undo, lưu, autosave, khôi phục, export và render đều đọc `LayerProject`; nhiều màn hình và lệnh cũ vẫn đọc/sửa khung nhìn phẳng của nó. Đây là chỗ chuyển DUY NHẤT giữa hai mô hình, thay cho việc lưu qua `from_flat` (giai đoạn 2). Kéo giữ một điều khiển (`live_layers`) xem trước một `LayerProject`, nhả chuột thì `DocHistory::commit_layers` ghi nó thành một bước undo; không còn bản xem trước nào ghi ngược qua khung nhìn (giai đoạn 9).
 
 - Lịch sử của editor (`DocHistory`, [layer_doc.rs:17](../../crates/gpufx-editor/src/layer_doc.rs#L17)) chứa các bản `LayerProject`; khung nhìn phẳng (`LayerProject::view`, [layer_view.rs:30](../../crates/engine/src/layer_view.rs#L30)) dựng lại sau mỗi bước và giữ `LayerProject` của nó làm gốc, nên lưu/render/export lấy đúng layer gốc, không đi qua `from_flat`. Id layer bền qua lưu và mở lại. (user chốt 2026-12-12)
 - Mỗi clip và track của khung nhìn nhớ nó hiện clip/track nào của layer (`ClipOrigin`, `TrackOrigin`, [project.rs:382](../../crates/engine/src/project.rs#L382)). Sửa khung nhìn thì `LayerProject::apply_flat` ([layer_view.rs:46](../../crates/engine/src/layer_view.rs#L46)) ghi đúng phần đã đổi vào layer gốc: id, nhóm, skew, anchor, effect/opacity layer, khung, nội dung clip giữ nguyên. (tạm, chờ user duyệt)
