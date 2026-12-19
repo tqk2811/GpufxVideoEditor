@@ -2,7 +2,9 @@
 //! to move it, a corner to scale it, the round handle to turn it. With a clip selected it is the
 //! frame of its layer and the content inside: drag inside the frame to pan the content, the wheel
 //! or a corner of the content to zoom it; the part of the content the frame cuts away is outlined
-//! and shaded outside the frame. See `docs/designs/LayerRules-vi.md`, section "Overlay player".
+//! and shaded outside the frame. A click on a side of the red frame then picks the layer, and a
+//! double click inside the frame of a layer picks the content of its clip; a text clip shows the
+//! frame of its layer. See `docs/designs/LayerRules-vi.md`, section "Overlay player".
 
 use crate::editor::{content_corners, layer_corners, moved_position, tracked_layer_corners, panned, scaled_by_grip, turned_in_parent, wheel_zoomed, EditorState};
 use crate::i18n::Message;
@@ -26,6 +28,8 @@ const TURN_HANDLE_RADIUS: f32 = 5.0;
 const ANCHOR_RADIUS: f32 = 4.0;
 /// Points of wheel scroll that count as one notch of zoom.
 const WHEEL_POINTS_PER_NOTCH: f32 = 50.0;
+/// How near the side of the red frame a click picks the layer, with a clip selected, in points.
+const SIDE_HIT_REACH: f32 = 5.0;
 
 /// What the frame edits.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,17 +95,47 @@ fn handle_rect(rect: Rect, area: Rect, dragged: bool) -> Rect {
 /// on screen at the playhead and may be edited.
 fn target(state: &EditorState) -> Option<Target> {
     if let Some(id) = state.selected_layer() {
-        return (!state.is_layer_locked(id) && state.layer_playhead_offset(id).is_some()).then_some(Target::Layer(id));
+        return layer_target(state, id);
     }
     let view = state.selection()?;
     let track = state.project().tracks.get(view.track)?;
     let clip = track.clips.get(view.clip)?;
-    if !track.kind.shows_picture() || track.locked || track.hidden || clip.text.is_some() || state.playhead() < clip.start || state.playhead() >= clip.start.saturating_add(clip.duration) {
+    if !track.kind.shows_picture() || track.locked || track.hidden || state.playhead() < clip.start || state.playhead() >= clip.start.saturating_add(clip.duration) {
         return None;
     }
     let key = state.layer_clip_key(view)?;
+    if clip.text.is_some() {
+        // A text has no content to pan in its frame: its frame is the frame of its layer (user chốt 2026-12-20).
+        return layer_target(state, key.layer);
+    }
     state.content_playhead_offset(key)?;
     Some(Target::Content { key, view })
+}
+
+fn layer_target(state: &EditorState, id: LayerId) -> Option<Target> {
+    (!state.is_layer_locked(id) && state.layer_playhead_offset(id).is_some()).then_some(Target::Layer(id))
+}
+
+/// The clip of the view in layer `id` under the playhead whose content can be framed: not a text.
+fn content_clip_at_playhead(state: &EditorState, id: LayerId) -> Option<ClipKey> {
+    let at = state.playhead();
+    state.project().tracks.iter().enumerate().find_map(|(track, row)| {
+        row.clips.iter().enumerate().find_map(|(clip, item)| {
+            let key = ClipKey { track, clip };
+            let on = item.text.is_none() && at >= item.start && at < item.start.saturating_add(item.duration);
+            (on && state.layer_of(key).is_some_and(|(layer, _)| layer == id)).then_some(key)
+        })
+    })
+}
+
+/// Whether `point` is within `reach` points of a side of the quadrilateral `corners`.
+fn near_sides(corners: [Pos2; 4], point: Pos2, reach: f32) -> bool {
+    (0..4).any(|index| {
+        let (from, to) = (corners[index], corners[(index + 1) % 4]);
+        let side = to - from;
+        let along = if side.length_sq() > 0.0 { ((point - from).dot(side) / side.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+        (from + side * along).distance(point) <= reach
+    })
 }
 
 /// `point` in the 0..1 space of the output, on the screen where the output is `picture`.
@@ -211,7 +245,14 @@ fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: 
     let body_in_hand = in_hand(ui.ctx(), body_id);
     let over = ui.ctx().pointer_hover_pos().is_some_and(|point| inside_corners(screen, point));
     let body_rect = if body_in_hand || over { handle_rect(Rect::from_points(&screen), area, body_in_hand) } else { Rect::NOTHING };
-    let body = ui.interact(body_rect, body_id, Sense::drag());
+    let body = ui.interact(body_rect, body_id, Sense::click_and_drag());
+    // A double click inside picks the content of the clip under the playhead (user chốt 2026-12-20).
+    if body.double_clicked() {
+        if let Some(view) = content_clip_at_playhead(state, id) {
+            state.select(Some(view));
+            return;
+        }
+    }
     let start = Start { values: [value(state, LayerProperty::X), value(state, LayerProperty::Y)], frame: parent_corners(state, id, at), centre: as_array(pivot), pixels: None };
     drag(ui, state, picture, &body, start, move |state, start, _, _, moved| {
         let Some([x, y]) = moved_position(start.values, &start.frame, moved) else { return };
@@ -317,6 +358,18 @@ fn content_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture
         });
     });
     body.on_hover_and_drag_cursor(CursorIcon::Move);
+    // A click on a side of the red frame picks its layer (user chốt 2026-12-20). Laid over the
+    // body, so the press near a side goes here, not to the pan.
+    let side_id = handle_id(scope, "side", 0);
+    if let Some(point) = hover.filter(|point| !body_in_hand && near_sides(frame_screen, *point, SIDE_HIT_REACH)) {
+        let side = ui.interact(Rect::from_center_size(point, Vec2::splat(SIDE_HIT_REACH * 2.0)).intersect(area), side_id, Sense::click_and_drag());
+        painter.add(egui::Shape::closed_line(frame_screen.to_vec(), Stroke::new(FRAME_WIDTH * 2.0, Color32::RED)));
+        if side.clicked() {
+            state.select_layer(Some(key.layer));
+            return;
+        }
+        side.on_hover_cursor(CursorIcon::PointingHand);
+    }
     if over && !state.is_holding() {
         let scroll: f32 = ui.ctx().input(|input| {
             input.events.iter().map(|event| match event {
@@ -514,5 +567,42 @@ mod tests {
         let _ = ctx.run_ui(raw, |ui| show(ui, &mut state, area, area));
         let zoom = state.content_of(key).unwrap().zoom;
         assert!((zoom - crate::editor::WHEEL_ZOOM_STEP).abs() < 1e-6, "one notch up zooms in one step: {zoom}");
+    }
+
+    /// Clicks at `at` `times` times in a row.
+    fn click(ctx: &egui::Context, state: &mut EditorState, area: Rect, at: Pos2, times: usize) {
+        pass(ctx, state, area, vec![]);
+        pass(ctx, state, area, vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..times {
+            pass(ctx, state, area, vec![button(at, true)]);
+            pass(ctx, state, area, vec![button(at, false)]);
+        }
+        pass(ctx, state, area, vec![]);
+    }
+
+    #[test]
+    fn a_click_on_a_side_of_the_frame_picks_the_layer_and_a_double_click_inside_picks_the_clip() {
+        let ctx = egui::Context::default();
+        let (mut state, id) = state();
+        let view = ClipKey { track: 0, clip: 0 };
+        state.select(Some(view));
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 225.0));
+        // The frame spans 100..300 by 56.25..168.75: its left side.
+        click(&ctx, &mut state, area, Pos2::new(101.0, 112.0), 1);
+        assert_eq!(state.selected_layer(), Some(id));
+        assert_eq!(target(&state), Some(Target::Layer(id)));
+        let ctx = egui::Context::default();
+        click(&ctx, &mut state, area, Pos2::new(200.0, 112.0), 2);
+        assert_eq!(state.selection(), Some(view));
+        assert_eq!(state.selected_layer(), None);
+    }
+
+    #[test]
+    fn a_selected_text_clip_shows_the_frame_of_its_layer() {
+        let mut state = EditorState::default();
+        state.add_text_at_playhead();
+        let view = state.selection().expect("the new text is selected");
+        let (id, _) = state.layer_of(view).expect("a layer");
+        assert_eq!(target(&state), Some(Target::Layer(id)));
     }
 }
