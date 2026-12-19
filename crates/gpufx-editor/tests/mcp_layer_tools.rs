@@ -283,3 +283,44 @@ fn clip_paste_attributes_pastes_the_layer_motion_and_reports_what_it_left_out() 
     let skipped = pasted["skipped"].to_string();
     assert!(skipped.contains("layer_motion (its layer is the one copied from)"), "said, not dropped: {skipped}");
 }
+
+/// The origins of the rows of the view, in order.
+fn rows_of(session: &mut FileSession) -> Vec<Option<engine::TrackRef>> {
+    view_of(session).tracks.iter().map(|track| track.origin.0).collect()
+}
+
+#[test]
+fn layers_and_tracks_added_by_layer_address_keep_the_rows_in_place() {
+    let mut session = FileSession::with_roots(vec![packages_root()]);
+    let group = ok(&mut session, "layer_add", json!({"kind": "group", "start": 0, "duration": 6 * SECOND}))["layer"].as_u64().unwrap();
+    ok(&mut session, "layer_add", json!({"kind": "sticker", "parent": group, "start": 0, "duration": SECOND}));
+    ok(&mut session, "audio_track_add", json!({}));
+    ok(&mut session, "track_add", json!({"kind": "sticker"}));
+    let steps: Vec<(&str, Value)> = vec![
+        ("layer_add", json!({"kind": "sticker", "start": 0, "duration": SECOND})),
+        ("layer_add", json!({"kind": "sticker", "parent": group, "start": 0, "duration": SECOND})),
+        ("track_add", json!({"kind": "sticker", "parent": group})),
+        ("layer_add", json!({"kind": "sticker", "start": SECOND, "duration": SECOND})),
+    ];
+    for (tool, arguments) in steps {
+        let before = rows_of(&mut session);
+        let answer = ok(&mut session, tool, arguments.clone());
+        let after = rows_of(&mut session);
+        assert_eq!(after.len(), before.len() + 1, "{tool} {arguments} adds one row");
+        let parent = answer["track"]["parent"].as_u64().map(LayerId);
+        let index = answer["track"]["index"].as_u64().unwrap() as usize;
+        let new = Some(engine::TrackRef::Picture { parent, index });
+        let new_row = after.iter().position(|row| *row == new).expect("the new row is shown");
+        let mut kept = after.clone();
+        kept.remove(new_row);
+        assert_eq!(kept, before, "{tool} {arguments}: the other rows keep their order");
+        // The new track is on top of its parent, so its row comes right after the rows of the
+        // track below it (with the tracks of the groups on it).
+        if index > 0 {
+            let below = Some(engine::TrackRef::Picture { parent, index: index - 1 });
+            let below_row = after.iter().position(|row| *row == below).unwrap();
+            assert!(new_row > below_row, "{tool} {arguments}: the new row is above the track below it");
+            assert!(after[below_row + 1..new_row].iter().all(|row| matches!(row, Some(engine::TrackRef::Picture { parent: Some(_), .. }))), "{tool} {arguments}: only rows of groups sit between: {after:?}");
+        }
+    }
+}
