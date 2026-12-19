@@ -232,10 +232,13 @@ impl EditorState {
                 let (next, index) = edit::add_audio_track(layers)?;
                 edit::add_audio_clip(&next, index, clip)
             })),
-            (Some(kind), _) => Ok(Box::new(move |layers: &LayerProject| {
-                let (next, index) = edit::add_view_track(layers, kind, track)?;
-                edit::add_flat_clip(&next, None, index, clip, kind, aspect).map(|(next, _)| next)
-            })),
+            (Some(kind), _) => {
+                let rows = self.view_rows();
+                Ok(Box::new(move |layers: &LayerProject| {
+                    let (next, index) = edit::add_view_track(&edit::pin_view_order(layers, &rows), kind, track)?;
+                    edit::add_flat_clip(&next, None, index, clip, kind, aspect).map(|(next, _)| next)
+                }))
+            }
             (None, Some(engine::TrackRef::Audio(index))) => Ok(Box::new(move |layers: &LayerProject| edit::add_audio_clip(layers, index, clip))),
             (None, Some(engine::TrackRef::Picture { parent, index })) => {
                 let start = clip.start.saturating_sub(crate::timeline::layers::parent_start(self.history.layers(), parent));
@@ -243,6 +246,68 @@ impl EditorState {
             }
             (None, None) => Err(engine::EditError::TrackNotFound { track }),
         }
+    }
+
+    /// The command that adds an empty row of `kind` on top of the view (a sound row after the
+    /// others) straight on the layer project.
+    pub(crate) fn add_row_command(&self, kind: engine::TrackKind) -> LayerCommand {
+        let position = self.project().tracks.len();
+        let rows = self.view_rows();
+        Box::new(move |layers: &LayerProject| match kind {
+            engine::TrackKind::Audio => edit::add_audio_track(layers).map(|(next, _)| next),
+            _ => edit::add_view_track(&edit::pin_view_order(layers, &rows), kind, position).map(|(next, _)| next),
+        })
+    }
+
+    /// The origins of the rows of the view, in order (see [`edit::pin_view_order`]).
+    pub(crate) fn view_rows(&self) -> Vec<Option<engine::TrackRef>> {
+        self.project().tracks.iter().map(|track| track.origin.0).collect()
+    }
+
+    /// The command that runs `picture` on the layer track row `track` of the view shows (its
+    /// parent and index), or `audio` on its sound track.
+    pub(crate) fn row_command(
+        &self,
+        track: usize,
+        picture: impl FnOnce(&LayerProject, Option<LayerId>, usize) -> Result<LayerProject, LayerError> + 'static,
+        audio: impl FnOnce(&LayerProject, usize) -> Result<LayerProject, LayerError> + 'static,
+    ) -> Result<LayerCommand, engine::EditError> {
+        match self.project().tracks.get(track).ok_or(engine::EditError::TrackNotFound { track })?.origin.0 {
+            Some(engine::TrackRef::Picture { parent, index }) => Ok(Box::new(move |layers: &LayerProject| picture(layers, parent, index))),
+            Some(engine::TrackRef::Audio(index)) => Ok(Box::new(move |layers: &LayerProject| audio(layers, index))),
+            None => Err(engine::EditError::TrackNotFound { track }),
+        }
+    }
+
+    /// The command that removes row `track` of the view with what it holds, refused as the flat
+    /// timeline refuses it (a locked row) and when the track holds a group.
+    pub(crate) fn remove_row_command(&self, track: usize) -> Result<LayerCommand, engine::EditError> {
+        engine::remove_track(self.project(), track)?;
+        self.row_command(
+            track,
+            |layers, parent, index| {
+                let holds_group = edit::find_parent_tracks(layers, parent).and_then(|tracks| tracks.get(index)).is_some_and(|row| row.layers.iter().any(Layer::is_group));
+                if holds_group {
+                    return Err(LayerError::ViewEdit { problem: "a removed track holds a group".to_owned() });
+                }
+                edit::remove_track(layers, parent, index)
+            },
+            |layers, index| edit::remove_audio_track(layers, index),
+        )
+    }
+
+    /// The command that hides or shows row `track` of the view.
+    pub(crate) fn hide_row_command(&self, track: usize, hidden: bool) -> Result<LayerCommand, engine::EditError> {
+        self.row_command(track, move |layers, parent, index| edit::set_track_hidden(layers, parent, index, hidden), move |layers, index| edit::set_audio_track_muted(layers, index, hidden))
+    }
+
+    /// The command that sets the output to `output`, checked as the flat commands check it.
+    pub(crate) fn output_command(&self, output: engine::Output) -> Result<LayerCommand, engine::EditError> {
+        let view = self.project();
+        let sized = engine::set_output_size(view, output.width, output.height)?;
+        let checked = engine::set_frame_rate(&sized, output.frame_rate)?;
+        let output = engine::Output { width: checked.output.width, height: checked.output.height, frame_rate: checked.output.frame_rate, ..view.output.clone() };
+        Ok(Box::new(move |layers: &LayerProject| edit::set_output(layers, engine::Output { audio: layers.output.audio.clone(), ..output })))
     }
 
     /// [`Self::add_clip_command`] run as one undo step, the new clip selected; a refusal goes to

@@ -514,7 +514,10 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 return Err(AgentError::new("invalid_params", "a sound track is added with audio_track_add"));
             }
             match parent {
-                None => state.apply_agent_command(|project| engine::add_track(project, kind)).map_err(refused)?,
+                None => {
+                    let command = state.add_row_command(kind);
+                    layer_edit_of(state, command)?
+                }
                 Some(_) => layer_edit_of(state, |layers| engine::layer_edit::add_track(layers, parent).map(|(next, _)| next))?,
             }
             let tracks = match parent {
@@ -699,7 +702,8 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         AgentEdit::TrackSetLocked { track, locked } => state.set_track_locked(track.flat(), locked).map_err(refused)?,
         AgentEdit::TrackSetHidden { track, hidden } => {
             let track = track.flat();
-            state.apply_agent_command(|project| engine::set_track_hidden(project, track, hidden)).map_err(refused)?
+            let command = state.hide_row_command(track, hidden).map_err(refused)?;
+            layer_edit_of(state, command)?
         }
         AgentEdit::ProjectSetOutput { width, height, frame_rate } => {
             if width.is_none() && height.is_none() && frame_rate.is_none() {
@@ -715,13 +719,10 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                     return Err(AgentError::new("out_of_range", format!("frame_rate {frame_rate} is outside {} to {} fps or has a zero part", engine::FrameRate::MIN, engine::FrameRate::MAX)));
                 }
             }
-            state
-                .apply_agent_command(|project| {
-                    let output = &project.output;
-                    let sized = engine::set_output_size(project, even_side(width.unwrap_or(output.width)), even_side(height.unwrap_or(output.height)))?;
-                    engine::set_frame_rate(&sized, frame_rate.map_or(output.frame_rate, |rate| engine::FrameRate::new(rate.num, rate.den)))
-                })
-                .map_err(refused)?;
+            let output = &state.project().output;
+            let output = engine::Output { width: even_side(width.unwrap_or(output.width)), height: even_side(height.unwrap_or(output.height)), frame_rate: frame_rate.map_or(output.frame_rate, |rate| engine::FrameRate::new(rate.num, rate.den)), ..output.clone() };
+            let command = state.output_command(output).map_err(refused)?;
+            layer_edit_of(state, command)?;
             let output = &state.project().output;
             result.insert("output".to_owned(), json!({"width": output.width, "height": output.height, "frame_rate": output.frame_rate}));
         }

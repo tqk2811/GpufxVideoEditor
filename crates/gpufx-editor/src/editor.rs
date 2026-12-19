@@ -31,8 +31,8 @@ use crate::text_clip::{default_text, natural_placement, rescaled_placement};
 use crate::beats::{BeatDetector, BeatStatus};
 use engine::{
     keyframe_neighbors, keyframe_tolerance, nearest_keyframe_inside, sample_keyframes, Keyframe, remove_keyframe, set_effect_params_at, set_keyframe, set_motion_value, ClipPlacement, ClipProperty, Easing, KeyframeTarget, PlacedRect,
-    add_effect, add_track, remove_track, add_transition_report, audio_sample_count, clip_at, delete_clip, nearest_free_start, remove_effect, remove_transition, set_effect_params, set_fades, set_gain, set_frame_rate, set_muted, set_output_size, set_placement, set_speed,
-    add_text_clip, set_text, TextContent, set_track_hidden, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, AudioOutput, Clip, ClipKey, EditError, Effect, FrameRate, Output, Project, Time, TrackKind, Transition, SUPPORTED_VERSION,
+    add_effect, add_track, add_transition_report, audio_sample_count, clip_at, delete_clip, nearest_free_start, remove_effect, remove_transition, set_effect_params, set_fades, set_gain, set_muted, set_placement, set_speed,
+    add_text_clip, set_text, TextContent, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, AudioOutput, Clip, ClipKey, EditError, Effect, FrameRate, Output, Project, Time, TrackKind, Transition, SUPPORTED_VERSION,
 };
 use d3d12_backend::{MediaProbe, ProjectPaths};
 use serde_json::{Map, Value};
@@ -1557,7 +1557,8 @@ impl EditorState {
     }
 
     pub fn add_track(&mut self, kind: TrackKind) {
-        self.run(|project| add_track(project, kind));
+        let command = self.add_row_command(kind);
+        self.run_layers(command);
     }
 
     pub fn is_track_locked(&self, track: usize) -> bool {
@@ -1588,9 +1589,24 @@ impl EditorState {
     /// Removes `track` with its clips, as one undo step. The selection follows its clip down a
     /// place, or goes when its clip went with the track; requests naming tracks are dropped.
     pub fn remove_track(&mut self, track: usize) {
-        if !self.run(|project| remove_track(project, track)) {
+        if self.edits_blocked() {
             return;
         }
+        let selection = self.selection;
+        let transition = self.transition_selection;
+        let done = match self.remove_row_command(track) {
+            Ok(command) => self.run_layers(command),
+            Err(error) => {
+                self.refuse(&error);
+                false
+            }
+        };
+        if !done {
+            return;
+        }
+        // The rows above move down one place; the view is rebuilt, so the selection is worked
+        // out from what it was.
+        (self.selection, self.transition_selection) = (selection, transition);
         self.selection = match self.selection {
             Some(key) if key.track == track => None,
             Some(key) if key.track > track => Some(ClipKey { track: key.track - 1, ..key }),
@@ -1612,7 +1628,12 @@ impl EditorState {
 
     pub fn toggle_track_hidden(&mut self, track: usize) {
         let hidden = self.project().tracks.get(track).is_some_and(|target| target.hidden);
-        self.run(|project| set_track_hidden(project, track, !hidden));
+        match self.hide_row_command(track, !hidden) {
+            Ok(command) => {
+                self.run_layers(command);
+            }
+            Err(error) => self.refuse(&error),
+        }
     }
 
     /// Starts dragging the clip at `hit`, unless its track is locked, which the status then says.
@@ -2222,12 +2243,22 @@ impl EditorState {
     /// Sets the size of the output, as the nearest size encoders take.
     pub fn set_output_size(&mut self, width: u32, height: u32) {
         let (width, height) = (even_side(width), even_side(height));
-        self.run(|project| set_output_size(project, width, height));
+        self.run_output(Output { width, height, ..self.project().output.clone() });
+    }
+
+    /// Sets the output to `output` as one undo step; a refusal goes to the status line.
+    fn run_output(&mut self, output: Output) {
+        match self.output_command(output) {
+            Ok(command) => {
+                self.run_layers(command);
+            }
+            Err(error) => self.refuse(&error),
+        }
     }
 
     /// Sets the output frame rate.
     pub fn set_frame_rate(&mut self, frame_rate: FrameRate) {
-        self.run(|project| set_frame_rate(project, frame_rate));
+        self.run_output(Output { frame_rate, ..self.project().output.clone() });
     }
 
     pub fn set_muted(&mut self, muted: bool) {
@@ -3408,8 +3439,9 @@ impl EditorState {
                 // The new track shows as the next row, of the kind of the row the clip left.
                 let hint = engine::layer::ViewHint { position: Some(self.project().tracks.len()), kind: Some(row.kind), subtitle: None };
                 let mut moved = None;
+                let rows = self.view_rows();
                 if self.run_layers(|layers| {
-                    let (mut next, track) = engine::layer_edit::add_track(layers, None)?;
+                    let (mut next, track) = engine::layer_edit::add_track(&engine::layer_edit::pin_view_order(layers, &rows), None)?;
                     next.tracks[track].view_hint = hint;
                     if single {
                         moved = Some(id);
@@ -4311,6 +4343,34 @@ pub(crate) mod tests {
         let row = state.project().tracks.iter().position(|track| track.clips.iter().any(|clip| clip.is_censor())).expect("the censor row");
         assert!(!state.run_add_clip(row, None, engine::censor_clip(Time::from_ticks(engine::TICKS_PER_SECOND), Time::from_ticks(engine::TICKS_PER_SECOND), engine::CensorContent::default(), None)));
         assert!(matches!(state.status(), Status::Refused(_)));
+    }
+
+    #[test]
+    fn row_and_output_edits_run_on_the_layers_and_leave_a_dressed_layer_alone() {
+        let mut state = state_with_clip();
+        let (id, _) = state.layer_of(key(0)).expect("a layer");
+        let group = dress_layer(&mut state, id);
+        let dressed = |state: &EditorState| (engine::layer_edit::find_layer(state.layers(), id).cloned(), engine::layer_edit::find_layer(state.layers(), group).map(|g| (g.frame.clone(), g.motion.clone(), g.tracks.len())));
+        let before = dressed(&state);
+        let tracks = state.layers().tracks.len();
+        state.add_track(TrackKind::Sticker);
+        assert_eq!(state.layers().tracks.len(), tracks + 1);
+        assert_eq!(state.layers().tracks[tracks].view_hint.kind, Some(TrackKind::Sticker), "the empty row keeps its kind");
+        let row = state.project().tracks.iter().position(|track| track.kind == TrackKind::Sticker && track.clips.is_empty()).expect("the new row");
+        state.toggle_track_hidden(row);
+        assert!(state.layers().tracks[tracks].hidden);
+        state.set_output_size(720, 1280);
+        state.set_frame_rate(FrameRate::whole(25));
+        assert_eq!((state.layers().output.width, state.layers().output.height, state.layers().output.frame_rate), (720, 1280, FrameRate::whole(25)));
+        state.remove_track(row);
+        assert_eq!(state.layers().tracks.len(), tracks);
+        assert_eq!(dressed(&state), before, "the dressed layer and its group are untouched");
+        // The row of the group holds a group: removing it is refused, as before.
+        let top = state.layers().tracks.iter().position(|track| track.layers.iter().any(|layer| layer.id == group)).expect("the track of the group");
+        let shown = state.project().tracks.iter().position(|track| matches!(track.origin.0, Some(engine::TrackRef::Picture { parent: None, index }) if index == top)).expect("the row of the group");
+        state.remove_track(shown);
+        assert!(matches!(state.status(), Status::Refused(_)));
+        assert_eq!(dressed(&state), before);
     }
 
     fn layers_clip(layers: &engine::layer::LayerProject, id: engine::layer::LayerId) -> engine::Clip {

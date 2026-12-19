@@ -540,6 +540,50 @@ pub fn add_audio_track(project: &LayerProject) -> Result<(LayerProject, usize), 
     Ok((finish(next)?, index))
 }
 
+/// Writes into the `view_hint` of each track the row the flat view showed it on, `rows` being the
+/// origins of the rows of that view in order, as [`LayerProject::apply_flat`] does, so a track
+/// added after (which goes where its own hint says) leaves the others where they were.
+pub fn pin_view_order(project: &LayerProject, rows: &[Option<crate::project::TrackRef>]) -> LayerProject {
+    let mut next = project.clone();
+    for (row, origin) in rows.iter().enumerate() {
+        let hint = match *origin {
+            Some(crate::project::TrackRef::Audio(index)) => next.audio_tracks.get_mut(index).map(|track| &mut track.view_hint),
+            Some(crate::project::TrackRef::Picture { parent, index }) => tracks_mut(&mut next, parent).ok().and_then(|tracks| tracks.get_mut(index)).map(|track| &mut track.view_hint),
+            None => None,
+        };
+        if let Some(hint) = hint {
+            hint.position = Some(row);
+        }
+    }
+    next
+}
+
+/// Removes sound track `track` with its clips.
+pub fn remove_audio_track(project: &LayerProject, track: usize) -> Result<LayerProject, EditError> {
+    let mut next = project.clone();
+    let target = next.audio_tracks.get(track).ok_or(EditError::TrackNotFound { parent: None, track })?;
+    if target.locked {
+        return Err(EditError::TrackLocked { parent: None, track });
+    }
+    next.audio_tracks.remove(track);
+    finish(next)
+}
+
+/// Mutes or unmutes sound track `track` (the view hides it).
+pub fn set_audio_track_muted(project: &LayerProject, track: usize, muted: bool) -> Result<LayerProject, EditError> {
+    let mut next = project.clone();
+    next.audio_tracks.get_mut(track).ok_or(EditError::TrackNotFound { parent: None, track })?.muted = muted;
+    finish(next)
+}
+
+/// Sets the output (size, frame rate, sound) of the project; refused when the project would not
+/// validate with it.
+pub fn set_output(project: &LayerProject, output: Output) -> Result<LayerProject, EditError> {
+    let mut next = project.clone();
+    next.output = output;
+    finish(next)
+}
+
 /// Locks or unlocks track `track` of `parent`. Allowed on a locked track.
 pub fn set_track_locked(project: &LayerProject, parent: Option<LayerId>, track: usize, locked: bool) -> Result<LayerProject, EditError> {
     let mut next = project.clone();
@@ -680,6 +724,11 @@ pub fn move_layer(project: &LayerProject, id: LayerId, parent: Option<LayerId>, 
     let layer = take_layer(&mut next, place)?;
     insert_layer(track_writable(&mut next, parent, track)?, layer, parent, track)?;
     finish(next)
+}
+
+/// The tracks of `parent` (the project, or a group), `None` when there is no such group.
+pub fn find_parent_tracks(project: &LayerProject, parent: Option<LayerId>) -> Option<&[Track]> {
+    tracks_of(project, parent).ok().map(Vec::as_slice)
 }
 
 fn tracks_of(project: &LayerProject, parent: Option<LayerId>) -> Result<&Vec<Track>, EditError> {
