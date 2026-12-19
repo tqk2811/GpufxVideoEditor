@@ -717,6 +717,73 @@ pub fn frame_map(corners: &[[f64; 2]; 4]) -> Option<Homography> {
     Homography::from_quads(&UNIT_CORNERS, corners)
 }
 
+/// The point of `corners` at `uv` of the frame (bilinear, exact for a frame that is not in
+/// perspective).
+fn corner_point(corners: &[[f64; 2]; 4], [u, v]: [f64; 2]) -> [f64; 2] {
+    let w = [(1.0 - u) * (1.0 - v), u * (1.0 - v), u * v, (1.0 - u) * v];
+    [0, 1].map(|axis| corners.iter().zip(w).map(|(c, w)| c[axis] * w).sum())
+}
+
+/// Where the follow of layer `id` puts it `at` ticks from its start, as the values of its X, Y,
+/// Scale and Rotation that draw the frame there without the follow: the anchor moves by as much as
+/// the follow moves it, the scale by the ratio of the top edge, the rotation by the turn of the top
+/// edge (in pixels of the parent frame). For [`crate::layer_edit::bake_layer_follow`]. The groups
+/// around the layer keep their own follow. `None` when the layer is not in the scene, the motion
+/// track has no box then, or the frame is flat.
+pub fn follow_pose(scene: &LayerScene, id: LayerId, at: Time) -> Option<crate::layer_edit::LayerPose> {
+    fn walk<'a>(tracks: &'a [Track], id: LayerId, path: &mut Vec<&'a Layer>) -> bool {
+        for layer in tracks.iter().flat_map(|track| &track.layers) {
+            path.push(layer);
+            if layer.id == id || walk(&layer.tracks, id, path) {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    let mut chain = Vec::new();
+    if !walk(&scene.project().tracks, id, &mut chain) {
+        return None;
+    }
+    let (target, around) = chain.split_last()?;
+    let output = [f64::from(scene.project().output.width), f64::from(scene.project().output.height)];
+    let mut parent = output;
+    let time = around.iter().fold(target.start.saturating_add(at), |sum, layer| sum.saturating_add(layer.start));
+    let mut start = Time::ZERO;
+    let mut map = frame_map(&UNIT_CORNERS)?;
+    for layer in around {
+        start = start.saturating_add(layer.start);
+        let offset = time.saturating_sub(start).clamp(Time::ZERO, layer.duration.saturating_sub(Time::from_ticks(1)).max(Time::ZERO));
+        let place = scene.layer_place(layer, offset, parent).ok()?;
+        let local = scene.tracked_corners(layer, None, place.corners, &map, time).ok()?;
+        let corners = local.map(|c| map.apply(c).unwrap_or([f64::NAN, f64::NAN]));
+        map = frame_map(&corners)?;
+        parent = place.frame;
+    }
+    let place = scene.layer_place(target, at, parent).ok()?;
+    let shown = (!target.is_group()).then(|| target.clips.iter().rposition(|held| held.clip.start <= at)).flatten();
+    let moved = scene.tracked_corners(target, shown, place.corners, &map, time).ok()?;
+    let anchor = target.motion.anchor;
+    let (before, after) = (corner_point(&place.corners, anchor), corner_point(&moved, anchor));
+    let edge = |c: &[[f64; 2]; 4]| [(c[1][0] - c[0][0]) * parent[0], (c[1][1] - c[0][1]) * parent[1]];
+    let (e0, e1) = (edge(&place.corners), edge(&moved));
+    let (l0, l1) = (e0[0].hypot(e0[1]), e1[0].hypot(e1[1]));
+    if !(l0 > 0.0 && l1.is_finite()) {
+        return None;
+    }
+    let motion = &target.motion;
+    let value = |property| crate::layer_edit::layer_value_at(motion, property, at);
+    let turn = (e1[1].atan2(e1[0]) - e0[1].atan2(e0[0])).to_degrees();
+    let turn = (turn + 540.0).rem_euclid(360.0) - 180.0;
+    let pose = crate::layer_edit::LayerPose {
+        x: value(LayerProperty::X) + after[0] - before[0],
+        y: value(LayerProperty::Y) + after[1] - before[1],
+        scale: value(LayerProperty::Scale) * l1 / l0,
+        rotation: value(LayerProperty::Rotation) + turn,
+    };
+    [pose.x, pose.y, pose.scale, pose.rotation].iter().all(|v| v.is_finite()).then_some(pose)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

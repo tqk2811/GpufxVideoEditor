@@ -799,3 +799,52 @@ fn every_clip_command_run_on_a_layer_leaves_no_stray_clip() {
         }
     }
 }
+
+/// The corners on the output of layer `id`, at the top of the project or in a group that is its
+/// parent's frame, with its follow, `at` ticks from the start of the layer.
+fn followed_corners(project: &LayerProject, id: LayerId, at: Time) -> [[f64; 2]; 4] {
+    let scene = engine::layer_render::LayerScene::new(project.clone(), SourceAspects::default());
+    let target = layer(project, id);
+    let parent = [f64::from(project.output.width), f64::from(project.output.height)];
+    let place = scene.layer_place(target, at, parent).unwrap();
+    let map = engine::layer_render::frame_map(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]).unwrap();
+    let group_start = edit::layer_place(project, id).and_then(|place| place.parent).map_or(Time::ZERO, |group| layer(project, group).start);
+    scene.tracked_corners(target, Some(0), place.corners, &map, group_start.saturating_add(target.start).saturating_add(at)).unwrap()
+}
+
+#[test]
+fn baking_a_follow_keeps_the_frame_where_the_follow_put_it() {
+    // A video of a.mp4 whose object moves right and grows; a sticker in a group follows it, with
+    // its anchor off the middle, a skew and an effect of its own.
+    const A: f64 = 9.0 / 16.0;
+    let square = |x: f64, y: f64, size: f64| [[x, y], [x + size, y], [x + size, y + size / A], [x, y + size / A]];
+    let (project, video) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("a.mp4", 0, 0, 2 * S), None).unwrap();
+    let samples = vec![engine::TrackSample::from_quad(Time::ZERO, square(0.3, 0.3, 0.2), A, 1.0, false), engine::TrackSample::from_quad(t(2 * S), square(0.5, 0.4, 0.3), A, 1.0, false)];
+    let mut project = project;
+    project.motion_tracks.push(engine::MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: A, samples });
+    let (project, track) = edit::add_track(&project, None).unwrap();
+    let (project, sticker) = edit::add_clip_layer(&project, LayerKind::Sticker, None, track, clip("s.png", 0, 0, 2 * S), Some(1.0)).unwrap();
+    let mut motion = layer(&project, sticker).motion.clone();
+    (motion.x, motion.y, motion.anchor, motion.skew_x) = (0.3, 0.35, [0.0, 0.25], 10.0);
+    let project = edit::set_layer_motion(&project, sticker, motion).unwrap();
+    let effect: engine::Effect = serde_json::from_value(serde_json::json!({ "package": "blur" })).unwrap();
+    let project = edit::set_layer_effects(&project, sticker, vec![effect]).unwrap();
+    let (project, group) = edit::group_layers(&project, &[sticker]).unwrap();
+    let link = engine::TrackLink { track_id: 1, anchor_source_time: Time::ZERO, follow_scale: true, follow_rotation: false, smooth: 0.0 };
+    let follow = engine::layer::LayerFollow { link, ref_layer: video, ref_clip: 0, offset: [0.0, 0.0], follow_distance_scale: false, perspective: false };
+    let project = edit::set_layer_follow(&project, sticker, Some(follow)).unwrap();
+    let scene = engine::layer_render::LayerScene::new(project.clone(), SourceAspects::default());
+    let baked = edit::bake_layer_follow(&project, sticker, |at| engine::layer_render::follow_pose(&scene, sticker, at)).unwrap();
+    let (before, after) = (layer(&project, sticker), layer(&baked, sticker));
+    assert!(after.motion.follow.is_none() && after.motion.keyframes.contains_key(&LayerProperty::Scale));
+    assert_eq!((after.motion.anchor, after.motion.skew_x, &after.effects, &after.frame), (before.motion.anchor, before.motion.skew_x, &before.effects, &before.frame));
+    assert_ne!(followed_corners(&project, sticker, Time::ZERO), followed_corners(&project, sticker, t(59 * S / 30)), "the follow moves the sticker");
+    assert!(edit::layer_place(&baked, sticker).is_some_and(|place| place.parent == Some(group)));
+    for frame in [0, 15, 30, 59] {
+        let at = t(frame * S / 30);
+        let (want, got) = (followed_corners(&project, sticker, at), followed_corners(&baked, sticker, at));
+        for (w, g) in want.iter().zip(&got) {
+            assert!((w[0] - g[0]).abs() < 1e-6 && (w[1] - g[1]).abs() < 1e-6, "frame {frame}: {got:?} != {want:?}");
+        }
+    }
+}

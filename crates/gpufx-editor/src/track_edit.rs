@@ -474,12 +474,28 @@ impl EditorState {
         }
     }
 
-    /// Turns the follow of overlay `key` into keyframes, see [`engine::bake_follow`].
-
+    /// Turns the follow of the layer of overlay `key` into layer keyframes, see
+    /// [`engine::layer_edit::bake_layer_follow`] and [`engine::layer_render::follow_pose`].
     pub fn bake_follow(&mut self, key: ClipKey) {
-        let Some(aspect) = self.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).map(|clip| self.clip_aspect(clip)) else { return };
-        if self.run(|project| engine::bake_follow(project, key, aspect)) {
+        let Some((id, _)) = self.layer_of(key) else { return };
+        if let Some(error) = self.locked_row(key) {
+            self.refuse(&error);
+            return;
+        }
+        let command = self.bake_follow_command(id);
+        if self.run_layers(command) {
             self.status_info(Message::FollowBaked);
+        }
+    }
+
+    /// The command that bakes the follow of layer `id`, its poses read from the layer project as
+    /// it is now.
+    pub(crate) fn bake_follow_command(&self, id: engine::layer::LayerId) -> impl FnOnce(&engine::layer::LayerProject) -> Result<engine::layer::LayerProject, engine::layer_edit::EditError> {
+        let layers = self.layers().clone();
+        let sources = self.source_aspects(&layers);
+        move |project| {
+            let scene = engine::layer_render::LayerScene::new(layers, sources);
+            engine::layer_edit::bake_layer_follow(project, id, |at| engine::layer_render::follow_pose(&scene, id, at))
         }
     }
 

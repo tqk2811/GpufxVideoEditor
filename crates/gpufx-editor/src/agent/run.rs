@@ -1044,12 +1044,16 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         AgentEdit::TrackSmooth { track_id, smooth } => state.apply_agent_command(|project| engine::set_track_smooth(project, track_id, smooth)).map_err(refused)?,
         AgentEdit::TrackBakeKeyframes { clip } => {
             let (aspect, locked) = current_clip(state.project(), clip).map(|shown| (state.clip_aspect(shown), shown.follow.is_none() && shown.lock.is_some())).map_err(|error| AgentError::from_edit(&error))?;
-            // A lock bakes on the clips of its layer; a follow reads another clip, so it still bakes
-            // through the flat view.
+            // A lock bakes on the clips of its layer; a follow bakes into the motion of the layer.
             if locked {
                 state.apply_agent_clip(clip.into(), |project, key| engine::bake_lock(project, key, aspect)).map_err(refused)?
             } else {
-                state.apply_agent_command(|project| engine::bake_follow(project, clip.into(), aspect)).map_err(refused)?
+                if let Some(error) = state.locked_row(clip.into()) {
+                    return Err(refused(error));
+                }
+                let id = layer_key(state, clip)?.layer;
+                let command = state.bake_follow_command(id);
+                layer_edit_of(state, command)?
             }
         }
         AgentEdit::AutoReframe { clip, track_id, aspect, set_output } => {
