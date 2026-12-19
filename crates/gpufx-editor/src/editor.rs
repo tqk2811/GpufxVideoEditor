@@ -1484,6 +1484,13 @@ impl EditorState {
         Ok(())
     }
 
+    /// Runs `change`, a flat edit of the markers, beats or motion tracks only, on the layer
+    /// project for an agent ([`engine::layer_edit::change_extras_flat`]), like
+    /// [`EditorState::apply_agent_layers`].
+    pub fn apply_agent_extras(&mut self, change: impl FnOnce(&Project) -> Result<Project, EditError>) -> Result<(), EditError> {
+        self.apply_agent_layers(|layers| engine::layer_edit::change_extras_flat(layers, change))
+    }
+
     /// Sets a track's lock. Like the button, not an undo step and not heard by the audio.
     pub fn set_track_locked(&mut self, track: usize, locked: bool) -> Result<(), EditError> {
         if self.is_track_locked(track) == locked && track < self.project().tracks.len() {
@@ -2400,7 +2407,7 @@ impl EditorState {
     fn write_beats(&mut self, source: &str, analysis: &engine::beats::BeatAnalysis) {
         let beats = analysis.clip_beats();
         let (count, tempo) = (beats.beats.len(), beats.tempo);
-        if self.run(|project| engine::set_source_beats(project, source, beats)) {
+        if self.run_extras(|project| engine::set_source_beats(project, source, beats)) {
             self.status = Status::Info(if count == 0 { Message::BeatsNotFound } else { Message::BeatsFound { count, tempo: tempo_text(tempo) } });
         }
     }
@@ -2500,7 +2507,7 @@ impl EditorState {
         }
         if request.markers_only {
             let count = times.len();
-            if self.run(|project| times.iter().try_fold(project.clone(), |next, &at| engine::add_marker(&next, engine::Marker::at(at)))) {
+            if self.run_extras(|project| times.iter().try_fold(project.clone(), |next, &at| engine::add_marker(&next, engine::Marker::at(at)))) {
                 self.status = Status::Info(Message::ScenesMarked { count });
             }
         } else {
@@ -2638,7 +2645,7 @@ impl EditorState {
                         }
                     };
                     let count = run.samples.len();
-                    let written = count == 0 || self.run(|project| engine::apply_track_run(project, &run));
+                    let written = count == 0 || self.run_extras(|project| engine::apply_track_run(project, &run));
                     let end = match result.end {
                         engine::tracker::RunEnd::Lost if !run.lost => engine::tracker::RunEnd::Finished,
                         end => end,
@@ -2687,21 +2694,21 @@ impl EditorState {
     /// Adds a marker at the playhead: one undo step.
     pub fn add_marker_at_playhead(&mut self) {
         let at = self.playhead;
-        self.run(|project| engine::add_marker(project, engine::Marker::at(at)));
+        self.run_extras(|project| engine::add_marker(project, engine::Marker::at(at)));
     }
 
     /// Moves marker `marker` while it is dragged; the release makes it one undo step.
     pub fn live_marker(&mut self, marker: usize, at: Time) {
-        self.live_edit(|project| engine::move_marker(project, marker, at.max(Time::ZERO)));
+        self.live_layers(|layers| engine::layer_edit::change_extras_flat(layers, |project| engine::move_marker(project, marker, at.max(Time::ZERO))));
     }
 
     pub fn remove_marker(&mut self, marker: usize) {
-        self.run(|project| engine::remove_marker(project, marker));
+        self.run_extras(|project| engine::remove_marker(project, marker));
     }
 
     /// Changes the label and colour of marker `marker`, leaving its time: one undo step.
     pub fn set_marker(&mut self, marker: usize, label: String, color: Option<engine::Rgba>) {
-        self.run(|project| engine::set_marker(project, marker, label, color));
+        self.run_extras(|project| engine::set_marker(project, marker, label, color));
     }
 
     /// Gives the selected clip the pitch and audio filter of `preset`: one undo step.
@@ -2764,7 +2771,22 @@ impl EditorState {
     }
 
     pub fn live_transition(&mut self, track: usize, after_clip: usize, params: Map<String, Value>, duration: Time) {
-        self.live_edit(|project| set_transition_params(project, track, after_clip, params, duration));
+        match self.transition_command(track, after_clip, move |project, track, after_clip| set_transition_params(project, track, after_clip, params.clone(), duration)) {
+            Ok(command) => self.live_layers(command),
+            Err(error) => self.refuse(&error),
+        }
+    }
+
+    /// Runs `change` on the transition after clip `after_clip` of row `track` as one undo step
+    /// ([`Self::transition_command`]); a refusal goes to the status line.
+    fn run_transition(&mut self, track: usize, after_clip: usize, change: impl Fn(&Project, usize, usize) -> Result<Project, EditError> + 'static) -> bool {
+        match self.transition_command(track, after_clip, change) {
+            Ok(command) => self.run_layers(command),
+            Err(error) => {
+                self.refuse(&error);
+                false
+            }
+        }
     }
 
     /// Trims the selected clip so it starts at the playhead.
@@ -3610,13 +3632,20 @@ impl EditorState {
             return;
         };
         let transition = Transition { after_clip, package: package.to_owned(), duration: DEFAULT_TRANSITION_DURATION, params: Map::new() };
-        let mut released = false;
-        let added = self.run(|project| {
-            add_transition_report(project, key.track, transition).map(|(next, holds)| {
-                released = !holds.is_empty();
-                next
-            })
-        });
+        let released = match add_transition_report(self.project(), key.track, transition.clone()) {
+            Ok((_, holds)) => !holds.is_empty(),
+            Err(error) => {
+                self.refuse(&error);
+                return;
+            }
+        };
+        let added = match self.transition_command(key.track, after_clip, move |project, track, after_clip| add_transition_report(project, track, Transition { after_clip, ..transition.clone() }).map(|(next, _)| next)) {
+            Ok(command) => self.run_layers(command),
+            Err(error) => {
+                self.refuse(&error);
+                false
+            }
+        };
         // The holds on the cut became plain animations in the same undo step; say so.
         if added && released {
             self.status = Status::Warning(Message::TransitionReleasedHold);
@@ -3624,7 +3653,7 @@ impl EditorState {
     }
 
     pub fn remove_transition_after(&mut self, track: usize, after_clip: usize) {
-        if self.run(|project| remove_transition(project, track, after_clip)) && self.transition_selection == Some(TransitionKey { track, after_clip }) {
+        if self.run_transition(track, after_clip, remove_transition) && self.transition_selection == Some(TransitionKey { track, after_clip }) {
             self.transition_selection = None;
         }
     }
@@ -3632,7 +3661,7 @@ impl EditorState {
     /// Deletes the selected clip, or the selected transition when no clip is selected.
     pub fn delete_selected(&mut self) {
         if let Some(key) = self.selected_transition() {
-            if self.run(|project| remove_transition(project, key.track, key.after_clip)) {
+            if self.run_transition(key.track, key.after_clip, remove_transition) {
                 self.transition_selection = None;
             }
             return;
@@ -5189,6 +5218,59 @@ pub(crate) mod tests {
         assert_eq!(track.transitions[0].duration, DEFAULT_TRANSITION_DURATION);
         state.undo();
         assert!(state.project().tracks[0].transitions.is_empty());
+    }
+
+    #[test]
+    fn transitions_markers_and_samples_run_on_the_layers_and_leave_a_dressed_layer_alone() {
+        let mut state = two_touching_clips();
+        let (id, _) = state.layer_of(key(1)).expect("a layer");
+        state.change_layer_motion(id, |motion| (motion.anchor, motion.skew_x) = ([0.0, 1.0], 12.0));
+        let effect: engine::Effect = serde_json::from_value(serde_json::json!({ "package": "blur" })).unwrap();
+        state.set_layer_effects(id, vec![effect]);
+        let dressed = |state: &EditorState| engine::layer_edit::find_layer(state.layers(), id).map(|layer| (layer.frame.clone(), layer.motion.clone(), layer.effects.clone()));
+        let before = dressed(&state);
+        state.select(Some(key(0)));
+        state.add_transition_package("mix");
+        let row = state.project().tracks[0].origin.0;
+        let Some(engine::TrackRef::Picture { parent: None, index }) = row else { panic!("{row:?}") };
+        assert_eq!(state.layers().tracks[index].transitions.len(), 1, "the transition joins the two layers");
+        state.live_transition(0, 0, Map::new(), Time::from_ticks(TICKS_PER_SECOND / 4));
+        state.commit_live();
+        assert_eq!(state.project().tracks[0].transitions[0].duration, Time::from_ticks(TICKS_PER_SECOND / 4));
+        state.remove_transition_after(0, 0);
+        assert!(state.layers().tracks[index].transitions.is_empty());
+        // Markers.
+        state.set_playhead(Time::from_ticks(TICKS_PER_SECOND));
+        state.add_marker_at_playhead();
+        state.set_marker(0, "Here".to_owned(), None);
+        state.live_marker(0, Time::from_ticks(2 * TICKS_PER_SECOND));
+        state.commit_live();
+        assert_eq!((state.layers().markers[0].at, state.layers().markers[0].label.as_str()), (Time::from_ticks(2 * TICKS_PER_SECOND), "Here"));
+        state.remove_marker(0);
+        assert!(state.layers().markers.is_empty());
+        // Beats and motion tracks.
+        let source = state.project().tracks[0].clips[0].source.clone();
+        let beats = engine::ClipBeats { tempo: 120.0, beats: vec![engine::Beat { at: Time::ZERO, downbeat: true }] };
+        assert!(state.run_extras(|project| engine::set_source_beats(project, &source, beats)));
+        assert!(state.layers().beats.contains_key(&source));
+        assert_eq!(dressed(&state), before, "the dressed layer is untouched");
+        // A flat edit of clips is not one of these.
+        assert!(!state.run_extras(|project| engine::delete_clip(project, key(0))));
+        assert!(matches!(state.status(), Status::Refused(_)));
+    }
+
+    #[test]
+    fn a_transition_releases_a_hold_on_the_clip_after_it_too() {
+        let mut state = two_touching_clips();
+        state.select(Some(key(1)));
+        state.live_animation(engine::ClipAnimation { enter: hold(-0.5), ..Default::default() });
+        state.commit_live();
+        state.select(Some(key(0)));
+        state.add_transition_package("mix");
+        assert_eq!(state.status(), &Status::Warning(Message::TransitionReleasedHold));
+        let track = &state.project().tracks[0];
+        assert_eq!(track.transitions.len(), 1);
+        assert_eq!(track.clips[1].animation.enter, hold(0.5), "the hold of the clip in the other layer is released too");
     }
 
     fn hold(seconds: f64) -> Option<engine::AnimationRef> {

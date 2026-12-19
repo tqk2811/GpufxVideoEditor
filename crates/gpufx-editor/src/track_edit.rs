@@ -248,7 +248,7 @@ impl EditorState {
         let id = self.project().next_motion_track_id();
         let sample = TrackSample { source_time, cx: (a[0] + b[0]) / 2.0, cy: (a[1] + b[1]) / 2.0, w, h, angle: 0.0, confidence: 1.0, manual: true, quad: None };
         let track = MotionTrack { id, media_path: clip.source.clone(), aspect: self.clip_aspect(&clip), samples: vec![sample] };
-        if self.run(|project| engine::set_motion_track(project, track)) {
+        if self.run_extras(|project| engine::set_motion_track(project, track)) {
             self.ui.motion_track = Some(id);
             self.status_info(Message::TrackCreated);
             Some(id)
@@ -274,11 +274,11 @@ impl EditorState {
             let Some((shown, _)) = self.box_at_playhead(key, &track) else { return };
             let quad = shown.corners(track.aspect);
             let sample = TrackSample::from_quad(shown.source_time, quad, track.aspect, 1.0, true);
-            self.run(|project| engine::set_track_sample(project, id, sample));
+            self.run_extras(|project| engine::set_track_sample(project, id, sample));
         } else {
             let mut boxes = track;
             boxes.samples.iter_mut().for_each(|sample| sample.quad = None);
-            self.run(|project| engine::set_motion_track(project, boxes));
+            self.run_extras(|project| engine::set_motion_track(project, boxes));
         }
     }
 

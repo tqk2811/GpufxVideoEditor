@@ -132,6 +132,37 @@ impl EditorState {
         }
     }
 
+    /// The command that runs `change`, a flat edit of the transition after clip `after_clip` of row
+    /// `track` of the view (given the project, the track and the clip before the transition),
+    /// straight on the layer project: on the clips of the layer of that clip, with the transitions
+    /// of its row ([`Self::clip_command`]). The flat edit runs on the view first, so the refusals
+    /// stay those of the flat timeline.
+    pub(crate) fn transition_command<F>(&self, track: usize, after_clip: usize, change: F) -> Result<LayerCommand, engine::EditError>
+    where
+        F: Fn(&engine::Project, usize, usize) -> Result<engine::Project, engine::EditError> + 'static,
+    {
+        let key = ClipKey { track, clip: after_clip };
+        if let Some(error) = self.locked_row(key) {
+            return Err(error);
+        }
+        let after = change(self.project(), track, after_clip)?;
+        // The flat edit may release a hold of the clip after the transition (a transition takes
+        // the place of a hold on the cut); in another layer it is not among the clips the edit runs
+        // on, so its new animation goes onto it first.
+        let right = ClipKey { track, clip: after_clip + 1 };
+        let shown = |project: &engine::Project| project.tracks.get(track).and_then(|row| row.clips.get(right.clip)).map(|clip| clip.animation.clone());
+        let other_layer = matches!((self.layer_of(key), self.layer_of(right)), (Some((a, _)), Some((b, _))) if a != b);
+        let release = match (shown(self.project()), shown(&after)) {
+            (Some(old), Some(new)) if other_layer && old != new => Some(self.clip_command(right, move |project, key| engine::set_animation(project, key, new)).ok_or(engine::EditError::ClipNotFound { key: right })?),
+            _ => None,
+        };
+        let command = self.clip_command(key, move |project, key| change(project, key.track, key.clip)).ok_or(engine::EditError::ClipNotFound { key })?;
+        Ok(Box::new(move |layers: &LayerProject| match release {
+            Some(release) => command(&release(layers)?),
+            None => command(layers),
+        }))
+    }
+
     /// [`Self::run_clip`] shown live while a control is dragged; the release makes it one step.
     pub(crate) fn live_clip<F>(&mut self, key: ClipKey, change: F)
     where
@@ -408,6 +439,12 @@ impl EditorState {
         if let Some((id, _)) = self.selection.and_then(|key| self.layer_of(key)) {
             self.select_layer(Some(id));
         }
+    }
+
+    /// Runs `change`, a flat edit of the markers, beats or motion tracks only, on the layer project
+    /// as one undo step ([`edit::change_extras_flat`]), as [`Self::run_layers`].
+    pub(crate) fn run_extras(&mut self, change: impl FnOnce(&engine::Project) -> Result<engine::Project, engine::EditError>) -> bool {
+        self.run_layers(|layers| edit::change_extras_flat(layers, change))
     }
 
     /// Runs `command`, an edit of the layer project, as one undo step. A refusal goes to the

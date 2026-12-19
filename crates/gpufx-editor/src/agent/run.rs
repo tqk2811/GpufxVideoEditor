@@ -1004,7 +1004,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                     // A sample with four corners takes its box from them, in the picture of the track.
                     let aspect = state.project().motion_track(id).map_or(1.0, |track| track.aspect);
                     let sample = with_quad_box(sample, aspect);
-                    state.apply_agent_command(|project| engine::set_track_sample(project, id, sample)).map_err(refused)?;
+                    state.apply_agent_extras(|project| engine::set_track_sample(project, id, sample)).map_err(refused)?;
                     id
                 }
                 (None, Some(clip)) => {
@@ -1012,7 +1012,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                     let id = state.project().next_motion_track_id();
                     let aspect = state.clip_aspect(&shown);
                     let track = engine::MotionTrack { id, media_path: shown.source.clone(), aspect, samples: vec![with_quad_box(sample, aspect)] };
-                    state.apply_agent_command(|project| engine::set_motion_track(project, track)).map_err(refused)?;
+                    state.apply_agent_extras(|project| engine::set_motion_track(project, track)).map_err(refused)?;
                     id
                 }
                 (None, None) => return Err(AgentError::new("invalid_params", "give track_id, or clip to start a new track")),
@@ -1029,7 +1029,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let id = state.project().next_motion_track_id();
             let aspect = state.clip_aspect(&shown);
             let track = engine::MotionTrack { id, media_path: shown.source.clone(), aspect, samples: vec![with_quad_box(engine::TrackSample { source_time, confidence: 1.0, manual: true, ..sample }, aspect)] };
-            state.apply_agent_command(|project| engine::set_motion_track(project, track)).map_err(refused)?;
+            state.apply_agent_extras(|project| engine::set_motion_track(project, track)).map_err(refused)?;
             result.insert("track_id".to_owned(), Value::from(id));
             result.insert("source_time".to_owned(), Value::from(source_time.ticks()));
         }
@@ -1068,15 +1068,9 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         AgentEdit::TransitionAdd { after, package, duration, params } => {
             let ClipKey { track, clip: after_clip } = after.into();
             let transition = Transition { after_clip, package, duration: duration.unwrap_or(DEFAULT_TRANSITION_DURATION), params };
-            let mut released = Vec::new();
-            state
-                .apply_agent_command(|project| {
-                    engine::add_transition_report(project, track, transition).map(|(next, holds)| {
-                        released = holds;
-                        next
-                    })
-                })
-                .map_err(refused)?;
+            let (_, released) = engine::add_transition_report(state.project(), track, transition.clone()).map_err(refused)?;
+            let command = state.transition_command(track, after_clip, move |project, track, after_clip| engine::add_transition_report(project, track, Transition { after_clip, ..transition.clone() }).map(|(next, _)| next)).map_err(refused)?;
+            state.apply_agent_layers(command).map_err(refused)?;
             // The holds on the cut became plain animations; say which.
             let released: Vec<Value> = released
                 .iter()
@@ -1086,7 +1080,8 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         }
         AgentEdit::TransitionRemove { after } => {
             let ClipKey { track, clip: after_clip } = after.into();
-            state.apply_agent_command(|project| engine::remove_transition(project, track, after_clip)).map_err(refused)?
+            let command = state.transition_command(track, after_clip, engine::remove_transition).map_err(refused)?;
+            state.apply_agent_layers(command).map_err(refused)?
         }
         AgentEdit::ClipSetSpeed { clip, speed } => {
             check_speed(speed)?;
@@ -1226,7 +1221,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             check_marker(at, &label)?;
             let mut index = 0;
             state
-                .apply_agent_command(|project| {
+                .apply_agent_extras(|project| {
                     engine::add_marker_report(project, engine::Marker { at, label, color }).map(|(next, at_index)| {
                         index = at_index;
                         next
@@ -1235,12 +1230,12 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 .map_err(refused)?;
             result.insert("marker".to_owned(), json!(index));
         }
-        AgentEdit::MarkerRemove { marker } => state.apply_agent_command(|project| engine::remove_marker(project, marker)).map_err(refused)?,
+        AgentEdit::MarkerRemove { marker } => state.apply_agent_extras(|project| engine::remove_marker(project, marker)).map_err(refused)?,
         AgentEdit::MarkerMove { marker, at } => {
             check_marker(at, "")?;
             let mut index = marker;
             state
-                .apply_agent_command(|project| {
+                .apply_agent_extras(|project| {
                     engine::move_marker_report(project, marker, at).map(|(next, at_index)| {
                         index = at_index;
                         next
@@ -1340,7 +1335,7 @@ fn scenes_detect<H: AgentHost>(host: &mut H, expected: u64, clip: ClipRef, marke
             let mut count = times.len();
             if !times.is_empty() {
                 if markers_only {
-                    state.apply_agent_command(|project| times.iter().try_fold(project.clone(), |next, &at| engine::add_marker(&next, engine::Marker::at(at)))).map_err(|error| AgentError::from_edit(&error))?;
+                    state.apply_agent_extras(|project| times.iter().try_fold(project.clone(), |next, &at| engine::add_marker(&next, engine::Marker::at(at)))).map_err(|error| AgentError::from_edit(&error))?;
                 } else {
                     state
                         .apply_agent_clip(clip.into(), |project, key| {
@@ -1394,7 +1389,7 @@ fn beats_detect<H: AgentHost>(host: &mut H, expected: u64, clip: ClipRef, retry:
         BeatStatus::Ready(analysis) => {
             let beats = analysis.clip_beats();
             let tempo = beats.tempo;
-            state.apply_agent_command(|project| engine::set_source_beats(project, &source, beats)).map_err(|error| AgentError::from_edit(&error))?;
+            state.apply_agent_extras(|project| engine::set_source_beats(project, &source, beats)).map_err(|error| AgentError::from_edit(&error))?;
             let placed = current_clip(state.project(), clip).map_err(|error| AgentError::from_edit(&error))?;
             let shown = beats_json(state.project(), placed);
             let count = shown.as_array().map_or(0, Vec::len);

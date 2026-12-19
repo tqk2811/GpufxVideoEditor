@@ -116,6 +116,9 @@ pub enum EditError {
     /// A clip-level edit of a clip of sound track `track` was refused; `error` names the clip by
     /// its index in the track (its `track` is always 0).
     AudioClip { track: usize, error: FlatEditError },
+    /// A flat edit of what the project holds beside its tracks (markers, beats, motion tracks) was
+    /// refused, see [`change_extras_flat`].
+    Extras(FlatEditError),
     /// An edit of the flat view ([`LayerProject::apply_flat`]) has no faithful place on the layer
     /// project, so it is refused rather than written with a loss.
     ViewEdit { problem: String },
@@ -161,6 +164,7 @@ impl fmt::Display for EditError {
             EditError::MotionTrackNotFound { id } => write!(f, "motion track {id}: not found on the source of the clip"),
             EditError::Clip { layer, error } => write!(f, "layer {layer}: {error}"),
             EditError::AudioClip { track, error } => write!(f, "sound track {track}: {error}"),
+            EditError::Extras(error) => write!(f, "{error}"),
             EditError::ViewEdit { problem } => write!(f, "the edit cannot be written onto the layers: {problem}"),
             EditError::Invalid(errors) => {
                 let errors: Vec<String> = errors.iter().map(LayerError::to_string).collect();
@@ -581,6 +585,30 @@ pub fn set_audio_track_muted(project: &LayerProject, track: usize, muted: bool) 
 pub fn set_output(project: &LayerProject, output: Output) -> Result<LayerProject, EditError> {
     let mut next = project.clone();
     next.output = output;
+    finish(next)
+}
+
+/// Runs `change`, a flat edit of what the project holds beside its tracks (markers, the beats of
+/// sources, motion tracks and their samples), on a flat project of those alone, and takes them
+/// back: the tracks and layers are not touched. An edit that would change a track (a flat edit of
+/// clips) is a mistake of the caller and refused as [`EditError::ViewEdit`].
+pub fn change_extras_flat(project: &LayerProject, change: impl FnOnce(&Project) -> Result<Project, FlatEditError>) -> Result<LayerProject, EditError> {
+    let bare = Project {
+        version: SUPPORTED_VERSION,
+        output: project.output.clone(),
+        tracks: Vec::new(),
+        markers: project.markers.clone(),
+        beats: project.beats.clone(),
+        motion_tracks: project.motion_tracks.clone(),
+        template: project.template.clone(),
+        layer_origin: Default::default(),
+    };
+    let after = change(&bare).map_err(EditError::Extras)?;
+    if !after.tracks.is_empty() || after.output != bare.output || after.template != bare.template {
+        return Err(EditError::ViewEdit { problem: "an edit of the markers, beats or motion tracks changed something else".to_owned() });
+    }
+    let mut next = project.clone();
+    (next.markers, next.beats, next.motion_tracks) = (after.markers, after.beats, after.motion_tracks);
     finish(next)
 }
 
