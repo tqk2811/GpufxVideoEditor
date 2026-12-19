@@ -3188,7 +3188,10 @@ impl EditorState {
     pub(crate) fn add_subtitle_layer(&mut self, subtitle: engine::SubtitleTrack, clips: Vec<engine::Clip>, layout: &SubtitleLayout) -> Result<(), EditError> {
         let before = self.history.layers().clone();
         let anchor_y = layout.anchor_y;
-        self.history.apply_then(|project| engine::add_subtitle_track(project, subtitle, clips), |next| frame_new_subtitle_layers(&before, next, anchor_y))?;
+        // The flat edit is tried on the view first, so the refusals stay those of the timeline.
+        engine::add_subtitle_track(self.project(), subtitle.clone(), clips.clone())?;
+        let (rows, position) = (self.view_rows(), self.project().tracks.len());
+        self.history.apply_layers(|layers| engine::layer_edit::add_subtitle_layer(&engine::layer_edit::pin_view_order(layers, &rows), subtitle, clips, position, anchor_y).map(|(next, _, _)| next))?;
         if *self.history.layers() != before {
             self.revision += 1;
             self.audio_revision = self.revision;
@@ -3732,33 +3735,6 @@ pub fn clip_label(source: &str) -> &str {
 
 /// The most characters of a text shown as the name of its clip.
 const TEXT_NAME_CHARS: usize = 40;
-
-/// The name shown for `clip`: the file name of its source, or for a text clip the first line of
-/// its text, cut short with an ellipsis.
-/// `next` with each subtitle layer that is not in `before` given a frame pushed out by its largest
-/// cue and its anchor (the middle) at `anchor_y` (decision 24, user chốt 2026-12-19).
-fn frame_new_subtitle_layers(before: &engine::layer::LayerProject, next: &engine::layer::LayerProject, anchor_y: f64) -> Result<engine::layer::LayerProject, engine::layer_edit::EditError> {
-    fn subtitles(tracks: &[engine::layer::Track], found: &mut Vec<engine::layer::LayerId>) {
-        for layer in tracks.iter().flat_map(|track| &track.layers) {
-            if layer.kind == engine::layer::LayerKind::Subtitle {
-                found.push(layer.id);
-            }
-            subtitles(&layer.tracks, found);
-        }
-    }
-    let (mut old, mut new) = (Vec::new(), Vec::new());
-    subtitles(&before.tracks, &mut old);
-    subtitles(&next.tracks, &mut new);
-    let mut out = next.clone();
-    for id in new.into_iter().filter(|id| !old.contains(id)) {
-        let frame = engine::layer::LayerFrame { auto_size: true, ..engine::layer::LayerFrame::default() };
-        out = engine::layer_edit::set_layer_frame(&out, id, frame)?;
-        let mut motion = engine::layer_edit::find_layer(&out, id).map(|layer| layer.motion.clone()).unwrap_or_default();
-        motion.y = anchor_y;
-        out = engine::layer_edit::set_layer_motion(&out, id, motion)?;
-    }
-    Ok(out)
-}
 
 /// Where a new censor region of `censor` goes in a frame of `output` pixels: a third of the frame
 /// wide, in the middle.
@@ -6287,6 +6263,40 @@ second line")), "Title…");
         assert!(state.import_subtitles("garbage", None).is_none());
         assert_eq!(state.status, Status::Refused(Message::SubtitlesNone));
         assert_eq!(*state.project(), before);
+    }
+
+    #[test]
+    fn subtitles_and_their_cues_are_added_on_the_layers_and_leave_a_dressed_layer_alone() {
+        let mut state = state_with_clip();
+        let (id, _) = state.layer_of(key(0)).expect("a layer");
+        let group = dress_layer(&mut state, id);
+        let dressed = |state: &EditorState| (engine::layer_edit::find_layer(state.layers(), id).cloned(), engine::layer_edit::find_layer(state.layers(), group).map(|g| (g.frame.clone(), g.motion.clone(), g.tracks.len())));
+        let before = dressed(&state);
+        let rows: Vec<_> = state.view_rows();
+        let (track, _) = state.import_subtitles(SRT, None).expect("imported");
+        assert_eq!(track, rows.len(), "the subtitle row comes on top");
+        assert_eq!(state.view_rows()[..rows.len()], rows[..], "the other rows stay where they were");
+        let subtitle = subtitle_layer(&state);
+        assert_eq!((subtitle.start.ticks(), subtitle.clips.len()), (90_000, 2));
+        // The subtitle layer itself is dressed: a cue before it moves its start, its keyframe stays
+        // at its place on the project.
+        state.change_layer_motion(subtitle.id, |motion| motion.skew_x = 5.0);
+        assert!(state.run_layers(|layers| engine::layer_edit::set_layer_keyframe(layers, subtitle.id, engine::layer::LayerProperty::Opacity, Time::from_ticks(90_000), 0.5, None)));
+        let cue = engine::text_clip(Time::from_ticks(9_000), Time::from_ticks(45_000), TextContent::new("Zero", 0.1));
+        let command = state.add_clip_command(track, None, cue).expect("a cue fits");
+        assert!(state.run_layers(command));
+        let grown = subtitle_layer(&state);
+        assert_eq!(grown.id, subtitle.id, "the cue joins the subtitle layer");
+        assert_eq!(grown.start.ticks(), 9_000);
+        assert_eq!(grown.clips.iter().map(|held| held.clip.start.ticks()).collect::<Vec<_>>(), vec![0, 81_000, 261_000]);
+        assert_eq!(grown.motion.skew_x, 5.0);
+        let key = &grown.motion.keyframes[&engine::layer::LayerProperty::Opacity][0];
+        assert_eq!(key.at.ticks() + grown.start.ticks(), subtitle.start.ticks() + 90_000, "the keyframe (a time of the layer) keeps its time on the project");
+        assert_eq!(state.project().tracks[track].clips.len(), 3);
+        // A cue over another is refused as the timeline refuses it.
+        let over = engine::text_clip(Time::from_ticks(100_000), Time::from_ticks(45_000), TextContent::new("Over", 0.1));
+        assert!(matches!(state.add_clip_command(track, None, over), Err(EditError::Overlap { .. })));
+        assert_eq!(dressed(&state), before, "the dressed layer and its group are untouched");
     }
 
     #[test]

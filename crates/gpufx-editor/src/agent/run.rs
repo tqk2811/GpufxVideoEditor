@@ -858,8 +858,9 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                 return Err(AgentError { code: "invalid_params".to_owned(), message: "the subtitles hold no cue that can be read".to_owned(), data: json!({"warnings": warnings}) });
             }
             let (track, cues) = (state.project().tracks.len(), clips.len());
+            let layout = style.as_ref().and_then(|style| style.layout).unwrap_or(crate::subtitle_track::DEFAULT_SUBTITLE_LAYOUT);
             let subtitle = engine::SubtitleTrack { style: style.map(|style| style.reference) };
-            state.apply_agent_command(|project| engine::add_subtitle_track(project, subtitle, clips)).map_err(refused)?;
+            state.add_agent_subtitle_layer(subtitle, clips, &layout).map_err(refused)?;
             result.insert("track".to_owned(), super::protocol::track_address(state.project(), track));
             result.insert("cues".to_owned(), json!(cues));
             result.insert("warnings".to_owned(), Value::Array(warnings));
@@ -891,10 +892,8 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let starts: Vec<Time> = clips.iter().map(|clip| clip.start).collect();
             let target = match track {
                 Some(track) => {
-                    let added = clips.clone();
-                    state
-                        .apply_agent_command(|project| added.into_iter().try_fold(project.clone(), |next, clip| engine::add_clip(&next, track, clip)))
-                        .map_err(refused)?;
+                    let command = state.add_cues_command(track, clips.clone()).map_err(refused)?;
+                    state.apply_agent_layers(command).map_err(refused)?;
                     track
                 }
                 None => {

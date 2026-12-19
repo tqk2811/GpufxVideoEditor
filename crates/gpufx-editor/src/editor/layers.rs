@@ -212,18 +212,17 @@ impl EditorState {
     /// on the layer project: a new layer wrapping the clip ([`edit::add_flat_clip`]) or a clip of
     /// the sound track. The flat edit is tried on the view first, so the refusals stay those of
     /// the flat timeline. A text clip added to a subtitle row becomes a cue of its subtitle layer
-    /// through the flat view (`apply_flat`), as before.
+    /// ([`Self::add_cues_command`]).
     pub(crate) fn add_clip_command(&self, track: usize, new_row: Option<engine::TrackKind>, clip: engine::Clip) -> Result<LayerCommand, engine::EditError> {
         let view = self.project();
         let with_row = match new_row {
             Some(kind) => engine::add_track(view, kind)?,
             None => view.clone(),
         };
-        let after = engine::add_clip(&with_row, track, clip.clone())?;
+        engine::add_clip(&with_row, track, clip.clone())?;
         let row = &with_row.tracks[track];
         if new_row.is_none() && row.subtitle.is_some() && clip.is_text() {
-            let before = view.clone();
-            return Ok(Box::new(move |layers: &LayerProject| layers.apply_flat(&before, &after)));
+            return self.add_cues_command(track, vec![clip]);
         }
         let kind = row.kind;
         let aspect = (kind == engine::TrackKind::Sticker && !clip.is_text() && !clip.is_censor() && !clip.is_adjustment()).then(|| self.picture_aspect(&clip.source));
@@ -245,6 +244,21 @@ impl EditorState {
                 Ok(Box::new(move |layers: &LayerProject| edit::add_flat_clip(layers, parent, index, engine::Clip { start, ..clip }, kind, aspect).map(|(next, _)| next)))
             }
             (None, None) => Err(engine::EditError::TrackNotFound { track }),
+        }
+    }
+
+    /// The command that adds the texts `clips` (times of the project) to subtitle row `track` of the
+    /// view as cues of its subtitle layer ([`edit::add_subtitle_cues`]), refused as the flat timeline
+    /// refuses them.
+    pub(crate) fn add_cues_command(&self, track: usize, clips: Vec<engine::Clip>) -> Result<LayerCommand, engine::EditError> {
+        clips.iter().try_fold(self.project().clone(), |next, clip| engine::add_clip(&next, track, clip.clone()))?;
+        match self.project().tracks[track].origin.0 {
+            Some(engine::TrackRef::Picture { parent, index }) => {
+                let offset = crate::timeline::layers::parent_start(self.history.layers(), parent);
+                let clips: Vec<engine::Clip> = clips.into_iter().map(|clip| engine::Clip { start: clip.start.saturating_sub(offset), ..clip }).collect();
+                Ok(Box::new(move |layers: &LayerProject| edit::add_subtitle_cues(layers, parent, index, clips).map(|(next, _)| next)))
+            }
+            _ => Err(engine::EditError::TrackNotFound { track }),
         }
     }
 

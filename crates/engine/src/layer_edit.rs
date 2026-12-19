@@ -697,6 +697,83 @@ pub fn add_flat_clip(project: &LayerProject, parent: Option<LayerId>, track: usi
     Ok((finish(next)?, id))
 }
 
+/// A cue of a subtitle layer from `clip` of the flat model: its place, crop, follow, lock and
+/// motion are left out, since the subtitle layer places its cues (as [`LayerProject::apply_flat`]).
+fn subtitle_cue(clip: &Clip, start: Time) -> Clip {
+    let mut cue = Clip { origin: ClipOrigin::default(), start, ..clip.clone() };
+    (cue.placement, cue.crop, cue.follow, cue.lock) = (None, None, None, None);
+    cue.motion = Default::default();
+    cue
+}
+
+/// Adds `clips` (texts, times of the project, not overlapping) as the cues of a new subtitle layer
+/// of `subtitle` on a new picture track on top of the project, shown as a text row of the flat
+/// view at row `position` (`view_hint`). The layer lasts from the first cue to the end of the last;
+/// its frame is pushed out by the largest cue (`auto_size`), anchored at the middle, and the middle
+/// sits at `anchor_y` of the frame of the project (user chốt 2026-12-19). Returns the project, the
+/// index of the new track and the id of the layer.
+pub fn add_subtitle_layer(project: &LayerProject, subtitle: crate::project::SubtitleTrack, mut clips: Vec<Clip>, position: usize, anchor_y: f64) -> Result<(LayerProject, usize, LayerId), EditError> {
+    let id = next_layer_id(project);
+    if let Some(clip) = clips.iter().find(|clip| !clip.is_text()) {
+        return Err(EditError::WrongLayerKind { id, kind: LayerKind::Subtitle, source: clip.source.clone() });
+    }
+    clips.sort_by_key(|clip| clip.start);
+    let start = clips.first().map_or(Time::ZERO, |clip| clip.start);
+    let end = clips.iter().filter_map(Clip::end).max().unwrap_or(start);
+    let mut layer = Layer::new(id, LayerKind::Subtitle, start, end.saturating_sub(start).max(Time::from_ticks(1)));
+    layer.subtitle = Some(subtitle.clone());
+    layer.frame = LayerFrame { auto_size: true, ..LayerFrame::default() };
+    layer.motion.y = anchor_y;
+    layer.clips = clips.iter().map(|clip| LayerClip::new(subtitle_cue(clip, clip.start.saturating_sub(start)))).collect();
+    let (mut next, track) = add_view_track(project, TrackKind::Text, position)?;
+    next.tracks[track].view_hint.subtitle = Some(subtitle);
+    insert_layer(&mut next.tracks[track], layer, None, track)?;
+    Ok((finish(next)?, track, id))
+}
+
+/// Adds `clips` (texts, times of `parent`) as cues of the subtitle layer on track `track` of
+/// `parent`, which grows to hold them; with no subtitle layer there, a new one of the subtitle
+/// style the row shows (`view_hint`). Returns the project and the id of the subtitle layer.
+pub fn add_subtitle_cues(project: &LayerProject, parent: Option<LayerId>, track: usize, clips: Vec<Clip>) -> Result<(LayerProject, LayerId), EditError> {
+    parent_writable(project, parent)?;
+    let fresh = next_layer_id(project);
+    if let Some(clip) = clips.iter().find(|clip| !clip.is_text()) {
+        return Err(EditError::WrongLayerKind { id: fresh, kind: LayerKind::Subtitle, source: clip.source.clone() });
+    }
+    let mut next = project.clone();
+    let row = track_writable(&mut next, parent, track)?;
+    let id = match row.layers.iter().find(|layer| layer.kind == LayerKind::Subtitle) {
+        Some(layer) => layer.id,
+        None => {
+            let subtitle = row.view_hint.subtitle.clone().ok_or_else(|| EditError::ViewEdit { problem: format!("track {track} holds no subtitle layer and is not a subtitle row") })?;
+            let start = clips.iter().map(|clip| clip.start).min().unwrap_or(Time::ZERO);
+            let mut layer = Layer::new(fresh, LayerKind::Subtitle, start, Time::from_ticks(1));
+            layer.subtitle = Some(subtitle);
+            layer.frame.auto_size = true;
+            insert_layer(row, layer, parent, track)?;
+            fresh
+        }
+    };
+    let layer = row.layers.iter_mut().find(|layer| layer.id == id).expect("found above");
+    for clip in &clips {
+        if clip.start < layer.start {
+            let delta = layer.start.saturating_sub(clip.start);
+            // The cues, keyframes and effects keep their place on the project.
+            shift_inside(layer, delta);
+            layer.duration = layer.duration.saturating_add(delta);
+            layer.start = clip.start;
+        }
+        let cue = subtitle_cue(clip, clip.start.saturating_sub(layer.start));
+        if let Some(end) = cue.end() {
+            layer.duration = layer.duration.max(end);
+        }
+        layer.clips.push(LayerClip::new(cue));
+    }
+    layer.clips.sort_by_key(|held| held.clip.start);
+    row.layers.sort_by_key(|layer| layer.start);
+    Ok((finish(next)?, id))
+}
+
 /// Removes layer `id` (a group with everything in it) and the transitions touching it.
 pub fn remove_layer(project: &LayerProject, id: LayerId) -> Result<LayerProject, EditError> {
     let place = writable(project, id)?;
