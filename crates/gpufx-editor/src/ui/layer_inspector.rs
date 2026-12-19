@@ -9,7 +9,7 @@ use super::theme;
 use crate::editor::{acts_on_nothing, EditorState};
 use crate::i18n::{Language, Message};
 use crate::packages::short_name;
-use engine::layer::{ClipContent, ContentCrop, ContentFit, ContentProperty, Layer, LayerId, LayerKind, LayerProperty, MAX_LAYER_OFFSET, MAX_SKEW};
+use engine::layer::{ClipContent, ContentCrop, ContentFit, ContentProperty, Layer, LayerFollow, LayerId, LayerKind, LayerProperty, MAX_LAYER_OFFSET, MAX_SKEW};
 use engine::layer_edit as edit;
 use engine::{Easing, MotionPath, Time, MAX_ROTATION};
 
@@ -412,6 +412,11 @@ fn follow_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
         Message::LayerNoFollow
     };
     ui.colored_label(theme::text_dim(), language.t(note));
+    if let Some(follow) = layer.motion.follow {
+        if let Some(next) = follow_option_rows(ui, language, follow) {
+            set_follow_options(state, layer.id, next);
+        }
+    }
     ui.horizontal(|ui| {
         let tracks: Vec<(u32, String)> = state.project().motion_tracks.iter().map(|track| (track.id, format!("#{} {}", track.id, crate::editor::clip_label(&track.media_path)))).collect();
         ui.add_enabled_ui(!tracks.is_empty(), |ui| {
@@ -431,6 +436,34 @@ fn follow_rows(ui: &mut egui::Ui, state: &mut EditorState, layer: &Layer) {
             });
         }
     });
+}
+
+/// The options of a follow, as on a clip that follows (tracking inspector): scale and distance
+/// with the object, turn, and perspective. The follow with them when one was clicked.
+fn follow_option_rows(ui: &mut egui::Ui, language: Language, follow: LayerFollow) -> Option<LayerFollow> {
+    let (mut scale, mut distance, mut rotation, mut perspective) = (follow.link.follow_scale, follow.follow_distance_scale, follow.link.follow_rotation, follow.perspective);
+    let changed = ui.checkbox(&mut scale, language.t(Message::FollowScale)).changed()
+        | ui.checkbox(&mut distance, language.t(Message::FollowDistanceScale)).changed()
+        | ui.checkbox(&mut rotation, language.t(Message::FollowRotation)).changed()
+        | ui.checkbox(&mut perspective, language.t(Message::FollowPerspective)).on_hover_text(language.t(Message::FollowPerspectiveHint)).changed();
+    changed.then(|| with_follow_options(follow, scale, distance, rotation, perspective))
+}
+
+/// `follow` with its scale, distance, turn and perspective options; the track, anchor, smoothing,
+/// reference and offset stay.
+pub(crate) fn with_follow_options(follow: LayerFollow, scale: bool, distance: bool, rotation: bool, perspective: bool) -> LayerFollow {
+    let mut next = follow;
+    next.link.follow_scale = scale;
+    next.follow_distance_scale = distance;
+    next.link.follow_rotation = rotation;
+    next.perspective = perspective;
+    next
+}
+
+/// Sets the follow of layer `id` to `next`, one undo step; a refusal shows on the status line as
+/// every layer edit does.
+pub(crate) fn set_follow_options(state: &mut EditorState, id: LayerId, next: LayerFollow) {
+    state.change_layer_motion(id, |motion| motion.follow = Some(next));
 }
 
 /// The title of the inspector for a layer.
@@ -571,6 +604,33 @@ mod tests {
         let anchor = with_path_field(&path, 3, "0.5 + 0.1*t".to_owned());
         assert_eq!(anchor.anchor_x.as_deref(), Some("0.5 + 0.1*t"));
         assert_eq!(with_path_field(&path, 8, "t".to_owned()).skew_y.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn the_follow_options_of_a_layer_are_set_from_the_layer_tab_in_one_undo_step() {
+        let empty = engine::layer::LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default(), engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let four = Time::from_ticks(4 * engine::TICKS_PER_SECOND);
+        let (p, source) = edit::add_clip_layer(&empty, LayerKind::Video, None, 0, crate::editor::new_clip("a.mp4", Time::ZERO, four), None).unwrap();
+        let (mut p, follower) = edit::add_clip_layer(&p, LayerKind::Video, None, 1, crate::editor::new_clip("b.mp4", Time::ZERO, four), None).unwrap();
+        let sample = engine::TrackSample { source_time: Time::ZERO, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2, angle: 0.0, confidence: 1.0, manual: true, quad: None };
+        p.motion_tracks.push(engine::MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![sample] });
+        let follow = LayerFollow { link: engine::TrackLink { track_id: 1, anchor_source_time: Time::ZERO, follow_scale: false, follow_rotation: false, smooth: 0.5 }, ref_layer: source, ref_clip: 0, offset: [0.1, 0.0], follow_distance_scale: false, perspective: false };
+        let mut motion = edit::find_layer(&p, follower).unwrap().motion.clone();
+        motion.follow = Some(follow);
+        let p = edit::set_layer_motion(&p, follower, motion).unwrap();
+        let mut state = EditorState::new(p.view());
+        let language = state.language();
+        let texts = layer_tab_texts(&mut state, follower);
+        for message in [Message::FollowScale, Message::FollowDistanceScale, Message::FollowRotation, Message::FollowPerspective] {
+            let text = language.t(message);
+            assert!(texts.iter().any(|drawn| *drawn == text), "{text} in {texts:?}");
+        }
+        let next = with_follow_options(follow, true, true, true, true);
+        assert_eq!((next.link.track_id, next.link.smooth, next.ref_layer, next.offset), (1, 0.5, source, [0.1, 0.0]), "only the options change");
+        set_follow_options(&mut state, follower, next);
+        assert_eq!(edit::find_layer(state.layers(), follower).unwrap().motion.follow, Some(next));
+        state.undo();
+        assert_eq!(edit::find_layer(state.layers(), follower).unwrap().motion.follow, Some(follow), "one undo step");
     }
 
     #[test]
