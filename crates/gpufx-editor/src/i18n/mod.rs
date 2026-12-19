@@ -962,6 +962,10 @@ pub enum Message {
     LockZoom,
     LockClear,
     LockBaked,
+    /// A lock is refused on a layer of several clips: it anchors one clip's source time.
+    LockSeveralClips,
+    /// A lock is refused on a sound clip, which has no frame.
+    LockNoFrame,
     EffectRegion,
     RegionCenterX,
     RegionCenterY,
@@ -1746,6 +1750,8 @@ impl Message {
         Message::LockZoom => Text::key("lockZoom"),
         Message::LockClear => Text::key("lockClear"),
         Message::LockBaked => Text::key("lockBaked"),
+        Message::LockSeveralClips => Text::key("lockSeveralClips"),
+        Message::LockNoFrame => Text::key("lockNoFrame"),
         Message::EffectRegion => Text::key("effectRegion"),
         Message::RegionCenterX => Text::key("regionCenterX"),
         Message::RegionCenterY => Text::key("regionCenterY"),
@@ -2825,6 +2831,8 @@ mod tests {
         Message::LockZoom,
         Message::LockClear,
         Message::LockBaked,
+        Message::LockSeveralClips,
+        Message::LockNoFrame,
         Message::EffectRegion,
         Message::RegionCenterX,
         Message::RegionCenterY,

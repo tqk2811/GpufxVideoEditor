@@ -975,7 +975,14 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let at = at.unwrap_or(shown.start);
             let anchor_source_time = shown.source_time_at(at.saturating_sub(shown.start)).max(Time::ZERO);
             let link = engine::TrackLink { track_id, anchor_source_time, follow_scale: lock_scale, follow_rotation: lock_rotation, smooth };
+            if let Some(error) = state.locked_row(clip.into()) {
+                return Err(AgentError::from_edit(&error));
+            }
             let id = layer_key(state, clip)?.layer;
+            // The lock anchors one source time of one clip (tạm, chờ user duyệt).
+            if let Some(count) = state.layer_clip_count(id).filter(|count| *count > 1) {
+                return Err(AgentError::new("layer_has_several_clips", format!("layer {id} holds {count} clips; a lock follows one clip, so lock a layer of one clip")));
+            }
             let lock = engine::TrackLock { link, zoom: zoom.unwrap_or(1.0), perspective };
             state.apply_agent_layers(|layers| engine::layer_edit::set_layer_lock(layers, id, Some(lock))).map_err(refused)?
         }
@@ -993,6 +1000,9 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             .map_err(refused)?,
         AgentEdit::EffectRegionClear { clip, effect } => state.apply_agent_clip(clip.into(), |project, key| engine::set_effect_region(project, key, effect, None)).map_err(refused)?,
         AgentEdit::ClipLockClear { clip } => {
+            if let Some(error) = state.locked_row(clip.into()) {
+                return Err(AgentError::from_edit(&error));
+            }
             let id = layer_key(state, clip)?.layer;
             state.apply_agent_layers(|layers| engine::layer_edit::set_layer_lock(layers, id, None)).map_err(refused)?
         }

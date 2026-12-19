@@ -580,6 +580,8 @@
   "lockZoom": "Phóng thêm",
   "lockClear": "Bỏ khoá",
   "lockBaked": "Đã chuyển khoá khung thành keyframe",
+  "lockSeveralClips": "Khoá khung bám theo một clip: layer này có nhiều clip, hãy khoá layer chỉ có một clip",
+  "lockNoFrame": "Clip âm thanh không có khung để khoá",
   "effectRegion": "Chỉ trong một vùng",
   "regionCenterX": "Tâm X",
   "regionCenterY": "Tâm Y",

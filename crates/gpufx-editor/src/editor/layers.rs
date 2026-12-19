@@ -83,8 +83,13 @@ impl EditorState {
 
     /// A refusal of an edit of clip `key` of the view on a locked row, named by that row as the
     /// flat timeline named it (a layer edit names the track of the layer).
-    fn locked_row(&self, key: ClipKey) -> Option<engine::EditError> {
+    pub(crate) fn locked_row(&self, key: ClipKey) -> Option<engine::EditError> {
         self.is_track_locked(key.track).then_some(engine::EditError::TrackLocked { track: key.track })
+    }
+
+    /// How many clips layer `id` holds, `None` when there is no such layer.
+    pub(crate) fn layer_clip_count(&self, id: engine::layer::LayerId) -> Option<usize> {
+        edit::find_layer(self.history.layers(), id).map(|layer| layer.clips.len())
     }
 
     /// The command that runs `change`, a flat edit of one clip, straight on the layer project for
@@ -104,7 +109,8 @@ impl EditorState {
         Some(move |layers: &LayerProject| match target {
             Ok(clip) => edit::change_clip_flat(layers, clip, change),
             Err(audio) => edit::change_audio_clip_flat(layers, audio, change),
-        })
+        }
+        .map_err(|error| on_view_row(error, key)))
     }
 
     /// Runs `change`, a flat edit of clip `key` of the view, on the layer project as one undo step
@@ -160,19 +166,17 @@ impl EditorState {
     /// ([`edit::move_layer_to`]), a clip of a layer of several clips leaves it for a layer of its
     /// own there ([`crate::editor::timeline_layers::clip_to_own_layer`]), a sound clip goes to that sound
     /// track.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn timeline_command(&self, command: crate::timeline::drag::EditCommand, landing: Option<crate::timeline::drag::ClipSpan>) -> Result<Box<dyn FnOnce(&LayerProject) -> Result<LayerProject, LayerError>>, engine::EditError> {
+    pub(crate) fn timeline_command(&self, command: crate::timeline::drag::EditCommand, landing: Option<crate::timeline::drag::ClipSpan>) -> Result<LayerCommand, engine::EditError> {
         let key = command.key();
         let view = self.project();
         if let Some(error) = self.locked_row(key) {
             return Err(error);
         }
-        let crate::timeline::drag::EditCommand::Move { track, .. } = command else {
-            return self.clip_command(key, move |project, key| command.for_clip(key).apply(project)).map(|command| Box::new(command) as Box<_>).ok_or(engine::EditError::ClipNotFound { key });
-        };
-        if track == key.track {
-            return self.clip_command(key, move |project, key| command.for_clip(key).apply(project)).map(|command| Box::new(command) as Box<_>).ok_or(engine::EditError::ClipNotFound { key });
+        // On its own row (every command but a move to another row) it runs on the clips of its layer.
+        if !matches!(command, crate::timeline::drag::EditCommand::Move { track, .. } if track != key.track) {
+            return self.clip_command(key, move |project, key| command.for_clip(key).apply(project)).map(|command| Box::new(command) as LayerCommand).ok_or(engine::EditError::ClipNotFound { key });
         }
+        let crate::timeline::drag::EditCommand::Move { track, .. } = command else { unreachable!("a move to another row") };
         // The flat command says why a move cannot land.
         let Some(span) = landing else {
             return Err(command.apply(view).err().unwrap_or(engine::EditError::ClipNotFound { key }));
@@ -230,8 +234,9 @@ impl EditorState {
             return Err(engine::EditError::TrackLocked { track });
         }
         let row = self.project().tracks.get(track).ok_or(engine::EditError::TrackNotFound { track })?;
+        // Only a picture row holds text to restyle.
         let Some(engine::TrackRef::Picture { parent, index }) = row.origin.0 else {
-            return Err(engine::EditError::TrackNotFound { track });
+            return Err(engine::EditError::TrackKindMismatch { from: row.kind, to: engine::TrackKind::Text });
         };
         let mut changes = Vec::new();
         for change in restyled {
@@ -1306,5 +1311,58 @@ mod tests {
         state.cancel_live();
         let _ = state.layers_shown();
         assert_eq!(state.layers_fault(), None, "gone with the live edit");
+    }
+}
+
+/// A layer edit as the editor runs it (one undo step).
+pub(crate) type LayerCommand = Box<dyn FnOnce(&LayerProject) -> Result<LayerProject, LayerError>>;
+
+/// `error` of a clip edit run on the layers ([`edit::change_clip_flat`]) naming the clip `key` of
+/// the view: the flat edit ran on a one-track project (track 0, its clips counted on that row), so
+/// the clip and the track it names become those of the row on screen.
+pub(crate) fn on_view_row(error: LayerError, key: ClipKey) -> LayerError {
+    match error {
+        LayerError::Clip { layer, mut error } => {
+            name_view_row(&mut error, key);
+            LayerError::Clip { layer, error }
+        }
+        LayerError::AudioClip { track, mut error } => {
+            name_view_row(&mut error, key);
+            LayerError::AudioClip { track, error }
+        }
+        error => error,
+    }
+}
+
+fn name_view_row(error: &mut engine::EditError, view: ClipKey) {
+    use engine::EditError::*;
+    match error {
+        TrackNotFound { track } | TransitionNotFound { track, .. } | NoRoom { track } | Overlap { track, .. } | TrackLocked { track } => *track = view.track,
+        ClipNotFound { key }
+        | EffectNotFound { key, .. }
+        | TimeOverflow { key }
+        | TransitionOnEdge { key, .. }
+        | BeforeSourceStart { key, .. }
+        | SplitOutsideClip { key, .. }
+        | SplitInsideFade { key, .. }
+        | SplitInsideTransition { key, .. }
+        | SplitInsideHold { key, .. }
+        | SpeedOverlap { key, .. }
+        | SpeedOfImage { key }
+        | RampedClip { key }
+        | FreezeOfStill { key }
+        | FreezeLength { key, .. }
+        | ReverseOfStill { key }
+        | KeyframeOutsideClip { key, .. }
+        | KeyframeNotFound { key, .. }
+        | NoPlacement { key }
+        | NotText { key }
+        | NotCensor { key }
+        | NotFollowing { key }
+        | BakePerspective { key }
+        | NotLocked { key }
+        | NotImage { key }
+        | AudioFilterParams { key, .. } => *key = view,
+        TrackKindMismatch { .. } | MarkerNotFound { .. } | MotionTrackNotFound { .. } | TrackRunStale { .. } | KenBurnsStrength { .. } | Invalid(_) | Layer(_) => {}
     }
 }

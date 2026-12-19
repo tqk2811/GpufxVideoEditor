@@ -392,10 +392,20 @@ impl EditorState {
     /// [`engine::layer_edit::set_layer_lock`]: one undo step, or a live edit while a slider is
     /// dragged. A clip with no layer (a sound clip) is refused on the status line.
     fn set_clip_layer_lock(&mut self, key: ClipKey, lock: Option<TrackLock>, live: bool) {
+        if let Some(error) = self.locked_row(key) {
+            self.refuse(&error);
+            return;
+        }
         let Some((id, _)) = self.layer_of(key) else {
-            self.refuse(&EditError::ClipNotFound { key });
+            self.report_refused(Message::LockNoFrame);
             return;
         };
+        // The lock anchors one source time of one clip, so a layer of several clips takes none
+        // (tạm, chờ user duyệt).
+        if lock.is_some() && self.layer_clip_count(id).is_some_and(|count| count > 1) {
+            self.report_refused(Message::LockSeveralClips);
+            return;
+        }
         let command = move |layers: &engine::layer::LayerProject| engine::layer_edit::set_layer_lock(layers, id, lock);
         if live {
             self.live_layers(command);

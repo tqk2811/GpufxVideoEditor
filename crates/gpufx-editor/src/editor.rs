@@ -279,8 +279,6 @@ struct LiveEdit {
     was_clean: bool,
 }
 
-/// The status after a paste: how many clips took something and, never left out silently, what
-/// was skipped and why (the first few, then how many more).
 /// `project` with clip `key` given `placement` first, when there is one (see
 /// [`EditorState::needed_placement`]).
 fn placed(project: &Project, key: ClipKey, placement: Option<engine::ClipPlacement>) -> Result<Project, EditError> {
@@ -312,6 +310,8 @@ pub(crate) fn beat_layers(view: &Project, key: ClipKey) -> Result<Option<Vec<eng
     Ok(Some(ids))
 }
 
+/// The status after a paste: how many clips took something and, never left out silently, what
+/// was skipped and why (the first few, then how many more).
 pub(crate) fn paste_report(changed: usize, skipped: &[String]) -> Message {
     const SHOWN: usize = 4;
     if skipped.is_empty() {
@@ -377,8 +377,8 @@ fn refusal_message(project: &Project, error: &EditError) -> Message {
         EditError::NotText { .. } | EditError::NotCensor { .. } | EditError::MotionTrackNotFound { .. } | EditError::TrackRunStale { .. } | EditError::NotFollowing { .. } | EditError::BakePerspective { .. } | EditError::NotLocked { .. } | EditError::NotImage { .. } | EditError::KenBurnsStrength { .. } | EditError::AudioFilterParams { .. } => Message::EditInvalid(error.to_string()),
         EditError::Invalid(errors) => Message::EditInvalid(errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")),
         // A clip edit run on the clips of one layer ([`engine::layer_edit::change_clip_flat`]) says
-        // why as the flat edit did; its clip is named within the layer, so a track label may differ
-        // from the row on screen.
+        // why as the flat edit did; the editor names the row on screen in it
+        // ([`crate::editor::layers::on_view_row`]).
         EditError::Layer(error) => match error.as_ref() {
             engine::layer_edit::EditError::Clip { error, .. } | engine::layer_edit::EditError::AudioClip { error, .. } => refusal_message(project, error),
             error => Message::EditLayerRefused(error.to_string()),
@@ -3393,6 +3393,10 @@ impl EditorState {
             }
         }
         self.drag = None;
+        if let Some(error) = self.locked_row(key) {
+            self.refuse(&error);
+            return;
+        }
         let Some(row) = self.project().tracks.get(key.track) else { return };
         let Some(clip) = row.clips.get(key.clip).cloned() else { return };
         // On the layers: a new picture track on top for a clip of a layer, a new sound track for a
@@ -4251,6 +4255,48 @@ pub(crate) mod tests {
         assert_eq!(state.audio_revision(), audio);
         state.toggle_track_hidden(0);
         assert!(state.audio_revision() > audio, "a hidden track is not heard");
+    }
+
+    #[test]
+    fn unlocking_a_frame_on_a_locked_row_names_that_row() {
+        let mut state = locked_clip_state();
+        state.clear_lock(key(0));
+        assert_eq!(state.status(), &Status::Refused(Message::EditTrackLocked(TrackLabel::Video(1))));
+    }
+
+    #[test]
+    fn a_lock_on_a_layer_of_several_clips_is_refused_with_why() {
+        let mut state = state_with_clip();
+        let (id, _) = state.layer_of(key(0)).expect("a layer");
+        assert!(state.run_layers(|layers| engine::layer_edit::add_clip(layers, id, engine::Clip { start: Time::from_ticks(10 * engine::TICKS_PER_SECOND), ..layers_clip(layers, id) })));
+        let before = state.project().clone();
+        state.lock_to_track(key(0), 1);
+        assert_eq!(state.project(), &before);
+        assert_eq!(state.status(), &Status::Refused(Message::LockSeveralClips));
+    }
+
+    fn layers_clip(layers: &engine::layer::LayerProject, id: engine::layer::LayerId) -> engine::Clip {
+        engine::layer_edit::find_layer(layers, id).expect("the layer").clips[0].clip.clone()
+    }
+
+    #[test]
+    fn a_refused_clip_edit_names_the_row_on_screen() {
+        let mut state = state_with_clip();
+        state.add_track(TrackKind::Video);
+        let row = state.project().tracks.iter().position(|track| track.kind == TrackKind::Video && track.clips.is_empty()).expect("the new row");
+        state.add_clip_from_file(row, Path::new("C:/media/b.mp4"));
+        let shown = ClipKey { track: row, clip: 0 };
+        let at = Time::from_ticks(1000 * engine::TICKS_PER_SECOND);
+        let flat = engine::split_clip(state.project(), shown, at).expect_err("outside the clip");
+        assert!(!state.run_clip(shown, |project, key| engine::split_clip(project, key, at)));
+        assert_eq!(state.status(), &Status::Refused(refusal_message(state.project(), &flat)));
+    }
+
+    #[test]
+    fn restyling_a_sound_row_says_its_kind_is_wrong() {
+        let state = state_with_clip();
+        let row = state.project().tracks.iter().position(|track| track.kind == TrackKind::Audio).expect("a sound row");
+        assert!(matches!(state.restyle_command(row, None, Vec::new()), Err(EditError::TrackKindMismatch { from: TrackKind::Audio, .. })));
     }
 
     #[test]

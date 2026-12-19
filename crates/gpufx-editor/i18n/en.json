@@ -585,6 +585,8 @@
   "lockZoom": "Extra zoom",
   "lockClear": "Unlock",
   "lockBaked": "Turned the lock into keyframes",
+  "lockSeveralClips": "A lock follows one clip: this layer holds several clips, so lock a layer of one clip",
+  "lockNoFrame": "A sound clip has no frame to lock",
   "effectRegion": "Only inside a region",
   "regionCenterX": "Middle X",
   "regionCenterY": "Middle Y",
