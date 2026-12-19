@@ -4,7 +4,8 @@
 //! or a corner of the content to zoom it; the part of the content the frame cuts away is outlined
 //! and shaded outside the frame. See `docs/designs/LayerRules-vi.md`, section "Overlay player".
 
-use crate::editor::{content_corners, layer_corners, moved_position, tracked_layer_corners, panned, scaled_by_grip, turned_by_handle, wheel_zoomed, EditorState};
+use crate::editor::{content_corners, layer_corners, moved_position, tracked_layer_corners, panned, scaled_by_grip, turned_in_parent, wheel_zoomed, EditorState};
+use crate::i18n::Message;
 use egui::{Color32, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Vec2};
 use engine::layer::{ContentProperty, LayerId, LayerProperty};
 use engine::layer_edit as edit;
@@ -44,6 +45,9 @@ struct Start {
     frame: [[f64; 2]; 4],
     /// Where the scale or turn is measured around, in points on screen.
     centre: [f64; 2],
+    /// The size in pixels of the parent frame at scale 1, read when a turn starts (the turn is
+    /// measured in its axes); `None` for the other handles, or a turn refused at its start.
+    pixels: Option<[f64; 2]>,
 }
 
 /// Whether the frame is shown: never while exporting, and during playback only while one of its
@@ -116,6 +120,11 @@ fn middle(points: &[Pos2; 4]) -> Pos2 {
 
 fn as_array(point: Pos2) -> [f64; 2] {
     [f64::from(point.x), f64::from(point.y)]
+}
+
+/// `point` (points on screen) in the 0..1 space of the output shown on `picture`.
+fn on_output(point: [f64; 2], picture: Rect) -> [f64; 2] {
+    [(point[0] - f64::from(picture.min.x)) / f64::from(picture.width()), (point[1] - f64::from(picture.min.y)) / f64::from(picture.height())]
 }
 
 /// Whether `point` lies inside the convex quadrilateral `corners`, given in order around it.
@@ -203,7 +212,7 @@ fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: 
     let over = ui.ctx().pointer_hover_pos().is_some_and(|point| inside_corners(screen, point));
     let body_rect = if body_in_hand || over { handle_rect(Rect::from_points(&screen), area, body_in_hand) } else { Rect::NOTHING };
     let body = ui.interact(body_rect, body_id, Sense::drag());
-    let start = Start { values: [value(state, LayerProperty::X), value(state, LayerProperty::Y)], frame: parent_corners(state, id, at), centre: as_array(pivot) };
+    let start = Start { values: [value(state, LayerProperty::X), value(state, LayerProperty::Y)], frame: parent_corners(state, id, at), centre: as_array(pivot), pixels: None };
     drag(ui, state, picture, &body, start, move |state, start, _, _, moved| {
         let Some([x, y]) = moved_position(start.values, &start.frame, moved) else { return };
         let offset = state.layer_playhead_offset(id);
@@ -242,9 +251,25 @@ fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: 
     let hit = handle_rect(Rect::from_center_size(knob, Vec2::splat(GRIP_HIT_SIZE)), area, in_hand(ui.ctx(), turn_id));
     if hit.is_positive() {
         let response = ui.interact(hit, turn_id, Sense::drag());
-        let start = Start { values: [value(state, LayerProperty::Rotation), 0.0], ..start };
+        let mut start = Start { values: [value(state, LayerProperty::Rotation), 0.0], ..start };
+        // The turn is measured in the axes of the parent frame, as the layer turns in them: its
+        // size is read once, when the turn starts, and a turn that cannot be measured says why.
+        if response.drag_started() {
+            let layers = state.layers_shown();
+            let pixels = edit::parent_pixels(&layers, id, &state.source_aspects(&layers));
+            drop(layers);
+            let flat = engine::layer_render::frame_map(&start.frame).and_then(|map| map.inverse()).is_none();
+            match pixels {
+                None => state.report_refused(Message::TurnLayerMissing),
+                Some(_) if flat => state.report_refused(Message::TurnParentFlat),
+                Some(pixels) => start.pixels = Some(pixels),
+            }
+        }
         drag(ui, state, picture, &response, start, move |state, start, press, now, _| {
-            state.live_layer_value(id, LayerProperty::Rotation, turned_by_handle(start.values[0], start.centre, press, now));
+            let Some(pixels) = start.pixels else { return };
+            let [pivot, press, now] = [start.centre, press, now].map(|point| on_output(point, picture));
+            let Some(turn) = turned_in_parent(start.values[0], &start.frame, pixels, pivot, press, now) else { return };
+            state.live_layer_value(id, LayerProperty::Rotation, turn);
         });
         response.on_hover_and_drag_cursor(CursorIcon::Grab);
     }
@@ -282,7 +307,7 @@ fn content_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture
     let over = hover.is_some_and(|point| inside_corners(frame_screen, point));
     let body_rect = if body_in_hand || over { handle_rect(Rect::from_points(&frame_screen), area, body_in_hand) } else { Rect::NOTHING };
     let body = ui.interact(body_rect, body_id, Sense::drag());
-    let start = Start { values: [value(state, ContentProperty::PanX), value(state, ContentProperty::PanY)], frame, centre: as_array(middle(&content_screen)) };
+    let start = Start { values: [value(state, ContentProperty::PanX), value(state, ContentProperty::PanY)], frame, centre: as_array(middle(&content_screen)), pixels: None };
     drag(ui, state, picture, &body, start, move |state, start, _, _, moved| {
         let Some([x, y]) = panned(start.values, &start.frame, moved) else { return };
         let offset = state.content_playhead_offset(key);

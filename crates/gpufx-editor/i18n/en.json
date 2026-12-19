@@ -14,6 +14,8 @@
   "exportAlreadyRunning": "An export is already running; wait for it to finish",
   "noNeighbour": "A transition needs a selected clip that touches another clip on its track",
   "nothingAtPlayhead": "Move the playhead inside the selected clip first",
+  "turnLayerMissing": "The frame cannot be turned: its layer is no longer in the project",
+  "turnParentFlat": "The frame cannot be turned: the group around it is scaled to nothing, so it has no axes to turn in",
   "nothingToPlay": "Nothing to play: playback length follows the video frames, and audio alone has none yet",
   "nothingToUndo": "Nothing to undo",
   "nothingToRedo": "Nothing to redo",

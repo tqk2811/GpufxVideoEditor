@@ -383,11 +383,77 @@ pub fn natural_zoom(layer: &Layer, text: Option<&TextContent>, placement: &Conte
     if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 }
 }
 
-/// The largest scale `layer` takes: its static scale and its scale keyframes (not the factors of
-/// its path, tạm, chờ user duyệt).
+/// How many moments of a layer's path are read for the largest factor its scale takes.
+const PATH_SCALE_SAMPLES: u32 = 64;
+
+/// The largest scale `layer` takes: its static scale and its scale keyframes, times the largest
+/// factor of its path (read at [`PATH_SCALE_SAMPLES`] moments, the larger of its two axes; tạm,
+/// chờ user duyệt). A value of the path that is not finite is skipped here: drawing that moment
+/// fails with it ([`layer_place`]).
 fn max_scale(layer: &Layer) -> f64 {
     let keys = layer.motion.keyframes.get(&LayerProperty::Scale).map_or(&[][..], Vec::as_slice);
-    keys.iter().map(|key| key.value.abs()).filter(|value| value.is_finite()).fold(layer.motion.scale.abs(), f64::max)
+    let scale = keys.iter().map(|key| key.value.abs()).filter(|value| value.is_finite()).fold(layer.motion.scale.abs(), f64::max);
+    scale * max_path_scale(layer)
+}
+
+/// The largest factor the path of `layer` puts on its scale, 1 without a path.
+fn max_path_scale(layer: &Layer) -> f64 {
+    let Some(path) = &layer.motion.path else { return 1.0 };
+    let length = seconds(layer.duration);
+    (0..=PATH_SCALE_SAMPLES)
+        .filter_map(|step| {
+            let (t, d) = path.local_time(length * f64::from(step) / f64::from(PATH_SCALE_SAMPLES), length);
+            path.layer_sample(t, d, 1.0).ok()
+        })
+        .map(|sample| sample.scale[0].abs().max(sample.scale[1].abs()))
+        .filter(|value| value.is_finite())
+        .fold(None, |most: Option<f64>, value| Some(most.map_or(value, |most| most.max(value))))
+        .unwrap_or(1.0)
+}
+
+/// The largest side of a layer canvas, the texture limit every Direct3D 12 GPU has. A backend
+/// that makes less clamps the canvas further ([`within_side`]).
+pub const MAX_CANVAS_SIDE: u32 = 16384;
+/// A layer canvas is at most this many times the output on each side (tạm, chờ user duyệt).
+pub const MAX_CANVAS_OUTPUTS: f64 = 2.0;
+/// A side of a layer canvas larger than the output grows in steps of this part of the output
+/// side, so layers of near sizes share pool images and a drag of the scale makes few sizes
+/// (tạm, chờ user duyệt).
+pub const CANVAS_STEPS_PER_OUTPUT: u32 = 8;
+
+/// The most a side of a layer canvas takes for an output side of `out` pixels.
+fn canvas_side_cap(out: u32) -> f64 {
+    (f64::from(out) * MAX_CANVAS_OUTPUTS).min(f64::from(MAX_CANVAS_SIDE)).floor().max(f64::from(out))
+}
+
+/// The size in pixels of the canvas of a layer whose frame is `frame` pixels at scale 1 and takes
+/// at most scale `scale` on the output (its own and its groups'), for an output of `output`
+/// pixels: the frame's largest size on the output, so a frame shown larger than the output stays
+/// sharp, never less than the output (as before), rounded up to a step of
+/// 1/[`CANVAS_STEPS_PER_OUTPUT`] of the output, and at most [`MAX_CANVAS_OUTPUTS`] times it and
+/// [`MAX_CANVAS_SIDE`] on each side. `None` when that is the output size.
+pub fn canvas_size(frame: [f64; 2], scale: f64, output: [u32; 2]) -> Option<[u32; 2]> {
+    let side = |length: f64, out: u32| -> u32 {
+        let most = canvas_side_cap(out);
+        let wanted = (length * scale).ceil();
+        if !wanted.is_finite() || wanted <= f64::from(out) {
+            return out;
+        }
+        let step = f64::from(out.div_ceil(CANVAS_STEPS_PER_OUTPUT).max(1));
+        let stepped = f64::from(out) + ((wanted - f64::from(out)) / step).ceil() * step;
+        stepped.min(most) as u32
+    };
+    let size = [side(frame[0], output[0]), side(frame[1], output[1])];
+    (size != output).then_some(size)
+}
+
+/// `size`, a canvas of [`canvas_size`] (`None` for the output size), with no side past `most`,
+/// the largest image side the compositor makes, nor below the output side: a sharper canvas is a
+/// best effort, so a GPU that makes less only draws it less sharp. `None` when that is the output.
+pub fn within_side(size: Option<[u32; 2]>, most: Option<u32>, output: [u32; 2]) -> Option<[u32; 2]> {
+    let (Some(size), Some(most)) = (size, most) else { return size };
+    let size = [size[0].min(most).max(output[0]), size[1].min(most).max(output[1])];
+    (size != output).then_some(size)
 }
 
 /// The widest the text of clip `held` of `layer` is shown, in parts of the output width: the
@@ -402,7 +468,11 @@ fn widest_text(layer: &Layer, held: &LayerClip, parent: [f64; 2], scale_around: 
     let zooms = content.keyframes.get(&ContentProperty::Zoom).map_or(&[][..], Vec::as_slice);
     let zoom = zooms.iter().map(|key| key.value.abs()).filter(|value| value.is_finite()).fold(content.zoom.abs(), f64::max);
     let width = natural_text(layer).then(|| text_box(text, parent[1])).flatten().map_or(frame[0], |[w, _]| w);
-    let widest = width * zoom * max_scale(layer) * scale_around / output_width;
+    // Past the canvas cap the frame is only stretched, so a larger raster adds nothing.
+    let scale = max_scale(layer) * scale_around;
+    let canvas = (frame[0] * scale).clamp(output_width, canvas_side_cap(output_width as u32));
+    let scale = if frame[0] > 0.0 { scale.min(canvas / frame[0]) } else { scale };
+    let widest = width * zoom * scale / output_width;
     (widest.is_finite() && widest > 0.0).then_some(widest)
 }
 
@@ -554,6 +624,8 @@ pub struct LayerScene {
     sources: SourceAspects,
     /// Why the frame of a layer cannot be pushed out by its content ([`frame_problem`]).
     problems: HashMap<LayerId, String>,
+    /// The canvas size of the layers whose canvas is not the output size ([`canvas_size`]).
+    canvases: HashMap<LayerId, [u32; 2]>,
 }
 
 impl LayerScene {
@@ -568,7 +640,9 @@ impl LayerScene {
             lanes: &'a mut HashMap<LayerId, FlatTrack>,
             frames: &'a mut HashMap<LayerId, [f64; 2]>,
             problems: &'a mut HashMap<LayerId, String>,
+            canvases: &'a mut HashMap<LayerId, [u32; 2]>,
             sources: &'a SourceAspects,
+            output: [u32; 2],
         }
         /// `parent`: the parent frame in pixels; `scale_around`: the largest scale of the groups
         /// around the tracks; `output_width`: the output width in pixels.
@@ -580,6 +654,10 @@ impl LayerScene {
                     if let Some(problem) = frame_problem(layer, found.sources) {
                         found.problems.insert(layer.id, problem);
                     }
+                }
+                // A frame shown larger than the output gets a canvas as large, so it stays sharp.
+                if let Some(size) = canvas_size(frame_size(layer, parent, found.sources), scale_around * max_scale(layer), found.output) {
+                    found.canvases.insert(layer.id, size);
                 }
                 if layer.is_group() {
                     collect(&layer.tracks, found, frame_size(layer, parent, found.sources), scale_around * max_scale(layer), output_width);
@@ -607,9 +685,11 @@ impl LayerScene {
                 }
             }
         }
+        let mut canvases = HashMap::new();
         let output = [f64::from(project.output.width), f64::from(project.output.height)];
-        collect(&project.tracks, &mut Found { lanes: &mut lanes, frames: &mut frames, problems: &mut problems, sources: &sources }, output, 1.0, output[0]);
-        LayerScene { project, flat, places, lanes, frames, sources, problems }
+        let pixels = [project.output.width, project.output.height.max(1)];
+        collect(&project.tracks, &mut Found { lanes: &mut lanes, frames: &mut frames, problems: &mut problems, canvases: &mut canvases, sources: &sources, output: pixels }, output, 1.0, output[0]);
+        LayerScene { project, flat, places, lanes, frames, sources, problems, canvases }
     }
 
     /// [`frame_size`] of `layer` in a parent of `parent` pixels; a frame pushed out by its content
@@ -619,6 +699,12 @@ impl LayerScene {
             Some([w, h]) => [w * parent[0], h * parent[1]],
             None => frame_size(layer, parent, &self.sources),
         }
+    }
+
+    /// The size of the canvas layer `id` draws on when it has one of its own, `None` for the
+    /// output size ([`canvas_size`]).
+    pub fn canvas_size(&self, id: LayerId) -> Option<[u32; 2]> {
+        self.canvases.get(&id).copied()
     }
 
     /// The picture sources measured for the scene.
@@ -827,6 +913,48 @@ mod tests {
 
     fn layer() -> Layer {
         Layer::new(LayerId(1), LayerKind::Video, Time::ZERO, Time::from_ticks(90_000))
+    }
+
+    /// Backlog 8(a): the canvas of a frame is as large as the frame shows on the output, never
+    /// less than the output, at most twice it on each side and the texture limit.
+    #[test]
+    fn a_canvas_is_the_size_the_frame_shows_within_its_caps() {
+        assert_eq!(canvas_size([1920.0, 1080.0], 1.0, [1920, 1080]), None, "the output size");
+        assert_eq!(canvas_size([960.0, 540.0], 1.5, [1920, 1080]), None, "smaller than the output keeps the output size");
+        assert_eq!(canvas_size([1920.0, 540.0], 1.5, [1920, 1080]), Some([2880, 1080]), "each side on its own");
+        assert_eq!(canvas_size([1920.0, 1080.0], 1.01, [1920, 1080]), Some([2160, 1215]), "rounded up to an eighth of the output");
+        assert_eq!(canvas_size([1920.0, 1080.0], 1.1, [1920, 1080]), canvas_size([1920.0, 1080.0], 1.12, [1920, 1080]), "near scales share a size");
+        assert_eq!(canvas_size([1920.0, 1080.0], 10.0, [1920, 1080]), Some([3840, 2160]), "twice the output at most");
+        assert_eq!(canvas_size([10000.0, 10000.0], 1.0, [10000, 10000]), None, "an output past the cap keeps its size");
+        assert_eq!(canvas_size([8000.0, 100.0], 4.0, [8000, 100]), Some([16000, 200]), "twice the output on each side");
+        assert_eq!(canvas_size([9000.0, 100.0], 4.0, [9000, 100]), Some([MAX_CANVAS_SIDE, 200]), "the texture limit");
+        assert_eq!(canvas_size([1920.0, 1080.0], 1e9, [1920, 1080]), Some([3840, 2160]), "a huge scale stops at the cap");
+    }
+
+    /// Review 3: a canvas past what the GPU makes is clamped to it, never below the output, so a
+    /// 5K or 8K project scaled up still draws on a GPU limited to 8192.
+    #[test]
+    fn a_canvas_past_the_gpu_limit_is_clamped_to_it() {
+        let output = [7680, 4320];
+        let size = canvas_size([7680.0, 4320.0], 2.0, output);
+        assert_eq!(size, Some([15360, 8640]));
+        assert_eq!(within_side(size, Some(8192), output), Some([8192, 8192]));
+        assert_eq!(within_side(size, None, output), size, "no limit known");
+        assert_eq!(within_side(Some([9000, 4320]), Some(7680), output), None, "clamped to the output is the output");
+        assert_eq!(within_side(None, Some(4096), output), None, "the output size stays, its own limit is checked elsewhere");
+        assert_eq!(canvas_size([1920.0, 1080.0], f64::NAN, [1920, 1080]), None, "a scale that is not a number");
+    }
+
+    /// The factors of a path count in the largest scale, the larger of its axes.
+    #[test]
+    fn the_largest_scale_counts_keyframes_and_the_path() {
+        let mut moving = layer();
+        moving.motion.scale = 1.5;
+        assert!((max_scale(&moving) - 1.5).abs() < 1e-9);
+        moving.motion.path = Some(serde_json::from_value(serde_json::json!({"x": "0", "y": "0", "scale_x": "0.5", "scale_y": "-2"})).expect("a path"));
+        assert!((max_scale(&moving) - 3.0).abs() < 1e-9, "{}", max_scale(&moving));
+        moving.motion.path = Some(serde_json::from_value(serde_json::json!({"x": "0", "y": "0", "scale_x": "1 / 0"})).expect("a path"));
+        assert!((max_scale(&moving) - 1.5).abs() < 1e-9, "a factor that is not finite is left to the render to report");
     }
 
     fn content(fit: ContentFit) -> ContentPlacement {

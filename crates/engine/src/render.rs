@@ -20,7 +20,7 @@ use crate::tracking::{follow_region, RegionBox};
 use std::borrow::Cow;
 use crate::schedule::{frame_count, frame_time, ClipClock, LayerContent, Progress, SourceSample};
 use crate::layer::{Layer, Track};
-use crate::layer_render::{content_placement, frame_map, is_unit, natural_layout, track_show, LayerScene, PictureLayout, SourceAspects, TrackShow};
+use crate::layer_render::{content_placement, frame_map, is_unit, natural_layout, track_show, LayerScene, PictureLayout, SourceAspects, TrackShow, within_side};
 use crate::tracker::homography::Homography;
 use std::sync::Arc;
 use crate::time::Time;
@@ -86,7 +86,8 @@ pub struct FrameContext {
 
 /// GPU compositing, behind whatever graphics API the backend uses.
 ///
-/// An image has the project's output size and belongs to the compositor. Every image the loop
+/// An image has the size last set by [`Compositor::set_image_size`] (the project's output size
+/// unless a layer canvas asks for more) and belongs to the compositor. Every image the loop
 /// obtains is given back through [`Compositor::release`], exactly once.
 pub trait Compositor {
     /// The decoder this backend opens.
@@ -160,6 +161,22 @@ pub trait Compositor {
     #[allow(clippy::too_many_arguments)]
     fn place_canvas(&mut self, _key: ClipKey, _image: Self::Image, _effects: &[Effect], _transform: ClipTransform, _clock: ClipClock, _at: FrameContext) -> Result<Self::Image, RenderError> {
         Err(RenderError("placing a canvas is not supported by this compositor".to_owned()))
+    }
+
+    /// Sets the size of the images made from now on: `Some` for the canvas of a layer shown larger
+    /// than the output ([`crate::layer_render::canvas_size`]), `None` for the output size. Every
+    /// image an operation takes is of the size set, except the canvas [`Compositor::place_canvas`]
+    /// puts on its parent, which may be of any size. The default keeps every image at the output
+    /// size, for a backend that cannot make others: its canvases are then as sharp as before.
+    fn set_image_size(&mut self, _size: Option<[u32; 2]>) -> Result<(), RenderError> {
+        Ok(())
+    }
+
+    /// The largest side of an image this compositor makes, `None` when it has no limit of its own
+    /// below [`crate::layer_render::MAX_CANVAS_SIDE`]. A layer canvas is clamped to it
+    /// ([`crate::layer_render::within_side`]).
+    fn max_image_side(&self) -> Option<u32> {
+        None
     }
 
     /// Draws `top` over `base`.
@@ -418,6 +435,10 @@ struct Draw<'a, 's, C: Compositor> {
     used: &'a mut Vec<ClipKey>,
     scene: &'s LayerScene,
     at: FrameContext,
+    /// The size of the images being made ([`Compositor::set_image_size`]): the canvas being drawn.
+    size: Option<[u32; 2]>,
+    /// [`Compositor::max_image_side`], read once per frame.
+    most_side: Option<u32>,
 }
 
 /// The key of clip `clip` of layer `layer` for the caches of the decoders and the compositor; the
@@ -545,9 +566,33 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
         changed.map(Some).map_err(failed)
     }
 
+    /// Runs `draw` with the images made at `size` ([`Compositor::set_image_size`]), then sets the
+    /// size back to the one of the canvas being drawn. A failure to set it back is the error, the
+    /// image made released.
+    fn sized(&mut self, size: Option<[u32; 2]>, draw: impl FnOnce(&mut Self) -> Result<Option<C::Image>, RenderError>) -> Result<Option<C::Image>, RenderError> {
+        if size == self.size {
+            return draw(self);
+        }
+        let outer = self.size;
+        self.compositor.set_image_size(size)?;
+        self.size = size;
+        let drawn = draw(self);
+        self.size = outer;
+        let restored = self.compositor.set_image_size(outer);
+        match (drawn, restored) {
+            (drawn, Ok(())) => drawn,
+            (Ok(Some(image)), Err(e)) => {
+                self.compositor.release(image);
+                Err(e)
+            }
+            (_, Err(e)) => Err(e),
+        }
+    }
+
     /// The picture of `layer` at `at` (parent time) on the canvas of its parent, `None` when it
     /// shows nothing. `held`: inside a transition between layers, past its ends it shows its
-    /// nearest clip.
+    /// nearest clip. A layer with a canvas of its own draws it at the size the scene gives it
+    /// ([`LayerScene::canvas_size`]), larger than the output when the frame is shown so.
     fn layer(&mut self, layer: &'s Layer, at: Time, parent: [f64; 2], to_output: &Homography, held: bool) -> Result<Option<C::Image>, RenderError> {
         let local = at.saturating_sub(layer.start);
         // A frame its content should push out but whose picture cannot be measured is an error,
@@ -556,29 +601,33 @@ impl<'s, C: Compositor> Draw<'_, 's, C> {
             return Err(RenderError(format!("layer {}: {problem}", layer.id)));
         }
         let mut place = self.scene.layer_place(layer, local, parent)?;
-        let content = if layer.is_group() {
-            place.corners = self.scene.tracked_corners(layer, None, place.corners, to_output, self.at.time)?;
-            // A frame scaled to nothing (flat) draws nothing, as at scale 0 nothing shows.
-            let Some(map) = frame_map(&place.corners) else { return Ok(None) };
-            self.tracks(&layer.tracks, local, place.frame, &to_output.after(&map), true)?
+        let clips = if layer.is_group() {
+            None
         } else {
             let Some(content) = self.scene.layer_content(layer, local, held) else { return Ok(None) };
-            let shown = match content {
-                LayerContent::Clip(sample) => sample.clip,
-                LayerContent::Transition { from, .. } => from.clip,
-            };
-            place.corners = self.scene.tracked_corners(layer, Some(shown), place.corners, to_output, self.at.time)?;
-            if frame_map(&place.corners).is_none() {
-                return Ok(None);
-            }
-            Some(self.clips(layer, content, place.frame, parent)?)
+            Some(content)
         };
-        let Some(content) = content else { return Ok(None) };
+        let shown = clips.as_ref().map(|content| match content {
+            LayerContent::Clip(sample) => sample.clip,
+            LayerContent::Transition { from, .. } => from.clip,
+        });
+        place.corners = self.scene.tracked_corners(layer, shown, place.corners, to_output, self.at.time)?;
+        // A frame scaled to nothing (flat) draws nothing, as at scale 0 nothing shows.
+        let Some(map) = frame_map(&place.corners) else { return Ok(None) };
         let effects = effects_at(&layer.effects, local);
         // The fast path: the layer is its parent's frame, so its canvas is the parent's.
-        if place.is_parent_frame() && effects.is_empty() {
+        let fast = place.is_parent_frame() && effects.is_empty();
+        let output = &self.scene.project().output;
+        let size = if fast { self.size } else { within_side(self.scene.canvas_size(layer.id), self.most_side, [output.width, output.height.max(1)]) };
+        let content = self.sized(size, |draw| match clips {
+            None => draw.tracks(&layer.tracks, local, place.frame, &to_output.after(&map), true),
+            Some(content) => draw.clips(layer, content, place.frame, parent).map(Some),
+        })?;
+        let Some(content) = content else { return Ok(None) };
+        if fast {
             return Ok(Some(content));
         }
+
         let key = canvas_key(layer);
         self.used.push(key);
         let elapsed = local.max(Time::ZERO).min(layer.duration);
@@ -710,7 +759,8 @@ impl<C: Compositor> FrameRenderer<C> {
         let at = FrameContext { index, time };
         let scene = self.scene_of(project, compositor)?;
         let output = [f64::from(project.output.width), f64::from(project.output.height.max(1))];
-        let mut draw = Draw { compositor, decoders: &mut self.decoders, kept, used, scene: &scene, at };
+        let most_side = compositor.max_image_side();
+        let mut draw = Draw { compositor, decoders: &mut self.decoders, kept, used, scene: &scene, at, size: None, most_side };
         draw.tracks(&scene.project().tracks, time, output, &Homography::IDENTITY, false)
             .map_err(|e| RenderError(format!("frame {index}, {e}")))
     }
@@ -808,6 +858,8 @@ mod tests {
         ended: Vec<Vec<ClipKey>>,
         /// `prepare_clip` fails on this track.
         failing_track: Option<usize>,
+        /// What `max_image_side` answers.
+        most_side: Option<u32>,
     }
 
     struct FakeDecoder {
@@ -936,6 +988,16 @@ mod tests {
             journal.acquired += 1;
             journal.events.push(format!("f{} composite", at.index));
             Ok(journal.acquired)
+        }
+
+        fn set_image_size(&mut self, size: Option<[u32; 2]>) -> Result<(), RenderError> {
+            let size = size.map_or("output".to_owned(), |[w, h]| format!("{w}x{h}"));
+            self.journal.borrow_mut().events.push(format!("size {size}"));
+            Ok(())
+        }
+
+        fn max_image_side(&self) -> Option<u32> {
+            self.journal.borrow().most_side
         }
 
         fn blank(&mut self) -> Result<usize, RenderError> {
@@ -1428,8 +1490,13 @@ mod tests {
 
     /// [`run`] of a layer project file (version 2).
     fn run_layers(json: &str) -> Journal {
+        run_layers_within(json, None)
+    }
+
+    /// [`run_layers`] on a compositor that makes images of at most `most_side` on each side.
+    fn run_layers_within(json: &str, most_side: Option<u32>) -> Journal {
         let project = Project::from_json(json).expect("a valid layer project");
-        let journal = Rc::new(RefCell::new(Journal::default()));
+        let journal = Rc::new(RefCell::new(Journal { most_side, ..Journal::default() }));
         let mut compositor = FakeCompositor { journal: journal.clone() };
         let mut sink = CountSink(0);
         render(&project, &mut compositor, &mut sink).expect("fake render never fails");
@@ -1508,6 +1575,35 @@ mod tests {
         let moved = TWO_TRACKS.replace(r#""duration":100}"#, r#""duration":100,"placement":{"x":0.25,"y":0.25,"width":0.5}}"#);
         let (journal, _) = run(&moved);
         assert!(journal.events.iter().any(|event| event.starts_with("f1 place 2:")), "{:?}", journal.events);
+    }
+
+    /// Backlog 8(a): a frame shown larger than the output draws its content on a canvas as large
+    /// (capped), and the parent's size comes back before the canvas is placed on it; a group
+    /// scaled up gives the layers inside it canvases for the scale of both.
+    #[test]
+    fn a_frame_shown_larger_than_the_output_draws_on_a_canvas_as_large() {
+        let scaled = FRAMED_TRANSITION.replace(r#""motion":{"x":0.25,"opacity":0.5}"#, r#""motion":{"x":0.25,"opacity":0.5,"scale":3}"#);
+        let journal = run_layers(&scaled);
+        let frame: Vec<&String> = journal.events.iter().filter(|event| event.starts_with("f3 ") || event.starts_with("size")).skip_while(|event| !event.starts_with("f3 ")).take(4).collect();
+        assert_eq!(frame, vec!["f3 clip 7:0 a@300", "f3 clip 7:1 b@0", "f3 transition mix 500000", "size output"], "{:?}", journal.events);
+        // A frame of half the output (8 x 8) three times: 24 x 24.
+        assert!(journal.events.iter().filter(|event| event.starts_with("size 24x24")).count() == 6, "a canvas each frame: {:?}", journal.events);
+        // Five times is past the cap of twice the output.
+        let capped = run_layers(&FRAMED_TRANSITION.replace(r#""motion":{"x":0.25,"opacity":0.5}"#, r#""motion":{"x":0.25,"opacity":0.5,"scale":5}"#));
+        assert!(capped.events.iter().any(|event| event == "size 32x32"), "{:?}", capped.events);
+        // Review 3: a compositor that makes less clamps the canvas, and the frame still draws.
+        let clamped = run_layers_within(&FRAMED_TRANSITION.replace(r#""motion":{"x":0.25,"opacity":0.5}"#, r#""motion":{"x":0.25,"opacity":0.5,"scale":5}"#), Some(20));
+        assert!(clamped.events.iter().any(|event| event == "size 20x20"), "{:?}", clamped.events);
+        assert!(!clamped.events.iter().any(|event| event == "size 32x32"), "{:?}", clamped.events);
+        assert_eq!(journal.acquired, journal.released);
+        // Unscaled, the canvas is the output's, and the size is never set.
+        assert!(!run_layers(FRAMED_TRANSITION).events.iter().any(|event| event.starts_with("size")));
+        // A group at scale 1.5 around a layer at scale 1.2: the layer's canvas is for 1.8.
+        let nested = r#"{"version":2,"output":{"width":100,"height":100,"frame_rate":{"num":900,"den":1}},"tracks":[
+            {"layers":[{"id":1,"kind":"group","start":0,"duration":100,"motion":{"scale":1.5},"tracks":[
+                {"layers":[{"id":2,"kind":"video","start":0,"duration":100,"motion":{"scale":1.2},"clips":[{"source":"a","start":0,"source_in":0,"duration":100}]}]}]}]}]}"#;
+        let sizes: Vec<String> = run_layers(nested).events.into_iter().filter(|event| event.starts_with("size")).collect();
+        assert_eq!(sizes, vec!["size 152x152", "size 191x191", "size 152x152", "size output"], "group, layer in it, back to the group, back to the output");
     }
 
     #[test]

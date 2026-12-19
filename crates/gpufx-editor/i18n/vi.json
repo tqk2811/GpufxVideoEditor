@@ -14,6 +14,8 @@
   "exportAlreadyRunning": "Đang có một lượt xuất video, hãy chờ nó xong",
   "noNeighbour": "Chuyển cảnh cần một clip đã chọn liền kề với clip khác trên cùng track",
   "nothingAtPlayhead": "Hãy đưa đầu phát vào trong clip đã chọn trước",
+  "turnLayerMissing": "Không xoay được khung: layer của nó không còn trong project",
+  "turnParentFlat": "Không xoay được khung: group bao quanh bị thu về 0 nên không có trục để xoay",
   "nothingToPlay": "Không có gì để phát: độ dài phát theo các khung hình video, chỉ có âm thanh thì chưa phát được",
   "nothingToUndo": "Không có gì để hoàn tác",
   "nothingToRedo": "Không có gì để làm lại",

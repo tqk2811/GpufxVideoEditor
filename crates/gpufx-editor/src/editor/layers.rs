@@ -1069,6 +1069,18 @@ pub fn turned_by_handle(start: f64, centre: [f64; 2], press: [f64; 2], now: [f64
     start + turn
 }
 
+/// The turn after the turn handle went from `press` to `now` around `pivot` (all in parts of the
+/// output) for a layer whose parent frame lies on `parent` (its corners on the output; the unit
+/// square for the project) and is `pixels` pixels at scale 1. The angles are measured in the
+/// parent's own pixel axes, as the turn of the layer is (like [`in_frame_axes`] for a drag), so
+/// the handle follows the pointer under a parent that is skewed, stretched or flipped: under a
+/// mirrored parent the frame turns the other way. `None` when the parent is flat.
+pub fn turned_in_parent(start: f64, parent: &[[f64; 2]; 4], pixels: [f64; 2], pivot: [f64; 2], press: [f64; 2], now: [f64; 2]) -> Option<f64> {
+    let back = engine::layer_render::frame_map(parent)?.inverse()?;
+    let into = |point: [f64; 2]| back.apply(point).map(|[u, v]| [u * pixels[0], v * pixels[1]]);
+    Some(turned_by_handle(start, into(pivot)?, into(press)?, into(now)?))
+}
+
 /// The pan of content dragged by `delta` (parts of the output) inside the frame on `frame` (its
 /// corners on the output): the drag measured in the axes of the frame, so it follows a turned or
 /// skewed frame.
@@ -1125,6 +1137,31 @@ mod tests {
         assert!(motion.anchor == [1.0, 1.0] && close([motion.x, motion.y], [0.75, 0.75]), "the anchor is the bottom-right corner: {motion:?}");
         state.undo();
         assert_eq!(edit::find_layer(state.history.layers(), id).unwrap().motion.anchor, [0.5, 0.5], "one undo step");
+    }
+
+    /// Backlog 8(c): the turn handle under a flipped or skewed parent group is measured in the
+    /// parent's axes, as the layer turns in them, not on screen.
+    #[test]
+    fn the_turn_handle_measures_in_the_axes_of_the_parent() {
+        let pixels = [100.0, 100.0];
+        // A parent flipped left to right: a pointer going clockwise on screen turns the layer the
+        // other way in its parent.
+        let flipped = [[1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let (pivot, press, now) = ([0.5, 0.5], [0.75, 0.5], [0.5, 0.75]);
+        assert!((turned_by_handle(0.0, pivot, press, now) - 90.0).abs() < 1e-9, "on screen it is a clockwise quarter");
+        let turn = turned_in_parent(0.0, &flipped, pixels, pivot, press, now).unwrap();
+        assert!((turn + 90.0).abs() < 1e-9, "{turn}");
+        // A parent skewed along x: from the right of the pivot to below it in the parent is a
+        // quarter turn, though on screen the angle between them is about 63 degrees.
+        let skewed = [[0.0, 0.0], [1.0, 0.0], [1.5, 1.0], [0.5, 1.0]];
+        let (pivot, press, now) = ([0.75, 0.5], [1.25, 0.5], [1.0, 1.0]);
+        assert!((turned_by_handle(0.0, pivot, press, now) - 90.0).abs() > 20.0, "the screen angle is not the turn");
+        let turn = turned_in_parent(10.0, &skewed, pixels, pivot, press, now).unwrap();
+        assert!((turn - 100.0).abs() < 1e-9, "{turn}");
+        // A parent stretched to twice its width on screen: the pixels of the parent count.
+        let turn = turned_in_parent(0.0, &[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [200.0, 100.0], [0.5, 0.5], [0.75, 0.5], [0.75, 1.0]).unwrap();
+        assert!((turn - 45.0).abs() < 1e-9, "{turn}");
+        assert_eq!(turned_in_parent(0.0, &[[0.0, 0.0]; 4], pixels, pivot, press, now), None, "a flat parent");
     }
 
     #[test]

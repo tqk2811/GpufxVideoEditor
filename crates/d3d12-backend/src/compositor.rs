@@ -140,6 +140,52 @@ const IMAGE_IDLE_FRAMES: u64 = 120;
 /// the project or far from the playhead.
 const GRAPH_IDLE_FRAMES: u64 = 120;
 
+/// How many transparent images of other sizes than the output are kept at most: a layer canvas
+/// being scaled asks for a new size often (see [`D3d12Compositor::forget_transparent`]).
+const MAX_SIZED_TRANSPARENT: usize = 2;
+
+/// A parameter of a package measured in pixels: a number whose description says "pixels"
+/// (tạm, chờ user duyệt: packages declare no unit).
+#[derive(Debug, Clone, PartialEq)]
+struct PixelParam {
+    name: String,
+    int: bool,
+    default: Option<f64>,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+/// The parameters of `manifest` measured in pixels ([`PixelParam`]).
+fn pixel_params_of(manifest: &gpufx_core::Manifest) -> Vec<PixelParam> {
+    use gpufx_core::manifest::ParamType;
+    manifest
+        .params
+        .iter()
+        .filter(|param| matches!(param.kind, ParamType::Float | ParamType::Int) && param.description.to_lowercase().contains("pixels"))
+        .map(|param| PixelParam { name: param.name.clone(), int: matches!(param.kind, ParamType::Int), default: param.default.as_ref().and_then(Value::as_f64), min: param.min, max: param.max })
+        .collect()
+}
+
+/// `params` with each of `pixels` (its value, else its default) times `factor`, rounded for a
+/// whole number and kept within the bounds the package declares.
+fn scale_pixel_params(params: &mut Map<String, Value>, pixels: &[PixelParam], factor: f64) {
+    for param in pixels {
+        let Some(value) = params.get(&param.name).map_or(param.default, Value::as_f64) else { continue };
+        let mut scaled = value * factor;
+        if param.int {
+            scaled = scaled.round();
+        }
+        if let Some(max) = param.max {
+            scaled = scaled.min(max);
+        }
+        if let Some(min) = param.min {
+            scaled = scaled.max(min);
+        }
+        let number = if param.int { serde_json::Number::from(scaled as i64) } else { serde_json::Number::from_f64(scaled).unwrap_or_else(|| serde_json::Number::from(0)) };
+        params.insert(param.name.clone(), Value::Number(number));
+    }
+}
+
 /// The images of the pool, by stable index. A slot whose image was destroyed stays empty
 /// until an acquire needs a new image, so indices handed out never move.
 struct ImageSlots<T> {
@@ -161,8 +207,16 @@ impl<T> Default for ImageSlots<T> {
 
 impl<T> ImageSlots<T> {
     /// An idle image, else a new one from `create`, in an empty slot when there is one.
+    #[cfg(test)]
     fn acquire<E>(&mut self, create: impl FnOnce() -> Result<T, E>) -> Result<usize, E> {
-        let index = match self.free.pop() {
+        self.acquire_fitting(|_| true, create)
+    }
+
+    /// An idle image that `fits` takes (the last released first), else a new one from `create`,
+    /// in an empty slot when there is one. Images of other sizes stay idle for their own canvases.
+    fn acquire_fitting<E>(&mut self, fits: impl Fn(&T) -> bool, create: impl FnOnce() -> Result<T, E>) -> Result<usize, E> {
+        let found = self.free.iter().rposition(|&index| self.slots[index].as_ref().is_some_and(&fits));
+        let index = match found.map(|at| self.free.remove(at)) {
             Some(index) => index,
             None => {
                 let image = create()?;
@@ -358,11 +412,11 @@ impl Image {
         Ok(image)
     }
 
-    fn frame(&self, width: u32, height: u32) -> D3d12Frame {
+    fn frame(&self) -> D3d12Frame {
         D3d12Frame {
             format: PixelFormat::Rgba,
-            width,
-            height,
+            width: self.width,
+            height: self.height,
             resource: self.resource.as_raw().cast(),
             subresource: 0,
             fence: self.fence.as_raw().cast(),
@@ -372,8 +426,8 @@ impl Image {
     }
 
     /// The frame of this image as the top of a composite: what is premultiplied must say so.
-    fn composited_top(&self, width: u32, height: u32) -> D3d12Frame {
-        let mut frame = self.frame(width, height);
+    fn composited_top(&self) -> D3d12Frame {
+        let mut frame = self.frame();
         frame.color.premultiplied = self.premultiplied;
         frame
     }
@@ -525,7 +579,7 @@ pub struct StillImage {
 
 impl StillImage {
     fn input(&self) -> D3d12Frame {
-        let mut frame = self.image.frame(self.image.width, self.image.height);
+        let mut frame = self.image.frame();
         frame.fence_value = self.fence_value.load(Ordering::Relaxed);
         frame
     }
@@ -923,6 +977,9 @@ pub struct D3d12Compositor {
     rotator: Option<EffectGraph>,
     /// The corner pin placer, loaded on first use (see [`crate::pinned_place`]).
     pinner: Option<EffectGraph>,
+    /// The corner pin placer of a picture of another size than the image it writes (a layer
+    /// canvas larger than its parent's images), loaded on first use.
+    sized_pinner: Option<EffectGraph>,
     /// Cuts a placed clip to its crop rectangle, loaded on first use (see [`crate::crop_rect`]).
     cropper: Option<EffectGraph>,
     /// The gaussian blur of a blurred clip, loaded the first time one is drawn.
@@ -935,8 +992,17 @@ pub struct D3d12Compositor {
     /// The points of the polygon censor regions drawn lately, each uploaded as a row of
     /// [`crate::censor_mix::POINTS_WIDTH`] pixels the censor mix reads, newest last.
     censor_points: Vec<(Vec<u8>, Image)>,
-    /// A fully transparent image, only ever read. Not in the pool, whose images hold old pictures.
-    transparent: Option<ImageId>,
+    /// The size of the output frame. `width` and `height` are the size of the images being made,
+    /// larger for the canvas of a layer shown larger than the output ([`Compositor::set_image_size`]).
+    output: (u32, u32),
+    /// A fully transparent image of each size asked lately, only ever read, with the frame it was
+    /// last asked in. Not in the pool, whose images hold old pictures. The one of the output size
+    /// stays; one of another size (a layer canvas) goes back to the pool once unused for
+    /// [`IMAGE_IDLE_FRAMES`] frames or when more than [`MAX_SIZED_TRANSPARENT`] others are kept.
+    transparent: Vec<(ImageId, u64)>,
+    /// The parameters measured in pixels of each package opened, scaled on a layer canvas larger
+    /// than the output ([`Self::with_pixels_scaled`]).
+    pixel_params: HashMap<String, Arc<[PixelParam]>>,
     stills: HashMap<StillKey, CachedStill>,
     stills_used: u64,
     /// How many times an image file was read and decoded.
@@ -1030,7 +1096,8 @@ impl D3d12Compositor {
         engine::layer_render::set_text_measure(measure_text_box);
         let overlay = load_overlay(&gpu.context, &paths)?;
         let placer = load_overlay(&gpu.context, &paths)?;
-        Ok(Self { gpu, paths, width, height, images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, cropper: None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: None, stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), fast_preview: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
+        Ok(Self { gpu, paths, width, height, output: (width, height), images: ImageSlots::default(), spares: Vec::new(), clip_graphs: ClipCache::with_per_key(CLIP_GRAPH_SHAPES), transition_graphs: HashMap::new(), clip_graphs_used: HashMap::new(), frames: 0, overlay, placer, rotator: None, pinner: None, sized_pinner: None, cropper:
+ None, blurrer: None, blur_unavailable: false, censor_mixer: None, censor_points: Vec::new(), transparent: Vec::new(), pixel_params: HashMap::new(), stills: HashMap::new(), stills_used: 0, still_decodes: 0, failed_stills: HashMap::new(), animations: HashMap::new(), text_rasterizer: None, text_sizes: HashMap::new(), text_rasterizations: 0, missing_font_families: Vec::new(), readback: None, abort: None, closing: None, publish_clock: Arc::default(), fast_preview: Arc::default(), matte_models: HashMap::new(), matte_problems: Vec::new(), matte_cache: MatteCache::new(MATTE_CACHE_BYTES), matte_shaper: None, matte_leads: ClipCache::with_per_key(2), matte_neighbours: HashMap::new(), matte_windows: HashMap::new() })
     }
 
     /// Why matting models could not be used, once per model: missing or failing to load. A clip
@@ -1072,11 +1139,12 @@ impl D3d12Compositor {
     fn run_matte_lead(&mut self, key: ClipKey, input: &mut D3d12Frame, turns: u8, still: bool, info: &FrameInfo) -> Result<ImageId, String> {
         let image = self.acquire()?;
         let (gpu, paths, width, height) = (&self.gpu, &self.paths, self.width, self.height);
-        let shape = [format!("\0lead{turns}"), if still { "\0still".to_owned() } else { String::new() }];
+        let size = if (width, height) == self.output { String::new() } else { format!("\0size{width}x{height}") };
+        let shape = [format!("\0lead{turns}"), if still { "\0still".to_owned() } else { String::new() }, size];
         let result = self
             .matte_leads
             .get_or_build(key, shape.as_slice(), || build_clip_graph(&gpu.context, paths, width, height, &[], false, turns).map(|(graph, _)| graph))
-            .and_then(|graph| Self::run_graph(gpu, graph, std::slice::from_mut(input), &mut self.images, image, width, height, info));
+            .and_then(|graph| Self::run_graph(gpu, graph, std::slice::from_mut(input), &mut self.images, image, info));
         match result {
             Ok(()) => Ok(image),
             Err(message) => {
@@ -1257,7 +1325,7 @@ impl D3d12Compositor {
 
     fn acquire(&mut self) -> Result<ImageId, String> {
         let (gpu, width, height) = (&self.gpu, self.width, self.height);
-        self.images.acquire(|| Image::create(gpu, width, height)).map(ImageId)
+        self.images.acquire_fitting(|image| (image.width, image.height) == (width, height), || Image::create(gpu, width, height)).map(ImageId)
     }
 
     /// How many pool images exist, in use or idle. For tests and diagnostics.
@@ -1285,28 +1353,31 @@ impl D3d12Compositor {
         self.publish_clock.mark();
         let replacement = match self.spares.pop() {
             Some(spare) => spare,
-            None => Image::create(&self.gpu, self.width, self.height)?,
+            None => Image::create(&self.gpu, self.output.0, self.output.1)?,
         };
         Ok(Some(SharedImage { image: std::mem::replace(&mut self.images[image.0], replacement) }))
     }
 
     /// Takes back a published image for reuse. Every GPU use of it must have finished.
     pub fn recycle(&mut self, shared: SharedImage) {
-        if shared.image.width == self.width && shared.image.height == self.height && self.spares.len() < MAX_SPARE_IMAGES {
+        if (shared.image.width, shared.image.height) == self.output && self.spares.len() < MAX_SPARE_IMAGES {
             self.spares.push(shared.image);
         }
     }
 
     /// Runs `graph` into the image `output` and records the fence value it will reach.
-    fn run_graph(gpu: &Gpu, graph: &mut EffectGraph, inputs: &mut [D3d12Frame], images: &mut (impl std::ops::IndexMut<usize, Output = Image> + ?Sized), output: ImageId, width: u32, height: u32, info: &FrameInfo) -> Result<(), String> {
-        let mut outputs = [images[output.0].frame(width, height)];
+    fn run_graph(gpu: &Gpu, graph: &mut EffectGraph, inputs: &mut [D3d12Frame], images: &mut (impl std::ops::IndexMut<usize, Output = Image> + ?Sized), output: ImageId, info: &FrameInfo) -> Result<(), String> {
+        let mut outputs = [images[output.0].frame()];
         let pads: Vec<(u32, u32)> = inputs.iter().map(|frame| (frame.width, frame.height)).collect();
         // A shader that computes an output size submits once for new input sizes, so it happens
         // here, under the gate; the call below then finds the answer. A failure ends the step here:
         // the answer is not kept, so the call below would compute it again outside the gate.
         {
             let _gate = gpu.lock_submits();
-            graph.output_size(0, &pads).map_err(|e| format!("computing the output size failed: {e}"))?;
+            let size = graph.output_size(0, &pads).map_err(|e| format!("computing the output size failed: {e}"))?;
+            // A graph writes at the size of the image it is given: a canvas of another size than
+            // the images being made goes through a graph that says so (the sized pinner).
+            debug_assert_eq!(size, (outputs[0].width, outputs[0].height), "a graph writes {size:?} into an image of {} x {}", outputs[0].width, outputs[0].height);
         }
         // SAFETY: the resources and fences are live objects of the shared device, in COMMON once
         // their fences reach the values passed, and not reused by others before the fences signal.
@@ -1431,7 +1502,7 @@ impl D3d12Compositor {
     /// The size `text` has at scale 1, before shrinking to the rasterizer's limits.
     fn measure(&mut self, text: &TextContent) -> (u32, u32) {
         let rasterizer = self.text_rasterizer.get_or_insert_with(gpufx_text::shared).clone();
-        let size = rasterizer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).measure(text, self.height, 1.0);
+        let size = rasterizer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).measure(text, self.output.1, 1.0);
         size
     }
 
@@ -1439,7 +1510,7 @@ impl D3d12Compositor {
         let rasterizer = self.text_rasterizer.get_or_insert_with(gpufx_text::shared).clone();
         // A panic in another user leaves the fonts as they were, so the lock is still fine to take.
         let mut rasterizer = rasterizer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let image = if poses.is_empty() { rasterizer.rasterize_words(text, self.height, scale, styles) } else { rasterizer.rasterize_units(text, self.height, scale, poses) };
+        let image = if poses.is_empty() { rasterizer.rasterize_words(text, self.output.1, scale, styles) } else { rasterizer.rasterize_units(text, self.output.1, scale, poses) };
         drop(rasterizer);
         self.text_rasterized(&image);
         image
@@ -1469,7 +1540,7 @@ impl D3d12Compositor {
         let (digest, scale) = self.text_digest_and_scale(clip, text)?;
         let digest = if styles.is_empty() { digest } else { Sha256::new().chain_update(digest).chain_update(format!("{styles:?}").as_bytes()).finalize().into() };
         let digest = if poses.is_empty() { digest } else { Sha256::new().chain_update(digest).chain_update(poses_key(poses).as_bytes()).finalize().into() };
-        let key = StillKey::Text { digest, output_height: self.height, scale: scale.to_bits() };
+        let key = StillKey::Text { digest, output_height: self.output.1, scale: scale.to_bits() };
         self.stills_used += 1;
         if let Some(cached) = self.stills.get_mut(&key) {
             cached.last_used = self.stills_used;
@@ -1523,7 +1594,7 @@ impl D3d12Compositor {
         // is drawn again.
         let stamp = format!("{:?} {:?}", gpufx_text::text_font_stamp(text), gpufx_text::text_texture_stamps(text));
         let digest: [u8; 32] = Sha256::new().chain_update(json.as_bytes()).chain_update(stamp.as_bytes()).finalize().into();
-        let size_key = (digest, self.height);
+        let size_key = (digest, self.output.1);
         let (width, height) = match self.text_sizes.get(&size_key) {
             Some(size) => *size,
             None => {
@@ -1536,8 +1607,8 @@ impl D3d12Compositor {
             }
         };
         let source_aspect = if width == 0 || height == 0 { 1.0 } else { f64::from(width) / f64::from(height) };
-        let output_aspect = f64::from(self.width) / f64::from(self.height.max(1));
-        let scale = text_raster_scale(clip.widest(output_aspect, source_aspect), self.width, width);
+        let output_aspect = f64::from(self.output.0) / f64::from(self.output.1.max(1));
+        let scale = text_raster_scale(clip.widest(output_aspect, source_aspect), self.output.0, width);
         Ok((digest, scale))
     }
 
@@ -1555,7 +1626,7 @@ impl D3d12Compositor {
             }
         }
         let rasterizer = self.text_rasterizer.get_or_insert_with(gpufx_text::shared).clone();
-        let plan = rasterizer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).prepare_units(&text, self.height, scale);
+        let plan = rasterizer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).prepare_units(&text, self.output.1, scale);
         let image = plan.draw(poses);
         let still = self.moving_still(image)?;
         *moving.shown.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((key, still.clone()));
@@ -1577,7 +1648,7 @@ impl D3d12Compositor {
             }
         }
         let rasterizer = self.text_rasterizer.get_or_insert_with(gpufx_text::shared).clone();
-        let plan = rasterizer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).prepare_units(&text, self.height, scale);
+        let plan = rasterizer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).prepare_units(&text, self.output.1, scale);
         let image = plan.draw_styled(&poses, styles);
         let still = self.moving_still(image)?;
         *steps.scaled.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((key, still.clone()));
@@ -1663,14 +1734,84 @@ impl D3d12Compositor {
         }
     }
 
-    /// The transparent image. A new committed resource is zeroed, and nothing ever writes to it.
+    /// The transparent image of the size being made. A new committed resource is zeroed, and
+    /// nothing ever writes to it while it is one.
     fn transparent_image(&mut self) -> Result<ImageId, String> {
-        if let Some(image) = self.transparent {
-            return Ok(image);
+        let size = (self.width, self.height);
+        let frame = self.frames;
+        let images = &self.images;
+        if let Some((image, used)) = self.transparent.iter_mut().find(|(image, _)| (images[image.0].width, images[image.0].height) == size) {
+            *used = frame;
+            return Ok(*image);
         }
-        let image = ImageId(self.images.push(Image::create(&self.gpu, self.width, self.height)?));
-        self.transparent = Some(image);
+        let image = ImageId(self.images.push(Image::create(&self.gpu, size.0, size.1)?));
+        self.transparent.push((image, frame));
+        self.forget_transparent(|_| false);
         Ok(image)
+    }
+
+    /// Gives the transparent images of other sizes than the output back to the pool (where they
+    /// are written and dropped as any other) when `old` says so of the frame they were last asked
+    /// in, and the least lately asked past [`MAX_SIZED_TRANSPARENT`].
+    fn forget_transparent(&mut self, old: impl Fn(u64) -> bool) {
+        let output = self.output;
+        let images = &self.images;
+        let (mut sized, kept): (Vec<_>, Vec<_>) = self.transparent.drain(..).partition(|(image, _)| (images[image.0].width, images[image.0].height) != output);
+        sized.sort_by_key(|(_, used)| std::cmp::Reverse(*used));
+        let mut gone = Vec::new();
+        self.transparent = kept;
+        for (rank, (image, used)) in sized.into_iter().enumerate() {
+            if rank >= MAX_SIZED_TRANSPARENT || old(used) {
+                gone.push(image);
+            } else {
+                self.transparent.push((image, used));
+            }
+        }
+        for image in gone {
+            self.images.release(image.0);
+        }
+    }
+
+    /// How many transparent images are kept, of any size. For tests and diagnostics.
+    pub fn transparent_images(&self) -> usize {
+        self.transparent.len()
+    }
+
+    /// The factor a parameter measured in pixels takes on images of the size being made: 1 at the
+    /// output size, more on a layer canvas larger than the output, so an effect looks as it did on
+    /// a canvas of the output size (tạm, chờ user duyệt). The geometric mean of the two sides.
+    fn pixel_factor(&self) -> f64 {
+        if (self.width, self.height) == self.output {
+            return 1.0;
+        }
+        let across = f64::from(self.width) / f64::from(self.output.0.max(1));
+        let down = f64::from(self.height) / f64::from(self.output.1.max(1));
+        (across * down).sqrt()
+    }
+
+    /// `effects` with their parameters measured in pixels ([`pixel_params_of`]) times
+    /// [`Self::pixel_factor`]; borrowed as they are at the output size. An effect limited to a
+    /// region is left alone: its region is already measured on the image (see [`region_of`]).
+    fn with_pixels_scaled<'e>(&mut self, effects: &'e [ProjectEffect]) -> Result<Cow<'e, [ProjectEffect]>, String> {
+        let factor = self.pixel_factor();
+        if factor == 1.0 || effects.iter().all(|effect| effect.region.is_some()) {
+            return Ok(Cow::Borrowed(effects));
+        }
+        let mut scaled = effects.to_vec();
+        for effect in scaled.iter_mut().filter(|effect| effect.region.is_none()) {
+            let params = match self.pixel_params.get(&effect.package) {
+                Some(params) => params.clone(),
+                None => {
+                    let path = package_path(&self.paths, &effect.package)?;
+                    let package = Package::open(&path).map_err(|e| format!("package {}: {e}", effect.package))?;
+                    let params: Arc<[PixelParam]> = pixel_params_of(&package.manifest).into();
+                    self.pixel_params.insert(effect.package.clone(), params.clone());
+                    params
+                }
+            };
+            scale_pixel_params(&mut effect.params, &params, factor);
+        }
+        Ok(Cow::Owned(scaled))
     }
 
     /// Draws `picture`, a full-frame image of a source of display aspect `source_aspect` (width over height, sample aspect ratio applied), where `transform` says, on a
@@ -1699,7 +1840,6 @@ impl D3d12Compositor {
     /// The part of `picture` inside `rect` (in parts of the frame), premultiplied on transparent;
     /// `picture` is released once the result is made, and stays the caller's on an error.
     fn crop(&mut self, picture: ImageId, rect: engine::PlacedRect, info: &FrameInfo) -> Result<ImageId, String> {
-        let (width, height) = (self.width, self.height);
         let premultiplied = self.images[picture.0].premultiplied;
         let cropper = match &mut self.cropper {
             Some(cropper) => cropper,
@@ -1710,8 +1850,8 @@ impl D3d12Compositor {
         }
         let output = self.acquire()?;
         let cropper = self.cropper.as_mut().expect("built above");
-        let mut inputs = [self.images[picture.0].frame(width, height)];
-        if let Err(message) = Self::run_graph(&self.gpu, cropper, &mut inputs, &mut self.images, output, width, height, info) {
+        let mut inputs = [self.images[picture.0].frame()];
+        if let Err(message) = Self::run_graph(&self.gpu, cropper, &mut inputs, &mut self.images, output, info) {
             self.release_image(output);
             return Err(message);
         }
@@ -1755,13 +1895,12 @@ impl D3d12Compositor {
 
     /// Blurs `image`, a full-frame picture, by `radius` pixels, and lets go of it.
     fn blur(&mut self, image: ImageId, radius: f64, info: &FrameInfo) -> Result<ImageId, String> {
-        let (width, height) = (self.width, self.height);
         let blurrer = self.blurrer.as_mut().expect("loaded by place");
         blurrer.set_param("radius", &[radius]).map_err(|e| format!("blur.radius: {e}"))?;
         let output = self.acquire()?;
         let blurrer = self.blurrer.as_mut().expect("loaded by place");
-        let mut inputs = [self.images[image.0].frame(width, height)];
-        if let Err(message) = Self::run_graph(&self.gpu, blurrer, &mut inputs, &mut self.images, output, width, height, info) {
+        let mut inputs = [self.images[image.0].frame()];
+        if let Err(message) = Self::run_graph(&self.gpu, blurrer, &mut inputs, &mut self.images, output, info) {
             self.release_image(output);
             return Err(message);
         }
@@ -1912,11 +2051,11 @@ impl D3d12Compositor {
         let mixer = self.censor_mixer.as_mut().expect("built above");
         // A shape that is no polygon reads no points; the picture stands in for the row.
         let third = match points {
-            Some(index) => self.censor_points[index].1.frame(crate::censor_mix::POINTS_WIDTH, 1),
-            None => self.images[picture.0].frame(width, height),
+            Some(index) => self.censor_points[index].1.frame(),
+            None => self.images[picture.0].frame(),
         };
-        let mut inputs = [self.images[picture.0].frame(width, height), self.images[second.0].frame(width, height), third];
-        let result = Self::run_graph(&self.gpu, mixer, &mut inputs, &mut self.images, output, width, height, info);
+        let mut inputs = [self.images[picture.0].frame(), self.images[second.0].frame(), third];
+        let result = Self::run_graph(&self.gpu, mixer, &mut inputs, &mut self.images, output, info);
         self.images[picture.0].fence_value = inputs[0].fence_value.max(inputs[1].fence_value);
         self.images[second.0].fence_value = self.images[second.0].fence_value.max(inputs[1].fence_value);
         match points {
@@ -1958,7 +2097,6 @@ impl D3d12Compositor {
         if self.blurrer.is_none() {
             self.blurrer = Some(load_blur(&self.gpu.context, &self.paths)?);
         }
-        let (width, height) = (self.width, self.height);
         let passes = (radius / MAX_BLUR_PASS).powi(2).ceil().clamp(1.0, MAX_BLUR_PASSES);
         let each = (radius / passes.sqrt()).min(MAX_BLUR_PASS);
         let mut current = image;
@@ -1975,8 +2113,8 @@ impl D3d12Compositor {
                 }
             };
             let blurrer = self.blurrer.as_mut().expect("loaded above");
-            let mut inputs = [self.images[current.0].frame(width, height)];
-            let result = Self::run_graph(&self.gpu, blurrer, &mut inputs, &mut self.images, output, width, height, info);
+            let mut inputs = [self.images[current.0].frame()];
+            let result = Self::run_graph(&self.gpu, blurrer, &mut inputs, &mut self.images, output, info);
             self.images[current.0].fence_value = inputs[0].fence_value;
             self.images[output.0].premultiplied = self.images[image.0].premultiplied;
             if current != image {
@@ -2028,8 +2166,8 @@ impl D3d12Compositor {
             self.placer.set_param(name, &[value]).map_err(|e| format!("overlay.{name}: {e}"))?;
         }
         let output = self.acquire()?;
-        let mut inputs = [self.images[background.0].frame(width, height), self.images[picture.0].frame(width, height)];
-        if let Err(message) = Self::run_graph(&self.gpu, &mut self.placer, &mut inputs, &mut self.images, output, width, height, info) {
+        let mut inputs = [self.images[background.0].frame(), self.images[picture.0].frame()];
+        if let Err(message) = Self::run_graph(&self.gpu, &mut self.placer, &mut inputs, &mut self.images, output, info) {
             self.release_image(output);
             return Err(message);
         }
@@ -2064,10 +2202,18 @@ impl D3d12Compositor {
         let mut through_alpha = through_alpha;
         if let Some(cut) = resolved.cut {
             let cut = pin_params(&cut, aspect).ok_or_else(|| format!("the crop of the source gives no picture: {cut:?}"))?;
-            picture = self.place_pinned(picture, cut, 1.0, info)?;
+            // A picture of another size (a layer canvas placed on its parent) is cut at its own
+            // size, so it is brought down to the parent's once, by the pass below.
+            let made = (self.width, self.height);
+            (self.width, self.height) = (self.images[picture.0].width, self.images[picture.0].height);
+            let cut_picture = self.place_pinned(picture, cut, 1.0, info);
+            (self.width, self.height) = made;
+            picture = cut_picture?;
             through_alpha = true;
         }
-        if engine::layer_render::is_unit(&resolved.corners) && opacity >= 1.0 && !through_alpha {
+        // The fast path gives the picture back as it is, so only when it is of the size being made.
+        let same_size = (self.images[picture.0].width, self.images[picture.0].height) == (self.width, self.height);
+        if same_size && engine::layer_render::is_unit(&resolved.corners) && opacity >= 1.0 && !through_alpha {
             return Ok(picture);
         }
         self.place_pinned(picture, params, opacity, info)
@@ -2076,23 +2222,39 @@ impl D3d12Compositor {
     /// Draws `picture` with its corners pinned where `params` say (see [`pin_params`]), in
     /// premultiplied colours on transparent.
     fn place_pinned(&mut self, picture: ImageId, params: [f64; 9], opacity: f64, info: &FrameInfo) -> Result<ImageId, String> {
-        let (width, height) = (self.width, self.height);
-        let pinner = match &mut self.pinner {
+        // A picture of another size (a layer canvas larger than its parent's images) is written at
+        // the size of the images being made through a first input of that size.
+        let sized = (self.images[picture.0].width, self.images[picture.0].height) != (self.width, self.height);
+        let slot = if sized { &mut self.sized_pinner } else { &mut self.pinner };
+        let pinner = match slot {
             Some(pinner) => pinner,
-            empty => empty.insert(load_pinner(&self.gpu.context)?),
+            empty => empty.insert(if sized { load_sized_pinner(&self.gpu.context)? } else { load_pinner(&self.gpu.context)? }),
         };
         for (index, value) in params.iter().enumerate() {
             pinner.set_param(&format!("h{index}"), &[*value]).map_err(|e| format!("pinned place.h{index}: {e}"))?;
         }
         pinner.set_param("opacity", &[opacity]).map_err(|e| format!("pinned place.opacity: {e}"))?;
-        let output = self.acquire()?;
-        let pinner = self.pinner.as_mut().expect("built above");
-        let mut inputs = [self.images[picture.0].frame(width, height)];
-        if let Err(message) = Self::run_graph(&self.gpu, pinner, &mut inputs, &mut self.images, output, width, height, info) {
+        // The first input is only read for its size, so any pool image of that size does.
+        let frame = if sized { Some(self.acquire()?) } else { None };
+        let output = match self.acquire() {
+            Ok(output) => output,
+            Err(message) => {
+                frame.into_iter().for_each(|frame| self.release_image(frame));
+                return Err(message);
+            }
+        };
+        let pinner = if sized { self.sized_pinner.as_mut() } else { self.pinner.as_mut() }.expect("built above");
+        let mut inputs: Vec<D3d12Frame> = frame.iter().chain([&picture]).map(|image| self.images[image.0].frame()).collect();
+        let result = Self::run_graph(&self.gpu, pinner, &mut inputs, &mut self.images, output, info);
+        if let Some(frame) = frame {
+            self.images[frame.0].fence_value = self.images[frame.0].fence_value.max(inputs[0].fence_value);
+            self.release_image(frame);
+        }
+        if let Err(message) = result {
             self.release_image(output);
             return Err(message);
         }
-        self.images[picture.0].fence_value = inputs[0].fence_value;
+        self.images[picture.0].fence_value = inputs[inputs.len() - 1].fence_value;
         self.images[output.0].premultiplied = true;
         self.release_image(picture);
         Ok(output)
@@ -2100,7 +2262,6 @@ impl D3d12Compositor {
 
     /// Draws `picture` turned around the middle of `rect`, in premultiplied colours on transparent.
     fn place_rotated(&mut self, picture: ImageId, rect: engine::PlacedRect, transform: ClipTransform, info: &FrameInfo) -> Result<ImageId, String> {
-        let (width, height) = (self.width, self.height);
         let rotator = match &mut self.rotator {
             Some(rotator) => rotator,
             empty => empty.insert(load_rotator(&self.gpu.context)?),
@@ -2110,8 +2271,8 @@ impl D3d12Compositor {
         }
         let output = self.acquire()?;
         let rotator = self.rotator.as_mut().expect("built above");
-        let mut inputs = [self.images[picture.0].frame(width, height)];
-        if let Err(message) = Self::run_graph(&self.gpu, rotator, &mut inputs, &mut self.images, output, width, height, info) {
+        let mut inputs = [self.images[picture.0].frame()];
+        if let Err(message) = Self::run_graph(&self.gpu, rotator, &mut inputs, &mut self.images, output, info) {
             self.release_image(output);
             return Err(message);
         }
@@ -2251,9 +2412,9 @@ fn writes_alpha(gpu: &Gpu, graph: &mut EffectGraph, input_count: usize, info: &F
     let mut probe = || -> Result<bool, String> {
         let side = ALPHA_PROBE_SIDE;
         let sources = (0..input_count).map(|_| Image::create(gpu, side, side)).collect::<Result<Vec<_>, _>>()?;
-        let mut inputs: Vec<D3d12Frame> = sources.iter().map(|image| image.frame(side, side)).collect();
+        let mut inputs: Vec<D3d12Frame> = sources.iter().map(|image| image.frame()).collect();
         let mut outputs = [Image::create(gpu, side, side)?];
-        D3d12Compositor::run_graph(gpu, graph, &mut inputs, &mut outputs, ImageId(0), side, side, info)?;
+        D3d12Compositor::run_graph(gpu, graph, &mut inputs, &mut outputs, ImageId(0), info)?;
         outputs[0].wait()?;
         let buffer = readback_buffer(gpu, side, side);
         let mut rgba = Vec::new();
@@ -2354,6 +2515,11 @@ fn load_pinner(context: &Arc<GpuContext>) -> Result<EffectGraph, String> {
     EffectGraph::parse("place", |_| Ok(("place".to_owned(), holder.take().expect("one effect")))).map_err(|e| format!("pinned place graph: {e}"))
 }
 
+fn load_sized_pinner(context: &Arc<GpuContext>) -> Result<EffectGraph, String> {
+    let mut holder = Some(crate::pinned_place::sized_pinned_place_effect(context)?);
+    EffectGraph::parse("place", |_| Ok(("place".to_owned(), holder.take().expect("one effect")))).map_err(|e| format!("sized pinned place graph: {e}"))
+}
+
 fn load_cropper(context: &Arc<GpuContext>) -> Result<EffectGraph, String> {
     let mut holder = Some(crop_rect_effect(context)?);
     EffectGraph::parse("crop", |_| Ok(("crop".to_owned(), holder.take().expect("one effect")))).map_err(|e| format!("crop graph: {e}"))
@@ -2411,7 +2577,7 @@ impl Compositor for D3d12Compositor {
         self.resolve_frame(frame, clock).map_err(RenderError)?;
         let info = Self::info(at);
         let matted = if matte.is_off() { None } else { self.matted_picture(key, frame, matte, &info).map_err(RenderError)? };
-        let result = self.prepare_picture(key, frame, effects, matted, transform, clock, info);
+        let result = self.prepare_picture(key, frame, effects, matted, transform, clock, info, None);
         if let Some(image) = matted {
             self.release_image(image);
         }
@@ -2459,13 +2625,34 @@ impl Compositor for D3d12Compositor {
         if image == BLANK_IMAGE {
             return Err(RenderError("a canvas with no picture was placed".to_owned()));
         }
-        let mut frame = SourceFrame::Layers(self.images[image.0].composited_top(self.width, self.height));
-        let placed = self.prepare_picture(key, &mut frame, effects, None, transform, clock, Self::info(at));
+        let mut frame = SourceFrame::Layers(self.images[image.0].composited_top());
+        // The effects run on the canvas at its own size, which may be larger than its parent's
+        // images (a frame shown larger than the output): only placing it on the parent brings it
+        // down, so it is sampled once, at the size it shows.
+        let parent = (self.width, self.height);
+        let canvas = (self.images[image.0].width, self.images[image.0].height);
+        (self.width, self.height) = canvas;
+        let placed = self.prepare_picture(key, &mut frame, effects, None, transform, clock, Self::info(at), Some(parent));
+        (self.width, self.height) = parent;
         if let SourceFrame::Layers(read) = &frame {
             let image = &mut self.images[image.0];
             image.fence_value = image.fence_value.max(read.fence_value);
         }
         placed
+    }
+
+    fn max_image_side(&self) -> Option<u32> {
+        Some(self.gpu.device.limits().max_texture_dimension_2d)
+    }
+
+    fn set_image_size(&mut self, size: Option<[u32; 2]>) -> Result<(), RenderError> {
+        let (width, height) = size.map_or(self.output, |[width, height]| (width, height));
+        let most = self.gpu.device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > most || height > most {
+            return Err(RenderError(format!("a layer canvas of {width} x {height} pixels is past what the GPU makes (1 to {most} on each side)")));
+        }
+        (self.width, self.height) = (width, height);
+        Ok(())
     }
 
     fn blank(&mut self) -> Result<ImageId, RenderError> {
@@ -2493,9 +2680,9 @@ impl D3d12Compositor {
     /// [`Compositor::adjust`] on a real image: the clip's effects run on `base` as on the frame of
     /// a still clip, the result is placed with the clip's opacity and drawn over `base`.
     fn adjust_impl(&mut self, key: ClipKey, base: ImageId, effects: &[ProjectEffect], transform: ClipTransform, clock: ClipClock, at: FrameContext) -> Result<ImageId, RenderError> {
-        let mut frame = SourceFrame::Canvas(self.images[base.0].frame(self.width, self.height));
+        let mut frame = SourceFrame::Canvas(self.images[base.0].frame());
         // The quad of the layout limits the change below; the picture itself stays where it is.
-        let top = self.prepare_picture(key, &mut frame, effects, None, ClipTransform { layout: None, ..transform }, clock, Self::info(at));
+        let top = self.prepare_picture(key, &mut frame, effects, None, ClipTransform { layout: None, ..transform }, clock, Self::info(at), None);
         if let SourceFrame::Canvas(read) = &frame {
             let image = &mut self.images[base.0];
             image.fence_value = image.fence_value.max(read.fence_value);
@@ -2518,19 +2705,24 @@ impl D3d12Compositor {
     }
 
     /// [`Compositor::prepare_clip`] once the matte, if any, is done: `matted` is the cut-out
-    /// picture at the project size that stands for the frame.
+    /// picture at the project size that stands for the frame. `placed_at`: the size of the image
+    /// the picture is placed on when it is not the size the effects run at (a layer canvas put on
+    /// its parent); the caller sets the size back.
     #[allow(clippy::too_many_arguments)]
-    fn prepare_picture(&mut self, key: ClipKey, frame: &mut SourceFrame, all_effects: &[ProjectEffect], matted: Option<ImageId>, transform: ClipTransform, clock: ClipClock, info: FrameInfo) -> Result<ImageId, RenderError> {
+    fn prepare_picture(&mut self, key: ClipKey, frame: &mut SourceFrame, all_effects: &[ProjectEffect], matted: Option<ImageId>, transform: ClipTransform, clock: ClipClock, info: FrameInfo, placed_at: Option<(u32, u32)>) -> Result<ImageId, RenderError> {
         // An effect limited to a region does not go into the graph: it hides its region of the
         // picture the graph made, before the picture is placed, so the region is in parts of the
         // picture and stays on the clip. Mixing through a shape after the graph is the one step
         // every hiding effect shares, and it is the step censor clips already take.
+        // On a layer canvas larger than the output, a parameter in pixels grows with it.
+        let all_effects = self.with_pixels_scaled(all_effects).map_err(RenderError)?;
+        let all_effects: &[ProjectEffect] = &all_effects;
         let regional: Vec<CensorRegion> = all_effects.iter().filter_map(|effect| Some(region_of(effect, effect.region?, self.height))).collect();
         // The graph's picture is the source (with its margin) stretched over the project frame.
         let (regional, stretch) = picture_regions(regional, frame.display_aspect(), frame.margin(), self.width, self.height);
         let plain: Vec<ProjectEffect> = if regional.is_empty() { Vec::new() } else { all_effects.iter().filter(|effect| effect.region.is_none()).cloned().collect() };
         let effects: &[ProjectEffect] = if regional.is_empty() { all_effects } else { &plain };
-        let matted_input = matted.map(|image| self.images[image.0].frame(self.width, self.height));
+        let matted_input = matted.map(|image| self.images[image.0].frame());
         let (input, output) = input_then_output(|| matted_input.map_or_else(|| frame.input(), Ok), || self.acquire())?;
         let (width, height) = (self.width, self.height);
         let source_aspect = frame.display_aspect();
@@ -2552,6 +2744,10 @@ impl D3d12Compositor {
         }
         if turns != 0 {
             shape.push(format!("\0turn{turns}"));
+        }
+        // The scale of a graph lands on the size it was built for.
+        if (width, height) != self.output {
+            shape.push(format!("\0size{width}x{height}"));
         }
         let build = || {
             // A clip graph is built once, so this is one trial for one clip, and none for a source without alpha.
@@ -2595,7 +2791,7 @@ impl D3d12Compositor {
             }
             let built = clip_graphs.get_or_build(key, shape.as_slice(), &build)?;
             set_clip_clock(&mut built.graph, &built.clocks, effects, clock)?;
-            Self::run_graph(gpu, &mut built.graph, &mut inputs, images, output, width, height, &info)
+            Self::run_graph(gpu, &mut built.graph, &mut inputs, images, output, &info)
         };
         let result = render();
         if let Err(e) = result {
@@ -2618,6 +2814,9 @@ impl D3d12Compositor {
                 }
             }
         }
+        if let Some((width, height)) = placed_at {
+            (self.width, self.height) = (width, height);
+        }
         let placed = match self.place(output, transform, source_aspect, margin, has_alpha, &info) {
             Ok(placed) => placed,
             Err(message) => {
@@ -2633,6 +2832,10 @@ impl D3d12Compositor {
         let mut graph_key = graph_shape(package, params);
         if see_through {
             graph_key.push_str("\0alpha");
+        }
+        // A graph is kept for the size of the images it ran on.
+        if (self.width, self.height) != self.output {
+            graph_key.push_str(&format!("\0size{}x{}", self.width, self.height));
         }
         let info = Self::info(at);
         let value = progress.elapsed.ticks() as f64 / progress.total.ticks() as f64;
@@ -2665,12 +2868,12 @@ impl D3d12Compositor {
             }
         };
         let output = self.acquire()?;
-        let mut inputs = [self.images[from.0].frame(width, height), self.images[to.0].frame(width, height)];
+        let mut inputs = [self.images[from.0].frame(), self.images[to.0].frame()];
         let result = transition_param_names(built.matted, "progress")
             .iter()
             .try_for_each(|name| built.graph.set_param(name, &[value]))
             .map_err(|e| format!("package {package}: setting progress failed: {e}"))
-            .and_then(|()| Self::run_graph(&self.gpu, &mut built.graph, &mut inputs, &mut self.images, output, width, height, &info));
+            .and_then(|()| Self::run_graph(&self.gpu, &mut built.graph, &mut inputs, &mut self.images, output, &info));
         built.last_used = self.frames;
         self.transition_graphs.insert(graph_key, built);
         if let Err(e) = result {
@@ -2687,11 +2890,10 @@ impl D3d12Compositor {
     fn composite_impl(&mut self, base: ImageId, top: ImageId, at: FrameContext) -> Result<ImageId, RenderError> {
         let info = Self::info(at);
         let output = self.acquire()?;
-        let (width, height) = (self.width, self.height);
         // The base is what stands behind, taken as it is. Only the top is mixed through its alpha, so
         // only its premultiplied colours have to be turned back for the overlay.
-        let mut inputs = [self.images[base.0].frame(width, height), self.images[top.0].composited_top(width, height)];
-        let result = Self::run_graph(&self.gpu, &mut self.overlay, &mut inputs, &mut self.images, output, width, height, &info);
+        let mut inputs = [self.images[base.0].frame(), self.images[top.0].composited_top()];
+        let result = Self::run_graph(&self.gpu, &mut self.overlay, &mut inputs, &mut self.images, output, &info);
         if let Err(e) = result {
             self.release_image(output);
             return Err(RenderError(e));
@@ -2738,10 +2940,12 @@ impl D3d12Compositor {
         self.matte_leads.retain(|key| seen.contains_key(&key));
         self.matte_neighbours.retain(|key, _| seen.contains_key(key));
         self.transition_graphs.retain(|_, built| frames - built.last_used <= GRAPH_IDLE_FRAMES);
+        self.forget_transparent(|used| frames - used > IMAGE_IDLE_FRAMES);
         self.images.end_frame(IMAGE_IDLE_FRAMES, Image::idle);
     }
 
     fn trim_impl(&mut self) {
+        self.forget_transparent(|_| true);
         self.images.trim(Image::idle);
         self.spares.clear();
         self.matte_neighbours.clear();
@@ -2758,6 +2962,33 @@ mod tests {
     use std::cell::Cell;
     use std::sync::Barrier;
     use std::time::Instant;
+
+    /// Review 5: on a layer canvas larger than the output, a parameter in pixels (its value, or its
+    /// default when not set) grows with the canvas within its bounds; others stay.
+    #[test]
+    fn parameters_in_pixels_grow_with_the_canvas() {
+        let manifest: gpufx_core::Manifest = serde_json::from_value(json!({
+            "api": 1, "id": "t", "name": "t", "used_for": ["gpufx"], "version": "1.0.0", "inputs": [{ "name": "src" }],
+            "params": [
+                { "name": "radius", "type": "int", "default": 2, "min": 0, "max": 64, "description": "Horizontal radius in pixels" },
+                { "name": "sigma", "type": "float", "default": 1.0, "min": 0.0, "max": 10.0, "description": "Sigma, in pixels" },
+                { "name": "strength", "type": "float", "default": 1.0, "description": "How much a pixel changes" },
+                { "name": "on", "type": "bool", "default": true, "description": "Whether pixels change" }
+            ],
+            "groups": [{ "passes": [{ "shader": "a.wgsl", "inputs": ["src"], "outputs": ["out"] }] }]
+        }))
+        .expect("a manifest");
+        let pixels = pixel_params_of(&manifest);
+        assert_eq!(pixels.iter().map(|param| param.name.as_str()).collect::<Vec<_>>(), ["radius", "sigma"], "numbers said to be in pixels");
+        let mut params = serde_json::from_value::<Map<String, Value>>(json!({ "radius": 5, "strength": 2.0 })).expect("params");
+        scale_pixel_params(&mut params, &pixels, 1.5);
+        assert_eq!(params["radius"], json!(8), "rounded");
+        assert_eq!(params["sigma"], json!(1.5), "the default scaled");
+        assert_eq!(params["strength"], json!(2.0), "not in pixels");
+        let mut params = serde_json::from_value::<Map<String, Value>>(json!({ "radius": 60, "sigma": 9.0 })).expect("params");
+        scale_pixel_params(&mut params, &pixels, 2.0);
+        assert_eq!((params["radius"].clone(), params["sigma"].clone()), (json!(64), json!(10.0)), "kept within the bounds");
+    }
 
     fn params(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
@@ -2809,8 +3040,8 @@ mod tests {
         let mut images = ImageSlots::default();
         images.push(Image::create(&gpu, 16, 16).expect("an image"));
         // The overlay takes two inputs, so asking for its size with one fails.
-        let mut inputs = [images[0].frame(16, 16)];
-        let error = D3d12Compositor::run_graph(&gpu, &mut overlay, &mut inputs, &mut images, ImageId(0), 16, 16, &FrameInfo::new(0.0, 0)).expect_err("one input is refused");
+        let mut inputs = [images[0].frame()];
+        let error = D3d12Compositor::run_graph(&gpu, &mut overlay, &mut inputs, &mut images, ImageId(0), &FrameInfo::new(0.0, 0)).expect_err("one input is refused");
         assert!(error.starts_with("computing the output size failed"), "{error}");
     }
 
