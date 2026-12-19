@@ -600,6 +600,59 @@ pub fn add_clip_layer(project: &LayerProject, kind: LayerKind, parent: Option<La
     Ok((finish(next)?, id))
 }
 
+/// Adds an empty picture track on top of the project for a new row of `kind` of the flat view at
+/// row `position`, which the row keeps while it is empty (`view_hint`). Returns the project and
+/// the index of the new track.
+pub fn add_view_track(project: &LayerProject, kind: TrackKind, position: usize) -> Result<(LayerProject, usize), EditError> {
+    let mut next = project.clone();
+    next.tracks.push(Track { view_hint: crate::layer::ViewHint { position: Some(position), kind: Some(kind), subtitle: None }, ..Track::default() });
+    let index = next.tracks.len() - 1;
+    Ok((finish(next)?, index))
+}
+
+/// Adds `clip` of the flat model (`clip.start` a time of `parent`), as an edit of a row of `row`
+/// kind of the flat view adds it, as a new layer wrapping it on track `track` of `parent`. The
+/// layer kind follows the clip (censor and adjustment regions are sticker layers, text is a text
+/// layer), else the row. The place of the clip (placement, rotation, its keyframes, path, lock)
+/// becomes the motion of the layer, crop and opacity its content, as the flat view writes them
+/// back. As [`add_clip_layer`]: a sticker takes the shape of its source (`source_aspect`), a
+/// censor the shape of its box, a text layer fits its frame to its text; the anchor is the
+/// middle (user chốt 2026-12-19). A clip with a follow is refused: a follow names a layer, so it is
+/// set on the new layer ([`set_layer_follow`]). Returns the project and the new layer's id.
+pub fn add_flat_clip(project: &LayerProject, parent: Option<LayerId>, track: usize, clip: Clip, row: TrackKind, source_aspect: Option<f64>) -> Result<(LayerProject, LayerId), EditError> {
+    parent_writable(project, parent)?;
+    let id = next_layer_id(project);
+    if clip.follow.is_some() {
+        return Err(EditError::ViewEdit { problem: format!("a new clip of {} comes with a follow; set it on its layer", clip.source) });
+    }
+    let kind = match row {
+        _ if clip.is_censor() || clip.is_adjustment() => LayerKind::Sticker,
+        _ if clip.is_text() => LayerKind::Text,
+        TrackKind::Sticker => LayerKind::Sticker,
+        TrackKind::Text => LayerKind::Text,
+        TrackKind::Video | TrackKind::Audio => LayerKind::Video,
+    };
+    if !kind_accepts(kind, &clip) {
+        return Err(EditError::WrongLayerKind { id, kind, source: clip.source.clone() });
+    }
+    let mut layer = crate::layer::layer_of_flat_clip(id, kind, &Clip { origin: ClipOrigin::default(), ..clip.clone() }, |_| None).map_err(|error| EditError::Invalid(vec![error]))?;
+    match kind {
+        LayerKind::Sticker if !clip.is_censor() && !clip.is_adjustment() => {
+            layer.frame.aspect = source_aspect.filter(|aspect| aspect.is_finite() && *aspect > 0.0);
+        }
+        LayerKind::Text => {
+            layer.frame.auto_size = true;
+            if let Some(held) = layer.clips.first_mut() {
+                held.content.fit = ContentFit::Cover;
+            }
+        }
+        _ => {}
+    }
+    let mut next = project.clone();
+    insert_layer(track_writable(&mut next, parent, track)?, layer, parent, track)?;
+    Ok((finish(next)?, id))
+}
+
 /// Removes layer `id` (a group with everything in it) and the transitions touching it.
 pub fn remove_layer(project: &LayerProject, id: LayerId) -> Result<LayerProject, EditError> {
     let place = writable(project, id)?;

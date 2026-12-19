@@ -31,7 +31,7 @@ use crate::text_clip::{default_text, natural_placement, rescaled_placement};
 use crate::beats::{BeatDetector, BeatStatus};
 use engine::{
     keyframe_neighbors, keyframe_tolerance, nearest_keyframe_inside, sample_keyframes, Keyframe, remove_keyframe, set_effect_params_at, set_keyframe, set_motion_value, ClipPlacement, ClipProperty, Easing, KeyframeTarget, PlacedRect,
-    add_clip, add_effect, add_track, remove_track, add_transition_report, audio_sample_count, clip_at, delete_clip, nearest_free_start, remove_effect, remove_transition, set_effect_params, set_fades, set_gain, set_frame_rate, set_muted, set_output_size, set_placement, set_speed,
+    add_effect, add_track, remove_track, add_transition_report, audio_sample_count, clip_at, delete_clip, nearest_free_start, remove_effect, remove_transition, set_effect_params, set_fades, set_gain, set_frame_rate, set_muted, set_output_size, set_placement, set_speed,
     add_text_clip, set_text, TextContent, set_track_hidden, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, AudioOutput, Clip, ClipKey, EditError, Effect, FrameRate, Output, Project, Time, TrackKind, Transition, SUPPORTED_VERSION,
 };
 use d3d12_backend::{MediaProbe, ProjectPaths};
@@ -1639,11 +1639,10 @@ impl EditorState {
             return false;
         };
         let clip = new_clip(&path.to_string_lossy(), start, duration);
-        if !self.run(|project| add_clip(project, track, clip)) {
+        if !self.run_add_clip(track, None, clip) {
             return false;
         }
         self.library.adopt_project_media(self.history.current());
-        self.selection = clip_at(self.project(), track, start);
         true
     }
 
@@ -2798,12 +2797,8 @@ impl EditorState {
             TrackChoice::New => self.project().tracks.len(),
         };
         let clip = self.new_library_clip(item, start, duration);
-        let added = self.run(|project| {
-            let with_track = if choice == TrackChoice::New { add_track(project, track_kind)? } else { project.clone() };
-            add_clip(&with_track, track, clip)
-        });
+        let added = self.run_add_clip(track, (choice == TrackChoice::New).then_some(track_kind), clip);
         if added {
-            self.selection = clip_at(self.project(), track, start);
             self.status = Status::Info(Message::Added(item.name.clone()));
         }
     }
@@ -2859,12 +2854,8 @@ impl EditorState {
             TrackChoice::Existing(index) => index,
             TrackChoice::New => self.project().tracks.len(),
         };
-        let added = self.run(|project| {
-            let with_track = if choice == TrackChoice::New { add_track(project, TrackKind::Sticker)? } else { project.clone() };
-            engine::add_censor_clip(&with_track, track, start, duration, censor, Some(placement))
-        });
+        let added = self.run_add_clip(track, (choice == TrackChoice::New).then_some(TrackKind::Sticker), engine::censor_clip(start, duration, censor, Some(placement)));
         if added {
-            self.selection = clip_at(self.project(), track, start);
             self.status = Status::Info(Message::CensorAdded);
         }
         added
@@ -2880,12 +2871,8 @@ impl EditorState {
         let (start, duration) = (self.playhead, DEFAULT_IMAGE_DURATION);
         let top = adjustment_track(self.project(), start, duration);
         let track = top.unwrap_or(self.project().tracks.len());
-        let added = self.run(|project| {
-            let with_track = if top.is_none() { add_track(project, TrackKind::Video)? } else { project.clone() };
-            engine::add_adjustment_clip(&with_track, track, start, duration)
-        });
+        let added = self.run_add_clip(track, top.is_none().then_some(TrackKind::Video), engine::adjustment_clip(start, duration));
         if added {
-            self.selection = clip_at(self.project(), track, start);
             self.status = Status::Info(Message::AdjustmentLayerAdded);
         }
         added
@@ -2918,23 +2905,40 @@ impl EditorState {
             TrackChoice::Existing(index) => index,
             TrackChoice::New => self.project().tracks.len(),
         };
-        let added = self.run(|project| {
-            let with_track = if choice == TrackChoice::New { add_track(project, TrackKind::Text)? } else { project.clone() };
-            let next = add_text_clip(&with_track, track, start, duration, text)?;
-            let Some(key) = clip_at(&next, track, start) else { return Ok(next) };
-            let next = match animation {
-                Some(animation) => engine::set_animation(&next, key, animation)?,
-                None => next,
-            };
-            match placement {
-                Some(placement) => set_placement(&next, key, Some(placement)),
-                None => Ok(next),
+        let new_row = (choice == TrackChoice::New).then_some(TrackKind::Text);
+        let added = match self.new_text_clip(track, new_row, start, duration, text, animation, placement) {
+            Ok(clip) => self.run_add_clip(track, new_row, clip),
+            Err(error) => {
+                self.refuse(&error);
+                false
             }
-        });
+        };
         if added {
-            self.selection = clip_at(self.project(), track, start);
             self.status = Status::Info(Message::TextAdded);
         }
+    }
+
+    /// The text clip a new text from `start` for `duration` on row `track` of the view (a new row
+    /// on top with `new_row`) is: `text` with `animation` at `placement`, as the flat commands set
+    /// them, so it is added in one step ([`Self::add_clip_command`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_text_clip(&self, track: usize, new_row: Option<TrackKind>, start: Time, duration: Time, text: TextContent, animation: Option<engine::ClipAnimation>, placement: Option<ClipPlacement>) -> Result<engine::Clip, EditError> {
+        let project = self.project();
+        let with_track = match new_row {
+            Some(kind) => add_track(project, kind)?,
+            None => project.clone(),
+        };
+        let next = add_text_clip(&with_track, track, start, duration, text)?;
+        let key = clip_at(&next, track, start).ok_or(EditError::TrackNotFound { track })?;
+        let next = match animation {
+            Some(animation) => engine::set_animation(&next, key, animation)?,
+            None => next,
+        };
+        let next = match placement {
+            Some(placement) => set_placement(&next, key, Some(placement))?,
+            None => next,
+        };
+        Ok(next.tracks[key.track].clips[key.clip].clone())
     }
 
     /// Shows the selected text clip with `text`, committed as one undo step when the control is
@@ -3353,24 +3357,20 @@ impl EditorState {
         let sized = ClipPlacement { x: 0.0, y: 0.0, width };
         let height = PlacedRect::of(Some(sized), output_aspect, self.picture_aspect(&item.source)).height;
         clip.placement = Some(ClipPlacement { x: center.0 - width / 2.0, y: center.1 - height / 2.0, width });
-        self.add_dropped_clip(item, self.project().tracks.len(), start, true, item.home_track(), clip)
+        self.add_dropped_clip(item, self.project().tracks.len(), true, item.home_track(), clip)
     }
 
     fn add_dropped(&mut self, item: &MediaItem, track: usize, start: Time, new_track: bool, kind: TrackKind, duration: Time) -> Option<ClipKey> {
         let clip = self.new_library_clip(item, start, duration);
-        self.add_dropped_clip(item, track, start, new_track, kind, clip)
+        self.add_dropped_clip(item, track, new_track, kind, clip)
     }
 
-    fn add_dropped_clip(&mut self, item: &MediaItem, track: usize, start: Time, new_track: bool, kind: TrackKind, clip: Clip) -> Option<ClipKey> {
-        let added = self.run(|project| {
-            let with_track = if new_track { add_track(project, kind)? } else { project.clone() };
-            add_clip(&with_track, track, clip)
-        });
+    fn add_dropped_clip(&mut self, item: &MediaItem, track: usize, new_track: bool, kind: TrackKind, clip: Clip) -> Option<ClipKey> {
+        let added = self.run_add_clip(track, new_track.then_some(kind), clip);
         if !added {
             return None;
         }
         self.library.adopt_project_media(self.history.current());
-        self.selection = clip_at(self.project(), track, start);
         self.status = Status::Info(Message::Added(item.name.clone()));
         self.selection
     }
@@ -4273,6 +4273,44 @@ pub(crate) mod tests {
         state.lock_to_track(key(0), 1);
         assert_eq!(state.project(), &before);
         assert_eq!(state.status(), &Status::Refused(Message::LockSeveralClips));
+    }
+
+    /// Gives layer `id` an anchor off the middle, a skew and an effect of its own, and puts it in
+    /// a group: what the flat view does not show.
+    fn dress_layer(state: &mut EditorState, id: engine::layer::LayerId) -> engine::layer::LayerId {
+        state.change_layer_motion(id, |motion| (motion.anchor, motion.skew_x) = ([0.0, 1.0], 12.0));
+        let effect: engine::Effect = serde_json::from_value(serde_json::json!({ "package": "blur" })).unwrap();
+        state.set_layer_effects(id, vec![effect]);
+        state.group_layers(&[id]);
+        engine::layer_edit::layer_place(state.layers(), id).and_then(|place| place.parent).expect("grouped")
+    }
+
+    #[test]
+    fn adding_clips_makes_layers_and_leaves_the_others_as_they_are() {
+        let mut state = state_with_clip();
+        let (id, _) = state.layer_of(key(0)).expect("a layer");
+        let group = dress_layer(&mut state, id);
+        let dressed = (engine::layer_edit::find_layer(state.layers(), id).cloned(), engine::layer_edit::find_layer(state.layers(), group).map(|g| (g.frame.clone(), g.motion.clone())));
+        let before = state.layers().tracks.len();
+        // An adjustment on a new row, a censor and a dropped sticker each make one layer.
+        state.set_playhead(Time::from_ticks(engine::TICKS_PER_SECOND));
+        assert!(state.add_adjustment_at_playhead());
+        state.add_censor_at_playhead();
+        assert_eq!(state.status(), &Status::Info(Message::CensorAdded));
+        let layers = state.layers();
+        assert_eq!(layers.tracks.len(), before + 2, "a video row for the adjustment, a sticker row for the censor");
+        let kinds: Vec<_> = layers.tracks[before..].iter().map(|track| (track.layers.len(), track.layers[0].kind, track.layers[0].motion.anchor)).collect();
+        assert_eq!(kinds, vec![(1, engine::layer::LayerKind::Sticker, [0.5, 0.5]), (1, engine::layer::LayerKind::Sticker, [0.5, 0.5])], "new layers anchor in the middle");
+        let censor = &layers.tracks[before + 1].layers[0];
+        assert!(censor.clips[0].clip.is_censor() && censor.frame.aspect.is_some() && !censor.frame.auto_size);
+        let selected = state.selection.expect("the censor is selected");
+        assert_eq!(state.layer_of(selected).map(|(layer, _)| layer), Some(censor.id));
+        let after = (engine::layer_edit::find_layer(state.layers(), id).cloned(), engine::layer_edit::find_layer(state.layers(), group).map(|g| (g.frame.clone(), g.motion.clone())));
+        assert_eq!(after, dressed, "the dressed layer and its group are untouched");
+        // A refusal of the flat timeline stays the same.
+        let row = state.project().tracks.iter().position(|track| track.clips.iter().any(|clip| clip.is_censor())).expect("the censor row");
+        assert!(!state.run_add_clip(row, None, engine::censor_clip(Time::from_ticks(engine::TICKS_PER_SECOND), Time::from_ticks(engine::TICKS_PER_SECOND), engine::CensorContent::default(), None)));
+        assert!(matches!(state.status(), Status::Refused(_)));
     }
 
     fn layers_clip(layers: &engine::layer::LayerProject, id: engine::layer::LayerId) -> engine::Clip {
@@ -5866,7 +5904,7 @@ pub(crate) mod tests {
         state.apply_clip_field(ClipField::SourceIn(2.0));
         let end = state.project().tracks[0].clips[0].end().unwrap();
         let second = new_clip("b.mp4", end.saturating_add(seconds(1)), seconds(1));
-        assert!(state.run(|project| add_clip(project, 0, second)));
+        assert!(state.run(|project| engine::add_clip(project, 0, second)));
         state.apply_clip_field(ClipField::SourceIn(0.0));
         let clip = &state.project().tracks[0].clips[0];
         assert_eq!(clip.source_in, seconds(1), "only the gap of one second can be given back");

@@ -207,6 +207,74 @@ impl EditorState {
         }
     }
 
+    /// The command that adds `clip` (times of the project) to row `track` of the view, or with
+    /// `new_row` to a new row of that kind on top (`track` is then the index the row gets), straight
+    /// on the layer project: a new layer wrapping the clip ([`edit::add_flat_clip`]) or a clip of
+    /// the sound track. The flat edit is tried on the view first, so the refusals stay those of
+    /// the flat timeline. A text clip added to a subtitle row becomes a cue of its subtitle layer
+    /// through the flat view (`apply_flat`), as before.
+    pub(crate) fn add_clip_command(&self, track: usize, new_row: Option<engine::TrackKind>, clip: engine::Clip) -> Result<LayerCommand, engine::EditError> {
+        let view = self.project();
+        let with_row = match new_row {
+            Some(kind) => engine::add_track(view, kind)?,
+            None => view.clone(),
+        };
+        let after = engine::add_clip(&with_row, track, clip.clone())?;
+        let row = &with_row.tracks[track];
+        if new_row.is_none() && row.subtitle.is_some() && clip.is_text() {
+            let before = view.clone();
+            return Ok(Box::new(move |layers: &LayerProject| layers.apply_flat(&before, &after)));
+        }
+        let kind = row.kind;
+        let aspect = (kind == engine::TrackKind::Sticker && !clip.is_text() && !clip.is_censor() && !clip.is_adjustment()).then(|| self.picture_aspect(&clip.source));
+        match (new_row, row.origin.0) {
+            (Some(engine::TrackKind::Audio), _) => Ok(Box::new(move |layers: &LayerProject| {
+                let (next, index) = edit::add_audio_track(layers)?;
+                edit::add_audio_clip(&next, index, clip)
+            })),
+            (Some(kind), _) => Ok(Box::new(move |layers: &LayerProject| {
+                let (next, index) = edit::add_view_track(layers, kind, track)?;
+                edit::add_flat_clip(&next, None, index, clip, kind, aspect).map(|(next, _)| next)
+            })),
+            (None, Some(engine::TrackRef::Audio(index))) => Ok(Box::new(move |layers: &LayerProject| edit::add_audio_clip(layers, index, clip))),
+            (None, Some(engine::TrackRef::Picture { parent, index })) => {
+                let start = clip.start.saturating_sub(crate::timeline::layers::parent_start(self.history.layers(), parent));
+                Ok(Box::new(move |layers: &LayerProject| edit::add_flat_clip(layers, parent, index, engine::Clip { start, ..clip }, kind, aspect).map(|(next, _)| next)))
+            }
+            (None, None) => Err(engine::EditError::TrackNotFound { track }),
+        }
+    }
+
+    /// [`Self::add_clip_command`] run as one undo step, the new clip selected; a refusal goes to
+    /// the status line.
+    pub(crate) fn run_add_clip(&mut self, track: usize, new_row: Option<engine::TrackKind>, clip: engine::Clip) -> bool {
+        if self.edits_blocked() {
+            return false;
+        }
+        let (id, start) = (edit::next_layer_id(self.history.layers()), clip.start);
+        match self.add_clip_command(track, new_row, clip) {
+            Ok(command) => {
+                let added = self.run_layers(command);
+                if added {
+                    self.selection = self.added_clip_key(id, track, start);
+                }
+                added
+            }
+            Err(error) => {
+                self.refuse(&error);
+                false
+            }
+        }
+    }
+
+    /// The clip of the view a clip added at `start` of row `track` shows as: the clip of the new
+    /// layer `id`, wherever its row lands in the view, else (a sound clip, a subtitle cue) the clip
+    /// at `start` of that row.
+    pub(crate) fn added_clip_key(&self, id: LayerId, track: usize, start: Time) -> Option<ClipKey> {
+        let view = self.project();
+        view.tracks.iter().enumerate().find_map(|(row, lane)| lane.clips.iter().position(|clip| clip.origin.0 == Some((id, 0))).map(|clip| ClipKey { track: row, clip })).or_else(|| engine::clip_at(view, track, start))
+    }
+
     /// [`Self::live_clip`] on the layers shown, so an edit not committed yet (a text being typed)
     /// stays under this one.
     pub(crate) fn live_clip_shown<F>(&mut self, key: ClipKey, change: F)

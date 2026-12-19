@@ -728,8 +728,10 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
         AgentEdit::ClipAdd { track, source, start, source_in, duration, speed } => {
             let track = track.flat();
             let clip = added_clip(state, track, &source, start, source_in, duration, speed, probe, animation)?;
-            state.apply_agent_command(|project| engine::add_clip(project, track, clip)).map_err(refused)?;
-            result.insert("clip".to_owned(), clip_json(clip_at(state.project(), track, start)));
+            let id = engine::layer_edit::next_layer_id(state.layers());
+            let command = state.add_clip_command(track, None, clip).map_err(refused)?;
+            layer_edit_of(state, command)?;
+            result.insert("clip".to_owned(), clip_json(state.added_clip_key(id, track, start)));
         }
         AgentEdit::TextAdd { track, start, duration, content, style } => {
             let track = track.map(TrackAddr::flat);
@@ -753,22 +755,12 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                     TrackChoice::New => (state.project().tracks.len(), true),
                 },
             };
-            state
-                .apply_agent_command(|project| {
-                    let with_track = if new_track { engine::add_track(project, TrackKind::Text)? } else { project.clone() };
-                    let next = engine::add_text_clip(&with_track, track, start, duration, text)?;
-                    let Some(key) = clip_at(&next, track, start) else { return Ok(next) };
-                    let next = match animation {
-                        Some(animation) => engine::set_animation(&next, key, animation)?,
-                        None => next,
-                    };
-                    match placement {
-                        Some(placement) => engine::set_placement(&next, key, Some(placement)),
-                        None => Ok(next),
-                    }
-                })
-                .map_err(refused)?;
-            result.insert("clip".to_owned(), clip_json(clip_at(state.project(), track, start)));
+            let new_row = new_track.then_some(TrackKind::Text);
+            let clip = state.new_text_clip(track, new_row, start, duration, text, animation, placement).map_err(refused)?;
+            let id = engine::layer_edit::next_layer_id(state.layers());
+            let command = state.add_clip_command(track, new_row, clip).map_err(refused)?;
+            layer_edit_of(state, command)?;
+            result.insert("clip".to_owned(), clip_json(state.added_clip_key(id, track, start)));
         }
         AgentEdit::TextSet { clip, patch } => {
             if patch.is_empty() {

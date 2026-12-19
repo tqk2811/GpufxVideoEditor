@@ -529,15 +529,32 @@ impl EditorState {
             crate::media::TrackChoice::Existing(index) => index,
             crate::media::TrackChoice::New => self.project().tracks.len(),
         };
-        let added = self.run(|project| {
-            let with_track = if choice == crate::media::TrackChoice::New { engine::add_track(project, engine::TrackKind::Sticker)? } else { project.clone() };
-            let next = engine::add_censor_clip(&with_track, lane, start, duration, censor, Some(placement))?;
+        let new_row = (choice == crate::media::TrackChoice::New).then_some(engine::TrackKind::Sticker);
+        let clip = engine::censor_clip(start, duration, censor, Some(placement));
+        // Checked on the view as the flat commands did; the layer of the censor then follows the
+        // layer of the reference clip.
+        let id = engine::layer_edit::next_layer_id(self.layers());
+        let command = (|| {
+            let project = self.project();
+            let with_track = if new_row.is_some() { engine::add_track(project, engine::TrackKind::Sticker)? } else { project.clone() };
+            let next = engine::add_clip(&with_track, lane, clip.clone())?;
             let key = engine::clip_at(&next, lane, start).ok_or(EditError::TrackNotFound { track: lane })?;
             let follow = follow_at(&next, track_id, reference, time, false, false).ok_or(EditError::MotionTrackNotFound { id: track_id })?;
-            engine::set_follow(&next, key, Some(follow))
-        });
+            engine::set_follow(&next, key, Some(follow))?;
+            let (ref_layer, ref_clip) = self.layer_of(reference).ok_or(EditError::ClipNotFound { key: reference })?;
+            let follow = engine::layer::LayerFollow { link: follow.link, ref_layer, ref_clip, offset: follow.offset, follow_distance_scale: follow.follow_distance_scale, perspective: follow.perspective };
+            let add = self.add_clip_command(lane, new_row, clip)?;
+            Ok(move |layers: &engine::layer::LayerProject| engine::layer_edit::set_layer_follow(&add(layers)?, id, Some(follow)))
+        })();
+        let added = match command {
+            Ok(command) => self.run_layers(command),
+            Err(error) => {
+                self.refuse(&error);
+                false
+            }
+        };
         if added {
-            self.select(engine::clip_at(self.project(), lane, start));
+            self.select(self.added_clip_key(id, lane, start));
             self.status_info(Message::CensorAdded);
         }
     }
