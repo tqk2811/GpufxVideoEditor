@@ -109,7 +109,9 @@ pub enum EditError {
     /// The project has no motion track with this id on the source of the clip.
     MotionTrackNotFound { id: u32 },
     /// A clip-level edit of the clips of `layer` was refused; `error` names the clip by its index
-    /// in the layer (its `track` is always 0).
+    /// on the one-track flat project of the edit (its `track` is always 0): its index in the layer
+    /// for the edits of the layer's own clips, its index on the row of the layer (each other layer
+    /// of the track one bare clip, in order) for [`change_clip_flat`].
     Clip { layer: LayerId, error: FlatEditError },
     /// A clip-level edit of a clip of sound track `track` was refused; `error` names the clip by
     /// its index in the track (its `track` is always 0).
@@ -1018,7 +1020,7 @@ pub fn set_clip_speed(project: &LayerProject, key: ClipKey, speed: f64) -> Resul
 
 /// Runs `change`, an edit of the flat model on one clip, on clip `key` of its layer, as the flat
 /// timeline did: the clips of the layer are laid on a one-track flat project at their project
-/// times, between the clips of the other layers of its track (each a bare clip of the same span)
+/// times, between the other layers of its track (each a bare clip of the span of the layer)
 /// and with the transitions of the layer and those joining it to its neighbours, plus the
 /// project's markers, beats and motion tracks; what the change leaves is put back after. The
 /// neighbours give the room the flat timeline gave and must come out unchanged
@@ -1031,9 +1033,12 @@ pub fn set_clip_speed(project: &LayerProject, key: ClipKey, speed: f64) -> Resul
 /// A layer of one clip that fills it follows its clip, as the flat timeline showed it: it moves,
 /// grows and shrinks with it (its keyframes and path shift when the clip starts elsewhere on its
 /// source), a clip cut in pieces makes one layer per piece (the right ones copies with new ids,
-/// the last taking the transition after the layer), and a removed clip removes the layer. A
-/// layer of several clips only grows to hold its clips (no ripple), at the start too (what is
-/// inside keeps its place on the project).
+/// the last taking the transition after the layer; the slot stays on the left one), and a removed
+/// clip removes the layer. A subtitle layer keeps its cues in it, as a layer of several clips. A
+/// layer of several clips grows to hold its clips, at the start too (what is inside keeps its
+/// place on the project); grown across its end from inside, it pushes the later layers of its
+/// track by as much and grows the groups around it (user decision 12). Keyframes left before the
+/// start of a piece become one keyframe of the value at its start.
 ///
 /// For the fields a clip keeps in both models and the timeline edits (move on its row, trim,
 /// split, freeze, delete, source in). A field the layer model keeps on the layer or the content
@@ -1050,6 +1055,9 @@ pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnc
     }
     let offset = parent_start(project, place.parent);
     let row = &tracks_of(project, place.parent)?[place.track];
+    // The order of the row before the edit, which names the layer after each transition.
+    let old_order: Vec<LayerId> = row.layers.iter().map(|other| other.id).collect();
+    let old_end = layer.end().ok_or_else(|| EditError::BadValue { id: key.layer, field: "duration".to_owned(), problem: "the end of the layer overflows".to_owned() })?;
     let mut temp = clip_project(&project.output, layer);
     (temp.markers, temp.beats, temp.motion_tracks) = (project.markers.clone(), project.beats.clone(), project.motion_tracks.clone());
     // The clips of the row in project time, each named by its layer and index.
@@ -1067,14 +1075,8 @@ pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnc
             }
             continue;
         }
-        let spans: Vec<(Time, Time)> = if other.is_group() || other.clips.is_empty() {
-            vec![(other.start, other.duration)]
-        } else {
-            other.clips.iter().map(|held| (other.start.saturating_add(held.clip.start), held.clip.duration)).collect()
-        };
-        for (index, (start, duration)) in spans.into_iter().enumerate() {
-            clips.push(Clip { origin: ClipOrigin(Some((other.id, index))), ..bare_clip(layer, start.saturating_add(offset), duration) });
-        }
+        // The whole span of the layer, so the flat command sees no room in its empty parts.
+        clips.push(Clip { origin: ClipOrigin(Some((other.id, 0))), ..bare_clip(layer, other.start.saturating_add(offset), other.duration) });
     }
     let blockers: Vec<Clip> = clips.iter().filter(|clip| clip.origin.0.is_some_and(|(id, _)| id != key.layer)).cloned().collect();
     // The transitions of the layer, then those joining it to the layer before or after it.
@@ -1147,10 +1149,12 @@ pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnc
     // An edit may give the output another shape (auto reframe).
     next.output = after.output.clone();
     if pieces.is_empty() {
-        let next = remove_layer(&next, key.layer)?;
+        let mut next = remove_layer(&next, key.layer)?;
+        apply_shifts(&mut tracks_mut(&mut next, place.parent)?[place.track], &shifts);
         return finish(next);
     }
-    let single = one_filling_clip(layer);
+    // A subtitle layer holds many cues (user decision 3), so a cut keeps its cues in it.
+    let single = layer.kind != LayerKind::Subtitle && one_filling_clip(layer);
     // A subtitle cue has no place of its own: the subtitle layer places every cue.
     let placed = layer.kind != LayerKind::Subtitle;
     // A layer of one clip keeps its slot on the layer, as the flat view shows it on the clip.
@@ -1203,8 +1207,13 @@ pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnc
                 crate::layer_view::write_place(&mut grown, &mut content, &views[*from], &Clip { start: clip.start.saturating_add(offset), ..clip.clone() }, &mut follows);
             }
             let mut inner = placeless(clip, clip.start.saturating_sub(grown.start));
-            if slot_on_layer && pieces.len() == 1 {
-                grown.slot = inner.slot.take();
+            // The view shows the slot of the layer on its clip: it stays on the layer only (the
+            // first piece's), never on the clips too.
+            if slot_on_layer {
+                let slot = inner.slot.take();
+                if held.is_empty() {
+                    grown.slot = slot;
+                }
             }
             held.push(LayerClip { clip: inner, content });
         }
@@ -1223,6 +1232,7 @@ pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnc
         piece_layer = vec![grown.id; pieces.len()];
         made.push(grown);
     }
+    made.iter_mut().for_each(layer_keys_from_zero);
     for (id, follow) in follows {
         if follow.is_some() {
             return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of layer {} sets a follow, which goes on the layer", key.clip, key.layer) });
@@ -1233,12 +1243,16 @@ pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnc
     }
     let row = &mut tracks_mut(&mut next, place.parent)?[place.track];
     row.layers.retain(|other| other.id != key.layer);
-    for (id, delta) in shifts.into_iter().filter(|(_, delta)| *delta != 0) {
-        if let Some(other) = row.layers.iter_mut().find(|other| other.id == id) {
-            other.start = Time::from_ticks(other.start.ticks() + delta);
+    apply_shifts(row, &shifts);
+    let rippled = shifts.iter().any(|(_, delta)| *delta != 0);
+    // The full length of a layer of several clips that grows across its end from inside (not by
+    // a clip moved past it): it goes in up to its old end, then grows with the ripple.
+    let mut grows = None;
+    for mut piece in made {
+        if !single && !rippled && piece.id == key.layer && piece.start < old_end && piece.end().is_some_and(|end| end > old_end) && crossing_end(&piece, old_end) {
+            grows = Some(piece.duration);
+            piece.duration = old_end.saturating_sub(piece.start);
         }
-    }
-    for piece in made {
         insert_layer(row, piece, place.parent, place.track)?;
     }
     // Which layer each clip of the flat row ends in.
@@ -1252,23 +1266,36 @@ pub fn change_clip_flat(project: &LayerProject, key: ClipKey, change: impl FnOnc
         }
         ids
     });
-    rejoin_with(&mut next, place.parent, place.track, &ids, key.layer, track, &owners)?;
+    rejoin_with(&mut next, place.parent, place.track, &ids, key.layer, &old_order, track, &owners)?;
+    // A layer of several clips grown past its end pushes the later layers of its track and grows
+    // the groups around it (user decision 12 of 2026-12-13).
+    if let Some(full) = grows {
+        grow_layer_to(&mut next, key.layer, full)?;
+    }
     finish(next)
 }
 
 /// Puts back the transitions between layers of track `track` of `parent` that touch layer `old`
 /// (now the layers `ids`): those of the flat row `flat` joining clips of two layers, whose owners
 /// are `owners`. The other transitions of the track stay.
-fn rejoin_with(project: &mut LayerProject, parent: Option<LayerId>, track: usize, ids: &[LayerId], old: LayerId, flat: &FlatTrack, owners: &[Option<LayerId>]) -> Result<(), EditError> {
+#[allow(clippy::too_many_arguments)]
+fn rejoin_with(project: &mut LayerProject, parent: Option<LayerId>, track: usize, ids: &[LayerId], old: LayerId, old_order: &[LayerId], flat: &FlatTrack, owners: &[Option<LayerId>]) -> Result<(), EditError> {
     let row = tracks_mut(project, parent)?.get_mut(track).ok_or(EditError::TrackNotFound { parent, track })?;
     let touched: Vec<LayerId> = ids.iter().copied().chain([old]).collect();
-    // A transition touching the layer was in the flat row; drop those and add the row's back.
-    let order: Vec<LayerId> = row.layers.iter().map(|layer| layer.id).collect();
+    let right_of = |order: &[LayerId], left: LayerId| order.iter().position(|id| *id == left).and_then(|at| order.get(at + 1)).copied();
+    // A transition touching the layer before the edit was in the flat row; drop those (by the
+    // order before the edit, as the layer may have moved past its neighbours) and add the row's
+    // back.
     row.transitions.retain(|tr| {
         let left = tr.after_layer;
-        let right = order.iter().position(|id| *id == left).and_then(|at| order.get(at + 1)).copied();
-        !touched.contains(&left) && right.is_none_or(|right| !touched.contains(&right))
+        !touched.contains(&left) && right_of(old_order, left).is_none_or(|right| !touched.contains(&right))
     });
+    // A kept transition now before another layer (the layer moved in between) would join two
+    // layers it never joined.
+    let order: Vec<LayerId> = row.layers.iter().map(|layer| layer.id).collect();
+    if let Some(tr) = row.transitions.iter().find(|tr| right_of(&order, tr.after_layer) != right_of(old_order, tr.after_layer)) {
+        return Err(EditError::TransitionInTheWay { id: tr.after_layer });
+    }
     for tr in &flat.transitions {
         let (Some(Some(a)), Some(Some(b))) = (owners.get(tr.after_clip), owners.get(tr.after_clip + 1)) else { continue };
         if a == b || !(touched.contains(a) || touched.contains(b)) {
@@ -1281,6 +1308,49 @@ fn rejoin_with(project: &mut LayerProject, parent: Option<LayerId>, track: usize
     let order: Vec<LayerId> = row.layers.iter().map(|layer| layer.id).collect();
     row.transitions.sort_by_key(|tr| order.iter().position(|id| *id == tr.after_layer));
     Ok(())
+}
+
+/// Moves the layers of `row` by the shifts a flat command gave the clips standing for them.
+fn apply_shifts(row: &mut Track, shifts: &[(LayerId, i64)]) {
+    for &(id, delta) in shifts.iter().filter(|(_, delta)| *delta != 0) {
+        if let Some(other) = row.layers.iter_mut().find(|other| other.id == id) {
+            other.start = Time::from_ticks(other.start.ticks() + delta);
+        }
+    }
+}
+
+/// Whether a clip of `layer` (in its parent time) starts before `end` and ends past it: the layer
+/// grows across its old end, not by a clip moved past it.
+fn crossing_end(layer: &Layer, end: Time) -> bool {
+    layer.clips.iter().any(|held| {
+        let start = layer.start.saturating_add(held.clip.start);
+        start < end && held.clip.end().is_some_and(|clip_end| layer.start.saturating_add(clip_end) > end)
+    })
+}
+
+/// Drops the keyframes of `keys` before 0 (left before the start of a piece by a trim or a cut),
+/// keeping the value at 0 in a keyframe there, so the piece shows what it showed.
+fn keys_from_zero(keys: &mut Vec<Keyframe>) {
+    let Some(last_before) = keys.iter().rposition(|key| key.at < Time::ZERO) else { return };
+    let easing = keys[last_before].easing;
+    let value = sample_keyframes(keys, Time::ZERO);
+    keys.retain(|key| key.at >= Time::ZERO);
+    if let Some(value) = value {
+        if keys.first().is_none_or(|key| key.at != Time::ZERO) {
+            keys.insert(0, Keyframe { at: Time::ZERO, value, easing });
+        }
+    }
+}
+
+/// [`keys_from_zero`] on every keyframe of the motion and effects of `layer` and of its contents.
+fn layer_keys_from_zero(layer: &mut Layer) {
+    layer.motion.keyframes.values_mut().for_each(keys_from_zero);
+    for effect in &mut layer.effects {
+        effect.keyframes.values_mut().for_each(keys_from_zero);
+    }
+    for held in &mut layer.clips {
+        held.content.keyframes.values_mut().for_each(keys_from_zero);
+    }
 }
 
 /// `clip` of the flat view as a clip of a layer starting at `start` in it: its place (placement,
@@ -1331,9 +1401,12 @@ pub fn change_audio_clip_flat(project: &LayerProject, key: AudioClipKey, change:
         layer_origin: Default::default(),
     };
     let after = change(&temp, FlatClipKey { track: 0, clip: key.clip }).map_err(|error| EditError::AudioClip { track: key.track, error })?;
-    let Some(back) = after.tracks.into_iter().next() else {
-        return Err(EditError::ViewEdit { problem: format!("the edit of sound track {} removed the track", key.track) });
+    let Ok([back]) = <[FlatTrack; 1]>::try_from(after.tracks) else {
+        return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of sound track {} adds or removes tracks", key.clip, key.track) });
     };
+    if back.kind != TrackKind::Audio {
+        return Err(EditError::ViewEdit { problem: format!("the edit of clip {} of sound track {} makes it a {:?} track", key.clip, key.track, back.kind) });
+    }
     let mut next = project.clone();
     (next.markers, next.beats, next.motion_tracks) = (after.markers, after.beats, after.motion_tracks);
     let target = &mut next.audio_tracks[key.track];

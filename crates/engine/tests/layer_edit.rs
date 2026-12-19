@@ -656,3 +656,146 @@ fn the_place_of_a_clip_set_on_its_layer_goes_to_the_layer_motion() {
     let styled = edit::set_track_subtitle(&text, None, 0, Some(engine::SubtitleTrack { style: Some("bold".into()) })).unwrap();
     assert_eq!(layer(&styled, cue).subtitle.as_ref().and_then(|s| s.style.as_deref()), Some("bold"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Review of the clip edits run on a layer (`change_clip_flat`).
+
+/// Three layers P, L, X side by side on one track, each one clip that fills it: P 0..2 s, L 2..4 s,
+/// X 4..6 s, all of `a.mp4`.
+fn three_in_a_row() -> (LayerProject, LayerId, LayerId, LayerId) {
+    let (project, p) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("a.mp4", 0, 0, 2 * S), None).unwrap();
+    let (project, l) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("a.mp4", 2 * S, 0, 2 * S), None).unwrap();
+    let (project, x) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("a.mp4", 4 * S, 0, 2 * S), None).unwrap();
+    (project, p, l, x)
+}
+
+#[test]
+fn a_layer_moved_past_its_neighbour_takes_the_transition_before_it_away() {
+    let (mut project, p, l, x) = three_in_a_row();
+    project.tracks[0].transitions.push(LayerTransition { after_layer: p, package: "fade".into(), duration: t(S / 2), params: Default::default() });
+    let moved = edit::change_clip_flat(&project, ClipKey { layer: l, clip: 0 }, |pr, k| engine::move_clip(pr, k, k.track, t(6 * S))).expect("a move");
+    assert_eq!(moved.tracks[0].layers.iter().map(|layer| layer.id).collect::<Vec<_>>(), vec![p, x, l]);
+    assert!(moved.tracks[0].transitions.is_empty(), "the transition P->L does not become P->X: {:?}", moved.tracks[0].transitions);
+}
+
+#[test]
+fn a_clip_edit_that_removes_the_layer_still_moves_its_neighbours() {
+    let (project, _p, l, x) = three_in_a_row();
+    // A flat edit that deletes the clip and moves the clip after it 1 s later.
+    let removed = edit::change_clip_flat(&project, ClipKey { layer: l, clip: 0 }, |pr, k| {
+        let mut next = engine::delete_clip(pr, k)?;
+        let later = next.tracks[0].clips.iter_mut().find(|c| c.start == t(4 * S)).unwrap();
+        later.start = t(5 * S);
+        Ok(next)
+    })
+    .expect("a delete");
+    assert!(edit::find_layer(&removed, l).is_none());
+    assert_eq!(layer(&removed, x).start, t(5 * S), "the ripple of the edit is kept");
+}
+
+#[test]
+fn a_one_clip_layer_lengthened_inside_a_group_grows_the_group() {
+    let (project, id) = one_video();
+    let (project, group) = edit::group_layers(&project, &[id]).unwrap();
+    let longer = edit::change_clip_flat(&project, ClipKey { layer: id, clip: 0 }, |pr, k| engine::trim_end(pr, k, t(7 * S))).expect("a longer clip");
+    assert_eq!(layer(&longer, id).duration, t(6 * S));
+    assert_eq!((layer(&longer, group).start, layer(&longer, group).duration), (t(S), t(6 * S)), "the group grows to hold it");
+}
+
+#[test]
+fn a_layer_of_several_clips_grown_past_its_end_pushes_the_next_layer() {
+    // Layer 1..7 s with clips 1..5 s and 5..7 s; the next layer 8..9 s.
+    let (project, id) = one_video();
+    let project = edit::add_clip(&project, id, clip("b.mp4", 4 * S, 0, 2 * S)).unwrap();
+    let (project, next) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("c.mp4", 8 * S, 0, S), None).unwrap();
+    let longer = edit::change_clip_flat(&project, ClipKey { layer: id, clip: 1 }, |pr, k| engine::trim_end(pr, k, t(15 * S / 2))).expect("a longer clip");
+    assert_eq!(layer(&longer, id).duration, t(13 * S / 2), "the layer grows to hold its clip");
+    assert_eq!(layer(&longer, next).start, t(17 * S / 2), "the next layer moves by as much (decision 12)");
+}
+
+#[test]
+fn cutting_a_one_clip_layer_with_a_slot_keeps_the_slot_on_the_layer_only() {
+    // The clip (1..3 s) does not fill its layer (1..5 s).
+    let (project, id) = one_video();
+    let mut project = edit::trim_layer(&project, id, Edge::End, t(3 * S)).unwrap();
+    let wide = edit::walk_mut(&mut project.tracks, id).unwrap();
+    wide.duration = t(4 * S);
+    wide.slot = Some(engine::ClipSlot { index: 1, kind: engine::SlotKind::Video, label_key: None });
+    let cut = edit::change_clip_flat(&project, ClipKey { layer: id, clip: 0 }, |pr, k| engine::split_clip(pr, k, t(2 * S))).expect("a cut");
+    let after = layer(&cut, id);
+    assert_eq!(after.clips.len(), 2);
+    assert!(after.slot.is_some(), "the slot stays on the layer");
+    assert!(after.clips.iter().all(|held| held.clip.slot.is_none()), "and is not copied onto its clips");
+}
+
+#[test]
+fn the_empty_tail_of_a_layer_of_several_clips_is_no_room_for_a_clip_moved_there() {
+    // Layer 0..6 s whose clips end at 4 s; a one-clip layer at 8..9 s moved to 4.5 s.
+    let (project, wide) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("a.mp4", 0, 0, 2 * S), None).unwrap();
+    let project = edit::add_clip(&project, wide, clip("b.mp4", 2 * S, 0, 2 * S)).unwrap();
+    let mut project = project;
+    edit::walk_mut(&mut project.tracks, wide).unwrap().duration = t(6 * S);
+    let (project, small) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("c.mp4", 8 * S, 0, S), None).unwrap();
+    let moved = edit::change_clip_flat(&project, ClipKey { layer: small, clip: 0 }, |pr, k| engine::move_clip(pr, k, k.track, t(9 * S / 2))).expect("the flat move finds room");
+    assert!(layer(&moved, small).start >= t(6 * S), "the clip lands past the whole layer, not in its tail");
+}
+
+#[test]
+fn cutting_the_one_cue_of_a_subtitle_layer_keeps_both_cues_in_it() {
+    let (mut project, id) = edit::add_clip_layer(&empty(), LayerKind::Text, None, 0, engine::edit::text_clip(Time::ZERO, t(2 * S), engine::TextContent::new("a", 40.0)), None).unwrap();
+    let made = edit::walk_mut(&mut project.tracks, id).unwrap();
+    (made.kind, made.subtitle) = (LayerKind::Subtitle, Some(engine::SubtitleTrack { style: None }));
+    let cut = edit::change_clip_flat(&project, ClipKey { layer: id, clip: 0 }, |pr, k| engine::split_clip(pr, k, t(S))).expect("a cut");
+    assert_eq!(cut.tracks[0].layers.len(), 1, "no second subtitle layer");
+    assert_eq!(layer(&cut, id).clips.len(), 2);
+}
+
+#[test]
+fn a_sound_clip_edit_that_adds_a_track_is_refused() {
+    let (project, track) = edit::add_audio_track(&empty()).unwrap();
+    let project = edit::add_audio_clip(&project, track, clip("a.wav", 0, 0, S)).unwrap();
+    let result = edit::change_audio_clip_flat(&project, edit::AudioClipKey { track, clip: 0 }, |pr, _| {
+        let mut next = pr.clone();
+        next.tracks.push(next.tracks[0].clone());
+        Ok(next)
+    });
+    assert!(matches!(result, Err(EditError::ViewEdit { .. })), "{result:?}");
+}
+
+#[test]
+fn a_start_trim_leaves_no_keyframe_before_the_layer() {
+    // Layer 1..5 s, keyframes of x at 0 s (0.0) and 2 s (1.0); the start moves to 2 s.
+    let (project, id) = one_video();
+    let project = edit::set_layer_keyframe(&project, id, LayerProperty::X, t(0), 0.0, None).unwrap();
+    let project = edit::set_layer_keyframe(&project, id, LayerProperty::X, t(2 * S), 1.0, None).unwrap();
+    let trimmed = edit::change_clip_flat(&project, ClipKey { layer: id, clip: 0 }, |pr, k| engine::trim_start(pr, k, t(2 * S))).expect("a start trim");
+    let keys = &layer(&trimmed, id).motion.keyframes[&LayerProperty::X];
+    assert_eq!(keys.iter().map(|k| (k.at, k.value)).collect::<Vec<_>>(), vec![(Time::ZERO, 0.5), (t(S), 1.0)], "the key before the start becomes the value at the start");
+}
+
+/// Every flat command the timeline and the inspector run through `change_clip_flat` leaves no clip
+/// without a place (each output clip comes from a clip of the row).
+#[test]
+fn every_clip_command_run_on_a_layer_leaves_no_stray_clip() {
+    let (project, l) = one_video();
+    let (project, _next) = edit::add_clip_layer(&project, LayerKind::Video, None, 0, clip("b.mp4", 8 * S, 0, S), None).unwrap();
+    let key = ClipKey { layer: l, clip: 0 };
+    type Command = Box<dyn Fn(&engine::Project, engine::ClipKey) -> Result<engine::Project, engine::EditError>>;
+    let commands: Vec<(&str, Command)> = vec![
+        ("move", Box::new(|p, k| engine::move_clip(p, k, k.track, t(3 * S / 2)))),
+        ("trim start", Box::new(|p, k| engine::trim_start(p, k, t(2 * S)))),
+        ("trim end", Box::new(|p, k| engine::trim_end(p, k, t(6 * S)))),
+        ("split", Box::new(|p, k| engine::split_clip(p, k, t(3 * S)))),
+        ("freeze", Box::new(|p, k| engine::freeze_frame(p, k, t(3 * S), t(S / 2)))),
+        ("delete", Box::new(engine::delete_clip)),
+        ("speed", Box::new(|p, k| engine::set_speed(p, k, 2.0))),
+        ("placement", Box::new(|p, k| engine::set_placement(p, k, Some(engine::ClipPlacement { x: 0.1, y: 0.1, width: 0.5 })))),
+    ];
+    for (name, command) in commands {
+        match edit::change_clip_flat(&project, key, command) {
+            Ok(_) => {}
+            Err(EditError::ViewEdit { problem }) => panic!("{name}: {problem}"),
+            Err(error) => panic!("{name} refused: {error:?}"),
+        }
+    }
+}
