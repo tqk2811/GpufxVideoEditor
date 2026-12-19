@@ -280,7 +280,26 @@ pub fn paste_onto_layers(layers: &LayerProject, view: &Project, copied: &CopiedA
     use engine::layer_edit as edit;
     let flat_groups = AttrGroups { transform: groups.transform && copied.layer.is_none(), layer_motion: false, ..groups };
     let mut pasted = if flat_groups.is_empty() { Pasted { project: view.clone(), changed: 0, skipped: Vec::new() } } else { paste_attributes(view, copied, targets, flat_groups).map_err(layer_error)? };
-    let mut next = layers.apply_flat(view, &pasted.project)?;
+    // The flat groups go clip by clip onto the clips of each target's layer or sound track, as the
+    // flat paste on the view (which gave the counts and the refusals) did them.
+    let mut next = layers.clone();
+    if !flat_groups.is_empty() {
+        let mut seen = Vec::new();
+        for &key in targets {
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let Some(track) = view.tracks.get(key.track).filter(|track| !track.locked) else { continue };
+            let Some(clip) = track.clips.get(key.clip) else { continue };
+            let change = |project: &Project, key: ClipKey| paste_attributes(project, copied, &[key], flat_groups).map(|pasted| pasted.project);
+            next = match (track.origin.0, clip.origin.0) {
+                (_, Some((layer, clip))) => edit::change_clip_flat(&next, edit::ClipKey { layer, clip }, change)?,
+                (Some(engine::TrackRef::Audio(audio)), None) => edit::change_audio_clip_flat(&next, edit::AudioClipKey { track: audio, clip: key.clip }, change)?,
+                _ => return Err(LayerError::ViewEdit { problem: format!("{}: the clip shows no layer or sound track", target_name(key)) }),
+            };
+        }
+    }
     let Some((source, content)) = &copied.layer else {
         if groups.layer_motion {
             pasted.skipped.push("layer_motion: the clip copied is in no layer".to_owned());

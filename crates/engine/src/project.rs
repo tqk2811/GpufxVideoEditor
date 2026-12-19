@@ -1839,6 +1839,23 @@ impl Project {
         crate::layer::LayerProject::from_flat(self).map(std::borrow::Cow::Owned).map_err(|error| crate::layer_edit::EditError::Invalid(vec![error]).into())
     }
 
+    /// Whether a layer project is behind this project (a view of one), not one made in memory.
+    pub fn has_layers_behind(&self) -> bool {
+        self.layer_origin.0.is_some()
+    }
+
+    /// For a view with a layer project behind it ([`Self::layer_project`]): that layer project
+    /// changed by `change`, as its view. `None` for a project with no layers behind it (one made
+    /// in memory), which the caller then changes itself.
+    pub fn with_layers_changed(&self, change: impl FnOnce(&mut crate::layer::LayerProject)) -> Option<Result<Project, crate::EditError>> {
+        self.layer_origin.0.as_ref()?;
+        Some(self.layer_project().map(|layers| {
+            let mut layers = layers.into_owned();
+            change(&mut layers);
+            layers.view()
+        }))
+    }
+
     /// Reads the flat model itself from JSON in its own shape (tracks of clips), whatever version
     /// it names, and sets the version to [`SUPPORTED_VERSION`]. Temporary, layer model phase 1:
     /// for the tests written on the flat model; never for a file a user saved.

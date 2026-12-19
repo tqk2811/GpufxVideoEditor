@@ -922,19 +922,20 @@ impl EditorState {
         if relocated.is_empty() {
             return;
         }
-        self.rewrite_everywhere(|project| crate::project_bundle::relocate(project, relocated));
+        self.rewrite_everywhere(|layers| crate::project_bundle::relocate_layers(layers, relocated), |view| crate::project_bundle::relocate_flat(view, relocated));
         self.library.relocate(relocated);
     }
 
-    /// Writes `change` onto every undo step and the live view ([`Self::relocate_files`]).
-    fn rewrite_everywhere(&mut self, mut change: impl FnMut(&mut Project)) {
+    /// Writes `change` onto the layer project of every undo step, and `on_view` onto the view a
+    /// live edit shows ([`Self::relocate_files`]).
+    fn rewrite_everywhere(&mut self, change: impl FnMut(&mut engine::layer::LayerProject), on_view: impl FnOnce(&mut Project)) {
         let mut clean = !self.is_dirty();
-        if let Err(error) = self.history.rewrite_all(&mut change) {
+        if let Err(error) = self.history.rewrite_all(change) {
             self.refuse(&error);
             clean = false;
         }
         if let Some(live) = self.live.as_mut() {
-            change(&mut live.shown);
+            on_view(&mut live.shown);
         }
         self.revision += 1;
         self.audio_revision = self.revision;
@@ -6888,16 +6889,71 @@ lines"));
     }
 
     #[test]
+    fn pasting_effects_runs_on_the_clips_of_the_layers_and_leaves_a_dressed_layer_alone() {
+        let mut state = two_touching_clips();
+        let (id, _) = state.layer_of(key(1)).expect("a layer");
+        let group = dress_layer(&mut state, id);
+        let dressed = |state: &EditorState| (engine::layer_edit::find_layer(state.layers(), id).map(|layer| (layer.frame.clone(), layer.motion.clone(), layer.effects.clone())), engine::layer_edit::find_layer(state.layers(), group).map(|g| (g.frame.clone(), g.motion.clone())));
+        let before = dressed(&state);
+        state.select(Some(key(0)));
+        state.add_effect_package("blur");
+        let effects = state.project().tracks[0].clips[0].effects.clone();
+        assert_eq!(effects.len(), 1);
+        assert_eq!(dressed(&state), before, "adding an effect leaves the dressed layer alone");
+        state.copy_attributes();
+        let target = state.project().tracks.iter().enumerate().find_map(|(t, row)| row.clips.iter().position(|clip| clip.origin.0.map(|(layer, _)| layer) == Some(id)).map(|c| ClipKey { track: t, clip: c })).expect("the dressed clip");
+        state.select(Some(target));
+        state.paste_attributes(crate::clip_attrs::AttrGroups { effects: true, color: false, transform: false, animation: false, layer_motion: false });
+        assert_eq!(engine::layer_edit::find_layer(state.layers(), id).unwrap().clips[0].clip.effects, effects, "{:?}", state.status());
+        assert_eq!(dressed(&state), before, "the dressed layer and its group are untouched");
+    }
+
+    #[test]
+    fn relative_sources_are_written_on_the_layers_and_leave_a_dressed_layer_alone() {
+        let mut state = state_with_clip();
+        let (id, _) = state.layer_of(key(0)).expect("a layer");
+        let group = dress_layer(&mut state, id);
+        let dressed = |layers: &engine::layer::LayerProject| (engine::layer_edit::find_layer(layers, id).map(|layer| (layer.frame.clone(), layer.motion.clone(), layer.effects.clone())), engine::layer_edit::find_layer(layers, group).map(|g| (g.frame.clone(), g.motion.clone())));
+        let before = dressed(state.layers());
+        let file = Path::new("C:/media/project.json");
+        let stored = crate::project_file::with_relative_sources(state.project(), file);
+        let layers = stored.layer_project().unwrap();
+        assert_eq!(engine::layer_edit::find_layer(&layers, id).unwrap().clips[0].clip.source, "a.mp4");
+        assert_eq!(dressed(&layers), before, "the dressed layer and its group are untouched");
+        let read = crate::project_file::with_absolute_sources(stored.clone(), file);
+        let layers = read.layer_project().unwrap();
+        assert!(engine::layer_edit::find_layer(&layers, id).unwrap().clips[0].clip.source.ends_with("a.mp4"));
+        assert_eq!(dressed(&layers), before);
+    }
+
+    #[test]
+    fn relocating_files_rewrites_the_layers_and_leaves_a_dressed_layer_alone() {
+        let mut state = state_with_clip();
+        let (id, _) = state.layer_of(key(0)).expect("a layer");
+        let group = dress_layer(&mut state, id);
+        let dressed = |state: &EditorState| (engine::layer_edit::find_layer(state.layers(), id).map(|layer| (layer.frame.clone(), layer.motion.clone(), layer.effects.clone())), engine::layer_edit::find_layer(state.layers(), group).map(|g| (g.frame.clone(), g.motion.clone())));
+        let before = dressed(&state);
+        state.add_clip_from_file(0, Path::new("C:/media/a.mp4"));
+        let moved = std::collections::BTreeMap::from([("C:/media/a.mp4".to_owned(), "D:/media/a.mp4".to_owned())]);
+        state.relocate_files(&moved);
+        let mut sources = Vec::new();
+        let mut layers = state.layers().clone();
+        layers.for_each_clip_mut(|clip| sources.push(clip.source.clone()));
+        assert!(!sources.is_empty() && sources.iter().all(|source| source == "D:/media/a.mp4"), "{sources:?}");
+        assert_eq!(dressed(&state), before, "the dressed layer and its group are untouched");
+        state.undo();
+        let mut sources = Vec::new();
+        state.layers().clone().for_each_clip_mut(|clip| sources.push(clip.source.clone()));
+        assert!(sources.iter().all(|source| source == "D:/media/a.mp4"), "the undo steps are rewritten too: {sources:?}");
+    }
+
+    #[test]
     fn a_failed_relocation_leaves_a_clean_project_unsaved() {
         let mut state = state_with_clip();
         state.mark_saved(PathBuf::from("p.json"));
         assert!(!state.is_dirty());
         // A clip with no length is refused when written onto the layers.
-        state.rewrite_everywhere(|project| {
-            if let Some(clip) = project.tracks.first_mut().and_then(|track| track.clips.first_mut()) {
-                clip.duration = Time::ZERO;
-            }
-        });
+        state.rewrite_everywhere(|layers| layers.for_each_clip_mut(|clip| clip.duration = Time::ZERO), |_| {});
         assert!(matches!(state.status(), Status::Refused(_)), "{:?}", state.status());
         assert!(state.is_dirty(), "the project and its file differ now");
         let moved = std::collections::BTreeMap::from([("C:/media/a.mp4".to_owned(), "D:/media/a.mp4".to_owned())]);

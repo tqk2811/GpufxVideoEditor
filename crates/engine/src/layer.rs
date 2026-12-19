@@ -925,6 +925,23 @@ fn content_problem(content: &ClipContent) -> Option<(&'static str, String)> {
 }
 
 impl LayerProject {
+    /// Calls `visit` on every clip of the project: the clips of every layer at any depth, then
+    /// those of the sound tracks.
+    pub fn for_each_clip_mut(&mut self, mut visit: impl FnMut(&mut Clip)) {
+        fn walk(tracks: &mut [Track], visit: &mut dyn FnMut(&mut Clip)) {
+            for layer in tracks.iter_mut().flat_map(|track| &mut track.layers) {
+                for held in &mut layer.clips {
+                    visit(&mut held.clip);
+                }
+                walk(&mut layer.tracks, visit);
+            }
+        }
+        walk(&mut self.tracks, &mut visit);
+        for clip in self.audio_tracks.iter_mut().flat_map(|track| &mut track.clips) {
+            visit(clip);
+        }
+    }
+
     /// Reads a project file. Refuses a file of another version than [`SUPPORTED_VERSION`] (version
     /// 1, the track/clip format, has no conversion) and a project [`validate_layers`] finds
     /// problems in.

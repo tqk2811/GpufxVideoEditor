@@ -134,10 +134,62 @@ pub fn label_key(index: u32) -> String {
 
 /// `project` with the marked choices made slots: a picture slot loses its media (the frame of its
 /// layer is the box the media given later fills, [`crate::template_apply::apply`]); an audio slot
-/// keeps its media; a text slot its words. The slot of a picture or text choice goes on its layer
-/// (through the flat view, [`Project::layer_project`]). The template's own id is dropped: the
-/// project made from it gets the id of the new template when it is opened.
+/// keeps its media; a text slot its words. The slot of a picture or text choice goes on its layer,
+/// that of a sound clip on the clip, straight on the layer project behind `project`
+/// ([`Project::layer_project`]). The template's own id is dropped: the project made from it gets
+/// the id of the new template when it is opened.
 pub fn template_project(project: &Project, choices: &[SlotChoice]) -> Result<Project, String> {
+    let made = if project.has_layers_behind() { slots_on_layers(project, choices)? } else { slots_on_flat(project, choices)? };
+    let bytes = made.to_json().map_err(|e| format!("the template cannot be written: {e}"))?.into_bytes();
+    crate::template_install::check_project(&bytes).map_err(|problem| format!("{problem:?}"))?;
+    Ok(made)
+}
+
+/// The slots of [`template_project`] on the layer project behind `project`.
+fn slots_on_layers(project: &Project, choices: &[SlotChoice]) -> Result<Project, String> {
+    let mut layers = project.layer_project().map_err(|e| format!("the layers of the project: {e}"))?.into_owned();
+    layers.template = None;
+    for choice in choices {
+        let slot = if choice.marked {
+            if !(1..=engine::MAX_SLOT_INDEX).contains(&choice.index) {
+                return Err(format!("slot number {} is not from 1 to {}", choice.index, engine::MAX_SLOT_INDEX));
+            }
+            let label = choice.label.trim();
+            Some(ClipSlot { index: choice.index, kind: choice.kind, label_key: (!label.is_empty()).then(|| label_key(choice.index)) })
+        } else {
+            None
+        };
+        let empties = slot.as_ref().is_some_and(|slot| matches!(slot.kind, SlotKind::Video | SlotKind::Image | SlotKind::Media));
+        let empty = |clip: &mut engine::Clip| {
+            if empties {
+                clip.source.clear();
+                clip.source_in = Time::ZERO;
+            }
+        };
+        let picture = project.tracks.get(choice.key.track).and_then(|track| track.clips.get(choice.key.clip)).filter(|_| choice.layer.is_none()).and_then(|clip| clip.origin.0).map(|(id, _)| id);
+        match choice.layer.or(picture) {
+            Some(id) => {
+                let layer = engine::layer_edit::walk_mut(&mut layers.tracks, id).ok_or_else(|| format!("no layer {id} for the clip {:?}", choice.key))?;
+                layer.clips.iter_mut().for_each(|held| empty(&mut held.clip));
+                layer.slot = slot;
+            }
+            None => {
+                let audio = match project.tracks.get(choice.key.track).and_then(|track| track.origin.0) {
+                    Some(engine::TrackRef::Audio(audio)) => audio,
+                    _ => return Err(format!("no sound clip {:?}", choice.key)),
+                };
+                let clip = layers.audio_tracks.get_mut(audio).and_then(|track| track.clips.get_mut(choice.key.clip)).ok_or_else(|| format!("no clip {:?}", choice.key))?;
+                empty(clip);
+                clip.slot = slot;
+            }
+        }
+    }
+    Ok(layers.view())
+}
+
+/// The slots of [`template_project`] on a project made in memory, with no layers behind it (as the
+/// flat model has them; goes with `LayerProject::from_flat`).
+fn slots_on_flat(project: &Project, choices: &[SlotChoice]) -> Result<Project, String> {
     let mut made = project.clone();
     made.template = None;
     for choice in choices {
@@ -157,8 +209,6 @@ pub fn template_project(project: &Project, choices: &[SlotChoice]) -> Result<Pro
         }
         clip.slot = Some(slot);
     }
-    let bytes = made.to_json().map_err(|e| format!("the template cannot be written: {e}"))?.into_bytes();
-    crate::template_install::check_project(&bytes).map_err(|problem| format!("{problem:?}"))?;
     Ok(made)
 }
 

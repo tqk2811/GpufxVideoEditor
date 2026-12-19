@@ -79,19 +79,6 @@ impl DocHistory {
         Ok(&self.view)
     }
 
-    /// [`Self::apply`], then `then` on the layer project the flat edit made, recorded as one step
-    /// (the frame of a new subtitle layer, which the flat view has no place for).
-    pub fn apply_then(&mut self, command: impl FnOnce(&Project) -> Result<Project, EditError>, then: impl FnOnce(&LayerProject) -> Result<LayerProject, engine::layer_edit::EditError>) -> Result<&Project, EditError> {
-        let after = command(&self.view)?;
-        if after == self.view {
-            return Ok(&self.view);
-        }
-        let next = self.current.apply_flat(&self.view, &after)?;
-        let next = then(&next)?;
-        self.push(next);
-        Ok(&self.view)
-    }
-
     /// Runs `command`, an edit of the layer project, and records the result as one step.
     pub fn apply_layers(&mut self, command: impl FnOnce(&LayerProject) -> Result<LayerProject, engine::layer_edit::EditError>) -> Result<&Project, EditError> {
         let next = command(&self.current)?;
@@ -123,21 +110,20 @@ impl DocHistory {
         self.redo.clear();
     }
 
-    /// Applies `change` to the view of the current project and of every undo and redo step alike,
-    /// as no step of its own: for a change that must hold whatever is undone, such as files that
-    /// moved. A step the change cannot be written onto is left as it was, and the first such
-    /// refusal is returned (the others are still rewritten).
-    pub fn rewrite_all(&mut self, mut change: impl FnMut(&mut Project)) -> Result<(), EditError> {
+    /// Applies `change` to the layer project of the current step and of every undo and redo step
+    /// alike, as no step of its own: for a change that must hold whatever is undone, such as files
+    /// that moved. A step that would not validate after the change is left as it was, and the
+    /// first such refusal is returned (the others are still rewritten).
+    pub fn rewrite_all(&mut self, mut change: impl FnMut(&mut LayerProject)) -> Result<(), EditError> {
         let mut refused = None;
         let mut rewrite = |layers: &mut LayerProject| {
-            let before = layers.view();
-            let mut after = before.clone();
+            let mut after = layers.clone();
             change(&mut after);
-            match layers.apply_flat(&before, &after) {
-                Ok(next) => *layers = next,
-                Err(error) => {
-                    refused.get_or_insert(error);
-                }
+            let errors = engine::layer::validate_layers(&after);
+            if errors.is_empty() {
+                *layers = after;
+            } else {
+                refused.get_or_insert(engine::layer_edit::EditError::Invalid(errors));
             }
         };
         rewrite(&mut self.current);
@@ -306,7 +292,7 @@ mod tests {
     fn a_rewrite_the_layers_cannot_take_is_reported() {
         let (layers, ..) = grouped();
         let mut history = DocHistory::from_layers(layers.clone(), 10);
-        assert!(history.rewrite_all(drop_group_track).is_err(), "the refusal is reported");
+        assert!(history.rewrite_all(|layers| layers.for_each_clip_mut(|clip| clip.duration = engine::Time::ZERO)).is_err(), "the refusal is reported");
         assert_eq!(history.layers(), &layers, "the step is left as it was");
     }
 

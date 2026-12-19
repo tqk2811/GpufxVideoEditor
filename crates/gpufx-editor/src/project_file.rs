@@ -116,63 +116,86 @@ pub(crate) fn texture_files(clip: &mut engine::Clip) -> Vec<&mut String> {
 /// no path, and is kept as it is both ways, so a project holds no absolute path to a pack.
 pub fn with_relative_sources(project: &Project, file: &Path) -> Project {
     let folder = file.parent().unwrap_or_else(|| Path::new("."));
-    let mut stored = project.clone();
-    for clip in stored.all_clips_mut() {
-        if let Some(engine::FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
-            if let Some(relative) = relative_under(folder, Path::new(path.as_str())) {
-                *path = relative;
-            }
-        }
-        for path in texture_files(clip) {
-            if let Some(relative) = relative_under(folder, Path::new(path.as_str())) {
-                *path = relative;
-            }
-        }
-        if is_asset_source(&clip.source) || !clip.names_file() {
-            continue;
-        }
-        if let Some(relative) = relative_under(folder, Path::new(&clip.source)) {
-            clip.source = relative;
-        }
-    }
-    for motion in &mut stored.motion_tracks {
-        if !is_asset_source(&motion.media_path) {
-            if let Some(relative) = relative_under(folder, Path::new(&motion.media_path)) {
-                motion.media_path = relative;
-            }
-        }
-    }
-    stored
+    with_paths_mapped(project, |clip| relative_clip(clip, folder), |motion| relative_motion(motion, folder))
 }
 
 /// `project`, read from `file`, with every source absolute.
-pub fn with_absolute_sources(mut project: Project, file: &Path) -> Project {
+pub fn with_absolute_sources(project: Project, file: &Path) -> Project {
     let folder = file.parent().unwrap_or_else(|| Path::new("."));
-    for clip in project.all_clips_mut() {
-        if let Some(engine::FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
-            if Path::new(path.as_str()).is_relative() {
-                let joined = folder.join(path.as_str());
-                *path = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
-            }
-        }
-        for path in texture_files(clip) {
-            if Path::new(path.as_str()).is_relative() && !gpufx_text::is_network_or_device_path(path) {
-                let joined = folder.join(path.as_str());
-                *path = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
-            }
-        }
-        if !is_asset_source(&clip.source) && clip.names_file() && is_relative_source(&clip.source) {
-            let joined = folder.join(&clip.source);
-            clip.source = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
+    with_paths_mapped(&project, |clip| absolute_clip(clip, folder), |motion| absolute_motion(motion, folder))
+}
+
+/// `project` with `on_clip` run on every clip and `on_motion` on every motion track: on the layer
+/// project behind it when it has one, so nothing the flat view leaves out is lost
+/// ([`Project::with_layers_changed`]), else on the flat project itself. A view whose layers cannot
+/// be had is changed as a flat project; saving it reports why.
+fn with_paths_mapped(project: &Project, mut on_clip: impl FnMut(&mut engine::Clip), mut on_motion: impl FnMut(&mut engine::MotionTrack)) -> Project {
+    let on_layers = |layers: &mut engine::layer::LayerProject| {
+        layers.for_each_clip_mut(&mut on_clip);
+        layers.motion_tracks.iter_mut().for_each(&mut on_motion);
+    };
+    if let Some(Ok(view)) = project.with_layers_changed(on_layers) {
+        return view;
+    }
+    let mut flat = project.clone();
+    flat.all_clips_mut().for_each(&mut on_clip);
+    flat.motion_tracks.iter_mut().for_each(&mut on_motion);
+    flat
+}
+
+fn relative_clip(clip: &mut engine::Clip, folder: &Path) {
+    if let Some(engine::FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
+        if let Some(relative) = relative_under(folder, Path::new(path.as_str())) {
+            *path = relative;
         }
     }
-    for motion in &mut project.motion_tracks {
-        if !is_asset_source(&motion.media_path) && !motion.media_path.is_empty() && is_relative_source(&motion.media_path) {
-            let joined = folder.join(&motion.media_path);
-            motion.media_path = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
+    for path in texture_files(clip) {
+        if let Some(relative) = relative_under(folder, Path::new(path.as_str())) {
+            *path = relative;
         }
     }
-    project
+    if is_asset_source(&clip.source) || !clip.names_file() {
+        return;
+    }
+    if let Some(relative) = relative_under(folder, Path::new(&clip.source)) {
+        clip.source = relative;
+    }
+}
+
+fn relative_motion(motion: &mut engine::MotionTrack, folder: &Path) {
+    if !is_asset_source(&motion.media_path) {
+        if let Some(relative) = relative_under(folder, Path::new(&motion.media_path)) {
+            motion.media_path = relative;
+        }
+    }
+}
+
+fn absolute_clip(clip: &mut engine::Clip, folder: &Path) {
+    if let Some(engine::FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
+        if Path::new(path.as_str()).is_relative() {
+            let joined = folder.join(path.as_str());
+            *path = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
+        }
+    }
+    for path in texture_files(clip) {
+        if Path::new(path.as_str()).is_relative() && !gpufx_text::is_network_or_device_path(path) {
+            let joined = folder.join(path.as_str());
+            *path = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
+        }
+    }
+    // An empty source names no file (a template slot with no media: on a layer the slot is the
+    // layer's, so the clip does not know it is one).
+    if !clip.source.is_empty() && !is_asset_source(&clip.source) && clip.names_file() && is_relative_source(&clip.source) {
+        let joined = folder.join(&clip.source);
+        clip.source = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
+    }
+}
+
+fn absolute_motion(motion: &mut engine::MotionTrack, folder: &Path) {
+    if !is_asset_source(&motion.media_path) && !motion.media_path.is_empty() && is_relative_source(&motion.media_path) {
+        let joined = folder.join(&motion.media_path);
+        motion.media_path = std::path::absolute(&joined).unwrap_or(joined).to_string_lossy().into_owned();
+    }
 }
 
 /// Writes `project` to `file` through a temporary file, so a failure leaves any earlier save intact.

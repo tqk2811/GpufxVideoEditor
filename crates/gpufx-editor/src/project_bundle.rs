@@ -21,6 +21,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
 use d3d12_backend::{is_asset_source, ProjectPaths};
+use engine::layer::LayerProject;
 use engine::{FontRef, Project};
 
 use crate::package_manager::{backup_folder, next_unique};
@@ -47,17 +48,32 @@ pub fn media_subfolder(path: &Path) -> &'static str {
 /// a text or a censor clip names no file and is left out.
 fn for_each_path(project: &mut Project, mut visit: impl FnMut(&mut String)) {
     for clip in project.all_clips_mut() {
-        if let Some(FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
-            visit(path);
-        }
-        for path in texture_files(clip) {
-            visit(path);
-        }
-        if !is_asset_source(&clip.source) && clip.names_file() {
-            visit(&mut clip.source);
-        }
+        clip_paths(clip, &mut visit);
     }
-    for motion in &mut project.motion_tracks {
+    motion_paths(&mut project.motion_tracks, &mut visit);
+}
+
+/// [`for_each_path`] on a layer project: the same paths of every clip at any depth and of the
+/// motion tracks.
+fn for_each_layer_path(project: &mut LayerProject, mut visit: impl FnMut(&mut String)) {
+    project.for_each_clip_mut(|clip| clip_paths(clip, &mut visit));
+    motion_paths(&mut project.motion_tracks, &mut visit);
+}
+
+fn clip_paths(clip: &mut engine::Clip, visit: &mut impl FnMut(&mut String)) {
+    if let Some(FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
+        visit(path);
+    }
+    for path in texture_files(clip) {
+        visit(path);
+    }
+    if !is_asset_source(&clip.source) && clip.names_file() {
+        visit(&mut clip.source);
+    }
+}
+
+fn motion_paths(tracks: &mut [engine::MotionTrack], visit: &mut impl FnMut(&mut String)) {
+    for motion in tracks {
         if !is_asset_source(&motion.media_path) {
             visit(&mut motion.media_path);
         }
@@ -315,7 +331,34 @@ fn copy_stoppable(from: &Path, to: &Path, cancel: &AtomicBool) -> std::io::Resul
 }
 
 /// Points every path of `project` found in `relocated` at its new place.
+pub fn relocate_layers(project: &mut LayerProject, relocated: &BTreeMap<String, String>) {
+    if relocated.is_empty() {
+        return;
+    }
+    for_each_layer_path(project, |path| {
+        if let Some((_, to)) = relocated.iter().find(|(from, _)| same_source(from, path)) {
+            *path = to.clone();
+        }
+    });
+}
+
+/// [`relocate_layers`] on a view: on the layer project behind it when it has one
+/// ([`Project::with_layers_changed`]), else (a project made in memory, or a view whose layers cannot
+/// be had, which saving reports) on the flat project itself.
 pub fn relocate(project: &mut Project, relocated: &BTreeMap<String, String>) {
+    if relocated.is_empty() {
+        return;
+    }
+    if let Some(Ok(view)) = project.with_layers_changed(|layers| relocate_layers(layers, relocated)) {
+        *project = view;
+        return;
+    }
+    relocate_flat(project, relocated);
+}
+
+/// [`relocate`] on the flat project itself, leaving the layers behind it: for a view shown during a
+/// live edit, whose layers are rewritten in the undo history.
+pub fn relocate_flat(project: &mut Project, relocated: &BTreeMap<String, String>) {
     if relocated.is_empty() {
         return;
     }

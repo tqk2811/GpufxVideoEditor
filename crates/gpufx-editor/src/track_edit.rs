@@ -262,7 +262,7 @@ impl EditorState {
     /// release makes it one undo step.
     pub fn live_track_sample(&mut self, id: u32, sample: TrackSample) {
         let sample = TrackSample { confidence: 1.0, manual: true, ..sample };
-        self.live_edit(|project| engine::set_track_sample(project, id, sample));
+        self.live_layers(|layers| engine::layer_edit::change_extras_flat(layers, |project| engine::set_track_sample(project, id, sample)));
     }
 
     /// Makes motion track `id` a planar (four corner) track, or a track of boxes again, for clip
