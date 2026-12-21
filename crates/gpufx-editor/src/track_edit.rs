@@ -19,6 +19,9 @@ pub struct TrackRunAsk {
     pub direction: Direction,
     /// At most this many frames (1 for "Track 1 frame").
     pub limit: Option<usize>,
+    /// The tracker, when not the one chosen in the inspector: the camera analysis of the
+    /// stabilization.
+    pub mode: Option<crate::tracking::TrackMode>,
 }
 
 /// A box below this size, in parts of the picture, is a click rather than a box.
@@ -301,7 +304,7 @@ impl EditorState {
     pub fn ask_track_run(&mut self, key: ClipKey, id: u32, direction: Direction, limit: Option<usize>) {
         let tolerance = self.sample_tolerance(key);
         let from = self.clip_frame_now(key).and_then(|(_, at)| self.project().motion_track(id).and_then(|track| sample_near(track, at, tolerance))).map(|sample| sample.source_time);
-        self.ui.track_run_request = Some(TrackRunAsk { track_id: id, from, direction, limit });
+        self.ui.track_run_request = Some(TrackRunAsk { track_id: id, from, direction, limit, mode: None });
     }
 
     /// Whether a run of motion track `id` for clip `key` would start from a sample with four
@@ -316,7 +319,7 @@ impl EditorState {
 
     /// Starts the run `ask` reading `decode_path`; a refusal goes to the status line.
     pub fn run_track_ask(&mut self, decode_path: std::path::PathBuf, ask: TrackRunAsk) {
-        let started = self.track_request(ask.track_id, ask.from, ask.direction, true, self.ui.track_mode).and_then(|request| self.start_track_request(decode_path, crate::tracking::RunRequest { limit: ask.limit, ..request }));
+        let started = self.track_request(ask.track_id, ask.from, ask.direction, true, ask.mode.unwrap_or(self.ui.track_mode)).and_then(|request| self.start_track_request(decode_path, crate::tracking::RunRequest { limit: ask.limit, ..request }));
         if let Err(message) = started {
             self.report_error(Message::TrackingFailed(message));
         }
@@ -943,7 +946,7 @@ mod tests {
         let key = ClipKey { track: 0, clip: 0 };
         state.set_playhead(Time::from_ticks(2 * SECOND));
         state.ask_track_run(key, 1, Direction::Forward, Some(1));
-        assert_eq!(state.ui.track_run_request, Some(TrackRunAsk { track_id: 1, from: Some(Time::from_ticks(2 * SECOND)), direction: Direction::Forward, limit: Some(1) }));
+        assert_eq!(state.ui.track_run_request, Some(TrackRunAsk { track_id: 1, from: Some(Time::from_ticks(2 * SECOND)), direction: Direction::Forward, limit: Some(1), mode: None }));
         state.set_playhead(Time::from_ticks(SECOND));
         state.ask_track_run(key, 1, Direction::Backward, None);
         assert_eq!(state.ui.track_run_request.unwrap().from, None, "no sample there: the default one");

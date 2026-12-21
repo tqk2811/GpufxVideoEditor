@@ -998,6 +998,49 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let id = layer_key(state, clip)?.layer;
             state.apply_agent_layers(|layers| engine::layer_edit::set_layer_lock(layers, id, None)).map_err(refused)?
         }
+        AgentEdit::ClipSetStabilize { clip, remove, smooth, tripod, zoom, auto_zoom } => {
+            let key: ClipKey = clip.into();
+            if remove {
+                state.apply_agent_clip(key, |project, key| engine::set_stabilize(project, key, None)).map_err(refused)?;
+            } else {
+                for (name, value, range) in [("smooth", smooth, 0.0..=engine::MAX_STABILIZE_SMOOTH), ("zoom", zoom, 1.0..=engine::MAX_STABILIZE_ZOOM)] {
+                    if let Some(value) = value.filter(|value| !range.contains(value)) {
+                        return Err(AgentError::new("out_of_range", format!("stabilize {name} {value} is outside {} to {}", range.start(), range.end())));
+                    }
+                }
+                if let Some(error) = state.locked_row(key) {
+                    return Err(AgentError::from_edit(&error));
+                }
+                let shown = current_clip(state.project(), clip).map_err(|error| AgentError::from_edit(&error))?.clone();
+                if shown.is_still() {
+                    return Err(AgentError::new("invalid_params", "only a video clip can be stabilized"));
+                }
+                let id = match state.camera_track_for(key) {
+                    Some(id) => id,
+                    None => {
+                        let id = state.project().next_motion_track_id();
+                        let track = engine::MotionTrack { id, media_path: shown.source.clone(), aspect: state.clip_aspect(&shown), samples: vec![crate::stabilize_edit::camera_start()] };
+                        state.apply_agent_extras(|project| engine::set_motion_track(project, track)).map_err(refused)?;
+                        id
+                    }
+                };
+                state
+                    .apply_agent_clip(key, |project, key| {
+                        let current = clip_in(project, key)?.stabilize.unwrap_or(engine::ClipStabilize::new(id));
+                        let settings = engine::ClipStabilize {
+                            track_id: id,
+                            smooth: smooth.unwrap_or(current.smooth),
+                            tripod: tripod.unwrap_or(current.tripod),
+                            zoom: zoom.unwrap_or(current.zoom),
+                            auto_zoom: auto_zoom.unwrap_or(if zoom.is_some() { false } else { current.auto_zoom }),
+                        };
+                        engine::set_stabilize(project, key, Some(settings))
+                    })
+                    .map_err(refused)?;
+                result.insert("track_id".to_owned(), Value::from(id));
+                result.insert("analysed".to_owned(), Value::from(state.camera_analysed(id)));
+            }
+        }
         AgentEdit::TrackSetSample { track_id, clip, sample } => {
             let id = match (track_id, clip) {
                 (Some(id), _) => {
@@ -1403,7 +1446,7 @@ fn track_run<H: AgentHost>(host: &mut H, expected: u64, track_id: u32, from: Opt
     writable(host, expected)?;
     let mode = match mode.as_deref() {
         None => crate::tracking::TrackMode::Fast,
-        Some(code) => crate::tracking::TrackMode::from_code(code).ok_or_else(|| AgentError::new("invalid_params", format!("mode {code}: fast or robust")))?,
+        Some(code) => crate::tracking::TrackMode::from_code(code).ok_or_else(|| AgentError::new("invalid_params", format!("mode {code}: fast, robust or camera")))?,
     };
     let both = direction.as_deref() == Some("both");
     let direction = match direction.as_deref() {

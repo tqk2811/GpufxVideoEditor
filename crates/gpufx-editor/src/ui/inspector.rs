@@ -442,9 +442,89 @@ fn picture_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: 
         ui.separator();
         ui.add_enabled_ui(editable, |ui| super::tracking_inspector::follow_rows(ui, state, key, clip));
     }
+    if tracked_video && clip.lock.is_none() {
+        ui.separator();
+        ui.add_enabled_ui(editable, |ui| stabilize_rows(ui, state, key, clip));
+    }
     if clip.text.is_none() && clip.censor.is_none() {
         ui.separator();
         ui.add_enabled_ui(editable, |ui| matte_rows(ui, state, &clip.matte));
+    }
+}
+
+/// The video stabilization of the clip: on or off, the analysis of the camera motion of its file
+/// (with its progress), the smoothing, the tripod, and the zoom that hides the edges.
+fn stabilize_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip: &engine::Clip) {
+    let language = state.language();
+    ui.colored_label(theme::text_dim(), language.t(Message::FieldStabilize));
+    let mut on = clip.stabilize.is_some();
+    if ui.checkbox(&mut on, language.t(Message::StabilizeOn)).on_hover_text(language.t(Message::StabilizeHint)).changed() {
+        if on {
+            state.enable_stabilize(key);
+        } else {
+            state.set_stabilize(key, None);
+        }
+    }
+    let Some(settings) = clip.stabilize else { return };
+    match state.track_progress(settings.track_id) {
+        Some(progress) => {
+            ui.horizontal(|ui| {
+                let text = language.t(Message::TrackRunning((progress * 100.0).round() as u32));
+                ui.add(egui::ProgressBar::new(progress).desired_width((ui.available_width() - 70.0).max(40.0)).text(text));
+                if ui.button(language.t(Message::TrackStop)).clicked() {
+                    state.stop_track_run(settings.track_id);
+                }
+            });
+        }
+        None => {
+            let analysed = state.camera_analysed(settings.track_id);
+            if !analysed {
+                ui.colored_label(theme::refused(), language.t(Message::StabilizeNotAnalysed));
+            }
+            let label = if analysed { Message::StabilizeAnalyseAgain } else { Message::StabilizeAnalyse };
+            if ui.button(language.t(label)).clicked() {
+                state.analyze_stabilize(key);
+            }
+        }
+    }
+    let mut next = settings;
+    let mut tripod = settings.tripod;
+    if ui.checkbox(&mut tripod, language.t(Message::StabilizeTripod)).on_hover_text(language.t(Message::StabilizeTripodHint)).changed() {
+        state.set_stabilize(key, Some(engine::ClipStabilize { tripod, ..settings }));
+    }
+    if !settings.tripod {
+        ui.colored_label(theme::text_dim(), language.t(Message::StabilizeSmooth)).on_hover_text(language.t(Message::StabilizeSmoothHint));
+        let changed = ui
+            .horizontal(|ui| {
+                let range = 0.0..=engine::MAX_STABILIZE_SMOOTH;
+                ui.spacing_mut().slider_width = (ui.available_width() - 66.0).max(40.0);
+                let mut changed = numeric::add_slider(ui, slider(&mut next.smooth, range.clone())).changed();
+                changed |= drag_field(ui, &mut next.smooth, range, 0.05, 2, " s", None).1;
+                changed
+            })
+            .inner;
+        if changed {
+            state.live_stabilize(key, next);
+        }
+    }
+    let mut auto_zoom = settings.auto_zoom;
+    if ui.checkbox(&mut auto_zoom, language.t(Message::StabilizeAutoZoom)).on_hover_text(language.t(Message::StabilizeAutoZoomHint)).changed() {
+        state.set_stabilize(key, Some(engine::ClipStabilize { auto_zoom, ..settings }));
+    }
+    ui.colored_label(theme::text_dim(), language.t(Message::StabilizeZoom));
+    let mut zoom = settings.zoom;
+    let changed = ui
+        .horizontal(|ui| {
+            let range = 1.0..=engine::MAX_STABILIZE_ZOOM;
+            ui.spacing_mut().slider_width = (ui.available_width() - 66.0).max(40.0);
+            let mut changed = numeric::add_slider(ui, slider(&mut zoom, range.clone())).changed();
+            changed |= drag_field(ui, &mut zoom, range, 0.005, 3, "", None).1;
+            changed
+        })
+        .inner;
+    // A zoom set by hand stops the automatic one.
+    if changed {
+        state.live_stabilize(key, engine::ClipStabilize { zoom, auto_zoom: false, ..settings });
     }
 }
 

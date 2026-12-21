@@ -22,6 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use d3d12_backend::{probe_media, probe_video_format, FrameSampler};
+use engine::tracker::camera::{CameraOptions, CameraTracker};
 use engine::tracker::{quad_pixels, template, track_frames, GrayImage, PlanarTracker, Pyramid, RunEnd, StepTracker, TrackBox, TrackStep, Tracker, TrackerOptions};
 use engine::{MotionTrack, Time, TrackSample, TICKS_PER_SECOND};
 
@@ -45,6 +46,9 @@ pub enum TrackMode {
     Fast,
     /// NanoTrack on the GPU; needs its model ([`crate::tracking_models`]).
     Robust,
+    /// The camera motion of the whole frame, for video stabilization
+    /// ([`engine::tracker::camera::CameraTracker`]); the start sample is the whole picture.
+    Camera,
 }
 
 impl TrackMode {
@@ -52,11 +56,12 @@ impl TrackMode {
         match self {
             TrackMode::Fast => "fast",
             TrackMode::Robust => "robust",
+            TrackMode::Camera => "camera",
         }
     }
 
     pub fn from_code(code: &str) -> Option<Self> {
-        [TrackMode::Fast, TrackMode::Robust].into_iter().find(|mode| mode.code() == code)
+        [TrackMode::Fast, TrackMode::Robust, TrackMode::Camera].into_iter().find(|mode| mode.code() == code)
     }
 }
 
@@ -199,9 +204,9 @@ impl RunRequest {
     /// with `package_roots`). A start with four corners always runs [`TrackMode::Fast`] (the planar
     /// tracker): the robust one finds upright boxes and would drop the perspective.
     pub fn with_mode(self, mode: TrackMode, package_roots: &[PathBuf]) -> Result<Self, String> {
-        let mode = if self.start.quad.is_some() { TrackMode::Fast } else { mode };
+        let mode = if self.start.quad.is_some() && mode != TrackMode::Camera { TrackMode::Fast } else { mode };
         let model = match mode {
-            TrackMode::Fast => None,
+            TrackMode::Fast | TrackMode::Camera => None,
             TrackMode::Robust => Some(crate::tracking_models::installed(crate::tracking_models::TrackingModel::NanoTrack, package_roots).ok_or_else(|| {
                 "the robust tracker needs the NanoTrack model: download it or import its zip in the Tracking section of the inspector".to_owned()
             })?),
@@ -436,6 +441,7 @@ fn run(request: &RunRequest, source: &mut dyn FrameSource, shared: &Shared) -> R
     let (width, height) = (first.gray.width, first.gray.height);
     let area = TrackBox::from_sample(&request.start, width, height);
     let mut tracker = match (request.mode, &request.model) {
+        (TrackMode::Camera, _) => RunTracker::Camera(Box::new(CameraTracker::new(first.gray, CameraOptions::default()))),
         // A start with four corners is followed in perspective; only the classical tracker does
         // that (the robust one finds upright boxes, so it follows the box of the corners).
         (TrackMode::Fast, _) if request.start.quad.is_some() => {
@@ -474,6 +480,7 @@ enum RunTracker {
     Fast(Box<Tracker>),
     Planar(Box<PlanarTracker>),
     Robust(Box<RobustTracker>),
+    Camera(Box<CameraTracker>),
 }
 
 impl StepTracker<TrackFrame> for RunTracker {
@@ -482,6 +489,7 @@ impl StepTracker<TrackFrame> for RunTracker {
             RunTracker::Fast(tracker) => tracker.step(frame.gray),
             RunTracker::Planar(tracker) => tracker.step(frame.gray),
             RunTracker::Robust(tracker) => tracker.step(frame),
+            RunTracker::Camera(tracker) => tracker.step(frame.gray),
         }
     }
 }

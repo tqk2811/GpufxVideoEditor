@@ -489,6 +489,10 @@ pub enum AgentEdit {
     ClipLockSet { clip: ClipRef, track_id: u32, at: Option<Time>, lock_scale: bool, lock_rotation: bool, zoom: Option<f64>, smooth: f64, perspective: bool },
     /// Ends the lock of `clip`.
     ClipLockClear { clip: ClipRef },
+    /// Stabilizes video clip `clip` on the camera track of its file (made, with its start sample,
+    /// when the file has none), or ends it with `remove`. What is absent keeps the clip's value; a
+    /// `zoom` turns the automatic zoom off unless `auto_zoom` says otherwise. Answers the track id.
+    ClipSetStabilize { clip: ClipRef, remove: bool, smooth: Option<f64>, tripod: Option<bool>, zoom: Option<f64>, auto_zoom: Option<bool> },
     /// Adds or replaces a sample of motion track `track_id`, or starts a new track of the source
     /// of `clip` with it when `track_id` is absent. Answers the track id.
     TrackSetSample { track_id: Option<u32>, clip: Option<ClipRef>, sample: engine::TrackSample },
