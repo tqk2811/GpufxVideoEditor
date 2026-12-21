@@ -11,6 +11,7 @@
 //!
 //! Written from the papers named in each module; no code of other trackers was used.
 
+pub mod camera;
 pub mod features;
 pub mod homography;
 pub mod flow;
