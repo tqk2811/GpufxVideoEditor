@@ -27,6 +27,10 @@ Nơi DUY NHẤT ghi luật nghiệp vụ về MCP/agent trên mô hình layer: c
 - `clip_paste_attributes` dán trên `LayerProject` như editor (`paste_onto_layers`): nhóm `layer_motion` (khung, chuyển động, effect của layer nguồn) lên layer của từng clip đích, `transform` thành nội dung clip; kết quả có `changed` và `skipped` (mỗi mục bỏ qua kèm lý do, không bỏ im lặng) ([run.rs:1069](../../crates/gpufx-editor/src/agent/run.rs#L1069)) (user chốt 2026-12-13, quyết định 9, 22).
 - `censor_add`, `adjustment_add` tạo layer sticker trên `track` của `parent` (nhóm hoặc project), không tự bọc nhóm; vùng censor là khung layer; ở cấp ngoài cùng trả `warnings: ["no_effect"]`; clip được kiểm như mô hình phẳng kiểm một clip ([run.rs:440](../../crates/gpufx-editor/src/agent/run.rs#L440)) (user chốt 2026-12-12, quyết định 5 của 2026-12-13).
 
+## Chống rung
+
+- `clip_set_stabilize` bật/đổi/tắt (`remove`) chống rung của clip video, chạy trên clip của layer (`apply_agent_clip`); file chưa có track camera thì tạo track với mẫu đầu cả khung; trả `track_id` và `analysed`; thiếu tham số thì giữ giá trị cũ, có `zoom` thì tắt `auto_zoom` trừ khi gửi kèm; số ngoài khoảng trả `out_of_range`, ảnh tĩnh trả `invalid_params`, vướng follow/lock trả `invalid_project` ([run.rs:1001](../../crates/gpufx-editor/src/agent/run.rs#L1001), [tools.rs:1576](../../crates/gpufx-editor/src/mcp/tools.rs#L1576)). Phân tích bằng `track_run` với `mode: "camera"` trên `track_id` đó, theo dõi bằng `track_status` như tracking. (tạm, chờ user duyệt)
+
 ## Mã lỗi
 
 - `layer_not_found`, `wrong_layer_kind`, `group_too_deep` theo spec; thêm `group_refused`, `transition_in_the_way`, `outside_layer`, `no_pose`, `layer_view_refused` ([protocol.rs:666](../../crates/gpufx-editor/src/agent/protocol.rs#L666)). Tên các mã thêm (tạm, chờ user duyệt).
