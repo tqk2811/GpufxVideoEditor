@@ -1,12 +1,12 @@
 //! The red frame on the player. With a layer selected it is the frame of the layer: drag the body
-//! to move it, a corner to scale it, the round handle to turn it. With a clip selected it is the
+//! to move it, a corner to scale it, the middle of a side to stretch it, the round handle to turn it. With a clip selected it is the
 //! frame of its layer and the content inside: drag inside the frame to pan the content, the wheel
 //! or a corner of the content to zoom it; the part of the content the frame cuts away is outlined
 //! and shaded outside the frame. A click on a side of the red frame then picks the layer, and a
 //! double click inside the frame of a layer picks the content of its clip; a text clip shows the
 //! frame of its layer. See `docs/designs/LayerRules-vi.md`, section "Overlay player".
 
-use crate::editor::{content_corners, layer_corners, moved_position, tracked_layer_corners, panned, scaled_by_grip, turned_in_parent, wheel_zoomed, EditorState};
+use crate::editor::{content_corners, layer_corners, moved_position, side_stretch, stretched_frame, tracked_layer_corners, panned, scaled_by_grip, turned_in_parent, wheel_zoomed, EditorState};
 use crate::i18n::Message;
 use egui::{Color32, CursorIcon, Id, Pos2, Rect, Sense, Stroke, Vec2};
 use engine::layer::{ContentProperty, LayerId, LayerProperty};
@@ -77,7 +77,7 @@ fn in_hand(ctx: &egui::Context, id: Id) -> bool {
 
 /// Whether a handle of the frame is in the hand.
 fn own_handle_dragged(ctx: &egui::Context, scope: Id) -> bool {
-    ["body", "turn"].into_iter().any(|name| in_hand(ctx, handle_id(scope, name, 0))) || (0..4).any(|index| in_hand(ctx, handle_id(scope, "grip", index)))
+    ["body", "turn"].into_iter().any(|name| in_hand(ctx, handle_id(scope, name, 0))) || (0..4).any(|index| ["grip", "side"].into_iter().any(|name| in_hand(ctx, handle_id(scope, name, index))))
 }
 
 /// `rect` limited to `area`, for a handle at rest. A handle in the hand keeps all of `rect`: the
@@ -283,6 +283,40 @@ fn layer_frame(ui: &mut egui::Ui, state: &mut EditorState, area: Rect, picture: 
             response.on_hover_and_drag_cursor(CursorIcon::ResizeNwSe);
         }
         painter.rect_filled(Rect::from_center_size(corner, Vec2::splat(GRIP_SIZE)), 0.0, Color32::RED);
+    }
+    // The middles of the sides stretch the frame across or up and down, around the anchor: they
+    // set its size, not keyframed. A frame the content sizes has no side grips.
+    let frame = edit::find_layer(&state.layers_shown(), id).map(|layer| layer.frame.clone());
+    if let Some(frame) = frame.filter(|frame| !frame.auto_size) {
+        let parent_aspect = {
+            let layers = state.layers_shown();
+            edit::parent_pixels(&layers, id, &state.source_aspects(&layers)).map(|[w, h]| w / h)
+        };
+        if let Some(parent_aspect) = parent_aspect.filter(|aspect| aspect.is_finite() && *aspect > 0.0) {
+            let aspect = frame.aspect.unwrap_or(parent_aspect);
+            for index in 0..4 {
+                let (from, to) = (screen[index], screen[(index + 1) % 4]);
+                let grip = from + (to - from) / 2.0;
+                // Sides 1 and 3 (right, left) stretch across, 0 and 2 (top, bottom) up and down.
+                let horizontal = index % 2 == 1;
+                let axis = if horizontal { screen[1] - screen[0] } else { screen[3] - screen[0] };
+                let side_id = handle_id(scope, "side", index);
+                let hit = handle_rect(Rect::from_center_size(grip, Vec2::splat(GRIP_HIT_SIZE)), area, in_hand(ui.ctx(), side_id));
+                if hit.is_positive() {
+                    let response = ui.interact(hit, side_id, Sense::drag());
+                    let start = Start { values: [frame.width, aspect], ..start };
+                    let axis = [f64::from(axis.x), f64::from(axis.y)];
+                    let base = frame.clone();
+                    drag(ui, state, picture, &response, start, move |state, start, press, now, _| {
+                        let Some(factor) = side_stretch(start.centre, axis, press, now) else { return };
+                        let (width, aspect) = stretched_frame(start.values[0], start.values[1], horizontal, factor);
+                        state.live_layer_frame(id, engine::layer::LayerFrame { width, aspect: Some(aspect), ..base.clone() });
+                    });
+                    response.on_hover_and_drag_cursor(if horizontal { CursorIcon::ResizeHorizontal } else { CursorIcon::ResizeVertical });
+                }
+                painter.rect_filled(Rect::from_center_size(grip, Vec2::splat(GRIP_SIZE)), 0.0, Color32::RED);
+            }
+        }
     }
     // The turn handle, out from the middle of the top side.
     let top = screen[0] + (screen[1] - screen[0]) / 2.0;

@@ -1024,6 +1024,28 @@ pub fn moved_position(start: [f64; 2], parent: &[[f64; 2]; 4], delta: [f64; 2]) 
     Some([start[0] + dx, start[1] + dy])
 }
 
+/// How far a side grip stretched the frame: the ratio of how far `now` and `press` lie from
+/// `centre` along `axis` (all in points on screen), at least [`MIN_SIDE_STRETCH`]. `None` when
+/// the press lies on the line through the centre across the axis.
+pub fn side_stretch(centre: [f64; 2], axis: [f64; 2], press: [f64; 2], now: [f64; 2]) -> Option<f64> {
+    let along = |point: [f64; 2]| (point[0] - centre[0]) * axis[0] + (point[1] - centre[1]) * axis[1];
+    let from = along(press);
+    (from.abs() > 1.0e-9).then(|| (along(now) / from).max(MIN_SIDE_STRETCH))
+}
+
+/// The least a side grip stretches a frame by, so it never folds over.
+pub const MIN_SIDE_STRETCH: f64 = 0.01;
+
+/// The `width` and `aspect` of a frame of `width` and width over height `aspect`, stretched by
+/// `factor` across (`horizontal`) or up and down. The other side keeps its length.
+pub fn stretched_frame(width: f64, aspect: f64, horizontal: bool, factor: f64) -> (f64, f64) {
+    if horizontal {
+        (width * factor, aspect * factor)
+    } else {
+        (width, aspect / factor)
+    }
+}
+
 /// The scale after a corner grip went from `press` to `now`, around `centre` (all in pixels on
 /// screen): the ratio of their distances from the centre.
 pub fn scaled_by_grip(start: f64, centre: [f64; 2], press: [f64; 2], now: [f64; 2]) -> f64 {
@@ -1082,6 +1104,19 @@ mod tests {
     use super::*;
     use engine::layer::{LayerKind, Track};
     use engine::{Output, SUPPORTED_VERSION};
+
+    #[test]
+    fn a_side_grip_stretches_one_side_of_the_frame() {
+        // A right grip 50 points right of the centre dragged to 100 doubles the width.
+        let factor = side_stretch([0.0, 0.0], [10.0, 0.0], [50.0, 7.0], [100.0, -3.0]).unwrap();
+        assert!((factor - 2.0).abs() < 1e-9);
+        assert_eq!(stretched_frame(0.5, 1.0, true, factor), (1.0, 2.0));
+        // Up and down keeps the width; twice as tall halves width over height.
+        assert_eq!(stretched_frame(0.5, 1.0, false, 2.0), (0.5, 0.5));
+        // Dragged past the centre, the frame does not fold over.
+        assert_eq!(side_stretch([0.0, 0.0], [0.0, 1.0], [0.0, 40.0], [0.0, -40.0]), Some(MIN_SIDE_STRETCH));
+        assert_eq!(side_stretch([0.0, 0.0], [1.0, 0.0], [0.0, 40.0], [10.0, 40.0]), None);
+    }
 
     fn clip(source: &str, start: i64, duration: i64) -> engine::Clip {
         crate::editor::new_clip(source, Time::from_ticks(start), Time::from_ticks(duration))
