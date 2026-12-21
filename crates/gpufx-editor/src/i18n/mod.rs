@@ -530,8 +530,6 @@ pub enum Message {
     ReadingTextStylePacks,
     TextStyleLibraryEmpty,
     TextStylePackProblems(usize),
-    /// The combo of the text inspector that applies a style of an installed pack.
-    ApplyTextStyle,
     /// What a new text clip says.
     DefaultTextContent,
     TextAdded,
@@ -1398,7 +1396,6 @@ impl Message {
         Message::SubtitleStyles => Text::key("subtitleStyles"),
         Message::ReadingTextStylePacks => Text::key("readingTextStylePacks"),
         Message::TextStyleLibraryEmpty => Text::key("textStyleLibraryEmpty"),
-        Message::ApplyTextStyle => Text::key("applyTextStyle"),
         Message::DefaultTextContent => Text::key("defaultTextContent"),
         Message::TextAdded => Text::key("textAdded"),
         Message::FieldTextContent => Text::key("fieldTextContent"),
@@ -2471,7 +2468,6 @@ mod tests {
         Message::ReadingTextStylePacks,
         Message::TextStyleLibraryEmpty,
         Message::TextStylePackProblems(2),
-        Message::ApplyTextStyle,
         Message::DefaultTextContent,
         Message::TextAdded,
         Message::EditSpeedOfText(TrackLabel::Video(2)),

@@ -65,11 +65,6 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, id:
         karaoke_rows(ui, &mut next, language);
         ui.separator();
     }
-    if let Some(reference) = style_combo(ui, id, state, language) {
-        // The style is one undo step of its own; the rest of the panel shows it on the next frame.
-        state.apply_text_style(key, &reference);
-        return;
-    }
     if let Some(content) = content_box(ui, id, text, language) {
         next.set_content(content);
     }
@@ -136,31 +131,6 @@ fn subtitle_section(ui: &mut egui::Ui, id: egui::Id, state: &EditorState, track:
         action = Some(SubtitleAction::Export);
     }
     action
-}
-
-/// The combo that applies a style of an installed pack to the clip; the reference of the style
-/// chosen. Not shown while no style is installed.
-fn style_combo(ui: &mut egui::Ui, id: egui::Id, state: &EditorState, language: Language) -> Option<String> {
-    let library = &state.text_style_library;
-    library.styles(None).next()?;
-    let mut chosen = None;
-    ui.horizontal(|ui| {
-        ui.colored_label(theme::text_dim(), language.t(Message::ApplyTextStyle));
-        egui::ComboBox::from_id_salt(id.with("text-style")).selected_text("\u{2026}").width(ui.available_width()).height(FONT_LIST_HEIGHT).show_ui(ui, |ui| {
-            for (kind, title) in [(StyleKind::Text, Message::TextStyles), (StyleKind::Subtitle, Message::SubtitleStyles)] {
-                if library.styles(Some(kind)).next().is_none() {
-                    continue;
-                }
-                ui.colored_label(theme::text_dim(), language.t(title));
-                for (pack, style) in library.styles(Some(kind)) {
-                    if ui.selectable_label(false, format!("{} \u{b7} {}", style.display_name(language.code()), pack.collection.display_name(language.code()))).clicked() {
-                        chosen = Some(style.reference.clone());
-                    }
-                }
-            }
-        });
-    });
-    chosen
 }
 
 fn missing_font_warning(ui: &mut egui::Ui, message: &str) {

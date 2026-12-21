@@ -290,8 +290,13 @@ fn text_tab(ui: &mut egui::Ui, state: &mut EditorState, requests: &mut Vec<UiReq
             }
         });
     }
+    // With a text clip selected a style goes on it; otherwise it adds a new text.
     if let Some(reference) = chosen {
-        state.add_styled_text_at_playhead(&reference);
+        let selected_text = state.selection().filter(|key| state.project().tracks.get(key.track).and_then(|track| track.clips.get(key.clip)).is_some_and(|clip| clip.text.is_some()));
+        match selected_text {
+            Some(key) => state.apply_text_style(key, &reference),
+            None => state.add_styled_text_at_playhead(&reference),
+        }
     }
 }
 
