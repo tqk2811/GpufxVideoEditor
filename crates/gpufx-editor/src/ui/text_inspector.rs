@@ -218,7 +218,7 @@ fn font_combo(ui: &mut egui::Ui, id: egui::Id, text: &mut TextContent, fonts: &F
         ui.colored_label(theme::text_dim(), language.t(Message::FieldFont));
         let combo_salt = id.with("font");
         let popup_id = ui.make_persistent_id(combo_salt).with("popup");
-        let shown_list = egui::ComboBox::from_id_salt(combo_salt)
+                let shown_list = egui::ComboBox::from_id_salt(combo_salt)
             .selected_text(shown)
             .width(ui.available_width())
             .height(f32::INFINITY)
@@ -268,7 +268,12 @@ fn font_combo(ui: &mut egui::Ui, id: egui::Id, text: &mut TextContent, fonts: &F
                     ui.colored_label(theme::text_dim(), language.t(Message::NoFontFound));
                 }
                 let row_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Button));
-                egui::ScrollArea::vertical().id_salt(id.with("font-list")).max_height(FONT_LIST_HEIGHT).auto_shrink([false, true]).show_rows(ui, row_height, found.len(), |ui, rows| {
+                // Only the list scrolls, so the search and source rows stay put: it starts at
+                // FONT_LIST_HEIGHT and, while the popup's own scroll area holds more than it shows,
+                // gives up the part that overflows, until the list is opened again.
+                let list_height_id = id.with("font-list-height");
+                let list_height: f32 = ui.data(|data| data.get_temp(list_height_id)).unwrap_or(FONT_LIST_HEIGHT);
+                egui::ScrollArea::vertical().id_salt(id.with("font-list")).max_height(list_height).min_scrolled_height(list_height).auto_shrink([false, false]).show_rows(ui, row_height, found.len(), |ui, rows| {
                     for choice in &found[rows] {
                         ui.horizontal(|ui| {
                             if ui.selectable_label(text.font == choice.font, choice.name.as_str()).clicked() {
@@ -280,7 +285,10 @@ fn font_combo(ui: &mut egui::Ui, id: egui::Id, text: &mut TextContent, fonts: &F
                         });
                     }
                 });
+                let overflow = ui.min_rect().height() - ui.clip_rect().height();
+                let list_height = if overflow > 0.5 { (list_height - overflow).max(row_height * 3.0) } else { list_height };
                 ui.data_mut(|data| {
+                    data.insert_temp(list_height_id, list_height);
                     data.insert_temp(search_id, search);
                     data.insert_temp(source_id, source);
                 });
@@ -294,6 +302,7 @@ fn font_combo(ui: &mut egui::Ui, id: egui::Id, text: &mut TextContent, fonts: &F
             ui.data_mut(|data| {
                 data.remove::<bool>(opened_id);
                 data.remove::<String>(search_id);
+                data.remove::<f32>(id.with("font-list-height"));
             });
         }
     });
