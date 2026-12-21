@@ -349,6 +349,11 @@ pub struct Clip {
     /// cannot both follow and lock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock: Option<crate::tracking::TrackLock>,
+    /// Video stabilization: the picture moves inside its own frame against the camera motion of
+    /// its source (see [`crate::stabilize`]). Absent: off. A clip cannot both stabilize and follow
+    /// or lock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stabilize: Option<crate::stabilize::ClipStabilize>,
     /// What a censor region hides and how. Present only on censor clips, whose `source` is
     /// [`CENSOR_SOURCE`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2186,7 +2191,7 @@ pub(crate) mod tests_support {
 
     /// A plain clip of one second at the start of the timeline.
     pub(crate) fn clip() -> Clip {
-        Clip { origin: Default::default(), source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
+        Clip { origin: Default::default(), source: "a.mp4".into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(90_000), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: ClipMotion::default(), text: None, animation: ClipAnimation::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false, stabilize: None }
     }
 }
 

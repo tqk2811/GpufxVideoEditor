@@ -758,6 +758,7 @@ pub fn new_clip(source: &str, start: Time, duration: Time) -> Clip {
         censor: None, slot: None, crop: None,
         ramp: None,
         freeze: false,
+        stabilize: None,
     }
 }
 

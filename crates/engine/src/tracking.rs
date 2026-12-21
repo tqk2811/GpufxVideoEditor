@@ -598,6 +598,9 @@ impl Project {
                 if self.tracks[t].clips[c].lock.is_some_and(|lock| self.motion_track(lock.link.track_id).is_none_or(|motion| motion.media_path != source)) {
                     self.tracks[t].clips[c].lock = None;
                 }
+                if self.tracks[t].clips[c].stabilize.is_some_and(|stabilize| self.motion_track(stabilize.track_id).is_none_or(|motion| motion.media_path != source)) {
+                    self.tracks[t].clips[c].stabilize = None;
+                }
                 let regions: Vec<bool> = self.tracks[t].clips[c].effects.iter().map(|effect| effect.region.and_then(|region| region.link).is_some_and(|link| self.motion_track(link.track_id).is_none_or(|motion| motion.media_path != source))).collect();
                 for (effect, drop) in self.tracks[t].clips[c].effects.iter_mut().zip(regions) {
                     if drop {

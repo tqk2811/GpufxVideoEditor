@@ -413,7 +413,10 @@ fn prepare_sample<C: Compositor>(compositor: &mut C, project: &Project, key: Cli
     let own = regions_now(project, sample, effects_at(sample.effects, sample.offset), at.time);
     let added = animation_effects(&sample.model.animation, sample.clock, frame_rate);
     let matte = if sample.model.text.is_some() { ClipMatte::default() } else { sample.model.matte };
-    with_preset_fallback(&own, added, |effects| compositor.prepare_clip(key, frame, effects, &matte, sample.transform, sample.clock, at))
+    // The stabilization of the source frame shown: the one place every clip goes through, so the
+    // preview and the export draw it alike.
+    let transform = ClipTransform { stabilize: project.stabilize_warp(sample.model, sample.source_time), ..sample.transform };
+    with_preset_fallback(&own, added, |effects| compositor.prepare_clip(key, frame, effects, &matte, transform, sample.clock, at))
 }
 
 /// Runs `prepare` with `own` then `added`, and with `own` alone when that fails and `added` is not

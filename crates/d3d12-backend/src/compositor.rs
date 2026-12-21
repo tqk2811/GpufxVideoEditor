@@ -2152,6 +2152,14 @@ impl D3d12Compositor {
             if let Some(params) = transform.pinned_corners(unfollowed, aspect).and_then(|corners| pin_params(&corners, aspect)) {
                 return self.place_pinned(picture, params, transform.opacity, info);
             }
+            // A stabilized picture is moved inside its own space, so it is drawn on its corners.
+            if transform.pin.is_none() {
+                let placed = transform.rect(aspect, source_aspect);
+                if let Some(corners) = transform.stabilized_corners(placed, aspect, margin) {
+                    let params = pin_params(&corners, aspect).ok_or_else(|| format!("the stabilized picture lands on corners that make no convex shape: {corners:?}"))?;
+                    return self.place_pinned(picture, params, transform.opacity, info);
+                }
+            }
         }
         if rect.fills_frame(width, height) && !through_alpha && transform.opacity >= 1.0 && !transform.rotates {
             return Ok(picture);
@@ -3280,6 +3288,35 @@ mod tests {
         compositor.read(output, &mut rgba).expect("read");
         compositor.release(output);
         rgba
+    }
+
+    /// A stabilized picture is moved inside its own space before it is placed, on both ways of
+    /// placing it: the layout of the layer model and the plain placement.
+    #[test]
+    fn a_stabilized_picture_moves_inside_its_own_frame() {
+        use engine::layer::{ContentCrop, ContentFit};
+        use engine::layer_render::{ContentPlacement, PictureLayout};
+        let Some(mut compositor) = censor_rig() else { return };
+        let alpha = |rgba: &[u8], x: u32, y: u32| rgba[((y * 640 + x) * 4 + 3) as usize];
+        // A quarter of the picture to the right: its left quarter shows nothing.
+        let warp = engine::PictureWarp { m: [1.0, 0.0, 0.25, 0.0, 1.0, 0.0] };
+        let content = ContentPlacement { fit: ContentFit::Stretch, pan: [0.5, 0.5], zoom: 1.0, rotation: 0.0, crop: ContentCrop::default(), frame: [640.0, 360.0] };
+        let place = |compositor: &mut D3d12Compositor, transform: ClipTransform| {
+            let rgba = (0..640 * 360).flat_map(|_| [255, 0, 0, 255]).collect();
+            let picture = StillPicture { width: 640, height: 360, rgba, has_alpha: false };
+            let image = ImageId(compositor.images.push(Image::upload(&compositor.gpu, &picture).expect("an upload")));
+            let output = compositor.place_sharp(image, transform, 640.0 / 360.0, (0.0, 0.0), false, &FrameInfo::new(0.0, 0)).expect("placed");
+            let mut rgba = Vec::new();
+            compositor.read(output, &mut rgba).expect("read");
+            compositor.release(output);
+            rgba
+        };
+        for transform in [ClipTransform { layout: Some(PictureLayout::Content(content)), stabilize: Some(warp), ..ClipTransform::default() }, ClipTransform { stabilize: Some(warp), ..ClipTransform::default() }] {
+            let rgba = place(&mut compositor, transform);
+            assert_eq!(alpha(&rgba, 100, 180), 0, "{transform:?}: the edge the move reveals");
+            assert_eq!((red(&rgba, 200, 180), alpha(&rgba, 200, 180)), (255, 255), "{transform:?}: the moved picture");
+            assert_eq!(alpha(&rgba, 630, 180), 255, "{transform:?}: the picture past its right edge is cut by the frame");
+        }
     }
 
     /// Layer model: the basic layouts on the GPU, read back at a few pixels (golden points).

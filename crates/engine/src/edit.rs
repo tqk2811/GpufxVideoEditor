@@ -240,6 +240,8 @@ pub(crate) fn finish(before: &Project, mut project: Project) -> Result<Project, 
     // Follows are kept on their reference by the source time of their anchor, whatever the command
     // did to the clip indices (see [`Project::repair_follows`]).
     project.repair_follows(before);
+    // An automatic stabilization zoom follows the settings, the source range and the track.
+    project.refresh_stabilize_zoom();
     let errors = validate(&project, &AcceptAll);
     if errors.is_empty() {
         Ok(project)
@@ -518,6 +520,7 @@ pub fn text_clip(start: Time, duration: Time, text: TextContent) -> Clip {
         censor: None, slot: None, crop: None,
         ramp: None,
         freeze: false,
+        stabilize: None,
     }
 }
 
@@ -1728,6 +1731,20 @@ pub fn set_lock(project: &Project, key: ClipKey, lock: Option<TrackLock>) -> Res
     }
     let mut next = project.clone();
     clip_mut(&mut next, key)?.lock = lock;
+    finish(project, next)
+}
+
+/// Stabilizes clip `key` against a motion track of its own source holding the camera motion (see
+/// [`crate::stabilize`]), or ends it with `None`. Refused when the settings do not hold, see
+/// [`Project::stabilize_problem`]. An automatic zoom is worked out here.
+pub fn set_stabilize(project: &Project, key: ClipKey, stabilize: Option<crate::stabilize::ClipStabilize>) -> Result<Project, EditError> {
+    unlocked(project, key.track)?;
+    clip_of(project, key)?;
+    if let Some(problem) = stabilize.as_ref().and_then(|stabilize| project.stabilize_problem(stabilize, key.track, key.clip)) {
+        return Err(EditError::Invalid(vec![ValidationError::InvalidStabilize { track: key.track, clip: key.clip, problem }]));
+    }
+    let mut next = project.clone();
+    clip_mut(&mut next, key)?.stabilize = stabilize;
     finish(project, next)
 }
 

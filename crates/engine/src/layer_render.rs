@@ -108,6 +108,11 @@ impl PictureLayout {
         // Picture corner (0 or 1 per axis) in the 0..1 space of the box.
         let (mx, my) = margin;
         let in_box = UNIT_CORNERS.map(|[u, v]| [-mx + (1.0 + 2.0 * mx) * u, -my + (1.0 + 2.0 * my) * v]);
+        // A stabilized picture moves inside its own space first.
+        let in_box = match transform.stabilize {
+            Some(warp) => in_box.map(|point| warp.apply(point)),
+            None => in_box,
+        };
         match self {
             PictureLayout::Quad(quad) => ResolvedLayout { cut: None, corners: through(quad, in_box) },
             PictureLayout::Content(content) => {
