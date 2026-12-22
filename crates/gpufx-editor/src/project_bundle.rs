@@ -377,7 +377,7 @@ mod tests {
     }
 
     fn clip(source: &str) -> Clip {
-        Clip { origin: Default::default(), source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
+        Clip { origin: Default::default(), source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false, stabilize: None }
     }
 
     /// One video track holding `clips` one after another.
@@ -427,7 +427,7 @@ mod tests {
         content.font = FontRef::File { path: font.clone() };
         text.text = Some(content);
         let mut project = project(vec![clip(&a), clip(&a), clip(&b), text, clip("asset:sticker/mine/a.png"), clip(&dir.join("in/gone.mp4").to_string_lossy())]);
-        project.motion_tracks.push(MotionTrack { id: 1, media_path: a.clone(), aspect: 1.0, samples: Vec::new() });
+        project.motion_tracks.push(MotionTrack { kind: Default::default(), id: 1, media_path: a.clone(), aspect: 1.0, samples: Vec::new() });
         let mut project = project.layered();
         let file = dir.join("work/film.json");
         let report = bundle_media(&project, &file);

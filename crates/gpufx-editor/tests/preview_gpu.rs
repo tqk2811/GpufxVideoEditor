@@ -18,17 +18,22 @@ use gpufx_editor::project_file::{package_roots, project_paths};
 fn clip(name: &str, duration: Time) -> Clip {
     let source = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../test-clips")).join(name);
     let source = std::path::absolute(source).expect("absolute path").to_string_lossy().into_owned();
-    Clip { origin: Default::default(), source, start: Time::ZERO, source_in: Time::ZERO, duration, effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
+    Clip { origin: Default::default(), source, start: Time::ZERO, source_in: Time::ZERO, duration, effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false, stabilize: None }
 }
 
+/// The project as a view of its layers, which is what the preview renders.
 fn project(clips: Vec<Clip>) -> Arc<Project> {
-    Arc::new(Project {
+    Arc::new(flat_project(clips).layered())
+}
+
+fn flat_project(clips: Vec<Clip>) -> Project {
+    Project {
         version: SUPPORTED_VERSION,
         output: Output { width: 320, height: 180, frame_rate: engine::FrameRate::whole(30), audio: None },
         tracks: vec![Track { origin: Default::default(), kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }],
         markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None,
         layer_origin: Default::default(),
-    })
+    }
 }
 
 /// Reports why a test cannot run. Fails instead when the environment says the GPU must be there.
@@ -264,7 +269,7 @@ fn changing_a_transition_number_keeps_the_preview_working() {
     let with_size = |max_size: f64| {
         let mut second = clip("clip-b.mp4", seconds);
         second.start = seconds;
-        let mut timeline = (*project(vec![clip("clip-a.mp4", seconds), second])).clone();
+        let mut timeline = flat_project(vec![clip("clip-a.mp4", seconds), second]);
         let params = serde_json::json!({ "max_size": max_size });
         timeline.tracks[0].transitions.push(engine::Transition {
             after_clip: 0,
@@ -272,7 +277,7 @@ fn changing_a_transition_number_keeps_the_preview_working() {
             duration: Time::from_seconds(1).unwrap(),
             params: params.as_object().expect("an object").clone(),
         });
-        Arc::new(timeline)
+        Arc::new(timeline.layered())
     };
     let frame_inside = seconds.ticks() / 3000;
     for max_size in [8.0, 32.0, 8.0] {
@@ -362,8 +367,10 @@ fn the_first_frame_on_a_device_leaves_the_submit_gate_free_while_it_builds_pipel
             longest
         });
         let mut producer = D3d12Producer::new(gpu.clone());
-        producer.produce(&request(&project, 0)).expect("frame").expect("a picture");
+        let first = producer.produce(&request(&project, 0));
+        // Before a panic below: the scope waits for the thread, which runs until it is told.
         stop.store(true, Ordering::SeqCst);
+        first.expect("frame").expect("a picture");
         ui.join().expect("the thread ends")
     });
     assert!(longest < Duration::from_millis(300), "a frame of the UI waited {longest:?} for the submit gate");

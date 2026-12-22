@@ -635,3 +635,7 @@ RNNoise trong `crates/engine/src/denoise.rs` (`DenoiseCache::run`) khởi độn
 ### [Thấp] Đuôi reverb/echo của bộ lọc âm thanh bị cắt ở cuối clip
 
 Chuỗi bộ lọc âm thanh chỉ chạy trong phần âm của clip (`FilterSpan::span` trong `crates/engine/src/audio_schedule.rs`), nên đuôi reverb/echo vượt cuối clip bị cắt đột ngột và chịu fade out của clip. Nếu muốn đuôi tự nhiên cần cho clip phát thêm đuôi sau cuối (kéo dài span, trộn với clip kế tiếp). Ghi ngày 2026-12-11.
+
+### [Thấp] Chống rung: đường phẳng không cắt khung khi clip vừa chống rung vừa xoay
+
+`ClipTransform::cut_rect` (`crates/engine/src/keyframe.rs`) chỉ cắt ảnh chống rung theo hộp của clip khi clip không xoay (phép cắt là hình chữ nhật thẳng), nên ở đường phẳng ảnh đã chống rung có thể tràn ra ngoài hộp khi clip xoay. Đường layer (`crates/engine/src/layer_render.rs`) có cắt. Muốn đồng nhất thì cho đường phẳng cắt theo hộp đã xoay (hoặc dùng mặt nạ). Ghi ngày 2026-12-22.

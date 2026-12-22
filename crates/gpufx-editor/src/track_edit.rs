@@ -19,6 +19,9 @@ pub struct TrackRunAsk {
     pub direction: Direction,
     /// At most this many frames (1 for "Track 1 frame").
     pub limit: Option<usize>,
+    /// The tracker, when not the one chosen in the inspector: the camera analysis of the
+    /// stabilization.
+    pub mode: Option<crate::tracking::TrackMode>,
 }
 
 /// A box below this size, in parts of the picture, is a click rather than a box.
@@ -247,7 +250,7 @@ impl EditorState {
         }
         let id = self.project().next_motion_track_id();
         let sample = TrackSample { source_time, cx: (a[0] + b[0]) / 2.0, cy: (a[1] + b[1]) / 2.0, w, h, angle: 0.0, confidence: 1.0, manual: true, quad: None };
-        let track = MotionTrack { id, media_path: clip.source.clone(), aspect: self.clip_aspect(&clip), samples: vec![sample] };
+        let track = MotionTrack { kind: Default::default(), id, media_path: clip.source.clone(), aspect: self.clip_aspect(&clip), samples: vec![sample] };
         if self.run_extras(|project| engine::set_motion_track(project, track)) {
             self.ui.motion_track = Some(id);
             self.status_info(Message::TrackCreated);
@@ -301,7 +304,7 @@ impl EditorState {
     pub fn ask_track_run(&mut self, key: ClipKey, id: u32, direction: Direction, limit: Option<usize>) {
         let tolerance = self.sample_tolerance(key);
         let from = self.clip_frame_now(key).and_then(|(_, at)| self.project().motion_track(id).and_then(|track| sample_near(track, at, tolerance))).map(|sample| sample.source_time);
-        self.ui.track_run_request = Some(TrackRunAsk { track_id: id, from, direction, limit });
+        self.ui.track_run_request = Some(TrackRunAsk { track_id: id, from, direction, limit, mode: None });
     }
 
     /// Whether a run of motion track `id` for clip `key` would start from a sample with four
@@ -316,7 +319,8 @@ impl EditorState {
 
     /// Starts the run `ask` reading `decode_path`; a refusal goes to the status line.
     pub fn run_track_ask(&mut self, decode_path: std::path::PathBuf, ask: TrackRunAsk) {
-        let started = self.track_request(ask.track_id, ask.from, ask.direction, true, self.ui.track_mode).and_then(|request| self.start_track_request(decode_path, crate::tracking::RunRequest { limit: ask.limit, ..request }));
+        let kind = self.project().motion_track(ask.track_id).map_or_else(Default::default, |track| track.kind);
+        let started = self.track_request(ask.track_id, ask.from, ask.direction, true, ask.mode.unwrap_or(crate::tracking::TrackMode::default_for(kind, self.ui.track_mode))).and_then(|request| self.start_track_request(decode_path, crate::tracking::RunRequest { limit: ask.limit, ..request }));
         if let Err(message) = started {
             self.report_error(Message::TrackingFailed(message));
         }
@@ -661,7 +665,7 @@ mod tests {
         state.add_clip_from_file(0, std::path::Path::new("a.mp4"));
         let mut project = state.project().clone();
         project.tracks[0].clips[0].duration = Time::from_ticks(4 * SECOND);
-        project.motion_tracks.push(MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![sample(0, 0.25), sample(2, 0.75)] });
+        project.motion_tracks.push(MotionTrack { kind: Default::default(), id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![sample(0, 0.25), sample(2, 0.75)] });
         let mut sticker = engine::censor_clip(Time::ZERO, Time::from_ticks(4 * SECOND), engine::CensorContent::default(), Some(ClipPlacement { x: 0.1, y: 0.1, width: 0.2 }));
         sticker.censor = Some(engine::CensorContent::default());
         let mut stickers = engine::Track { kind: TrackKind::Sticker, ..project.tracks[0].clone() };
@@ -947,7 +951,7 @@ mod tests {
         let key = ClipKey { track: 0, clip: 0 };
         state.set_playhead(Time::from_ticks(2 * SECOND));
         state.ask_track_run(key, 1, Direction::Forward, Some(1));
-        assert_eq!(state.ui.track_run_request, Some(TrackRunAsk { track_id: 1, from: Some(Time::from_ticks(2 * SECOND)), direction: Direction::Forward, limit: Some(1) }));
+        assert_eq!(state.ui.track_run_request, Some(TrackRunAsk { track_id: 1, from: Some(Time::from_ticks(2 * SECOND)), direction: Direction::Forward, limit: Some(1), mode: None }));
         state.set_playhead(Time::from_ticks(SECOND));
         state.ask_track_run(key, 1, Direction::Backward, None);
         assert_eq!(state.ui.track_run_request.unwrap().from, None, "no sample there: the default one");

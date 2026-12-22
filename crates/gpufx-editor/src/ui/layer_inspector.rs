@@ -613,7 +613,7 @@ mod tests {
         let (p, source) = edit::add_clip_layer(&empty, LayerKind::Video, None, 0, crate::editor::new_clip("a.mp4", Time::ZERO, four), None).unwrap();
         let (mut p, follower) = edit::add_clip_layer(&p, LayerKind::Video, None, 1, crate::editor::new_clip("b.mp4", Time::ZERO, four), None).unwrap();
         let sample = engine::TrackSample { source_time: Time::ZERO, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2, angle: 0.0, confidence: 1.0, manual: true, quad: None };
-        p.motion_tracks.push(engine::MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![sample] });
+        p.motion_tracks.push(engine::MotionTrack { kind: Default::default(), id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![sample] });
         let follow = LayerFollow { link: engine::TrackLink { track_id: 1, anchor_source_time: Time::ZERO, follow_scale: false, follow_rotation: false, smooth: 0.5 }, ref_layer: source, ref_clip: 0, offset: [0.1, 0.0], follow_distance_scale: false, perspective: false };
         let mut motion = edit::find_layer(&p, follower).unwrap().motion.clone();
         motion.follow = Some(follow);

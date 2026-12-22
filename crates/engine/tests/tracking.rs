@@ -19,7 +19,7 @@ fn sample(seconds: f64, cx: f64, cy: f64) -> TrackSample {
 /// The object goes from the left quarter to the right quarter over the first two seconds of
 /// `a.mp4`, at mid height.
 fn moving_track() -> MotionTrack {
-    MotionTrack { id: 7, media_path: "a.mp4".into(), aspect: ASPECT, samples: vec![sample(0.0, 0.25, 0.5), sample(2.0, 0.75, 0.5)] }
+    MotionTrack { kind: Default::default(), id: 7, media_path: "a.mp4".into(), aspect: ASPECT, samples: vec![sample(0.0, 0.25, 0.5), sample(2.0, 0.75, 0.5)] }
 }
 
 fn link(anchor: i64) -> TrackLink {

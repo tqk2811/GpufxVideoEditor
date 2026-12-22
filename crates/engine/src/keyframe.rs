@@ -275,6 +275,9 @@ pub struct ClipTransform {
     /// [`crate::layer_render::PictureLayout::Content`] so do `shift`, `zoom`, `stretch` and
     /// `rotation`, measured in the frame (see [`crate::layer_render`]).
     pub layout: Option<crate::layer_render::PictureLayout>,
+    /// Video stabilization: how the picture moves inside its own 0..1 space before it is placed
+    /// (see [`crate::Project::stabilize_warp`]), so its corners are drawn where the warp takes them.
+    pub stabilize: Option<crate::stabilize::PictureWarp>,
 }
 
 impl Default for ClipTransform {
@@ -286,7 +289,7 @@ impl Default for ClipTransform {
 impl ClipTransform {
     /// A clip with no motion at all at `placement`.
     pub fn still(placement: Option<ClipPlacement>) -> Self {
-        Self { placement, x: None, y: None, width: None, opacity: 1.0, rotation: 0.0, rotates: false, shift: [0.0, 0.0], zoom: 1.0, stretch: [1.0, 1.0], blur: 0.0, follow: None, pin: None, crop: None, layout: None }
+        Self { placement, x: None, y: None, width: None, opacity: 1.0, rotation: 0.0, rotates: false, shift: [0.0, 0.0], zoom: 1.0, stretch: [1.0, 1.0], blur: 0.0, follow: None, pin: None, crop: None, layout: None, stabilize: None }
     }
 
     /// This transform with `pose` of a preset animation on top.
@@ -366,6 +369,41 @@ impl ClipTransform {
         Some(corners)
     }
 
+    /// The four corners (top-left, top-right, bottom-right, bottom-left, in parts of the output
+    /// frame) of a stabilized picture placed in `rect` (without margin) and turned by its rotation
+    /// around the middle of `rect`, the picture first moved inside its own space by the warp; the
+    /// corners of the picture grown by `margin` (parts of the picture each side). `None` without a
+    /// stabilization.
+    pub fn stabilized_corners(self, rect: PlacedRect, output_aspect: f64, margin: (f64, f64)) -> Option<[[f64; 2]; 4]> {
+        let warp = self.stabilize?;
+        let (sine, cosine) = self.rotation.to_radians().sin_cos();
+        let (mx, my) = (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0);
+        let mut corners = [[0.0; 2]; 4];
+        for (corner, [u, v]) in corners.iter_mut().zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]) {
+            let grown = [-margin.0 + (1.0 + 2.0 * margin.0) * u, -margin.1 + (1.0 + 2.0 * margin.1) * v];
+            let [u, v] = warp.apply(grown);
+            let (dx, dy) = ((u - 0.5) * rect.width * output_aspect, (v - 0.5) * rect.height);
+            *corner = [mx + (cosine * dx - sine * dy) / output_aspect, my + sine * dx + cosine * dy];
+        }
+        Some(corners)
+    }
+
+    /// The rectangle (parts of the frame) what the clip draws is cut to, for a source of
+    /// `source_aspect`: its crop on the box as placed now, or, when it stabilizes and does not turn,
+    /// the box itself (unless it fills the frame, which cuts it anyway), since the stabilized picture moves and zooms inside its box and must not
+    /// spill past it. `None` when nothing is cut. A turned stabilized picture is not cut (the cut is
+    /// upright).
+    pub fn cut_rect(self, output_aspect: f64, source_aspect: f64) -> Option<PlacedRect> {
+        let placed = self.rect(output_aspect, source_aspect);
+        match self.crop.filter(|crop| !crop.covers_box()) {
+            Some(crop) => Some(crop.in_frame(placed)),
+            None => {
+                let fills = placed.x <= 0.0 && placed.y <= 0.0 && placed.x + placed.width >= 1.0 && placed.y + placed.height >= 1.0;
+                (self.stabilize.is_some() && !self.rotates && !fills).then_some(placed)
+            }
+        }
+    }
+
     /// The rectangle of the picture without the motion of a follow ([`Self::rect`] of the same
     /// transform with no `follow`): where a corner pinned picture stands before the pin.
     pub fn unfollowed_rect(self, output_aspect: f64, source_aspect: f64) -> PlacedRect {
@@ -401,6 +439,7 @@ impl Clip {
             pin: None,
             crop: self.crop,
             layout: None,
+            stabilize: None,
         }
     }
 
@@ -561,6 +600,17 @@ mod tests {
 
     fn at(ticks: i64) -> Time {
         Time::from_ticks(ticks)
+    }
+
+    #[test]
+    fn a_stabilized_picture_in_picture_is_cut_by_its_box() {
+        let warp = crate::stabilize::PictureWarp { m: [1.5, 0.0, -0.25, 0.0, 1.5, -0.25] };
+        let small = ClipTransform { stabilize: Some(warp), ..ClipTransform::still(Some(ClipPlacement { x: 0.1, y: 0.2, width: 0.4 })) };
+        let rect = small.cut_rect(16.0 / 9.0, 16.0 / 9.0).expect("cut by its box");
+        assert_eq!(rect, small.rect(16.0 / 9.0, 16.0 / 9.0));
+        // A full frame needs no cut, nor a picture without stabilization or crop.
+        assert_eq!(ClipTransform { stabilize: Some(warp), ..ClipTransform::still(None) }.cut_rect(16.0 / 9.0, 16.0 / 9.0), None);
+        assert_eq!(ClipTransform { stabilize: None, ..small }.cut_rect(16.0 / 9.0, 16.0 / 9.0), None);
     }
 
     #[test]

@@ -1823,11 +1823,11 @@ impl D3d12Compositor {
     fn place(&mut self, picture: ImageId, transform: ClipTransform, source_aspect: f64, margin: (f64, f64), through_alpha: bool, info: &FrameInfo) -> Result<ImageId, String> {
         let placed = self.place_blurred(picture, transform, source_aspect, margin, through_alpha, info)?;
         // The crop cuts what the clip finally draws, blur included, so nothing spills past it. It is
-        // measured on the clip's box as placed now, so it moves with the clip.
-        let Some(crop) = transform.crop.filter(|crop| !crop.covers_box()) else {
+        // measured on the clip's box as placed now, so it moves with the clip. A stabilized picture
+        // is cut by its box the same way (see [`ClipTransform::cut_rect`]).
+        let Some(rect) = transform.cut_rect(f64::from(self.width) / f64::from(self.height), source_aspect) else {
             return Ok(placed);
         };
-        let rect = crop.in_frame(transform.rect(f64::from(self.width) / f64::from(self.height), source_aspect));
         match self.crop(placed, rect, info) {
             Ok(cropped) => Ok(cropped),
             Err(message) => {
@@ -2151,6 +2151,14 @@ impl D3d12Compositor {
             let unfollowed = with_margin(transform.unfollowed_rect(aspect, source_aspect), margin);
             if let Some(params) = transform.pinned_corners(unfollowed, aspect).and_then(|corners| pin_params(&corners, aspect)) {
                 return self.place_pinned(picture, params, transform.opacity, info);
+            }
+            // A stabilized picture is moved inside its own space, so it is drawn on its corners.
+            if transform.pin.is_none() {
+                let placed = transform.rect(aspect, source_aspect);
+                if let Some(corners) = transform.stabilized_corners(placed, aspect, margin) {
+                    let params = pin_params(&corners, aspect).ok_or_else(|| format!("the stabilized picture lands on corners that make no convex shape: {corners:?}"))?;
+                    return self.place_pinned(picture, params, transform.opacity, info);
+                }
             }
         }
         if rect.fills_frame(width, height) && !through_alpha && transform.opacity >= 1.0 && !transform.rotates {
@@ -3282,6 +3290,35 @@ mod tests {
         rgba
     }
 
+    /// A stabilized picture is moved inside its own space before it is placed, on both ways of
+    /// placing it: the layout of the layer model and the plain placement.
+    #[test]
+    fn a_stabilized_picture_moves_inside_its_own_frame() {
+        use engine::layer::{ContentCrop, ContentFit};
+        use engine::layer_render::{ContentPlacement, PictureLayout};
+        let Some(mut compositor) = censor_rig() else { return };
+        let alpha = |rgba: &[u8], x: u32, y: u32| rgba[((y * 640 + x) * 4 + 3) as usize];
+        // A quarter of the picture to the right: its left quarter shows nothing.
+        let warp = engine::PictureWarp { m: [1.0, 0.0, 0.25, 0.0, 1.0, 0.0] };
+        let content = ContentPlacement { fit: ContentFit::Stretch, pan: [0.5, 0.5], zoom: 1.0, rotation: 0.0, crop: ContentCrop::default(), frame: [640.0, 360.0] };
+        let place = |compositor: &mut D3d12Compositor, transform: ClipTransform| {
+            let rgba = (0..640 * 360).flat_map(|_| [255, 0, 0, 255]).collect();
+            let picture = StillPicture { width: 640, height: 360, rgba, has_alpha: false };
+            let image = ImageId(compositor.images.push(Image::upload(&compositor.gpu, &picture).expect("an upload")));
+            let output = compositor.place_sharp(image, transform, 640.0 / 360.0, (0.0, 0.0), false, &FrameInfo::new(0.0, 0)).expect("placed");
+            let mut rgba = Vec::new();
+            compositor.read(output, &mut rgba).expect("read");
+            compositor.release(output);
+            rgba
+        };
+        for transform in [ClipTransform { layout: Some(PictureLayout::Content(content)), stabilize: Some(warp), ..ClipTransform::default() }, ClipTransform { stabilize: Some(warp), ..ClipTransform::default() }] {
+            let rgba = place(&mut compositor, transform);
+            assert_eq!(alpha(&rgba, 100, 180), 0, "{transform:?}: the edge the move reveals");
+            assert_eq!((red(&rgba, 200, 180), alpha(&rgba, 200, 180)), (255, 255), "{transform:?}: the moved picture");
+            assert_eq!(alpha(&rgba, 630, 180), 255, "{transform:?}: the picture past its right edge is cut by the frame");
+        }
+    }
+
     /// Layer model: the basic layouts on the GPU, read back at a few pixels (golden points).
     #[test]
     fn a_layer_layout_draws_the_frame_and_the_fitted_content_where_the_math_says() {
@@ -3323,7 +3360,7 @@ mod tests {
         let planar = |seconds: f64, quad| engine::TrackSample::from_quad(engine::Time::from_ticks((seconds * 90_000.0) as i64), quad, aspect, 1.0, false);
         let first = [[0.2, 0.3], [0.45, 0.3], [0.45, 0.7], [0.2, 0.7]];
         let later = [[0.5, 0.2], [0.85, 0.3], [0.8, 0.65], [0.55, 0.8]];
-        project.motion_tracks.push(engine::MotionTrack { id: 7, media_path: "a.mp4".into(), aspect, samples: vec![planar(0.0, first), planar(2.0, later)] });
+        project.motion_tracks.push(engine::MotionTrack { kind: Default::default(), id: 7, media_path: "a.mp4".into(), aspect, samples: vec![planar(0.0, first), planar(2.0, later)] });
         let layers = engine::layers_at_frame(&project, 30);
         let engine::LayerContent::Clip(sample) = layers[0].content else { panic!("one clip") };
         let transform = sample.transform;

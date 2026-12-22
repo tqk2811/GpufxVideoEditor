@@ -366,7 +366,7 @@ fn flat_censors_are_refused_off_the_top_level_or_past_the_video_and_reuse_an_equ
         censor.censor = Some(engine::CensorContent::default());
         censor
     };
-    let track = engine::tracking::MotionTrack { id: 7, media_path: "a.mp4".into(), aspect: 1.0, samples: Vec::new() };
+    let track = engine::tracking::MotionTrack { kind: Default::default(), id: 7, media_path: "a.mp4".into(), aspect: 1.0, samples: Vec::new() };
     let mut with_track = project.clone();
     with_track.motion_tracks.push(track.clone());
     // The same motion track again is kept, one with other content refused.
@@ -406,7 +406,7 @@ fn subtitle_cues_make_their_layer_as_a_subtitle_track_does_and_refuse_overlaps()
 fn followed_sticker() -> (LayerProject, LayerId) {
     let (project, video) = one_video();
     let mut project = project;
-    project.motion_tracks.push(engine::MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: 1.0, samples: Vec::new() });
+    project.motion_tracks.push(engine::MotionTrack { kind: Default::default(), id: 1, media_path: "a.mp4".into(), aspect: 1.0, samples: Vec::new() });
     let (project, track) = edit::add_track(&project, None).unwrap();
     let (project, sticker) = edit::add_clip_layer(&project, LayerKind::Sticker, None, track, clip("s.png", S, 0, 2 * S), Some(1.0)).unwrap();
     let (project, _) = edit::group_layers(&project, &[sticker]).unwrap();
@@ -428,7 +428,7 @@ fn an_extras_edit_sees_the_clips_so_a_followed_motion_track_stays() {
     assert_eq!(edit::remove_motion_track(&removed, 1), Err(EditError::MotionTrackNotFound { id: 1 }));
     // A motion track nothing follows goes.
     let mut spare = project.clone();
-    spare.motion_tracks.push(engine::MotionTrack { id: 2, media_path: "a.mp4".into(), aspect: 1.0, samples: Vec::new() });
+    spare.motion_tracks.push(engine::MotionTrack { kind: Default::default(), id: 2, media_path: "a.mp4".into(), aspect: 1.0, samples: Vec::new() });
     let removed = edit::change_extras_flat(&spare, |flat| engine::remove_motion_track(flat, 2)).unwrap();
     assert_eq!(removed.motion_tracks.len(), 1);
     assert_eq!(removed.tracks, spare.tracks, "the layers are not touched");
@@ -647,7 +647,7 @@ fn a_layer_lock_is_checked_against_the_motion_tracks() {
     let lock = engine::TrackLock::new(7, Time::ZERO);
     let refused = |result: Result<LayerProject, EditError>| matches!(result, Err(EditError::Invalid(errors)) if errors.iter().any(|e| matches!(e, engine::layer::LayerError::Layer { field, .. } if field == "motion.lock")));
     assert!(refused(edit::set_layer_lock(&project, id, Some(lock))), "no motion track 7 yet");
-    project.motion_tracks.push(engine::MotionTrack { id: 7, media_path: "b.mp4".into(), aspect: 1.0, samples: Vec::new() });
+    project.motion_tracks.push(engine::MotionTrack { kind: Default::default(), id: 7, media_path: "b.mp4".into(), aspect: 1.0, samples: Vec::new() });
     assert!(refused(edit::set_layer_lock(&project, id, Some(lock))), "the track is of another file");
     project.motion_tracks[0].media_path = "a.mp4".into();
     assert!(refused(edit::set_layer_lock(&project, id, Some(engine::TrackLock { zoom: 50.0, ..lock }))), "zoom out of range");
@@ -927,7 +927,7 @@ fn baking_a_follow_that_stretches_the_frame_is_refused() {
     let mut samples = samples;
     samples[1].angle = 45.0;
     let mut project = project;
-    project.motion_tracks.push(engine::MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: A, samples });
+    project.motion_tracks.push(engine::MotionTrack { kind: Default::default(), id: 1, media_path: "a.mp4".into(), aspect: A, samples });
     let (project, track) = edit::add_track(&project, None).unwrap();
     let (project, sticker) = edit::add_clip_layer(&project, LayerKind::Sticker, None, track, clip("s.png", 0, 0, 2 * S), Some(1.0)).unwrap();
     let (project, group) = edit::group_layers(&project, &[sticker]).unwrap();
@@ -952,7 +952,7 @@ fn baking_a_follow_keeps_the_frame_where_the_follow_put_it() {
     let (project, video) = edit::add_clip_layer(&empty(), LayerKind::Video, None, 0, clip("a.mp4", 0, 0, 2 * S), None).unwrap();
     let samples = vec![engine::TrackSample::from_quad(Time::ZERO, square(0.3, 0.3, 0.2), A, 1.0, false), engine::TrackSample::from_quad(t(2 * S), square(0.5, 0.4, 0.3), A, 1.0, false)];
     let mut project = project;
-    project.motion_tracks.push(engine::MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: A, samples });
+    project.motion_tracks.push(engine::MotionTrack { kind: Default::default(), id: 1, media_path: "a.mp4".into(), aspect: A, samples });
     let (project, track) = edit::add_track(&project, None).unwrap();
     let (project, sticker) = edit::add_clip_layer(&project, LayerKind::Sticker, None, track, clip("s.png", 0, 0, 2 * S), Some(1.0)).unwrap();
     let mut motion = layer(&project, sticker).motion.clone();

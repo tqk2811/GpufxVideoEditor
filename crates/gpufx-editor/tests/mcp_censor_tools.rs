@@ -295,3 +295,29 @@ fn effect_region_set_limits_a_blur_and_links_it_to_a_planar_track_in_perspective
     call_ok(&mut session, "effect_region_clear", json!({"expected_revision": revision(&linked), "clip": video, "effect": 1}));
     assert!(project_of(&mut session).tracks[0].clips[0].effects[1].region.is_none());
 }
+
+#[test]
+fn clip_set_stabilize_makes_the_camera_track_in_one_undo_step_and_refuses_contradictions() {
+    let mut session = FileSession::with_roots(vec![packages_root()]);
+    let (clip_a, _) = clip_paths();
+    call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
+    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": clip_a, "start": 0, "duration": 90_000}));
+    let now = revision(&added);
+    let clip = clip_at(1, 0);
+    let refused = |session: &mut FileSession, params: serde_json::Value| call_err(session, "clip_set_stabilize", params).code;
+    assert_eq!(refused(&mut session, json!({"expected_revision": now, "clip": clip, "remove": true, "smooth": 2.0})), "invalid_params", "remove with a setting");
+    assert_eq!(refused(&mut session, json!({"expected_revision": now, "clip": clip, "zoom": 1.5, "auto_zoom": true})), "invalid_params", "a zoom by hand with auto_zoom");
+    let set = call_ok(&mut session, "clip_set_stabilize", json!({"expected_revision": now, "clip": clip}));
+    let id = set["track_id"].as_u64().expect("the camera track");
+    assert_eq!((set["analysed"].clone(), set["edges_show"].clone()), (json!(false), json!(false)));
+    let project = project_of(&mut session);
+    assert_eq!(project.motion_tracks.len(), 1);
+    assert_eq!(project.motion_tracks[0].kind, engine::MotionTrackKind::Camera);
+    // Only the camera tracker runs on it.
+    assert_eq!(call_err(&mut session, "track_run", json!({"expected_revision": revision(&set), "track_id": id, "from": 0, "mode": "fast"})).code, "invalid_params");
+    // One undo takes the track away with the setting.
+    call_ok(&mut session, "undo", json!({"expected_revision": revision(&set)}));
+    let project = project_of(&mut session);
+    assert!(project.motion_tracks.is_empty() && project.tracks[0].clips[0].stabilize.is_none(), "{:?}", project.motion_tracks);
+}
+

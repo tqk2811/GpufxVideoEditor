@@ -65,6 +65,7 @@ pub mod thumbnails;
 pub mod tracking;
 pub mod tracking_models;
 pub mod track_edit;
+pub mod stabilize_edit;
 pub mod timecode;
 pub mod timeline;
 pub mod ui;

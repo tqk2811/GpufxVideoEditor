@@ -37,6 +37,7 @@ pub mod reframe;
 pub mod render;
 pub mod schedule;
 pub mod speed_ramp;
+pub mod stabilize;
 pub mod srt;
 pub mod stretch;
 pub mod clip_animation;
@@ -59,7 +60,7 @@ pub use audio_schedule::{
     MIX_SAMPLE_RATE,
 };
 pub use edit::{
-    add_censor_clip, censor_clip, add_adjustment_clip, adjustment_clip, set_censor, set_follow, set_lock, set_effect_region, set_motion_track, remove_motion_track, set_track_sample, set_track_smooth, bake_follow, bake_lock, MAX_BAKED_KEYFRAMES, apply_track_run, fit_track_run, TrackRun,
+    add_censor_clip, censor_clip, add_adjustment_clip, adjustment_clip, set_censor, set_follow, set_lock, set_stabilize, set_effect_region, set_motion_track, remove_motion_track, set_track_sample, set_track_smooth, bake_follow, bake_lock, MAX_BAKED_KEYFRAMES, apply_track_run, fit_track_run, TrackRun,
     add_clip, add_effect, add_subtitle_track, add_text_clip, restyle_track, text_clip, ClipRestyle, set_text, set_animation, add_track, remove_track, add_transition, add_transition_report, set_animation_report, ReleasedHold, clip_at, delete_clip, move_clip,
     nearest_free_start, remove_effect, remove_keyframe, remove_transition, set_effect_params, set_effect_params_at, set_fades, set_gain, set_denoise, set_matte, set_voice, set_audio_filter, set_audio_filter_params, add_marker, add_marker_report, remove_marker, move_marker, move_marker_report, set_marker, set_beats, set_source_beats, split_clip_at_times, beat_layout, arrange_on_beats,
     set_frame_rate, set_keyframe, set_ken_burns, set_motion_path, set_motion_value, set_muted, set_opacity, set_output_size, set_placement, set_reverse, set_rotation, set_speed, set_speed_ramp, freeze_frame, FREEZE_FRAME_LENGTH, set_track_hidden, set_track_locked, set_transition_params, split_clip, trim_end, trim_source_in, trim_start, EditError, EditHistory,
@@ -90,7 +91,8 @@ pub use speed_ramp::{RampPoint, RampPreset, SpeedRamp, MAX_RAMP_POINTS};
 pub use time::{Time, TICKS_PER_SECOND};
 pub use motion_path::{MotionPath, PathField, PathPreset};
 pub use reframe::{auto_reframe, ReframeOptions};
-pub use tracking::{box_corners, follow_region, follow_region_quad, Follow, FollowPose, FrameMapping, MotionTrack, Quad, RegionBox, TrackLink, TrackLock, TrackPoint, TrackSample, MAX_FOLLOW_OFFSET, MAX_FOLLOW_SMOOTH, MAX_LOCK_ZOOM, MIN_LOCK_ZOOM, MAX_QUAD_COORDINATE, MAX_TRACK_SAMPLES};
+pub use stabilize::{auto_zoom, ClipStabilize, PictureWarp, ZoomFit, DEFAULT_STABILIZE_SMOOTH, MAX_STABILIZE_SMOOTH, MAX_STABILIZE_ZOOM};
+pub use tracking::{box_corners, follow_region, follow_region_quad, Follow, FollowPose, FrameMapping, MotionTrack, MotionTrackKind, Quad, RegionBox, TrackLink, TrackLock, TrackPoint, TrackSample, MAX_FOLLOW_OFFSET, MAX_FOLLOW_SMOOTH, MAX_LOCK_ZOOM, MIN_LOCK_ZOOM, MAX_QUAD_COORDINATE, MAX_TRACK_SAMPLES};
 pub use audio_filter::{audio_filter_problems, AudioFilterProblem, check_filter_chain, check_filter_stage, is_known_audio_filter_id, is_pack_audio_filter, resolve_audio_filter, resolve_audio_filter_in, set_audio_filters, audio_filters, FilterCache, FilterChain, AudioFilters, VoiceProcessor, FilterStage, BUILTIN_AUDIO_FILTERS, MAX_FILTER_PREROLL, MAX_FILTER_STAGES, ROBOT_AUDIO_FILTER, AUDIO_FILTER_SEPARATOR};
 pub use audio_wasm::{audio_plugin_failure, audio_plugin_failure_count,failed_audio_plugins, probe_audio_plugin, check_control_fields, check_controls, is_wasm_module_name, WasmControl, load_wasm_module, take_audio_plugin_errors, WasmModule, WasmParam, WasmPlugin, WasmSlot, MAX_WASM_MODULE_BYTES, WASM_ABI_VERSION};
 pub use validate::{text_style_problems, validate, AcceptAll, Resolver, TextStyleProblem, ValidationError};

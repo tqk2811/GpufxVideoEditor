@@ -406,7 +406,7 @@ pub fn add_face_censors(project: &Project, reference: ClipKey, result: &FaceResu
             continue;
         };
         let id = next.next_motion_track_id();
-        let track = MotionTrack { id, media_path: result.request.media_path.clone(), aspect: result.aspect, samples: samples.clone() };
+        let track = MotionTrack { kind: Default::default(), id, media_path: result.request.media_path.clone(), aspect: result.aspect, samples: samples.clone() };
         let source_time = clip.source_time_at(start.saturating_sub(clip.start)).max(Time::ZERO);
         // the box where the region starts, found before anything of this face is written
         let (Some(point), Some(mapping)) = (track.point_at(source_time, 0.0), next.clip_frame_mapping(reference.track, reference.clip, start, track.aspect)) else {

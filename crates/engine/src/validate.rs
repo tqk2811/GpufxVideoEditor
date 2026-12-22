@@ -376,6 +376,8 @@ pub enum ValidationError {
     InvalidFollow { track: usize, clip: usize, problem: String },
     /// The `lock` of a clip is not usable; `problem` says why.
     InvalidLock { track: usize, clip: usize, problem: String },
+    /// The `stabilize` of a clip is not usable; `problem` says why.
+    InvalidStabilize { track: usize, clip: usize, problem: String },
     /// An expression of the motion path of a clip does not parse; `field` is x, y or rotation.
     InvalidMotionPath { track: usize, clip: usize, field: &'static str, problem: String },
     /// A censor clip is not usable; `problem` says why.
@@ -508,6 +510,7 @@ impl fmt::Display for ValidationError {
             InvalidMotionPath { track, clip, field, problem } => write!(f, "track {track}, clip {clip}: motion path {field}: {problem}"),
             InvalidFollow { track, clip, problem } => write!(f, "track {track}, clip {clip}: follow: {problem}"),
             InvalidLock { track, clip, problem } => write!(f, "track {track}, clip {clip}: lock: {problem}"),
+            InvalidStabilize { track, clip, problem } => write!(f, "track {track}, clip {clip}: stabilize: {problem}"),
             InvalidCensor { track, clip, problem } => write!(f, "track {track}, clip {clip}: censor: {problem}"),
             InvalidSlot { track, clip, problem } => write!(f, "track {track}, clip {clip}: slot: {problem}"),
             InvalidAdjustment { track, clip, problem } => write!(f, "track {track}, clip {clip}: adjustment: {problem}"),
@@ -930,6 +933,11 @@ fn validate_tracks(project: &Project, resolver: &dyn Resolver, nested: bool) -> 
             if let Some(lock) = &clip.lock {
                 if let Some(problem) = project.lock_problem(lock, t, c) {
                     errors.push(InvalidLock { track: t, clip: c, problem });
+                }
+            }
+            if let Some(stabilize) = &clip.stabilize {
+                if let Some(problem) = project.stabilize_problem(stabilize, t, c) {
+                    errors.push(InvalidStabilize { track: t, clip: c, problem });
                 }
             }
             for (e, effect) in clip.effects.iter().enumerate() {

@@ -298,6 +298,9 @@ pub fn next_layer_id(project: &LayerProject) -> LayerId {
 
 fn finish(mut project: LayerProject) -> Result<LayerProject, EditError> {
     grow_groups(&mut project)?;
+    // An automatic stabilization zoom follows the settings, the source range and the track.
+    let motion_tracks = project.motion_tracks.clone();
+    project.for_each_clip_mut(|clip| crate::stabilize::refresh_zoom(clip, &motion_tracks));
     let errors = validate_layers(&project);
     if errors.is_empty() {
         Ok(project)
@@ -605,6 +608,9 @@ pub fn change_extras_flat(project: &LayerProject, change: impl FnOnce(&Project) 
     // command's own.
     let mut kept = bare.clone();
     kept.repair_follows(&bare);
+    // The automatic zoom of a stabilized clip follows its motion track, so it may change with it.
+    kept.motion_tracks = after.motion_tracks.clone();
+    kept.refresh_stabilize_zoom();
     if after.tracks != kept.tracks || after.output != bare.output || after.template != bare.template {
         return Err(EditError::ViewEdit { problem: "an edit of the markers, beats or motion tracks would change clips or layers (a follow, lock or region link to a motion track, for one); use the command of the layers".to_owned() });
     }
@@ -675,6 +681,9 @@ fn change_links(tracks: &mut [Track], id: u32, change: LinkChange) {
                 } else if let Some(lock) = clip.lock.as_mut() {
                     link(&mut lock.link, change);
                 }
+            }
+            if drop_it(change) && clip.stabilize.is_some_and(|stabilize| stabilize.track_id == id) {
+                clip.stabilize = None;
             }
             effects(&mut clip.effects, id, change);
         }

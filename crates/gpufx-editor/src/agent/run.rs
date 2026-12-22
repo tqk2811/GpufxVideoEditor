@@ -998,6 +998,56 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let id = layer_key(state, clip)?.layer;
             state.apply_agent_layers(|layers| engine::layer_edit::set_layer_lock(layers, id, None)).map_err(refused)?
         }
+        AgentEdit::ClipSetStabilize { clip, remove, smooth, tripod, zoom, auto_zoom } => {
+            let key: ClipKey = clip.into();
+            if remove {
+                if smooth.is_some() || tripod.is_some() || zoom.is_some() || auto_zoom.is_some() {
+                    return Err(AgentError::new("invalid_params", "remove true takes no smooth, tripod, zoom or auto_zoom"));
+                }
+                state.apply_agent_clip(key, |project, key| engine::set_stabilize(project, key, None)).map_err(refused)?;
+            } else {
+                if zoom.is_some() && auto_zoom == Some(true) {
+                    return Err(AgentError::new("invalid_params", "a zoom by hand and auto_zoom true contradict each other: give one"));
+                }
+                for (name, value, range) in [("smooth", smooth, 0.0..=engine::MAX_STABILIZE_SMOOTH), ("zoom", zoom, 1.0..=engine::MAX_STABILIZE_ZOOM)] {
+                    if let Some(value) = value.filter(|value| !range.contains(value)) {
+                        return Err(AgentError::new("out_of_range", format!("stabilize {name} {value} is outside {} to {}", range.start(), range.end())));
+                    }
+                }
+                if let Some(error) = state.locked_row(key) {
+                    return Err(AgentError::from_edit(&error));
+                }
+                let shown = current_clip(state.project(), clip).map_err(|error| AgentError::from_edit(&error))?.clone();
+                if shown.is_still() {
+                    return Err(AgentError::new("invalid_params", "only a video clip can be stabilized"));
+                }
+                // Checked before anything is made, so the refusal names the cause.
+                if shown.follow.is_some() || shown.lock.is_some() {
+                    return Err(AgentError::new("invalid_project", "a clip cannot both stabilize and follow or lock to a motion track"));
+                }
+                let (id, new) = state.camera_track_or_new(key).ok_or_else(|| AgentError::from_edit(&engine::EditError::ClipNotFound { key }))?;
+                // The camera track (when the file has none) and the setting are one undo step, so a
+                // refused setting leaves no track behind.
+                let command = state
+                    .stabilize_command(key, new, move |project, key| {
+                        let current = clip_in(project, key)?.stabilize.unwrap_or(engine::ClipStabilize::new(id));
+                        let settings = engine::ClipStabilize {
+                            track_id: id,
+                            smooth: smooth.unwrap_or(current.smooth),
+                            tripod: tripod.unwrap_or(current.tripod),
+                            zoom: zoom.unwrap_or(current.zoom),
+                            auto_zoom: auto_zoom.unwrap_or(if zoom.is_some() { false } else { current.auto_zoom }),
+                        };
+                        engine::set_stabilize(project, key, Some(settings))
+                    })
+                    .ok_or_else(|| AgentError::from_edit(&engine::EditError::ClipNotFound { key }))?;
+                state.apply_agent_layers(command).map_err(refused)?;
+                result.insert("track_id".to_owned(), Value::from(id));
+                result.insert("analysed".to_owned(), Value::from(state.camera_analysed(id)));
+                let edges_show = current_clip(state.project(), clip).ok().and_then(|now| state.project().stabilize_edges_show(now));
+                result.insert("edges_show".to_owned(), Value::from(edges_show.unwrap_or(false)));
+            }
+        }
         AgentEdit::TrackSetSample { track_id, clip, sample } => {
             let id = match (track_id, clip) {
                 (Some(id), _) => {
@@ -1011,7 +1061,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
                     let shown = current_clip(state.project(), clip).map_err(|error| AgentError::from_edit(&error))?.clone();
                     let id = state.project().next_motion_track_id();
                     let aspect = state.clip_aspect(&shown);
-                    let track = engine::MotionTrack { id, media_path: shown.source.clone(), aspect, samples: vec![with_quad_box(sample, aspect)] };
+                    let track = engine::MotionTrack { kind: Default::default(), id, media_path: shown.source.clone(), aspect, samples: vec![with_quad_box(sample, aspect)] };
                     state.apply_agent_extras(|project| engine::set_motion_track(project, track)).map_err(refused)?;
                     id
                 }
@@ -1028,7 +1078,7 @@ fn run_edit(state: &mut EditorState, edit: AgentEdit, probe: Option<Result<Media
             let source_time = shown.source_time_at(at.saturating_sub(shown.start)).max(Time::ZERO);
             let id = state.project().next_motion_track_id();
             let aspect = state.clip_aspect(&shown);
-            let track = engine::MotionTrack { id, media_path: shown.source.clone(), aspect, samples: vec![with_quad_box(engine::TrackSample { source_time, confidence: 1.0, manual: true, ..sample }, aspect)] };
+            let track = engine::MotionTrack { kind: Default::default(), id, media_path: shown.source.clone(), aspect, samples: vec![with_quad_box(engine::TrackSample { source_time, confidence: 1.0, manual: true, ..sample }, aspect)] };
             state.apply_agent_extras(|project| engine::set_motion_track(project, track)).map_err(refused)?;
             result.insert("track_id".to_owned(), Value::from(id));
             result.insert("source_time".to_owned(), Value::from(source_time.ticks()));
@@ -1401,9 +1451,9 @@ fn beats_detect<H: AgentHost>(host: &mut H, expected: u64, clip: ClipRef, retry:
 /// Starts a tracker run; a session without a window waits for it and answers its outcome.
 fn track_run<H: AgentHost>(host: &mut H, expected: u64, track_id: u32, from: Option<Time>, direction: Option<String>, rotation: Option<bool>, mode: Option<String>) -> Result<Value, AgentError> {
     writable(host, expected)?;
-    let mode = match mode.as_deref() {
-        None => crate::tracking::TrackMode::Fast,
-        Some(code) => crate::tracking::TrackMode::from_code(code).ok_or_else(|| AgentError::new("invalid_params", format!("mode {code}: fast or robust")))?,
+    let asked = match mode.as_deref() {
+        None => None,
+        Some(code) => Some(crate::tracking::TrackMode::from_code(code).ok_or_else(|| AgentError::new("invalid_params", format!("mode {code}: fast, robust or camera")))?),
     };
     let both = direction.as_deref() == Some("both");
     let direction = match direction.as_deref() {
@@ -1419,6 +1469,8 @@ fn track_run<H: AgentHost>(host: &mut H, expected: u64, track_id: u32, from: Opt
     if let Some(job) = state.tracking.running_on(track_id) {
         return Err(AgentError::new("busy", format!("motion track {track_id} is being tracked by job {job}")));
     }
+    // A camera track runs the camera tracker unless another is asked for (and refused).
+    let mode = asked.unwrap_or(crate::tracking::TrackMode::default_for(track.kind, crate::tracking::TrackMode::Fast));
     let path = paths.video_decode_path(&track.media_path);
     let rotation = rotation.unwrap_or(true);
     let started = if both { state.start_tracking_both(path, track_id, from, rotation, mode) } else { state.start_tracking(path, track_id, from, direction, rotation, mode) };
@@ -2081,7 +2133,7 @@ mod tests {
         host.decode = Some(Arc::new(ProjectPaths::new(Path::new("Z:/gpufx-preview-decodes/unsaved.json"), Vec::new())));
         let mut project = host.state.project().clone();
         let sample = engine::TrackSample { source_time: Time::ZERO, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2, angle: 0.0, confidence: 1.0, manual: true, quad: None };
-        project.motion_tracks.push(engine::MotionTrack { id: 1, media_path: "missing.mp4".into(), aspect: 16.0 / 9.0, samples: vec![sample] });
+        project.motion_tracks.push(engine::MotionTrack { kind: Default::default(), id: 1, media_path: "missing.mp4".into(), aspect: 16.0 / 9.0, samples: vec![sample] });
         host.state.replace_project(project.layered(), None);
         let now = host.state.revision();
         let answer = host.run(AgentRequest::TrackRun { expected_revision: now, track_id: 1, from: None, direction: Some("forward".into()), rotation: Some(false), mode: None }).expect("an answer");

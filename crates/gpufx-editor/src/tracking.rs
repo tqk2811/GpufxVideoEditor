@@ -22,8 +22,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use d3d12_backend::{probe_media, probe_video_format, FrameSampler};
+use engine::tracker::camera::{CameraOptions, CameraTracker};
 use engine::tracker::{quad_pixels, template, track_frames, GrayImage, PlanarTracker, Pyramid, RunEnd, StepTracker, TrackBox, TrackStep, Tracker, TrackerOptions};
-use engine::{MotionTrack, Time, TrackSample, TICKS_PER_SECOND};
+use engine::{MotionTrack, MotionTrackKind, Time, TrackSample, TICKS_PER_SECOND};
 
 /// The height of the frames the tracker sees.
 pub const ANALYSIS_HEIGHT: u32 = 360;
@@ -45,6 +46,9 @@ pub enum TrackMode {
     Fast,
     /// NanoTrack on the GPU; needs its model ([`crate::tracking_models`]).
     Robust,
+    /// The camera motion of the whole frame, for video stabilization
+    /// ([`engine::tracker::camera::CameraTracker`]); the start sample is the whole picture.
+    Camera,
 }
 
 impl TrackMode {
@@ -52,11 +56,21 @@ impl TrackMode {
         match self {
             TrackMode::Fast => "fast",
             TrackMode::Robust => "robust",
+            TrackMode::Camera => "camera",
         }
     }
 
     pub fn from_code(code: &str) -> Option<Self> {
-        [TrackMode::Fast, TrackMode::Robust].into_iter().find(|mode| mode.code() == code)
+        [TrackMode::Fast, TrackMode::Robust, TrackMode::Camera].into_iter().find(|mode| mode.code() == code)
+    }
+
+    /// The mode a run of a track of `kind` takes when none is asked for: the camera tracker on a
+    /// camera track, else `object` (an object tracker).
+    pub fn default_for(kind: MotionTrackKind, object: TrackMode) -> Self {
+        match kind {
+            MotionTrackKind::Camera => TrackMode::Camera,
+            MotionTrackKind::Object => object,
+        }
     }
 }
 
@@ -170,6 +184,9 @@ pub struct RunRequest {
     pub mode: TrackMode,
     /// The NanoTrack model for [`TrackMode::Robust`].
     pub model: Option<PathBuf>,
+    /// What the track follows: only the camera tracker writes a camera track, and only the object
+    /// trackers an object track ([`Self::with_mode`]).
+    pub kind: MotionTrackKind,
 }
 
 impl RunRequest {
@@ -192,16 +209,21 @@ impl RunRequest {
             Direction::Forward => samples.iter().find(|s| s.manual && s.source_time > start.source_time).map(|s| s.source_time),
             Direction::Backward => samples.iter().rev().find(|s| s.manual && s.source_time < start.source_time).map(|s| s.source_time),
         };
-        Ok(Self { track_id: track.id, media_path: track.media_path.clone(), start, direction, stop, rotation, limit: None, mode: TrackMode::Fast, model: None })
+        Ok(Self { track_id: track.id, media_path: track.media_path.clone(), start, direction, stop, rotation, limit: None, mode: TrackMode::Fast, model: None, kind: track.kind })
     }
 
     /// This run with `mode`; [`TrackMode::Robust`] needs the NanoTrack model installed (looked for
     /// with `package_roots`). A start with four corners always runs [`TrackMode::Fast`] (the planar
-    /// tracker): the robust one finds upright boxes and would drop the perspective.
+    /// tracker): the robust one finds upright boxes and would drop the perspective. The camera
+    /// tracker runs only on a camera track and the others only on an object track, so a camera
+    /// path is never written over by the box of an object, nor the other way round.
     pub fn with_mode(self, mode: TrackMode, package_roots: &[PathBuf]) -> Result<Self, String> {
-        let mode = if self.start.quad.is_some() { TrackMode::Fast } else { mode };
+        if (mode == TrackMode::Camera) != (self.kind == MotionTrackKind::Camera) {
+            return Err(format!("motion track {} follows {}: mode {} cannot run on it{}", self.track_id, if self.kind == MotionTrackKind::Camera { "the camera" } else { "an object" }, mode.code(), if self.kind == MotionTrackKind::Camera { " (use mode camera)" } else { "" }));
+        }
+        let mode = if self.start.quad.is_some() && mode != TrackMode::Camera { TrackMode::Fast } else { mode };
         let model = match mode {
-            TrackMode::Fast => None,
+            TrackMode::Fast | TrackMode::Camera => None,
             TrackMode::Robust => Some(crate::tracking_models::installed(crate::tracking_models::TrackingModel::NanoTrack, package_roots).ok_or_else(|| {
                 "the robust tracker needs the NanoTrack model: download it or import its zip in the Tracking section of the inspector".to_owned()
             })?),
@@ -436,6 +458,7 @@ fn run(request: &RunRequest, source: &mut dyn FrameSource, shared: &Shared) -> R
     let (width, height) = (first.gray.width, first.gray.height);
     let area = TrackBox::from_sample(&request.start, width, height);
     let mut tracker = match (request.mode, &request.model) {
+        (TrackMode::Camera, _) => RunTracker::Camera(Box::new(CameraTracker::new(first.gray, CameraOptions::default()))),
         // A start with four corners is followed in perspective; only the classical tracker does
         // that (the robust one finds upright boxes, so it follows the box of the corners).
         (TrackMode::Fast, _) if request.start.quad.is_some() => {
@@ -474,6 +497,7 @@ enum RunTracker {
     Fast(Box<Tracker>),
     Planar(Box<PlanarTracker>),
     Robust(Box<RobustTracker>),
+    Camera(Box<CameraTracker>),
 }
 
 impl StepTracker<TrackFrame> for RunTracker {
@@ -482,6 +506,7 @@ impl StepTracker<TrackFrame> for RunTracker {
             RunTracker::Fast(tracker) => tracker.step(frame.gray),
             RunTracker::Planar(tracker) => tracker.step(frame.gray),
             RunTracker::Robust(tracker) => tracker.step(frame),
+            RunTracker::Camera(tracker) => tracker.step(frame.gray),
         }
     }
 }
@@ -685,7 +710,7 @@ mod tests {
         // The robust tracker finds upright boxes and would drop the perspective without a word.
         let quad = [[0.2, 0.2], [0.6, 0.25], [0.6, 0.7], [0.2, 0.75]];
         let start = TrackSample::from_quad(Time::ZERO, quad, 16.0 / 9.0, 1.0, true);
-        let track = MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![start] };
+        let track = MotionTrack { kind: Default::default(), id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![start] };
         let request = RunRequest::for_track(&track, None, Direction::Forward, false).unwrap().with_mode(TrackMode::Robust, &[]).expect("no model needed");
         assert_eq!(request.mode, TrackMode::Fast);
         assert!(request.model.is_none());
@@ -733,7 +758,7 @@ mod tests {
     }
 
     fn track(samples: Vec<TrackSample>) -> MotionTrack {
-        MotionTrack { id: 3, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples }
+        MotionTrack { kind: Default::default(), id: 3, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples }
     }
 
     #[test]
@@ -981,7 +1006,7 @@ mod tests {
             ((80.0 + 160.0 * t).floor() + 31.5, (150.0 + 40.0 * (2.0 * t).sin()).floor() + 23.5)
         };
         let start = TrackSample { source_time: Time::ZERO, cx: (80.0 + 32.0) / 640.0, cy: (150.0 + 24.0) / 360.0, w: 64.0 / 640.0, h: 48.0 / 360.0, angle: 0.0, confidence: 1.0, manual: true, quad: None };
-        let track = MotionTrack { id: 5, media_path: clip.to_string_lossy().into_owned(), aspect: 16.0 / 9.0, samples: vec![start] };
+        let track = MotionTrack { kind: Default::default(), id: 5, media_path: clip.to_string_lossy().into_owned(), aspect: 16.0 / 9.0, samples: vec![start] };
         let fast = RunRequest::for_track(&track, None, Direction::Forward, false).unwrap();
         let mut requests = vec![fast.clone()];
         let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../external/FFmpegGpuFilter/build/packages/gpufx_ai_tracking/nanotrack-v2.zip");
@@ -1056,5 +1081,19 @@ mod tests {
         assert!(step.lost && tracker.error.is_none());
         assert_eq!(step.area, area);
         assert_eq!(tracker.nano.rect(), Some(before), "the lost step moved NanoTrack's box");
+    }
+
+    #[test]
+    fn only_the_camera_tracker_writes_a_camera_track() {
+        let start = TrackSample { source_time: Time::ZERO, cx: 0.5, cy: 0.5, w: 1.0, h: 1.0, angle: 0.0, confidence: 1.0, manual: true, quad: None };
+        let camera = MotionTrack { kind: MotionTrackKind::Camera, id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![start] };
+        let object = MotionTrack { kind: MotionTrackKind::Object, ..camera.clone() };
+        let run = |track: &MotionTrack, mode| RunRequest::for_track(track, None, Direction::Forward, false).unwrap().with_mode(mode, &[]);
+        assert_eq!(run(&camera, TrackMode::Camera).map(|r| r.mode), Ok(TrackMode::Camera));
+        assert!(run(&camera, TrackMode::Fast).unwrap_err().contains("follows the camera"));
+        assert!(run(&object, TrackMode::Camera).unwrap_err().contains("follows an object"));
+        assert_eq!(run(&object, TrackMode::Fast).map(|r| r.mode), Ok(TrackMode::Fast));
+        assert_eq!(TrackMode::default_for(MotionTrackKind::Camera, TrackMode::Robust), TrackMode::Camera);
+        assert_eq!(TrackMode::default_for(MotionTrackKind::Object, TrackMode::Robust), TrackMode::Robust);
     }
 }

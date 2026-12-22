@@ -21,7 +21,7 @@ fn sample(seconds: f64, cx: f64, cy: f64, size: f64, angle: f64) -> TrackSample 
 /// The object goes from the left quarter to the right quarter and down a little over two seconds
 /// of `a.mp4`, doubling in size and turning a quarter turn.
 fn moving_track() -> MotionTrack {
-    MotionTrack { id: 7, media_path: "a.mp4".into(), aspect: ASPECT, samples: vec![sample(0.0, 0.25, 0.4, 0.1, 0.0), sample(2.0, 0.75, 0.6, 0.2, 90.0)] }
+    MotionTrack { kind: Default::default(), id: 7, media_path: "a.mp4".into(), aspect: ASPECT, samples: vec![sample(0.0, 0.25, 0.4, 0.1, 0.0), sample(2.0, 0.75, 0.6, 0.2, 90.0)] }
 }
 
 fn lock(anchor: i64, scale: bool, rotation: bool) -> TrackLock {
@@ -282,7 +282,7 @@ fn planar_track() -> MotionTrack {
     let first = [[0.2, 0.3], [0.4, 0.3], [0.4, 0.6], [0.2, 0.6]];
     let later = [[0.55, 0.25], [0.85, 0.35], [0.8, 0.6], [0.6, 0.75]];
     let planar = |seconds: f64, quad| TrackSample::from_quad(t((seconds * SECOND as f64) as i64), quad, ASPECT, 1.0, false);
-    MotionTrack { id: 7, media_path: "a.mp4".into(), aspect: ASPECT, samples: vec![planar(0.0, first), planar(2.0, later)] }
+    MotionTrack { kind: Default::default(), id: 7, media_path: "a.mp4".into(), aspect: ASPECT, samples: vec![planar(0.0, first), planar(2.0, later)] }
 }
 
 fn perspective_rig(zoom: f64) -> Project {
