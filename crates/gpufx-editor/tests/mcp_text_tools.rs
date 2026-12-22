@@ -31,6 +31,21 @@ fn placement_of(session: &mut FileSession, track: usize, clip: usize) -> ClipPla
     project_of(session).tracks[track].clips[clip].placement.expect("a placed clip")
 }
 
+/// The text of clip `clip` ({layer, clip}) of the layer project.
+fn text_in(session: &mut FileSession, clip: &Value) -> TextContent {
+    layer_clip(session, clip).clip.text.clone().expect("a text clip")
+}
+
+fn animation_in(session: &mut FileSession, clip: &Value) -> engine::ClipAnimation {
+    layer_clip(session, clip).clip.animation.clone()
+}
+
+fn layer_clip(session: &mut FileSession, clip: &Value) -> engine::layer::LayerClip {
+    let layers = layers_of(session);
+    let layer = engine::layer_edit::find_layer(&layers, engine::layer::LayerId(clip["layer"].as_u64().expect("a layer id"))).expect("the layer");
+    layer.clips[clip["clip"].as_u64().expect("a clip index") as usize].clone()
+}
+
 /// A session with one text "Hello" of two seconds on a new track, and its revision.
 fn with_text(session: &mut FileSession) -> u64 {
     revision(&call_ok(session, "text_add", json!({"expected_revision": 0, "start": 0, "duration": 2 * SECOND, "content": "Hello"})))
@@ -40,7 +55,7 @@ fn with_text(session: &mut FileSession) -> u64 {
 fn a_text_added_is_read_back_with_the_defaults_of_the_text_tab_and_its_natural_place() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let added = call_ok(&mut session, "text_add", json!({"expected_revision": 0, "start": SECOND, "duration": 3 * SECOND, "content": "Hello\nworld"}));
-    assert_eq!(added["clip"], json!({"track": 0, "clip": 0}), "a new text track took it");
+    assert_eq!(added["clip"], clip_at(1, 0), "a new text layer took it");
     let project = project_of(&mut session);
     assert_eq!(project.tracks.len(), 1);
     assert_eq!(project.tracks[0].kind, engine::TrackKind::Text);
@@ -55,7 +70,7 @@ fn a_text_added_is_read_back_with_the_defaults_of_the_text_tab_and_its_natural_p
     assert!((placement.x + placement.width / 2.0 - 0.5).abs() < 1e-6, "{placement:?}");
     // The project JSON an agent reads shows the text.
     let value = call_ok(&mut session, "project_get", json!({}));
-    assert_eq!(value["project"]["tracks"][0]["clips"][0]["text"]["content"], "Hello\nworld");
+    assert_eq!(value["project"]["tracks"][0]["layers"][0]["clips"][0]["text"]["content"], "Hello\nworld");
 }
 
 #[test]
@@ -71,7 +86,8 @@ fn a_text_added_with_a_style_keeps_every_field_and_a_second_one_shares_a_free_tr
     });
     let first = call_ok(&mut session, "text_add", json!({"expected_revision": 0, "start": 0, "duration": SECOND, "content": "Title", "style": style}));
     let second = call_ok(&mut session, "text_add", json!({"expected_revision": revision(&first), "start": SECOND, "duration": SECOND, "content": "After"}));
-    assert_eq!(second["clip"], json!({"track": 0, "clip": 1}), "track absent: the first video track with room");
+    assert_eq!(second["clip"], clip_at(2, 0), "track absent: a layer of its own");
+    assert_eq!(project_of(&mut session).tracks.len(), 1, "on the first track with room");
     let text = text_of(&mut session, 0, 0);
     assert_eq!(text.size, 0.12);
     assert_eq!(text.fill.main_color(), [255, 0, 0, 255]);
@@ -88,7 +104,8 @@ fn a_text_added_with_a_style_keeps_every_field_and_a_second_one_shares_a_free_tr
     assert!(animation.exit.is_none());
     // An overlap on the same track goes to a new one.
     let third = call_ok(&mut session, "text_add", json!({"expected_revision": revision(&second), "start": 0, "duration": SECOND, "content": "Over"}));
-    assert_eq!(third["clip"], json!({"track": 1, "clip": 0}));
+    assert_eq!(third["clip"], clip_at(3, 0));
+    assert_eq!(project_of(&mut session).tracks.len(), 2, "an overlap makes a track");
 }
 
 #[test]
@@ -100,15 +117,15 @@ fn text_set_recolours_and_a_bigger_size_scales_the_place_around_its_centre_and_u
     let output = &before_project.output;
     let aspect = f64::from(output.width) / f64::from(output.height);
 
-    let recoloured = call_ok(&mut session, "text_set", json!({"expected_revision": added, "clip": {"track": 0, "clip": 0}, "color": [0, 255, 0, 255]}));
-    assert_eq!(recoloured["clip"], json!({"track": 0, "clip": 0}));
+    let recoloured = call_ok(&mut session, "text_set", json!({"expected_revision": added, "clip": clip_at(1, 0), "color": [0, 255, 0, 255]}));
+    assert_eq!(recoloured["clip"], clip_at(1, 0));
     assert_eq!(text_of(&mut session, 0, 0).fill.main_color(), [0, 255, 0, 255]);
     assert_eq!(text_of(&mut session, 0, 0).content, "Hello", "what is absent stays");
     let same = placement_of(&mut session, 0, 0);
     assert!((same.width - before.width).abs() < 1e-9 && (same.x - before.x).abs() < 1e-9 && (same.y - before.y).abs() < 1e-9, "a colour does not move the text");
 
     let text_before = text_of(&mut session, 0, 0);
-    let doubled = call_ok(&mut session, "text_set", json!({"expected_revision": revision(&recoloured), "clip": {"track": 0, "clip": 0}, "size": 0.16}));
+    let doubled = call_ok(&mut session, "text_set", json!({"expected_revision": revision(&recoloured), "clip": clip_at(1, 0), "size": 0.16}));
     let after = placement_of(&mut session, 0, 0);
     let text_after = text_of(&mut session, 0, 0);
     assert!((after.width / before.width - 2.0).abs() < 0.05, "twice the size, twice the width: {before:?} {after:?}");
@@ -132,13 +149,13 @@ fn text_set_changes_the_content_and_takes_an_outline_and_an_animation_off_with_n
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let style = json!({"outline": {"color": [0, 0, 0, 255], "width": 0.1}, "animation": {"out": {"preset": "fade", "duration": 9000}}});
     let added = call_ok(&mut session, "text_add", json!({"expected_revision": 0, "start": 0, "duration": SECOND, "content": "Hi", "style": style}));
-    let longer = call_ok(&mut session, "text_set", json!({"expected_revision": revision(&added), "clip": {"track": 0, "clip": 0}, "content": "A much longer line"}));
+    let longer = call_ok(&mut session, "text_set", json!({"expected_revision": revision(&added), "clip": clip_at(1, 0), "content": "A much longer line"}));
     let width = |session: &mut FileSession| placement_of(session, 0, 0).width;
     assert_eq!(text_of(&mut session, 0, 0).content, "A much longer line");
     assert!(text_of(&mut session, 0, 0).outlines.first().is_some(), "the style stays");
     let wide = width(&mut session);
     assert!(wide > 0.2, "longer content draws wider: {wide}");
-    call_ok(&mut session, "text_set", json!({"expected_revision": revision(&longer), "clip": {"track": 0, "clip": 0}, "outline": null, "animation": {"out": null}}));
+    call_ok(&mut session, "text_set", json!({"expected_revision": revision(&longer), "clip": clip_at(1, 0), "outline": null, "animation": {"out": null}}));
     let text = text_of(&mut session, 0, 0);
     assert!(text.outlines.first().is_none() && animation_of(&mut session, 0, 0).is_empty(), "{text:?}");
 }
@@ -148,14 +165,14 @@ fn text_set_turns_karaoke_on_with_word_times_and_refuses_times_that_do_not_fit()
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let added = call_ok(&mut session, "text_add", json!({"expected_revision": 0, "start": 0, "duration": SECOND, "content": "one two"}));
     let karaoke = json!({"mode": "box", "active": {"color": [255, 0, 0, 255]}, "words": [{"start": 0, "end": 30000}, {"start": 30000, "end": 90000, "emphasis": true}]});
-    let set = call_ok(&mut session, "text_set", json!({"expected_revision": revision(&added), "clip": {"track": 0, "clip": 0}, "karaoke": karaoke}));
+    let set = call_ok(&mut session, "text_set", json!({"expected_revision": revision(&added), "clip": clip_at(1, 0), "karaoke": karaoke}));
     let text = text_of(&mut session, 0, 0);
     let on = text.karaoke.expect("karaoke on");
     assert_eq!((on.mode, on.words.len(), on.words[1].emphasis), (engine::KaraokeMode::Box, 2, true));
     assert_eq!(on.active.and_then(|look| look.color), Some([255, 0, 0, 255]));
-    let error = call_err(&mut session, "text_set", json!({"expected_revision": revision(&set), "clip": {"track": 0, "clip": 0}, "karaoke": {"words": [{"start": 0, "end": 10}]}}));
+    let error = call_err(&mut session, "text_set", json!({"expected_revision": revision(&set), "clip": clip_at(1, 0), "karaoke": {"words": [{"start": 0, "end": 10}]}}));
     assert_eq!(error.code, "invalid_params", "{error:?}");
-    call_ok(&mut session, "text_set", json!({"expected_revision": revision(&set), "clip": {"track": 0, "clip": 0}, "karaoke": null}));
+    call_ok(&mut session, "text_set", json!({"expected_revision": revision(&set), "clip": clip_at(1, 0), "karaoke": null}));
     assert_eq!(text_of(&mut session, 0, 0).karaoke, None);
 }
 
@@ -164,7 +181,7 @@ fn a_text_no_text_can_be_is_refused_with_a_clear_code_and_changes_nothing() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let current = with_text(&mut session);
     let known = project_of(&mut session);
-    let clip = json!({"track": 0, "clip": 0});
+    let clip = clip_at(1, 0);
     let add = |arguments: Value| {
         let mut call = json!({"expected_revision": current, "start": 5 * SECOND, "duration": SECOND, "content": "x"});
         for (name, value) in arguments.as_object().unwrap() {
@@ -205,11 +222,11 @@ fn a_text_no_text_can_be_is_refused_with_a_clear_code_and_changes_nothing() {
     let error = call_err(&mut session, "text_add", add(json!({"style": {"animation": {"in": {"preset": "bounce", "duration": 9000}}}})));
     assert!(error.message.contains("bounce") && error.message.contains("'in'") && error.message.contains("fade"), "names the preset, the group and the choices: {}", error.message);
 
-    assert_eq!(call_err(&mut session, "text_set", set(json!({"clip": {"track": 0, "clip": 7}, "size": 0.1}))).code, "clip_not_found");
+    assert_eq!(call_err(&mut session, "text_set", set(json!({"clip": clip_at(1, 7), "size": 0.1}))).code, "clip_not_found");
     // A clip is named by its layer: a layer that is not there.
-    assert_eq!(call_err(&mut session, "text_set", set(json!({"clip": {"track": 9, "clip": 0}, "size": 0.1}))).code, "layer_not_found");
+    assert_eq!(call_err(&mut session, "text_set", set(json!({"clip": clip_at(9, 0), "size": 0.1}))).code, "layer_not_found");
     assert_eq!(call_err(&mut session, "text_set", set(json!({"expected_revision": current - 1, "size": 0.1}))).code, "stale_revision");
-    assert_eq!(call_err(&mut session, "text_add", add(json!({"track": 0, "start": 0}))).code, "overlap");
+    assert_eq!(call_err(&mut session, "text_add", add(json!({"track": picture_track(0), "start": 0}))).code, "overlap");
     assert_eq!(project_of(&mut session), known, "a refusal changes nothing");
 }
 
@@ -222,7 +239,7 @@ fn text_set_takes_a_font_file_that_reads() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let current = with_text(&mut session);
     let path = arial.to_string_lossy().into_owned();
-    call_ok(&mut session, "text_set", json!({"expected_revision": current, "clip": {"track": 0, "clip": 0}, "font": {"kind": "file", "path": path}}));
+    call_ok(&mut session, "text_set", json!({"expected_revision": current, "clip": clip_at(1, 0), "font": {"kind": "file", "path": path}}));
     assert_eq!(text_of(&mut session, 0, 0).font, FontRef::File { path });
 }
 
@@ -231,11 +248,11 @@ fn text_set_refuses_a_clip_that_is_not_text_and_text_add_an_audio_track() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let (video, _) = clip_paths();
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    call_ok(&mut session, "track_add", json!({"expected_revision": 1, "kind": "audio"}));
-    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 2, "track": 0, "source": video, "start": 0, "duration": SECOND}));
-    let error = call_err(&mut session, "text_set", json!({"expected_revision": revision(&added), "clip": {"track": 0, "clip": 0}, "size": 0.1}));
+    call_ok(&mut session, "audio_track_add", json!({"expected_revision": 1}));
+    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 2, "track": picture_track(0), "source": video, "start": 0, "duration": SECOND}));
+    let error = call_err(&mut session, "text_set", json!({"expected_revision": revision(&added), "clip": clip_at(1, 0), "size": 0.1}));
     assert_eq!(error.code, "not_text");
-    assert_ne!(call_err(&mut session, "text_add", json!({"expected_revision": revision(&added), "track": 1, "start": 0, "duration": SECOND, "content": "x"})).code, "invalid_params", "an audio track is the engine's refusal");
+    assert_ne!(call_err(&mut session, "text_add", json!({"expected_revision": revision(&added), "track": audio_track(0), "start": 0, "duration": SECOND, "content": "x"})).code, "invalid_params", "an audio track is the engine's refusal");
 }
 
 #[test]
@@ -314,36 +331,35 @@ fn clip_animation_set_animates_a_video_clip_and_a_text_and_refuses_an_audio_clip
     let (video, _) = clip_paths();
     let audio = silent_wav();
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    call_ok(&mut session, "track_add", json!({"expected_revision": 1, "kind": "audio"}));
-    call_ok(&mut session, "clip_add", json!({"expected_revision": 2, "track": 0, "source": video, "start": 0, "duration": SECOND}));
-    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 3, "track": 1, "source": audio, "start": 0, "duration": SECOND}));
+    call_ok(&mut session, "audio_track_add", json!({"expected_revision": 1}));
+    call_ok(&mut session, "clip_add", json!({"expected_revision": 2, "track": picture_track(0), "source": video, "start": 0, "duration": SECOND}));
+    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 3, "track": audio_track(0), "source": audio, "start": 0, "duration": SECOND}));
     let current = revision(&added);
 
-    let set = call_ok(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": {"track": 0, "clip": 0}, "in": {"preset": "fade", "duration": SECOND / 4}, "loop": {"preset": "bounce", "duration": SECOND / 2}}));
+    let set = call_ok(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": clip_at(1, 0), "in": {"preset": "fade", "duration": SECOND / 4}, "loop": {"preset": "bounce", "duration": SECOND / 2}}));
     let animation = animation_of(&mut session, 0, 0);
     assert_eq!(animation.enter, Some(engine::AnimationRef { preset: "fade".into(), duration: engine::Time::from_ticks(SECOND / 4) }));
     assert_eq!(animation.repeat.as_ref().map(|value| value.preset.as_str()), Some("bounce"));
     assert_eq!(animation.exit, None);
 
-    let set = call_ok(&mut session, "clip_animation_set", json!({"expected_revision": revision(&set), "clip": {"track": 0, "clip": 0}, "loop": null}));
+    let set = call_ok(&mut session, "clip_animation_set", json!({"expected_revision": revision(&set), "clip": clip_at(1, 0), "loop": null}));
     let animation = animation_of(&mut session, 0, 0);
     assert!(animation.enter.is_some() && animation.repeat.is_none(), "an absent group stays, null takes one off: {animation:?}");
     let current = revision(&set);
 
-    let audio_error = call_err(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": {"track": 1, "clip": 0}, "in": {"preset": "fade", "duration": SECOND / 4}}));
+    let audio_error = call_err(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": audio_clip(0, 0), "in": {"preset": "fade", "duration": SECOND / 4}}));
     assert_eq!(audio_error.code, "invalid_params");
     assert!(audio_error.message.contains("audio"), "{}", audio_error.message);
-    let wrong_group = call_err(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": {"track": 0, "clip": 0}, "in": {"preset": "bounce", "duration": SECOND}}));
+    let wrong_group = call_err(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": clip_at(1, 0), "in": {"preset": "bounce", "duration": SECOND}}));
     assert_eq!(wrong_group.code, "invalid_params");
     assert!(wrong_group.message.contains("clip_animation_list"), "{}", wrong_group.message);
-    assert_eq!(call_err(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": {"track": 0, "clip": 0}})).code, "invalid_params");
+    assert_eq!(call_err(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": clip_at(1, 0)})).code, "invalid_params");
     assert!(animation_of(&mut session, 1, 0).is_empty());
 
     let text = call_ok(&mut session, "text_add", json!({"expected_revision": current, "start": 2 * SECOND, "duration": SECOND, "content": "Hi"}));
-    let clip = &text["clip"];
-    let (track, index) = (clip["track"].as_u64().unwrap() as usize, clip["clip"].as_u64().unwrap() as usize);
-    call_ok(&mut session, "clip_animation_set", json!({"expected_revision": revision(&text), "clip": {"track": track, "clip": index}, "out": {"preset": "fade", "duration": SECOND / 4}}));
-    assert_eq!(animation_of(&mut session, track, index).exit.map(|value| value.preset), Some("fade".to_owned()));
+    let clip = text["clip"].clone();
+    call_ok(&mut session, "clip_animation_set", json!({"expected_revision": revision(&text), "clip": clip, "out": {"preset": "fade", "duration": SECOND / 4}}));
+    assert_eq!(animation_in(&mut session, &clip).exit.map(|value| value.preset), Some("fade".to_owned()));
 }
 
 #[test]
@@ -351,14 +367,14 @@ fn clip_animation_set_takes_a_negative_in_as_a_hold_and_refuses_a_negative_loop(
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let (video, _) = clip_paths();
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": video, "start": 0, "duration": SECOND}));
-    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 2, "track": 0, "source": video, "start": SECOND, "duration": SECOND}));
-    let set = call_ok(&mut session, "clip_animation_set", json!({"expected_revision": revision(&added), "clip": {"track": 0, "clip": 0}, "in": {"preset": "fade", "duration": -SECOND / 2}}));
+    call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": video, "start": 0, "duration": SECOND}));
+    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 2, "track": picture_track(0), "source": video, "start": SECOND, "duration": SECOND}));
+    let set = call_ok(&mut session, "clip_animation_set", json!({"expected_revision": revision(&added), "clip": clip_at(1, 0), "in": {"preset": "fade", "duration": -SECOND / 2}}));
     let project = project_of(&mut session);
     let clips = &project.tracks[0].clips;
     assert_eq!((clips[0].duration, clips[0].hold_start()), (engine::Time::from_ticks(SECOND + SECOND / 2), engine::Time::from_ticks(SECOND / 2)));
     assert_eq!(clips[1].start, engine::Time::from_ticks(SECOND + SECOND / 2), "the next clip moved by the hold");
-    let refused = call_err(&mut session, "clip_animation_set", json!({"expected_revision": revision(&set), "clip": {"track": 0, "clip": 0}, "loop": {"preset": "bounce", "duration": -SECOND}}));
+    let refused = call_err(&mut session, "clip_animation_set", json!({"expected_revision": revision(&set), "clip": clip_at(1, 0), "loop": {"preset": "bounce", "duration": -SECOND}}));
     assert_eq!(refused.code, "invalid_params");
     assert!(refused.message.contains("negative"), "{}", refused.message);
 }
@@ -368,15 +384,15 @@ fn a_hold_and_a_transition_on_one_cut_say_what_they_took_away() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let (video, _) = clip_paths();
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": video, "start": 0, "duration": SECOND}));
-    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 2, "track": 0, "source": video, "start": SECOND, "duration": SECOND}));
+    call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": video, "start": 0, "duration": SECOND}));
+    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 2, "track": picture_track(0), "source": video, "start": SECOND, "duration": SECOND}));
     let package = "xfade";
-    let transition = call_ok(&mut session, "transition_add", json!({"expected_revision": revision(&added), "track": 0, "after_clip": 0, "package": package}));
+    let transition = call_ok(&mut session, "transition_add", json!({"expected_revision": revision(&added), "after_layer": 1, "package": package}));
     assert_eq!(transition["released_holds"], json!([]));
-    let held = call_ok(&mut session, "clip_animation_set", json!({"expected_revision": revision(&transition), "clip": {"track": 0, "clip": 0}, "out": {"preset": "fade", "duration": -SECOND / 4}}));
-    assert_eq!(held["removed_transitions"], json!([{"after": {"track": 0, "clip": 0}, "package": package}]));
-    let again = call_ok(&mut session, "transition_add", json!({"expected_revision": revision(&held), "track": 0, "after_clip": 0, "package": package}));
-    assert_eq!(again["released_holds"], json!([{"clip": {"track": 0, "clip": 0}, "group": "out"}]));
+    let held = call_ok(&mut session, "clip_animation_set", json!({"expected_revision": revision(&transition), "clip": clip_at(1, 0), "out": {"preset": "fade", "duration": -SECOND / 4}}));
+    assert_eq!(held["removed_transitions"], json!([{"after": clip_at(1, 0), "package": package}]));
+    let again = call_ok(&mut session, "transition_add", json!({"expected_revision": revision(&held), "after_layer": 1, "package": package}));
+    assert_eq!(again["released_holds"], json!([{"clip": clip_at(1, 0), "group": "out"}]));
 }
 
 #[test]
@@ -393,15 +409,15 @@ fn clip_animation_set_refuses_a_pack_preset_that_is_not_for_the_kind_of_clip() {
     let mut session = FileSession::with_roots(vec![root]);
     let (video, _) = clip_paths();
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": video, "start": 0, "duration": SECOND}));
+    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": video, "start": 0, "duration": SECOND}));
     let current = revision(&added);
 
-    let refused = call_err(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": {"track": 0, "clip": 0}, "in": {"preset": "kinds/sticker-only", "duration": SECOND / 4}}));
+    let refused = call_err(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": clip_at(1, 0), "in": {"preset": "kinds/sticker-only", "duration": SECOND / 4}}));
     assert_eq!(refused.code, "invalid_params");
     assert!(refused.message.contains("not offered for video"), "{}", refused.message);
     assert!(animation_of(&mut session, 0, 0).is_empty());
 
-    call_ok(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": {"track": 0, "clip": 0}, "in": {"preset": "kinds/video-ok", "duration": SECOND / 4}}));
+    call_ok(&mut session, "clip_animation_set", json!({"expected_revision": current, "clip": clip_at(1, 0), "in": {"preset": "kinds/video-ok", "duration": SECOND / 4}}));
     assert_eq!(animation_of(&mut session, 0, 0).enter.map(|value| value.preset), Some("kinds/video-ok".to_owned()));
 }
 
@@ -452,7 +468,7 @@ fn a_style_id_copies_the_style_and_the_other_fields_override_it() {
     assert!(text.outlines.first().is_some());
     assert_eq!(animation_of(&mut session, 0, 0).enter.map(|value| value.preset), Some("pop".to_owned()));
 
-    let set = call_ok(&mut session, "text_set", json!({"expected_revision": revision(&added), "clip": {"track": 0, "clip": 0}, "style_id": "subs/low"}));
+    let set = call_ok(&mut session, "text_set", json!({"expected_revision": revision(&added), "clip": clip_at(1, 0), "style_id": "subs/low"}));
     let text = text_of(&mut session, 0, 0);
     assert_eq!((text.content.as_str(), text.size, text.weight), ("Hi", 0.05, 400), "the whole style is copied");
     assert!(text.outlines.first().is_none() && text.background.is_some());
@@ -462,7 +478,7 @@ fn a_style_id_copies_the_style_and_the_other_fields_override_it() {
     assert!(placement.y > 0.7 && placement.y < 0.85, "a subtitle style moves the text to its anchor: {placement:?}");
     assert!((placement.x + placement.width / 2.0 - 0.5).abs() < 1e-6, "{placement:?}");
 
-    let refused = call_err(&mut session, "text_set", json!({"expected_revision": revision(&set), "clip": {"track": 0, "clip": 0}, "style_id": "styles/gone"}));
+    let refused = call_err(&mut session, "text_set", json!({"expected_revision": revision(&set), "clip": clip_at(1, 0), "style_id": "styles/gone"}));
     assert_eq!(refused.code, "invalid_params");
     assert!(refused.message.contains("text_style_list"), "{}", refused.message);
     assert_eq!(text_of(&mut session, 0, 0), text, "a refused call changes nothing");
@@ -488,7 +504,7 @@ const SRT: &str = "1\n00:00:01,000 --> 00:00:02,000\n<i>One</i>\n\n2\n00:00:03,0
 fn subtitles_are_imported_restyled_and_exported() {
     let mut session = FileSession::with_roots(vec![style_root()]);
     let imported = call_ok(&mut session, "subtitle_import_srt", json!({"expected_revision": 0, "content": SRT}));
-    assert_eq!((imported["track"].as_u64(), imported["cues"].as_u64()), (Some(0), Some(2)));
+    assert_eq!((imported["track"].clone(), imported["cues"].as_u64()), (picture_track(0), Some(2)));
     assert_eq!(imported["warnings"].as_array().unwrap().len(), 1);
     assert_eq!(imported["warnings"][0]["skipped"], true);
     assert!(imported["warnings"][0]["message"].as_str().unwrap().contains("line 9"), "{imported}");
@@ -497,30 +513,30 @@ fn subtitles_are_imported_restyled_and_exported() {
     assert_eq!(project.tracks[0].clips[0].text.as_ref().unwrap().content, "One");
 
     // A cue given a style of its own keeps it when the track gets one.
-    let own = call_ok(&mut session, "text_set", json!({"expected_revision": revision(&imported), "clip": {"track": 0, "clip": 0}, "style_id": "styles/bold"}));
+    let own = call_ok(&mut session, "text_set", json!({"expected_revision": revision(&imported), "clip": clip_at(1, 0), "style_id": "styles/bold"}));
     assert!(text_of(&mut session, 0, 0).own_style);
-    let set = call_ok(&mut session, "subtitle_set_style", json!({"expected_revision": revision(&own), "track": 0, "style_id": "subs/low"}));
+    let set = call_ok(&mut session, "subtitle_set_style", json!({"expected_revision": revision(&own), "track": picture_track(0), "style_id": "subs/low"}));
     assert_eq!(set["restyled"], 1);
     assert_eq!(text_of(&mut session, 0, 0).weight, 800);
     assert!(text_of(&mut session, 0, 1).background.is_some());
     assert_eq!(project_of(&mut session).tracks[0].subtitle.as_ref().unwrap().style.as_deref(), Some("subs/low"));
-    let all = call_ok(&mut session, "subtitle_set_style", json!({"expected_revision": revision(&set), "track": 0, "style_id": "subs/low", "all": true}));
+    let all = call_ok(&mut session, "subtitle_set_style", json!({"expected_revision": revision(&set), "track": picture_track(0), "style_id": "subs/low", "all": true}));
     assert_eq!(all["restyled"], 2);
     assert!(!text_of(&mut session, 0, 0).own_style);
 
     let out = scratch("subtitle-export").join("out.srt");
     let _ = std::fs::remove_file(&out);
-    let exported = call_ok(&mut session, "subtitle_export_srt", json!({"track": 0, "path": out}));
+    let exported = call_ok(&mut session, "subtitle_export_srt", json!({"track": picture_track(0), "path": out}));
     let srt = "1\r\n00:00:01,000 --> 00:00:02,000\r\nOne\r\n\r\n2\r\n00:00:03,000 --> 00:00:04,000\r\nTwo\r\n\r\n";
     assert_eq!(exported["srt"], srt);
     assert_eq!(std::fs::read_to_string(&out).unwrap(), srt);
-    assert_eq!(call_err(&mut session, "subtitle_export_srt", json!({"track": 0, "path": out})).code, "file_exists");
+    assert_eq!(call_err(&mut session, "subtitle_export_srt", json!({"track": picture_track(0), "path": out})).code, "file_exists");
 
     // From a file, in a style.
     let file = scratch("subtitle-import").join("in.srt");
     std::fs::write(&file, format!("\u{feff}{}", SRT.replace('\n', "\r\n"))).unwrap();
     let from_file = call_ok(&mut session, "subtitle_import_srt", json!({"expected_revision": revision(&all), "path": file, "style_id": "subs/low"}));
-    assert_eq!((from_file["track"].as_u64(), from_file["cues"].as_u64()), (Some(1), Some(2)));
+    assert_eq!((from_file["track"].clone(), from_file["cues"].as_u64()), (picture_track(1), Some(2)));
     assert!(text_of(&mut session, 1, 0).background.is_some());
 }
 
@@ -531,16 +547,16 @@ fn bad_subtitle_calls_are_refused() {
     assert_eq!(call_err(&mut session, "subtitle_import_srt", json!({"expected_revision": 0, "content": "nothing"})).code, "invalid_params");
     assert_eq!(call_err(&mut session, "subtitle_import_srt", json!({"expected_revision": 0, "content": SRT, "style_id": "styles/bold"})).code, "invalid_params", "a text style is not a subtitle style");
     let added = with_text(&mut session);
-    assert_eq!(call_err(&mut session, "subtitle_set_style", json!({"expected_revision": added, "track": 0, "style_id": "subs/low"})).code, "invalid_params", "not a subtitle track");
-    assert_eq!(call_err(&mut session, "subtitle_export_srt", json!({"track": 0})).code, "invalid_params");
-    assert_eq!(call_err(&mut session, "subtitle_export_srt", json!({"track": 4})).code, "track_not_found");
+    assert_eq!(call_err(&mut session, "subtitle_set_style", json!({"expected_revision": added, "track": picture_track(0), "style_id": "subs/low"})).code, "invalid_params", "not a subtitle track");
+    assert_eq!(call_err(&mut session, "subtitle_export_srt", json!({"track": picture_track(0)})).code, "invalid_params");
+    assert_eq!(call_err(&mut session, "subtitle_export_srt", json!({"track": picture_track(4)})).code, "track_not_found");
 }
 
 #[test]
 fn text_set_sets_every_layer_of_the_look_and_the_old_fields_still_change_the_first() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let current = with_text(&mut session);
-    let clip = json!({"track": 0, "clip": 0});
+    let clip = clip_at(1, 0);
     let gold = json!({"kind": "gradient", "stops": [{"position": 0.0, "color": [255, 220, 0, 255]}, {"position": 1.0, "color": [160, 80, 0, 255]}], "angle": 90});
     let set = call_ok(&mut session, "text_set", json!({
         "expected_revision": current, "clip": clip,
@@ -570,7 +586,7 @@ fn text_set_sets_every_layer_of_the_look_and_the_old_fields_still_change_the_fir
     let text = text_of(&mut session, 0, 0);
     assert!(text.shadows.is_empty() && text.inner_shadows.is_empty());
     let value = call_ok(&mut session, "project_get", json!({}));
-    assert_eq!(value["project"]["tracks"][0]["clips"][0]["text"]["fill"]["kind"], "gradient", "project_get shows the layers");
+    assert_eq!(value["project"]["tracks"][0]["layers"][0]["clips"][0]["text"]["fill"]["kind"], "gradient", "project_get shows the layers");
 }
 
 #[test]
@@ -579,7 +595,7 @@ fn text_set_cuts_a_texture_per_glyph_flips_it_and_puts_a_base_under_it() {
     let current = with_text(&mut session);
     let stops = json!([{"position": 0.0, "color": [255, 0, 0, 255]}, {"position": 1.0, "color": [0, 0, 255, 255]}]);
     call_ok(&mut session, "text_set", json!({
-        "expected_revision": current, "clip": {"track": 0, "clip": 0},
+        "expected_revision": current, "clip": clip_at(1, 0),
         "fill": {"kind": "texture", "image": {"kind": "pack", "pack": "neon", "file": "glow.png"}, "fit": "glyph", "cells": 4, "flip_x": true, "flip_y": true,
                  "base": {"kind": "gradient", "stops": stops, "angle": 90, "per_glyph": true}},
         "outlines": [{"width": 0.05, "paint": {"kind": "gradient", "stops": stops, "per_glyph": true}}]
@@ -617,19 +633,18 @@ fn layers_no_text_can_have_are_refused_and_change_nothing() {
         (json!({"bloom": {"color": [0, 0, 0, 255], "strength": 2.0}}), "a bloom too strong"),
         (json!({"fill": {"kind": "plaid"}}), "an unknown paint"),
     ] {
-        let mut call = json!({"expected_revision": current, "clip": {"track": 0, "clip": 0}});
+        let mut call = json!({"expected_revision": current, "clip": clip_at(1, 0)});
         for (name, value) in arguments.as_object().unwrap() {
             call[name] = value.clone();
         }
         assert_eq!(call_err(&mut session, "text_set", call).code, "invalid_params", "{why}");
     }
-    let error = call_err(&mut session, "text_set", json!({"expected_revision": current, "clip": {"track": 0, "clip": 0}, "outlines": [{"width": 0.6, "paint": solid}]}));
+    let error = call_err(&mut session, "text_set", json!({"expected_revision": current, "clip": clip_at(1, 0), "outlines": [{"width": 0.6, "paint": solid}]}));
     assert!(error.message.contains("outlines[0].width"), "names the field: {}", error.message);
     assert_eq!(project_of(&mut session), known, "a refusal changes nothing");
     // text_add takes the layers in its style.
     let added = call_ok(&mut session, "text_add", json!({"expected_revision": current, "start": 5 * SECOND, "duration": SECOND, "content": "x", "style": {"fill": {"kind": "gradient", "stops": [{"position": 0.0, "color": [255, 0, 0, 255]}, {"position": 1.0, "color": [0, 0, 255, 255]}]}, "bloom": {"color": [255, 255, 255, 255]}}}));
-    let key = &added["clip"];
-    let text = text_of(&mut session, key["track"].as_u64().unwrap() as usize, key["clip"].as_u64().unwrap() as usize);
+    let text = text_in(&mut session, &added["clip"]);
     assert!(matches!(text.fill, engine::TextPaint::Gradient { .. }) && text.bloom.is_some(), "{text:?}");
 }
 

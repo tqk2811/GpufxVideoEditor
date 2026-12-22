@@ -171,12 +171,12 @@ fn build(session: &mut dyn EditorSession) -> Value {
         at = revision(&call_ok(session, tool, arguments));
     };
     step(session, "track_add", json!({"kind": "video"}));
-    step(session, "clip_add", json!({"track": 0, "source": a, "start": 0, "duration": 2 * SECOND}));
-    step(session, "clip_add", json!({"track": 0, "source": b, "start": 2 * SECOND, "duration": 2 * SECOND}));
-    step(session, "clip_split", json!({"clip": {"track": 0, "clip": 0}, "at": SECOND}));
-    step(session, "clip_set_gain", json!({"clip": {"track": 0, "clip": 1}, "gain_db": -3.0}));
-    step(session, "transition_add", json!({"track": 0, "after_clip": 1, "package": "xfade", "duration": 18000}));
-    step(session, "track_set_hidden", json!({"track": 0, "hidden": false}));
+    step(session, "clip_add", json!({"track": picture_track(0), "source": a, "start": 0, "duration": 2 * SECOND}));
+    step(session, "clip_add", json!({"track": picture_track(0), "source": b, "start": 2 * SECOND, "duration": 2 * SECOND}));
+    step(session, "clip_split", json!({"clip": clip_at(1, 0), "at": SECOND}));
+    step(session, "clip_set_gain", json!({"clip": clip_at(3, 0), "gain_db": -3.0}));
+    step(session, "transition_add", json!({"after_layer": 3, "package": "xfade", "duration": 18000}));
+    step(session, "track_set_hidden", json!({"track": picture_track(0), "hidden": false}));
     step(session, "undo", json!({}));
     step(session, "redo", json!({}));
     call_ok(session, "project_get", json!({}))["project"].clone()
@@ -188,7 +188,7 @@ fn the_same_requests_give_equal_projects_in_both_modes() {
     let live = build(&mut app.session());
     let file = build(&mut FileSession::with_roots(vec![packages_root()]));
     assert_eq!(live, file);
-    assert_eq!(app.poke(|host| serde_json::to_value(host.state.project()).unwrap()), live, "the editor holds what the agent was told");
+    assert_eq!(app.poke(|host| serde_json::to_value(host.state.layers()).unwrap()), live, "the editor holds what the agent was told");
 }
 
 #[test]
@@ -224,7 +224,7 @@ fn a_held_control_makes_an_edit_wait_and_a_lock_is_refused_like_in_the_window() 
     let mut session = app.session();
     let (a, _) = clip_paths();
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    let current = revision(&call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": a, "start": 0, "duration": SECOND})));
+    let current = revision(&call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": a, "start": 0, "duration": SECOND})));
     let held = app.poke(|host| {
         host.state.select(Some(engine::ClipKey { track: 0, clip: 0 }));
         host.state.live_gain(-1.0);
@@ -237,7 +237,7 @@ fn a_held_control_makes_an_edit_wait_and_a_lock_is_refused_like_in_the_window() 
         host.state.revision()
     });
     assert!(after > current);
-    assert_eq!(call_err(&mut session, "clip_delete", json!({"expected_revision": after, "clip": {"track": 0, "clip": 0}})).code, "track_locked");
+    assert_eq!(call_err(&mut session, "clip_delete", json!({"expected_revision": after, "clip": clip_at(1, 0)})).code, "track_locked");
 }
 
 #[test]
@@ -287,7 +287,7 @@ fn capture_matches_the_file_mode_and_leaves_playhead_and_preview_alone() {
     let mut file = FileSession::with_roots(vec![packages_root()]);
     for session in [&mut live as &mut dyn EditorSession, &mut file] {
         call_ok(session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-        call_ok(session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": a, "start": 0, "duration": 150 * FRAME}));
+        call_ok(session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": a, "start": 0, "duration": 150 * FRAME}));
     }
     let revision_before = app.poke(|host| {
         host.state.set_playhead(Time::from_ticks(10 * FRAME));
@@ -334,9 +334,9 @@ fn a_large_capture_arrives_whole() {
     let mut live = app.session();
     let (a, _) = clip_paths();
     call_ok(&mut live, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    call_ok(&mut live, "clip_add", json!({"expected_revision": 1, "track": 0, "source": a, "start": 0, "duration": 30 * FRAME}));
+    call_ok(&mut live, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": a, "start": 0, "duration": 30 * FRAME}));
     // Noise, so the PNG does not compress much.
-    call_ok(&mut live, "effect_add", json!({"expected_revision": 2, "clip": {"track": 0, "clip": 0}, "package": "noise", "params": {"strength": 40}}));
+    call_ok(&mut live, "effect_add", json!({"expected_revision": 2, "clip": clip_at(1, 0), "package": "noise", "params": {"strength": 40}}));
     let capture = call_ok(&mut live, "frame_capture", json!({"frame": 10, "max_width": 1920}));
     let text = capture["png"].as_str().expect("a png");
     assert!(text.len() > 64 * 1024, "the test needs a large answer: {}", text.len());
@@ -352,13 +352,13 @@ fn a_live_export_blocks_edits_then_reports_and_brings_the_preview_back() {
     let mut live = app.session();
     let (a, _) = clip_paths();
     call_ok(&mut live, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    call_ok(&mut live, "clip_add", json!({"expected_revision": 1, "track": 0, "source": a, "start": 0, "duration": 60 * FRAME}));
+    call_ok(&mut live, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": a, "start": 0, "duration": 60 * FRAME}));
     let dir = scratch("live-export");
     let out = dir.join("out.mp4");
     let started = call_ok(&mut live, "export_start", json!({"out": out}));
     let current = revision(&started);
     assert_eq!(call_err(&mut live, "frame_capture", json!({"frame": 1})).code, "busy");
-    assert_eq!(call_err(&mut live, "track_add", json!({"expected_revision": current, "kind": "audio"})).code, "busy");
+    assert_eq!(call_err(&mut live, "audio_track_add", json!({"expected_revision": current})).code, "busy");
     let began = Instant::now();
     let finished = loop {
         let status = call_ok(&mut live, "export_status", json!({"job": started["job"]}));

@@ -56,8 +56,8 @@ fn write_click_wav(path: &std::path::Path, bpm: f64, seconds: f64, offset: f64) 
 fn music(session: &mut FileSession, name: &str) -> u64 {
     let path = scratch(name).join("clicks.wav");
     write_click_wav(&path, 120.0, 12.0, 0.25);
-    call_ok(session, "track_add", json!({"expected_revision": 0, "kind": "audio"}));
-    revision(&call_ok(session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": path.to_string_lossy(), "start": 2 * SECOND})))
+    call_ok(session, "audio_track_add", json!({"expected_revision": 0}));
+    revision(&call_ok(session, "clip_add", json!({"expected_revision": 1, "track": audio_track(0), "source": path.to_string_lossy(), "start": 2 * SECOND})))
 }
 
 fn times(beats: &Value) -> Vec<i64> {
@@ -68,7 +68,7 @@ fn times(beats: &Value) -> Vec<i64> {
 fn beats_detect_stores_the_beats_of_the_source_and_they_follow_the_clip() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let now = music(&mut session, "beats-follow");
-    let clip = json!({"track": 0, "clip": 0});
+    let clip = audio_clip(0, 0);
     let detected = call_ok(&mut session, "beats_detect", json!({"expected_revision": now, "clip": clip}));
     assert_eq!(detected["state"], "done");
     let tempo = detected["tempo"].as_f64().unwrap();
@@ -86,7 +86,7 @@ fn beats_detect_stores_the_beats_of_the_source_and_they_follow_the_clip() {
     assert!((beats.beats[0].at.ticks() - SECOND / 4).abs() <= SECOND / 50);
 
     // A move carries them along.
-    let moved = call_ok(&mut session, "clip_move", json!({"expected_revision": revision(&detected), "clip": clip, "track": 0, "start": 5 * SECOND}));
+    let moved = call_ok(&mut session, "clip_move", json!({"expected_revision": revision(&detected), "clip": clip, "track": audio_track(0), "start": 5 * SECOND}));
     let listed = call_ok(&mut session, "markers_list", json!({}));
     let after = times(&listed["beats"][0]["beats"]);
     assert_eq!(after, shown.iter().map(|at| at + 3 * SECOND).collect::<Vec<_>>());
@@ -107,11 +107,10 @@ fn beats_detect_stores_the_beats_of_the_source_and_they_follow_the_clip() {
 fn beats_detect_refuses_a_still_a_stale_revision_and_a_missing_clip() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let now = music(&mut session, "beats-refused");
-    assert_eq!(call_err(&mut session, "beats_detect", json!({"expected_revision": now + 1, "clip": {"track": 0, "clip": 0}})).code, "stale_revision");
-    assert_eq!(call_err(&mut session, "beats_detect", json!({"expected_revision": now, "clip": {"track": 0, "clip": 3}})).code, "clip_not_found");
+    assert_eq!(call_err(&mut session, "beats_detect", json!({"expected_revision": now + 1, "clip": audio_clip(0, 0)})).code, "stale_revision");
+    assert_eq!(call_err(&mut session, "beats_detect", json!({"expected_revision": now, "clip": audio_clip(0, 3)})).code, "clip_not_found");
     let text = call_ok(&mut session, "text_add", json!({"expected_revision": now, "start": 0, "duration": SECOND, "content": "hi"}));
-    let track = text["clip"]["track"].clone();
-    assert_eq!(call_err(&mut session, "beats_detect", json!({"expected_revision": revision(&text), "clip": {"track": track, "clip": 0}})).code, "invalid_params");
+    assert_eq!(call_err(&mut session, "beats_detect", json!({"expected_revision": revision(&text), "clip": text["clip"]})).code, "invalid_params");
 }
 
 #[test]

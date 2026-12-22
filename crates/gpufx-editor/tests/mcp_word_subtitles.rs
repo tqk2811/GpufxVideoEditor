@@ -59,8 +59,9 @@ fn speech() -> Value {
 fn words_become_clips_with_their_real_times_in_the_karaoke_of_the_style() {
     let (mut session, revision) = with_timeline();
     let added = call_ok(&mut session, "subtitle_add_words", json!({"expected_revision": revision, "style_id": "subs/karaoke", "segments": speech(), "max_words_per_clip": 3}));
-    assert_eq!((added["track"].as_u64(), added["cues"].as_u64(), added["adjusted"].as_u64()), (Some(1), Some(3), Some(0)), "{added}");
-    assert_eq!(added["clips"], json!([{"track": 1, "clip": 0}, {"track": 1, "clip": 1}, {"track": 1, "clip": 2}]));
+    assert_eq!((added["cues"].as_u64(), added["adjusted"].as_u64()), (Some(3), Some(0)), "{added}");
+    assert_eq!(added["track"], picture_track(1), "under the track of the text");
+    assert_eq!(added["clips"], json!([clip_at(2, 0), clip_at(2, 1), clip_at(2, 2)]), "the cues are the clips of the one subtitle layer");
     let project = project_of(&mut session);
     let track = &project.tracks[1];
     assert!(track.is_subtitle());
@@ -75,7 +76,7 @@ fn words_become_clips_with_their_real_times_in_the_karaoke_of_the_style() {
     assert_eq!(times, vec![(0, 30_000), (40_000, SECOND), (SECOND, 2 * SECOND)], "uneven, as said, not shared by characters");
     // The subtitle layer is placed by the style's layout (decision 24), the cues not; the largest
     // cue pushes its frame out (user chốt 2026-12-19).
-    let layers = project.layer_project().unwrap();
+    let layers = layers_of(&mut session);
     let layer = layers.tracks.iter().flat_map(|track| &track.layers).find(|layer| layer.kind == engine::layer::LayerKind::Subtitle).expect("a subtitle layer");
     assert!(layer.motion.y > 0.7 && layer.frame.auto_size && layer.motion.anchor == [0.5, 0.5], "{:?} {:?}", layer.motion, layer.frame);
     // The second clip starts where its word does, not where the first clip ends.
@@ -87,13 +88,13 @@ fn it_is_one_undo_step_and_clips_join_a_subtitle_track_with_its_style() {
     let (mut session, revision) = with_timeline();
     let first = call_ok(&mut session, "subtitle_add_words", json!({"expected_revision": revision, "style_id": "subs/karaoke", "segments": speech()}));
     assert_eq!(project_of(&mut session).tracks[1].clips.len(), 2);
-    let second = call_ok(&mut session, "subtitle_add_words", json!({"expected_revision": self::revision(&first), "track": 1, "segments": [{"start": 7 * SECOND, "end": 8 * SECOND, "words": [word("More", 7 * SECOND, 8 * SECOND)]}]}));
-    assert_eq!(second["clips"], json!([{"track": 1, "clip": 2}]));
+    let second = call_ok(&mut session, "subtitle_add_words", json!({"expected_revision": self::revision(&first), "track": picture_track(1), "segments": [{"start": 7 * SECOND, "end": 8 * SECOND, "words": [word("More", 7 * SECOND, 8 * SECOND)]}]}));
+    assert_eq!(second["clips"], json!([clip_at(2, 2)]));
     let project = project_of(&mut session);
     let added = project.tracks[1].clips[2].text.as_ref().unwrap();
     assert_eq!(added.karaoke.as_ref().map(|karaoke| karaoke.mode), Some(KaraokeMode::Color), "the track's style");
     // Running into a clip already there is refused and changes nothing.
-    let overlap = call_err(&mut session, "subtitle_add_words", json!({"expected_revision": self::revision(&second), "track": 1, "segments": [{"start": 7 * SECOND + 1, "end": 7 * SECOND + 9, "words": [word("x", 7 * SECOND + 1, 7 * SECOND + 9)]}]}));
+    let overlap = call_err(&mut session, "subtitle_add_words", json!({"expected_revision": self::revision(&second), "track": picture_track(1), "segments": [{"start": 7 * SECOND + 1, "end": 7 * SECOND + 9, "words": [word("x", 7 * SECOND + 1, 7 * SECOND + 9)]}]}));
     assert_eq!(overlap.code, "overlap", "{overlap:?}");
     let undone = call_ok(&mut session, "undo", json!({"expected_revision": self::revision(&second)}));
     assert_eq!(project_of(&mut session).tracks[1].clips.len(), 2, "the second call was one step");
@@ -141,8 +142,8 @@ fn times_and_params_that_do_not_hold_are_refused_naming_them() {
     let (_, message) = refuse(json!({"segments": [seg(SECOND, 2 * SECOND, vec![word("a b", SECOND, 2 * SECOND)])]}));
     assert!(message.contains("holds a space"), "{message}");
     assert_eq!(refuse(json!({"segments": []})).0, "invalid_params");
-    assert_eq!(refuse(json!({"track": 0, "segments": [seg(SECOND, 2 * SECOND, vec![word("a", SECOND, 2 * SECOND)])]})).0, "invalid_params", "track 0 is not a subtitle track");
-    assert_eq!(refuse(json!({"track": 9, "segments": [seg(SECOND, 2 * SECOND, vec![word("a", SECOND, 2 * SECOND)])]})).0, "track_not_found");
+    assert_eq!(refuse(json!({"track": picture_track(0), "segments": [seg(SECOND, 2 * SECOND, vec![word("a", SECOND, 2 * SECOND)])]})).0, "invalid_params", "track 0 is not a subtitle track");
+    assert_eq!(refuse(json!({"track": picture_track(9), "segments": [seg(SECOND, 2 * SECOND, vec![word("a", SECOND, 2 * SECOND)])]})).0, "track_not_found");
     assert_eq!(refuse(json!({"style_id": "styles/plain", "segments": [seg(SECOND, 2 * SECOND, vec![word("a", SECOND, 2 * SECOND)])]})).0, "invalid_params", "a text style is not a subtitle style");
     assert_eq!(project_of(&mut session).tracks.len(), 1, "nothing was added");
 }
