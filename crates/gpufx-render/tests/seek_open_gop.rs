@@ -18,11 +18,18 @@ fn gpu() -> Option<Arc<Gpu>> {
     match Gpu::create_hardware() {
         Ok(Some(gpu)) => Some(Arc::new(gpu)),
         Ok(None) => {
+            assert!(!required(), "no D3D12 hardware adapter is available and GPUFX_REQUIRE_X264 is set");
             eprintln!("skipping: no D3D12 hardware adapter is available");
             None
         }
         Err(message) => panic!("opening the GPU failed: {message}"),
     }
+}
+
+/// Whether `GPUFX_REQUIRE_X264=1` asks for a failure instead of a skip when libx264 or the GPU is
+/// missing.
+fn required() -> bool {
+    std::env::var("GPUFX_REQUIRE_X264").is_ok_and(|value| value == "1")
 }
 
 /// Frames of the open-GOP clips: 4 s at 30 fps, a keyframe every 30 frames.
@@ -34,16 +41,19 @@ const GOP: i64 = 30;
 fn open_gop_clip(extension: &str) -> Option<PathBuf> {
     let has_x264 = Command::new("ffmpeg").args(["-hide_banner", "-encoders"]).output().is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("libx264"));
     if !has_x264 {
+        assert!(!required(), "the ffmpeg on PATH has no libx264 and GPUFX_REQUIRE_X264 is set");
         eprintln!("skipping: the ffmpeg on PATH has no libx264 for an open-GOP clip");
         return None;
     }
     let dir = clips_dir();
     std::fs::create_dir_all(&dir).expect("create the clips directory");
-    let path = dir.join(format!("open-gop.{extension}"));
+    let params = format!("open_gop=1:keyint={GOP}:min-keyint={GOP}:scenecut=0:bframes=3:b-adapt=0:b-pyramid=none");
+    // The parameters are in the name, so a change to them makes a new clip instead of reusing one.
+    let stem = format!("open-gop-{FRAMES}f-{}", params.replace([':', '='], "-"));
+    let path = dir.join(format!("{stem}.{extension}"));
     if !path.is_file() {
-        let temporary = dir.join(format!("open-gop.{}.tmp.{extension}", std::process::id()));
+        let temporary = dir.join(format!("{stem}.{}.tmp.{extension}", std::process::id()));
         let source = format!("testsrc2=s=320x180:r=30:d={}", FRAMES / 30);
-        let params = format!("open_gop=1:keyint={GOP}:min-keyint={GOP}:scenecut=0:bframes=3:b-adapt=0:b-pyramid=none");
         let status = Command::new("ffmpeg")
             .args(["-hide_banner", "-y", "-v", "error", "-f", "lavfi", "-i", &source, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-x264-params", &params])
             .arg(&temporary)
@@ -111,7 +121,6 @@ fn seeks_into_an_open_gop_mkv_land_on_the_frame_asked_for() {
 }
 
 #[test]
-#[ignore = "a seek into this MPEG-TS fails in avcodec_send_packet with EPERM, see docs/Backlog-vi.md"]
 fn seeks_into_an_open_gop_mpeg_ts_land_on_the_frame_asked_for() {
     seeks_land_on_the_frame_asked_for("ts");
 }
