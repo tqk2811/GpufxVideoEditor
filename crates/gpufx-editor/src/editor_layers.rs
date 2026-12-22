@@ -271,7 +271,7 @@ mod tests {
 
     /// Video `a` (0-10 s) on track 0 and `b` (2-6 s) on track 1, in an editor.
     fn state_with_two_layers() -> (EditorState, LayerId, LayerId) {
-        let empty = LayerProject { version: SUPPORTED_VERSION, output: Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track::default(), Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let empty = LayerProject { version: SUPPORTED_VERSION, output: Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track::default(), Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() };
         let (p, a) = layer_edit::add_clip_layer(&empty, LayerKind::Video, None, 0, clip("a.mp4", 0, 10), None).unwrap();
         let (p, b) = layer_edit::add_clip_layer(&p, LayerKind::Video, None, 1, clip("b.mp4", 2, 4), None).unwrap();
         (EditorState::new(p.view()), a, b)

@@ -30,7 +30,7 @@ use crate::text_clip::{default_text, natural_placement};
 use crate::text_shapes::available_families;
 use crate::text_style_library::subtitle_placement;
 use crate::sticker_library::animated_duration;
-use crate::project_file::{load_project_file_for_agent, save_project_file};
+use crate::project_file::load_project_file_for_agent;
 use crate::preview::plan::frame_index;
 use crate::project_lock;
 
@@ -1559,12 +1559,25 @@ fn project_open<H: AgentHost>(host: &mut H, path: &Path, discard_changes: bool, 
     if !state.claim_project_lock(&file) {
         return Err(locked_error(&file));
     }
-    if let Err(message) = state.try_replace_project(project, Some(file)) {
+    if let Err(message) = state.try_replace_project(project, Some(file.clone())) {
         state.release_project_lock();
         return Err(AgentError::new("invalid_project", message));
     }
     host.project_replaced();
-    Ok(json!({}))
+    let mut answer = json!({});
+    add_pack_versions(&mut answer, Some(&file), host.paths().package_roots());
+    Ok(answer)
+}
+
+/// Adds to `answer` what `project_open` and `project_get` always carry: `pack_version_changes`,
+/// the packs the project in `file` recorded at its last save in another version than the one
+/// installed in `roots` now (each `{key, saved, installed}`), and `pack_version_problems`, the
+/// installed packs whose version cannot be read (each `key (why)`). Both empty when nothing
+/// differs or the project has no file.
+fn add_pack_versions(answer: &mut Value, file: Option<&Path>, roots: &[PathBuf]) {
+    let report = file.map(|file| crate::project_file::pack_version_changes_of(file, roots)).unwrap_or_default();
+    answer["pack_version_changes"] = report.changes.into_iter().map(|change| json!({"key": change.key, "saved": change.saved, "installed": change.installed})).collect();
+    answer["pack_version_problems"] = json!(report.unreadable);
 }
 
 fn project_save<H: AgentHost>(host: &mut H, path: Option<&Path>, overwrite: bool) -> Result<Value, AgentError> {
@@ -1591,7 +1604,9 @@ fn project_save<H: AgentHost>(host: &mut H, path: Option<&Path>, overwrite: bool
             return Err(AgentError::new("file_exists", format!("{} exists: pass overwrite to replace it", file.display())));
         }
     }
-    save_project_file(state.project(), &file).map_err(|message| AgentError::new("save_failed", message))?;
+    let pack_versions = crate::package_manager::used_pack_versions(state.project(), &paths).map_err(|message| AgentError::new("save_failed", format!("the pack versions to record: {message}")))?;
+    crate::project_file::save_project_file_with_versions(state.project(), &file, pack_versions.clone()).map_err(|message| AgentError::new("save_failed", message))?;
+    state.record_pack_versions(pack_versions);
     state.claim_project_lock(&file);
     state.mark_saved(file.clone());
     Ok(json!({"path": file}))
@@ -1828,8 +1843,11 @@ pub fn execute<H: AgentHost>(host: &mut H, prepared: Prepared) -> Step {
         AgentRequest::ProjectOpen { path, discard_changes } => project_open(host, &path, discard_changes, loaded),
         AgentRequest::ProjectSave { path, overwrite } => project_save(host, path.as_deref(), overwrite),
         AgentRequest::ProjectGet => {
+            let roots = host.paths();
             let state = &*host.state();
-            Ok(project_summary(state.project(), state.layers()))
+            let mut summary = project_summary(state.project(), state.layers());
+            add_pack_versions(&mut summary, state.project_file(), roots.package_roots());
+            Ok(summary)
         }
         AgentRequest::ProjectRecent { limit } => Ok(recent_projects(host.recent_file().as_deref(), limit)),
         AgentRequest::PackagesList { .. } => Ok(localized_list(package_list, host.state().language().code())),

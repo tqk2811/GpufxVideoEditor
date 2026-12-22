@@ -1173,7 +1173,7 @@ mod tests {
 
     /// A one-track project of `layers` in a 1920 x 1080 output.
     fn project_of(layers: Vec<Layer>) -> LayerProject {
-        LayerProject { version: crate::project::SUPPORTED_VERSION, output: serde_json::from_str(r#"{"width":1920,"height":1080,"frame_rate":{"num":30,"den":1}}"#).unwrap(), tracks: vec![Track { layers, ..Track::default() }], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
+        LayerProject { version: crate::project::SUPPORTED_VERSION, output: serde_json::from_str(r#"{"width":1920,"height":1080,"frame_rate":{"num":30,"den":1}}"#).unwrap(), tracks: vec![Track { layers, ..Track::default() }], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() }
     }
 
     /// A video layer with `auto_size` showing `source`, half the parent wide.
@@ -1339,7 +1339,7 @@ mod tests {
         video.clips.push(crate::layer::LayerClip::new(crate::project::tests_support::clip()));
         let mut group = Layer::new(LayerId(2), LayerKind::Group, Time::from_ticks(9_000), Time::from_ticks(90_000));
         group.tracks.push(Track { layers: vec![video], ..Track::default() });
-        let project = LayerProject { version: crate::project::SUPPORTED_VERSION, output: serde_json::from_str(r#"{"width":64,"height":36,"frame_rate":{"num":30,"den":1}}"#).unwrap(), tracks: vec![Track { layers: vec![group], hidden: true, ..Track::default() }], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let project = LayerProject { version: crate::project::SUPPORTED_VERSION, output: serde_json::from_str(r#"{"width":64,"height":36,"frame_rate":{"num":30,"den":1}}"#).unwrap(), tracks: vec![Track { layers: vec![group], hidden: true, ..Track::default() }], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() };
         let (flat, places) = project.flat_view();
         let (track, first) = places[&LayerId(1)];
         assert!(flat.tracks[track].hidden, "the sound mix skips hidden tracks");

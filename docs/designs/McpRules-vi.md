@@ -27,6 +27,11 @@ Nơi DUY NHẤT ghi luật nghiệp vụ về MCP/agent trên mô hình layer: c
 - `clip_paste_attributes` dán trên `LayerProject` như editor (`paste_onto_layers`): nhóm `layer_motion` (khung, chuyển động, effect của layer nguồn) lên layer của từng clip đích, `transform` thành nội dung clip; kết quả có `changed` và `skipped` (mỗi mục bỏ qua kèm lý do, không bỏ im lặng) ([run.rs:1069](../../crates/gpufx-editor/src/agent/run.rs#L1069)) (user chốt 2026-12-13, quyết định 9, 22).
 - `censor_add`, `adjustment_add` tạo layer sticker trên `track` của `parent` (nhóm hoặc project), không tự bọc nhóm; vùng censor là khung layer; ở cấp ngoài cùng trả `warnings: ["no_effect"]`; clip được kiểm như mô hình phẳng kiểm một clip ([run.rs:440](../../crates/gpufx-editor/src/agent/run.rs#L440)) (user chốt 2026-12-12, quyết định 5 của 2026-12-13).
 
+## Phiên bản gói
+
+- `project_open` và `project_get` LUÔN trả mảng `pack_version_changes` (`{key, saved, installed}`, rỗng khi không lệch hoặc project chưa có file) và mảng `pack_version_problems` (gói đang cài đọc version lỗi). Agent không phải phân biệt "không có trường" với "không lệch". (tạm, chờ user duyệt 2026-12-22) Mã: `add_pack_versions` trong [run.rs](../../crates/gpufx-editor/src/agent/run.rs). Luật lưu/so version ở mục "Phiên bản gói trong project" của [spec-package-manager-vi.md](../plans/spec-package-manager-vi.md).
+- `project_save` lỗi `save_failed` khi không đọc được version một gói đang cài hoặc không lấy được layer của project; file không bị ghi.
+
 ## Mã lỗi
 
 - `layer_not_found`, `wrong_layer_kind`, `group_too_deep` theo spec; thêm `group_refused`, `transition_in_the_way`, `outside_layer`, `no_pose`, `layer_view_refused` ([protocol.rs:666](../../crates/gpufx-editor/src/agent/protocol.rs#L666)). Tên các mã thêm (tạm, chờ user duyệt).

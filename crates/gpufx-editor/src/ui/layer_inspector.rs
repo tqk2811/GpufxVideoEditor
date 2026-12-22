@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn the_layer_tab_lists_the_layer_effects_with_their_buttons_and_offers_a_follow() {
-        let empty = engine::layer::LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let empty = engine::layer::LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() };
         let clip = crate::editor::new_clip("a.mp4", Time::ZERO, Time::from_ticks(4 * engine::TICKS_PER_SECOND));
         let (p, id) = edit::add_clip_layer(&empty, engine::layer::LayerKind::Video, None, 0, clip, None).unwrap();
         let mut state = EditorState::new(p.view());
@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn the_follow_options_of_a_layer_are_set_from_the_layer_tab_in_one_undo_step() {
-        let empty = engine::layer::LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default(), engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let empty = engine::layer::LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default(), engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() };
         let four = Time::from_ticks(4 * engine::TICKS_PER_SECOND);
         let (p, source) = edit::add_clip_layer(&empty, LayerKind::Video, None, 0, crate::editor::new_clip("a.mp4", Time::ZERO, four), None).unwrap();
         let (mut p, follower) = edit::add_clip_layer(&p, LayerKind::Video, None, 1, crate::editor::new_clip("b.mp4", Time::ZERO, four), None).unwrap();

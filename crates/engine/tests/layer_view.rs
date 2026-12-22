@@ -16,7 +16,7 @@ fn output() -> Output {
 
 /// Two video layers on track 0 (0-4 s and 5-8 s), a skewed video layer in a group on track 1.
 fn project() -> (LayerProject, LayerId, LayerId, LayerId, LayerId) {
-    let empty = LayerProject { version: SUPPORTED_VERSION, output: output(), tracks: vec![Track::default(), Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+    let empty = LayerProject { version: SUPPORTED_VERSION, output: output(), tracks: vec![Track::default(), Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() };
     let (p, a) = edit::add_clip_layer(&empty, LayerKind::Video, None, 0, clip("a.mp4", 0, 0, 4 * S), None).unwrap();
     let (p, b) = edit::add_clip_layer(&p, LayerKind::Video, None, 0, clip("b.mp4", 5 * S, 0, 3 * S), None).unwrap();
     let (p, c) = edit::add_clip_layer(&p, LayerKind::Video, None, 1, clip("c.mp4", S, 0, 2 * S), None).unwrap();

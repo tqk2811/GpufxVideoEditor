@@ -316,7 +316,7 @@ mod tests {
     }
 
     fn empty(tracks: usize) -> LayerProject {
-        LayerProject { version: SUPPORTED_VERSION, output: Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track::default(); tracks], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
+        LayerProject { version: SUPPORTED_VERSION, output: Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track::default(); tracks], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() }
     }
 
     /// Video `a` (0-10 s) at the bottom; a group from 2 s holding `b` (2-6 s) above it.

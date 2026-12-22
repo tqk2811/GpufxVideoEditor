@@ -470,7 +470,7 @@ mod tests {
     fn layered() -> (LayerProject, Project, ClipKey, ClipKey) {
         use engine::layer::{LayerKind, Track as LayerTrack};
         use engine::layer_edit as edit;
-        let empty = LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![LayerTrack::default(), LayerTrack::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let empty = LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![LayerTrack::default(), LayerTrack::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() };
         let mut text = clip(engine::TEXT_SOURCE, 0);
         text.text = Some(crate::text_clip::default_text("Hi"));
         let (p, a) = edit::add_clip_layer(&empty, LayerKind::Text, None, 1, text, None).unwrap();

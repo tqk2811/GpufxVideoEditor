@@ -735,7 +735,7 @@ mod tests {
     /// A track in a result is named the way the agent names tracks, not by its flat index.
     #[test]
     fn a_track_of_a_layered_view_is_named_by_parent_and_index() {
-        let empty = engine::layer::LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default(), engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let empty = engine::layer::LayerProject { version: engine::SUPPORTED_VERSION, output: engine::Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default(), engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() };
         let clip = crate::editor::new_clip("b.mp4", engine::Time::ZERO, engine::Time::from_ticks(90_000));
         let (p, b) = engine::layer_edit::add_clip_layer(&empty, engine::layer::LayerKind::Video, None, 1, clip, None).unwrap();
         let (p, group) = engine::layer_edit::group_layers(&p, &[b]).unwrap();

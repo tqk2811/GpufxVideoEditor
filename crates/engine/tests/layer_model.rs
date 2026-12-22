@@ -12,7 +12,7 @@ fn output() -> Output {
 }
 
 fn project(tracks: Vec<Track>) -> LayerProject {
-    LayerProject { version: SUPPORTED_VERSION, output: output(), tracks, audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
+    LayerProject { version: SUPPORTED_VERSION, output: output(), tracks, audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() }
 }
 
 fn video_layer(id: u64, start: i64, duration: i64) -> Layer {

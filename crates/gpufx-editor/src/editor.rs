@@ -905,6 +905,17 @@ impl EditorState {
         self.saved_revision = self.revision.wrapping_sub(1);
     }
 
+    /// Holds `versions`, the pack versions a save just recorded in the file, in the layer project of
+    /// every undo step (and of a live edit), as no edit: not a step, not unsaved, no new revision.
+    /// An autosave or a later [`crate::project_file::save_project_file`] then keeps them.
+    pub fn record_pack_versions(&mut self, versions: std::collections::BTreeMap<String, String>) {
+        self.history.set_pack_versions(&versions);
+        if let Some(live) = self.live.as_mut() {
+            live.layers.pack_versions = versions;
+            live.shown = live.layers.view();
+        }
+    }
+
     pub fn mark_saved(&mut self, file: PathBuf) {
         self.status = Status::Info(Message::Saved(file.display().to_string()));
         self.project_file = Some(file);
@@ -4057,6 +4068,25 @@ pub(crate) mod tests {
 
     fn key(clip: usize) -> ClipKey {
         ClipKey { track: 0, clip }
+    }
+
+    #[test]
+    fn the_pack_versions_of_a_save_are_held_in_every_step_as_no_edit() {
+        let mut state = state_with_clip();
+        let file = std::env::temp_dir().join(format!("gpufx-held-pack-versions-{}.json", std::process::id()));
+        state.mark_saved(file.clone());
+        let (revision, undoable) = (state.revision(), state.can_undo());
+        let versions = std::collections::BTreeMap::from([("sticker/mine".to_owned(), "1.2.0".to_owned())]);
+        state.record_pack_versions(versions.clone());
+        assert_eq!(state.layers().pack_versions, versions);
+        assert_eq!((state.revision(), state.can_undo(), state.is_dirty()), (revision, undoable, false), "no edit, no step, still saved");
+        // A plain save (an autosave) of what is held writes them, and an undo does not lose them.
+        crate::project_file::save_project_file(state.project(), &file).unwrap();
+        assert_eq!(crate::project_file::pack_versions_of(&std::fs::read_to_string(&file).unwrap()), versions);
+        state.undo();
+        assert_eq!(state.layers().pack_versions, versions);
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(crate::project_file::backup_path(&file));
     }
 
     fn clips(project: &Project, track: usize) -> Vec<(Time, Time)> {

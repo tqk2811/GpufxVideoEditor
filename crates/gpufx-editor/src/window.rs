@@ -38,7 +38,7 @@ use crate::preview::worker::{Outcome, PreviewWorker};
 use crate::package_import::{install_package, ImportProblem};
 use crate::launcher::Startup;
 use crate::ui::launcher::LauncherUi;
-use crate::project_file::{load_project_file, package_roots, parse_project, project_paths, save_project_file, user_package_root};
+use crate::project_file::{load_project_file, package_roots, parse_project, project_paths, user_package_root};
 use crate::proxy::{proxy_folder, ChildProxyMaker, ProxyManager, ProxyMode};
 use crate::recovery::{current_process, ClaimError, unix_now, Autosave, RecoveryStore, SystemProbe};
 use crate::project_lock::held_elsewhere;
@@ -1838,8 +1838,17 @@ impl Session {
     /// Writes the project to `file`, then the packed copy when `choice` asks for it. `problems` are
     /// those of the bundle copy before it.
     fn write_project(&mut self, file: PathBuf, choice: SaveChoice, problems: Vec<String>) -> bool {
-        match save_project_file(self.state.project(), &file) {
+        let pack_versions = match crate::package_manager::used_pack_versions(self.state.project(), &self.paths) {
+            Ok(versions) => versions,
+            Err(message) => {
+                self.state.report_error(Message::SaveFailed(format!("the pack versions to record: {message}")));
+                return false;
+            }
+        };
+        match crate::project_file::save_project_file_with_versions(self.state.project(), &file, pack_versions.clone()) {
             Ok(()) => {
+                // Held too, so an autosave or a later plain save keeps what this save recorded.
+                self.state.record_pack_versions(pack_versions);
                 if !problems.is_empty() {
                     self.state.report_error(Message::BundleFailed(problems.join("; ")));
                 }
@@ -2372,6 +2381,22 @@ impl Session {
             self.refresh_pack_list();
         }
         self.state.ui.packages.restore_offer = offer;
+        self.warn_pack_versions();
+    }
+
+    /// Warns when packs the project just opened recorded at its last save are installed in another
+    /// version now. The project still opens: only how it looks may differ.
+    fn warn_pack_versions(&mut self) {
+        let Some(file) = self.paths_file.as_deref() else { return };
+        let report = crate::project_file::pack_version_changes_of(file, self.paths.package_roots());
+        if !report.unreadable.is_empty() {
+            self.state.report_warning(Message::PackVersionsUnreadable(report.unreadable.join(", ")));
+        }
+        let changes = report.changes;
+        if !changes.is_empty() {
+            let detail = changes.iter().map(|change| format!("{} ({} → {})", change.key, change.saved, change.installed)).collect::<Vec<_>>().join(", ");
+            self.state.report_warning(Message::PackVersionsChanged(detail));
+        }
     }
 
     fn restore_packs(&mut self) {

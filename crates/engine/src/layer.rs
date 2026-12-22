@@ -110,6 +110,11 @@ pub struct LayerProject {
     /// As [`Project::template`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// The version of each pack the project uses, by its key under `packages/`, as it was when the
+    /// project was last saved by the editor. Opening the project warns about a pack installed in
+    /// another version; it does not stop it opening. Left out of the file when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pack_versions: BTreeMap<String, String>,
 }
 
 /// A row of layers. It has no kind: layers of every kind may share it.
@@ -950,7 +955,7 @@ impl LayerProject {
 
     /// A project of `output` with `picture_tracks` empty picture tracks and nothing else.
     pub fn empty(output: crate::Output, picture_tracks: usize) -> LayerProject {
-        LayerProject { version: SUPPORTED_VERSION, output, tracks: (0..picture_tracks).map(|_| Track::default()).collect(), audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
+        LayerProject { version: SUPPORTED_VERSION, output, tracks: (0..picture_tracks).map(|_| Track::default()).collect(), audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() }
     }
 
     /// A project of `output` that shows `clip` (of the flat model, on a video row) as the one layer
@@ -1087,6 +1092,7 @@ impl LayerProject {
             beats: project.beats.clone(),
             motion_tracks: project.motion_tracks.clone(),
             template: project.template.clone(),
+            pack_versions: BTreeMap::new(),
         })
     }
 

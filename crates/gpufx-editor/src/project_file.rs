@@ -3,7 +3,7 @@
 //! In memory every source is absolute. The file on disk holds a source under the project's folder
 //! relative to it, with forward slashes, so a folder of media and project can be moved as one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -195,8 +195,41 @@ fn absolute_motion(motion: &mut engine::MotionTrack, folder: &Path) {
 
 /// Writes `project` to `file` through a temporary file, so a failure leaves any earlier save intact.
 /// The previous save, if any, is first copied to `<file>.bak`; a failed copy does not stop the save.
+/// The versions the project recorded at its last save stay as they were (see
+/// [`save_project_file_with_versions`]).
 pub fn save_project_file(project: &Project, file: &Path) -> Result<(), String> {
     let text = with_relative_sources(project, file).and_then(|stored| stored.to_json()).map_err(|e| format!("the project cannot be written: {e}"))?;
+    write_project_text(&text, file)
+}
+
+/// [`save_project_file`] that records `pack_versions`, the version of each pack the project uses
+/// (see [`crate::package_manager::used_pack_versions`]), in the file, in place of what it held.
+pub fn save_project_file_with_versions(project: &Project, file: &Path, pack_versions: BTreeMap<String, String>) -> Result<(), String> {
+    let relative = with_relative_sources(project, file).map_err(|e| format!("the project cannot be written: {e}"))?;
+    let mut layers = relative.layer_project().map_err(|e| format!("the project cannot be written: {e}"))?.into_owned();
+    layers.pack_versions = pack_versions;
+    write_project_text(&layers.to_json(), file)
+}
+
+/// The versions of the packs the project text `text` recorded at its last save, by key; empty
+/// when it recorded none or does not read.
+pub fn pack_versions_of(text: &str) -> BTreeMap<String, String> {
+    #[derive(serde::Deserialize)]
+    struct Peek {
+        #[serde(default)]
+        pack_versions: BTreeMap<String, String>,
+    }
+    serde_json::from_slice::<Peek>(d3d12_backend::strip_bom(text.as_bytes())).map(|peek| peek.pack_versions).unwrap_or_default()
+}
+
+/// The packs the project in `file` recorded in another version than the one in `roots` now (see
+/// [`crate::package_manager::pack_version_changes`]), with the installed packs whose version cannot
+/// be read. Empty when the project file cannot be read: opening it reports that.
+pub fn pack_version_changes_of(file: &Path, roots: &[PathBuf]) -> crate::package_manager::PackVersionReport {
+    std::fs::read_to_string(file).map(|text| crate::package_manager::pack_version_changes(&pack_versions_of(&text), roots)).unwrap_or_default()
+}
+
+fn write_project_text(text: &str, file: &Path) -> Result<(), String> {
     if file.is_file() {
         if let Err(error) = std::fs::copy(file, backup_path(file)) {
             eprintln!("keeping the previous save of {} as .bak failed: {error}", file.display());
@@ -437,6 +470,27 @@ mod tests {
         assert_eq!(load_project_file(&file, &package_roots()).unwrap(), original);
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|entry| entry.file_name()).collect();
         assert_eq!(names.len(), 2, "only the project and its clips folder remain: {names:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_pack_versions_a_save_records_are_read_back_and_kept_by_a_plain_save() {
+        let dir = temp_folder("pack-versions");
+        let clip = dir.join("a.mp4");
+        std::fs::write(&clip, b"x").unwrap();
+        let file = dir.join("p.json");
+        let versions = BTreeMap::from([("sticker/mine".to_owned(), "1.2.0".to_owned()), ("gpufx/g/blur.zip".to_owned(), "2.0".to_owned())]);
+        save_project_file_with_versions(&project(vec![clip.to_string_lossy().into_owned()]), &file, versions.clone()).unwrap();
+        assert_eq!(pack_versions_of(&std::fs::read_to_string(&file).unwrap()), versions);
+
+        // Opened and saved again without new versions (an autosave, a test), the file keeps them.
+        let opened = load_project_file(&file, &package_roots()).unwrap();
+        save_project_file(&opened, &file).unwrap();
+        assert_eq!(pack_versions_of(&std::fs::read_to_string(&file).unwrap()), versions);
+        assert_eq!(pack_version_changes_of(&file, &[]), Default::default(), "a pack not installed is no version change");
+
+        save_project_file_with_versions(&opened, &file, BTreeMap::new()).unwrap();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("pack_versions"), "none recorded: left out of the file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -426,6 +426,9 @@ pub enum Message {
     PackRestoreDismiss,
     PackRestored(usize),
     PackRestoreFailed(String),
+    PackVersionsChanged(String),
+    /// Installed packs the opened project uses whose version cannot be read (each `key (why)`).
+    PackVersionsUnreadable(String),
     NoUserPackageFolder,
 
     // Preview proxies.
@@ -1328,6 +1331,8 @@ impl Message {
         Message::PackRestoreInstall => Text::key("packRestoreInstall"),
         Message::PackRestoreDismiss => Text::key("packRestoreDismiss"),
         Message::PackRestoreFailed(detail) => Text::key("packRestoreFailed").arg("detail", detail),
+        Message::PackVersionsChanged(detail) => Text::key("packVersionsChanged").arg("detail", detail),
+        Message::PackVersionsUnreadable(detail) => Text::key("packVersionsUnreadable").arg("detail", detail),
         Message::NoUserPackageFolder => Text::key("noUserPackageFolder"),
         Message::MenuAutosave => Text::key("menuAutosave"),
         Message::AutosaveOff => Text::key("autosaveOff"),
@@ -2394,6 +2399,8 @@ mod tests {
         Message::PackRestoreDismiss,
         Message::PackRestored(2),
         Message::PackRestoreFailed(s()),
+        Message::PackVersionsChanged(s()),
+        Message::PackVersionsUnreadable(s()),
         Message::NoUserPackageFolder,
         Message::MenuProxy,
         Message::MenuLayout,

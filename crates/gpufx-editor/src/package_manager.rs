@@ -13,7 +13,7 @@
 //! The copy saved with a project lives in `<folder>/<project stem>.bundle/packages/<key>` (see [`crate::project_bundle`]), laid
 //! out as a package root, so restoring a pack is copying it to the same key under the user's root.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -541,6 +541,84 @@ pub fn restore_packs(project_file: &Path, keys: &[String], user_root: &Path) -> 
     Ok(restored)
 }
 
+/// The `version` of the pack at `path`: the one in its `manifest.json`, or the one a zipped shader
+/// package declares. `Ok(None)` when it declares none; an error when its manifest or zip cannot
+/// be read, so a broken pack is reported rather than counted as one with no version.
+fn pack_version(path: &Path) -> Result<Option<String>, String> {
+    let version = if path.is_dir() {
+        #[derive(serde::Deserialize)]
+        struct Peek {
+            #[serde(default)]
+            version: String,
+        }
+        let manifest = path.join("manifest.json");
+        let bytes = fs::read(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
+        serde_json::from_slice::<Peek>(d3d12_backend::strip_bom(&bytes)).map_err(|e| format!("{}: {e}", manifest.display()))?.version
+    } else {
+        d3d12_backend::read_package_info(path).map_err(|e| format!("{}: {e}", path.display()))?.version
+    };
+    Ok(Some(version).filter(|version| !version.is_empty()))
+}
+
+/// The version of each pack `project` uses, by key, read from the copy it is opened from (the
+/// first root of `paths` holding it): what a save records in the project file, so a later open
+/// can tell when another version is installed. A pack that is not installed or declares no
+/// version is left out. A project whose layers cannot be had ([`used_keys`]) or an installed pack
+/// whose version cannot be read is the error: the save would record a short list without a word.
+pub fn used_pack_versions(project: &Project, paths: &ProjectPaths) -> Result<BTreeMap<String, String>, String> {
+    let mut versions = BTreeMap::new();
+    let mut unreadable = Vec::new();
+    for key in used_keys(project, paths)? {
+        let Some(path) = installed_path(paths.package_roots(), &key) else { continue };
+        match pack_version(&path) {
+            Ok(Some(version)) => {
+                versions.insert(key, version);
+            }
+            Ok(None) => {}
+            Err(message) => unreadable.push(format!("{key} ({message})")),
+        }
+    }
+    if unreadable.is_empty() { Ok(versions) } else { Err(format!("the version of a pack cannot be read: {}", unreadable.join(", "))) }
+}
+
+/// A pack whose installed version is not the one the project file recorded when it was saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackVersionChange {
+    pub key: String,
+    /// The version the project file recorded.
+    pub saved: String,
+    /// The version installed now.
+    pub installed: String,
+}
+
+/// What [`pack_version_changes`] found: the packs installed in another version, and those
+/// installed whose version cannot be read (each `key (why)`), which the caller reports too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackVersionReport {
+    pub changes: Vec<PackVersionChange>,
+    pub unreadable: Vec<String>,
+}
+
+/// The packs of `saved` (the versions a project file recorded) installed in another version in
+/// `roots` now. A pack not installed any more is left out: [`packs_to_restore`] and the checks of
+/// the project report it. One installed that declares no version now counts as changed to "".
+pub fn pack_version_changes(saved: &BTreeMap<String, String>, roots: &[PathBuf]) -> PackVersionReport {
+    let mut report = PackVersionReport::default();
+    for (key, saved) in saved.iter().filter(|(key, _)| safe_key(key)) {
+        let Some(path) = installed_path(roots, key) else { continue };
+        match pack_version(&path) {
+            Ok(installed) => {
+                let installed = installed.unwrap_or_default();
+                if &installed != saved {
+                    report.changes.push(PackVersionChange { key: key.clone(), saved: saved.clone(), installed });
+                }
+            }
+            Err(message) => report.unreadable.push(format!("{key} ({message})")),
+        }
+    }
+    report
+}
+
 /// The pack of `key` at `path` in `packs`, found again after the list was read anew.
 pub fn find_pack<'a>(packs: &'a [InstalledPack], key: &str, path: &Path) -> Option<&'a InstalledPack> {
     packs.iter().find(|pack| pack.key == key && pack.path == path)
@@ -759,6 +837,7 @@ mod tests {
             beats: Default::default(),
             motion_tracks: Vec::new(),
             template: None,
+            pack_versions: Default::default(),
         };
         let project = layers.view();
         let keys = used_keys(&project, &paths).unwrap();
@@ -766,8 +845,44 @@ mod tests {
             assert!(keys.contains(key), "{key} in {keys:?}");
         }
         assert!(!keys.contains("gpufx/g/spin"), "a pack nothing uses is left out");
+        // Their versions are what a save records: the effect of a layer, of a group, of a layer in it.
+        for (package, version) in [("g/blur", "1.0.0"), ("g/grow", "2.0.0"), ("g/fade", "3.0.0")] {
+            write_shader(&shipped, package);
+            fs::write(shipped.join("packages/gpufx").join(package).join("manifest.json"), format!(r#"{{"version":"{version}"}}"#)).unwrap();
+        }
+        let versions = used_pack_versions(&project, &paths).unwrap();
+        assert_eq!(versions, BTreeMap::from([("gpufx/g/blur".to_owned(), "1.0.0".to_owned()), ("gpufx/g/grow".to_owned(), "2.0.0".to_owned()), ("gpufx/g/fade".to_owned(), "3.0.0".to_owned())]));
         // A flat project made in memory has no layers behind it: the error, not a short list.
         assert!(used_keys(&project_using("packages/gpufx/g/blur"), &paths).unwrap_err().contains("layers"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_versions_of_the_used_packs_are_recorded_and_a_change_is_found() {
+        let (dir, shipped, user) = fixture("versions");
+        let project_file = dir.join("film.json");
+        let project = project_using("packages/gpufx/g/blur").layered();
+        let roots = vec![user.clone(), shipped.clone()];
+        let paths = ProjectPaths::new(&project_file, roots.clone());
+        // The shader package of the fixture declares no version, so only the sticker pack is kept.
+        let saved = used_pack_versions(&project, &paths).unwrap();
+        assert_eq!(saved, BTreeMap::from([("sticker/mine".to_owned(), "1.2.0".to_owned())]));
+        assert_eq!(pack_version_changes(&saved, &roots), PackVersionReport::default(), "the same pack installed: no warning");
+
+        let manifest = user.join("packages/sticker/mine/manifest.json");
+        fs::write(&manifest, fs::read_to_string(&manifest).unwrap().replace("\"1.2.0\"", "\"2.0.0\"")).unwrap();
+        assert_eq!(pack_version_changes(&saved, &roots).changes, vec![PackVersionChange { key: "sticker/mine".to_owned(), saved: "1.2.0".to_owned(), installed: "2.0.0".to_owned() }]);
+
+        // A manifest that no longer reads is reported, at save and at open, never taken as no version.
+        fs::write(&manifest, "{ not json").unwrap();
+        assert!(used_pack_versions(&project, &paths).unwrap_err().contains("sticker/mine"));
+        assert_eq!(pack_version_changes(&saved, &roots).unreadable.len(), 1);
+
+        // A pack that is gone is left to the restore offer, and an unsafe key is never looked up.
+        let gone = BTreeMap::from([("sticker/gone".to_owned(), "1.0.0".to_owned()), ("../sticker/mine".to_owned(), "0".to_owned())]);
+        assert_eq!(pack_version_changes(&gone, &roots), PackVersionReport::default());
+        // A flat project with no layers behind it is the error, not an empty map.
+        assert!(used_pack_versions(&project_using("packages/gpufx/g/blur"), &paths).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

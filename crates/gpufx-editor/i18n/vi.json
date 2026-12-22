@@ -158,6 +158,8 @@
   "packRestoreInstall": "Cài từ bản sao",
   "packRestoreDismiss": "Để sau",
   "packRestoreFailed": "Không cài được các gói: {detail}",
+  "packVersionsUnreadable": "Không đọc được phiên bản của một số gói project này dùng, hãy kiểm trong trình quản lý gói: {detail}",
+  "packVersionsChanged": "Project này được lưu với phiên bản khác của một số gói so với bản đang cài, có thể hiển thị khác đi: {detail}",
   "noUserPackageFolder": "Chưa đặt LOCALAPPDATA nên không có thư mục chứa gói đã cài",
   "menuAutosave": "Tự động lưu",
   "autosaveOff": "Tắt",

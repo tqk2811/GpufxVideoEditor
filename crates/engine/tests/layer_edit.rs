@@ -16,7 +16,7 @@ fn output() -> Output {
 }
 
 fn empty() -> LayerProject {
-    LayerProject { version: SUPPORTED_VERSION, output: output(), tracks: vec![Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
+    LayerProject { version: SUPPORTED_VERSION, output: output(), tracks: vec![Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() }
 }
 
 /// A project with one video layer of `a.mp4` from 1 s for 4 s, playing the source from 2 s.

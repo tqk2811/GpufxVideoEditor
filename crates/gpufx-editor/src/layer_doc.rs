@@ -107,6 +107,15 @@ impl DocHistory {
         refused.map_or(Ok(()), |error| Err(error.into()))
     }
 
+    /// Sets the pack versions a save recorded on the layer project of every step, as no step of its
+    /// own (see [`crate::editor::EditorState::record_pack_versions`]).
+    pub fn set_pack_versions(&mut self, versions: &std::collections::BTreeMap<String, String>) {
+        for layers in std::iter::once(&mut self.current).chain(self.undo.iter_mut()).chain(self.redo.iter_mut()) {
+            layers.pack_versions = versions.clone();
+        }
+        self.view = self.current.view();
+    }
+
     /// Locks or unlocks track `track` of the view without an undo step, in every snapshot that has
     /// the same layer track (see [`engine::EditHistory::set_track_locked`]). Tracks have no id, so
     /// a picture track of another snapshot counts as the same when it sits at the same place and
@@ -219,7 +228,7 @@ mod tests {
 
     /// A video layer at the bottom and a skewed video layer in a group above it.
     fn grouped() -> (LayerProject, engine::layer::LayerId, engine::layer::LayerId) {
-        let empty = LayerProject { version: SUPPORTED_VERSION, output: Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track::default(), Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let empty = LayerProject { version: SUPPORTED_VERSION, output: Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track::default(), Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() };
         let (p, _) = edit::add_clip_layer(&empty, LayerKind::Video, None, 0, clip("a.mp4", 0, 360_000), None).unwrap();
         let (p, b) = edit::add_clip_layer(&p, LayerKind::Video, None, 1, clip("b.mp4", 90_000, 180_000), None).unwrap();
         let mut motion = edit::find_layer(&p, b).unwrap().motion.clone();

@@ -685,7 +685,7 @@ mod tests {
         let dir = scratch("layer-round-trip");
         let a = write(&dir.join("in/a.mp4"), b"video a");
         let b = write(&dir.join("in/b.png"), b"picture");
-        let empty = LayerProject { version: engine::SUPPORTED_VERSION, output: Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default(), engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None };
+        let empty = LayerProject { version: engine::SUPPORTED_VERSION, output: Output { width: 1080, height: 1920, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![engine::layer::Track::default(), engine::layer::Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() };
         let (p, back) = add_clip_layer(&empty, LayerKind::Video, None, 0, clip(&a, 0, 180_000), None).unwrap();
         let (mut p, cell) = add_clip_layer(&p, LayerKind::Sticker, None, 1, clip(&b, 0, 180_000), Some(1.0)).unwrap();
         {

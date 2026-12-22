@@ -1123,7 +1123,7 @@ mod tests {
     }
 
     fn empty() -> LayerProject {
-        LayerProject { version: SUPPORTED_VERSION, output: Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track::default(), Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None }
+        LayerProject { version: SUPPORTED_VERSION, output: Output { width: 1920, height: 1080, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track::default(), Track::default()], audio_tracks: Vec::new(), markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None, pack_versions: Default::default() }
     }
 
     /// A state holding one video layer of 4 s at 1 s, selected.

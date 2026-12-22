@@ -46,10 +46,6 @@ Chép media và gói của "Lưu kèm gói" đã chạy nền (`BundleJob` trong
 
 Preview dùng file proxy (độ phân giải thấp) thì model chạy trên ảnh proxy, nên mặt nạ khác bản export (luôn đọc file gốc); khoá cache theo file giải mã nên hai bên không trộn lẫn. Preview khớp từng pixel với export chỉ khi không dùng proxy và cùng kích thước output. Nên cân nhắc cho clip có xoá nền đọc file gốc, hoặc ghi chú trong giao diện. Ghi ngày 2026-11-17.
 
-### [Vừa] Project không biết phiên bản gói nó dùng
-
-`crates/gpufx-editor/src/package_import.rs` (`install_zip`) trả về `packages/gpufx/user/<id>.zip`, và project lưu đúng chuỗi đó, không kèm phiên bản. Việc lấy lại gói khi đổi máy đã có tuỳ chọn "Lưu kèm bản sao các gói project dùng" (`crates/gpufx-editor/src/package_manager.rs`, xem `docs/plans/spec-package-manager-vi.md`), nhưng khi hai máy cài hai bản khác nhau của cùng một gói thì vẫn không phân biệt được bản cũ với bản mới. Nên cân nhắc lưu phiên bản trong project và cảnh báo khi lệch. Ghi ngày 2026-11-10, cập nhật 2026-11-17.
-
 ### [Thấp] Quản lý gói: phụ thuộc gián tiếp và tên gói trần không được tính
 
 `pack_uses` (`crates/gpufx-editor/src/package_manager.rs`) chỉ thấy gói mà project nêu trực tiếp. Gói hiệu ứng mà một item animation clip gọi theo id manifest (vd `io.github.tqk2811.circle-grow`) không được liệt kê khi gỡ, không được chép kèm project và không được đề nghị cài lại. Tên gói trần (`mix`, không có `packages/gpufx/<nhóm>/`) cũng không khôi phục được từ bản sao vì không biết nhóm. Việc chép bản sao chạy đồng bộ trên luồng UI khi lưu, gói lớn (font) làm cửa sổ khựng. Ghi ngày 2026-11-17.

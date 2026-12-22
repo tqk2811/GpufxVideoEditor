@@ -57,6 +57,16 @@ Gói hiệu ứng gpufx (manifest có `used_for` chứa `gpufx`, xem `external/F
 - Lưu kèm chép bản project đang dùng: gói lấy từ template thì chép bản của template; gói đã nằm trong bundle thì giữ, không chép đè bằng bản đã cài (`backup_used_packs`).
 - Khoá lấy từ project được kiểm từng phần (không `..`, không ổ đĩa, tên hợp lệ trên Windows) trước khi ghép đường dẫn.
 
+## Phiên bản gói trong project
+
+- Mỗi lần editor lưu project (Lưu/Lưu thành trong cửa sổ, tool MCP `project_save`), file ghi `pack_versions`: khoá của từng gói project dùng (như `pack_uses`) → `version` trong `manifest.json` của gói, hoặc version gói shader zip khai báo, đọc từ bản project đang dùng (gốc đầu tiên có gói, bundle trước). Gói không cài hoặc không khai version thì không ghi; không có gói nào thì bỏ hẳn trường. Lưu khác (autosave, test) giữ nguyên `pack_versions` đã có. Mã: `used_pack_versions` (`crates/gpufx-editor/src/package_manager.rs`), `save_project_file_with_versions` (`crates/gpufx-editor/src/project_file.rs`). (tạm, chờ user duyệt 2026-12-22)
+- Mở project (cửa sổ, `project_open`) và `project_get`: so `pack_versions` trong file với gói đang cài; gói có version khác thì cảnh báo, KHÔNG chặn mở. Cửa sổ hiện cảnh báo trên thanh trạng thái (`packVersionsChanged`, liệt kê `khoá (bản lưu → bản cài)`); `project_open` và `project_get` LUÔN trả `pack_version_changes: [{key, saved, installed}]` và `pack_version_problems: ["key (lý do)"]` (rỗng khi không lệch hoặc project chưa có file). Gói không còn cài thì không tính ở đây (đề nghị "Cài từ bản sao" và kiểm project lo). Lưu lại project thì ghi version đang cài, nên cảnh báo hết. Mã: `pack_version_changes`, `pack_version_changes_of`. (tạm, chờ user duyệt 2026-12-22)
+- Gói project dùng gồm cả effect của layer, của nhóm, của layer trong nhóm và transition giữa các layer (`used_keys`). Project không lấy được layer, hoặc gói đang cài mà đọc `manifest.json`/zip lỗi, thì lưu (cửa sổ và `project_save`) báo lỗi `SaveFailed`/`save_failed` và KHÔNG ghi file, không ghi danh sách thiếu. "Không khai version" (bỏ qua) khác "đọc lỗi" (báo). Lúc mở, gói đang cài đọc lỗi thì cửa sổ cảnh báo `packVersionsUnreadable`, MCP trả trong `pack_version_problems`. Gói lúc lưu có version mà bản cài bây giờ không khai thì tính là đổi sang `""`. (tạm, chờ user duyệt 2026-12-22)
+- Lưu xong, `pack_versions` vừa ghi cũng được giữ trong layer project đang mở (mọi bước undo/redo, không thành bước mới, không đánh dấu chưa lưu), nên autosave và `save_project_file` sau đó ghi đúng map của lần lưu gần nhất. Mã: `EditorState::record_pack_versions`. (tạm, chờ user duyệt 2026-12-22)
+- Rủi ro đã biết: "Lưu thành" sang chỗ mới mà không kèm gói (không bundle) thì file mới ghi version theo bản đang cài trên máy này; mở ở máy khác có bản cài khác thì cảnh báo lệch theo bản cài của máy đó, không theo bản gốc của project.
+- Rủi ro chưa xử lý: lúc lưu và lúc mở, editor đọc `manifest.json`/zip của từng gói ngay trên luồng UI, không cache; project dùng nhiều gói zip lớn có thể làm khựng lúc lưu/mở. Chưa làm cache.
+- Trường mới không tăng `version` định dạng project: chưa release nên không giữ tương thích file cũ; file không có trường thì coi như không ghi version nào.
+
 ## Giao diện
 
 - Nút mở: menu File > "Quản lý gói...". Cửa sổ egui `Window` không modal, giữ theme hiện tại.
