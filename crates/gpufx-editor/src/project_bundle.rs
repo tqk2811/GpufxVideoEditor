@@ -496,7 +496,7 @@ mod tests {
         let (woken, wake) = channel();
         let caller = std::thread::current().id();
         // Woken after the first file, then once done.
-        let job = BundleJob::start(project(vec![clip(&a), clip(&b)]), ProjectPaths::new(&file, Vec::new()), file.clone(), move || {
+        let job = BundleJob::start(project(vec![clip(&a), clip(&b)]).layered(), ProjectPaths::new(&file, Vec::new()), file.clone(), move || {
             let _ = woken.send(std::thread::current().id());
         })
         .expect("a job");

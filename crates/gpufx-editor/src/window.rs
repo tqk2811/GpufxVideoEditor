@@ -149,6 +149,8 @@ struct Session {
     /// The request behind the frame on screen.
     shown: Option<RequestId>,
     snapshot: Option<(u64, Arc<Project>, Option<Arc<Project>>)>,
+    /// The last "before" error shown, so the same one is not shown again at every revision.
+    compare_error: Option<String>,
     /// A surface or resize failure that still applies; a following preview frame must not clear it.
     surface_error: Option<String>,
     /// Whether playback ran at the last redraw, to trim the preview once it stops.
@@ -351,6 +353,7 @@ impl Session {
             playback_frames: PlaybackFrames::default(),
             shown: None,
             snapshot: None,
+            compare_error: None,
             surface_error: None,
             was_playing: false,
             audio_revision: 0,
@@ -1052,17 +1055,24 @@ impl Session {
             let project = self.state.project().clone();
             // Preview only: the export takes the project from the state, never from here. A
             // "before" that cannot be made is reported, and the project is shown as it is.
-            let bare = |state: &mut crate::editor::EditorState| match crate::preview::without_clip_effects(&project) {
-                Ok(bare) => Some(bare),
+            let bare = |state: &mut crate::editor::EditorState, last: &mut Option<String>| match crate::preview::without_clip_effects(&project) {
+                Ok(bare) => {
+                    *last = None;
+                    Some(bare)
+                }
                 Err(error) => {
-                    state.report_error(Message::CompareBeforeFailed(error.to_string()));
+                    let text = error.to_string();
+                    if last.as_ref() != Some(&text) {
+                        state.report_error(Message::CompareBeforeFailed(text.clone()));
+                        *last = Some(text);
+                    }
                     None
                 }
             };
             let (shown, original) = match compare {
                 crate::preview::CompareMode::Off => (project.clone(), None),
-                crate::preview::CompareMode::Bypass => (bare(&mut self.state).unwrap_or_else(|| project.clone()), None),
-                crate::preview::CompareMode::Split => (project.clone(), bare(&mut self.state).map(Arc::new)),
+                crate::preview::CompareMode::Bypass => (bare(&mut self.state, &mut self.compare_error).unwrap_or_else(|| project.clone()), None),
+                crate::preview::CompareMode::Split => (project.clone(), bare(&mut self.state, &mut self.compare_error).map(Arc::new)),
             };
             self.snapshot = Some((revision, Arc::new(shown), original));
         }
@@ -2349,7 +2359,14 @@ impl Session {
 
     /// Offers the packs the project just opened needs that the copy beside it can install.
     fn offer_pack_restore(&mut self) {
-        let offer = self.paths_file.as_deref().map(|file| crate::package_manager::packs_to_restore(self.state.project(), &self.paths, file)).unwrap_or_default();
+        let offer = match self.paths_file.as_deref().map(|file| crate::package_manager::packs_to_restore(self.state.project(), &self.paths, file)) {
+            Some(Ok(keys)) => keys,
+            Some(Err(message)) => {
+                self.state.report_error(Message::PackRestoreFailed(message));
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
         if !offer.is_empty() {
             self.state.ui.packages.open = true;
             self.refresh_pack_list();

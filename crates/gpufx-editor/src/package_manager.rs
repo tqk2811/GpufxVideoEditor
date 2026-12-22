@@ -374,8 +374,8 @@ pub fn uses_of(project: &Project, paths: &ProjectPaths, key: &str) -> Vec<UseSit
 
 /// The keys of the packs `project` uses, each once: those of its clips ([`pack_uses`]) and the
 /// effects and transitions its flat view leaves out, of the layers and groups behind it and
-/// between them.
-fn used_keys(project: &Project, paths: &ProjectPaths) -> BTreeSet<String> {
+/// between them. A project whose layers cannot be had is the error: its packs would be left out.
+fn used_keys(project: &Project, paths: &ProjectPaths) -> Result<BTreeSet<String>, String> {
     fn walk(tracks: &[engine::layer::Track], paths: &ProjectPaths, keys: &mut BTreeSet<String>) {
         for track in tracks {
             keys.extend(track.transitions.iter().filter_map(|transition| shader_key(paths, &transition.package)));
@@ -387,12 +387,11 @@ fn used_keys(project: &Project, paths: &ProjectPaths) -> BTreeSet<String> {
         }
     }
     let mut keys: BTreeSet<String> = pack_uses(project, paths).into_iter().map(|(key, _)| key).collect();
-    if let Ok(layers) = project.layer_project() {
-        let mut more = BTreeSet::new();
-        walk(&layers.tracks, paths, &mut more);
-        keys.extend(more.into_iter().filter(|key| safe_key(key)));
-    }
-    keys
+    let layers = project.layer_project().map_err(|e| format!("the layers of the project: {e}"))?;
+    let mut more = BTreeSet::new();
+    walk(&layers.tracks, paths, &mut more);
+    keys.extend(more.into_iter().filter(|key| safe_key(key)));
+    Ok(keys)
 }
 
 /// The installed pack of `key`, in the first root holding it, turned off or not.
@@ -496,7 +495,7 @@ pub fn backup_used_packs(project: &Project, paths: &ProjectPaths, project_file: 
     let packages = folder.join("packages");
     let working = folder.join(".copying");
     let mut copied = 0;
-    for key in used_keys(project, paths) {
+    for key in used_keys(project, paths)? {
         let Some(from) = installed_path(paths.package_roots(), &key) else { continue };
         let to = packages.join(&key);
         if from.starts_with(&packages) {
@@ -514,12 +513,12 @@ pub fn backup_used_packs(project: &Project, paths: &ProjectPaths, project_file: 
 /// The packs `project` uses that no installed root holds, turned off or not, but its copy next to
 /// `project_file` does. The project already uses that copy (see [`ProjectPaths`]); installing it
 /// only puts the pack in the user's library.
-pub fn packs_to_restore(project: &Project, paths: &ProjectPaths, project_file: &Path) -> Vec<String> {
+pub fn packs_to_restore(project: &Project, paths: &ProjectPaths, project_file: &Path) -> Result<Vec<String>, String> {
     let packages = backup_folder(project_file).join("packages");
     if !packages.is_dir() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    used_keys(project, paths).into_iter().filter(|key| safe_key(key) && installed_path(paths.installed_roots(), key).is_none() && is_pack(&packages.join(key))).collect()
+    Ok(used_keys(project, paths)?.into_iter().filter(|key| safe_key(key) && installed_path(paths.installed_roots(), key).is_none() && is_pack(&packages.join(key))).collect())
 }
 
 /// Installs the copies of `keys` next to `project_file` into the user's root; a pack the user's
@@ -704,28 +703,71 @@ mod tests {
         let (dir, shipped, user) = fixture("backup");
         let project_file = dir.join("work").join("film.json");
         fs::create_dir_all(project_file.parent().unwrap()).unwrap();
-        let project = project_using("packages/gpufx/g/blur");
+        let project = project_using("packages/gpufx/g/blur").layered();
         let paths = ProjectPaths::new(&project_file, vec![shipped.clone(), user.clone()]);
         assert_eq!(backup_used_packs(&project, &paths, &project_file).unwrap(), 2);
         let backup = dir.join("work").join("film.bundle").join("packages");
         assert!(backup.join("sticker/mine/manifest.json").is_file());
         assert!(backup.join("gpufx/g/blur/manifest.json").is_file());
         assert_eq!(backup_used_packs(&project, &paths, &project_file).unwrap(), 2, "a second save replaces the copies");
-        assert!(packs_to_restore(&project, &paths, &project_file).is_empty(), "nothing is missing here");
+        assert!(packs_to_restore(&project, &paths, &project_file).unwrap().is_empty(), "nothing is missing here");
 
         // Another machine: neither pack is installed.
         let other = dir.join("other");
         let other_user = other.join("user");
         fs::create_dir_all(&other_user).unwrap();
         let paths = ProjectPaths::new(&project_file, vec![other_user.clone()]);
-        let missing = packs_to_restore(&project, &paths, &project_file);
+        let missing = packs_to_restore(&project, &paths, &project_file).unwrap();
         assert_eq!(missing, vec!["gpufx/g/blur".to_owned(), "sticker/mine".to_owned()]);
         assert_eq!(restore_packs(&project_file, &missing, &other_user).unwrap(), 2);
         let paths = ProjectPaths::new(&project_file, vec![other_user.clone()]);
         assert!(paths.package_path("packages/gpufx/g/blur").is_some());
         assert!(paths.asset_path("asset:sticker/mine/images/a.png").is_ok());
-        assert!(packs_to_restore(&project, &paths, &project_file).is_empty());
+        assert!(packs_to_restore(&project, &paths, &project_file).unwrap().is_empty());
         assert!(!other_user.join("packages").join(RESTORING_FOLDER).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_effects_and_transitions_of_layers_and_groups_count_as_used() {
+        use engine::layer::{Layer, LayerClip, LayerId, LayerKind, LayerProject, LayerTransition, Track as LayerTrack, ViewHint};
+        let (dir, shipped, user) = fixture("layer-keys");
+        let paths = ProjectPaths::new(&dir.join("p.json"), vec![shipped.clone(), user.clone()]);
+        write_shader(&shipped, "g/fade");
+        write_shader(&shipped, "g/spin");
+        let effect = |package: &str| Effect { package: package.to_owned(), params: Default::default(), keyframes: Default::default(), region: None };
+        let video = |id: u64, start: i64| {
+            let mut layer = Layer::new(LayerId(id), LayerKind::Video, Time::from_ticks(start), Time::from_ticks(900));
+            layer.clips.push(LayerClip::new(clip("video.mp4")));
+            layer
+        };
+        let track = |layers: Vec<Layer>, transitions: Vec<LayerTransition>| LayerTrack { layers, transitions, locked: false, hidden: false, name: None, view_hint: ViewHint::default() };
+        let mut effected = video(1, 0);
+        effected.effects.push(effect("packages/gpufx/g/blur"));
+        let mut group = Layer::new(LayerId(3), LayerKind::Group, Time::ZERO, Time::from_ticks(900));
+        group.effects.push(effect("packages/gpufx/g/grow"));
+        let mut inner = video(4, 0);
+        inner.effects.push(effect("packages/gpufx/g/fade"));
+        group.tracks = vec![track(vec![inner], Vec::new())];
+        let between = LayerTransition { after_layer: LayerId(1), package: "packages/gpufx/g/wipe".to_owned(), duration: Time::from_ticks(30), params: Default::default() };
+        let layers = LayerProject {
+            version: engine::SUPPORTED_VERSION,
+            output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None },
+            tracks: vec![track(vec![effected, video(2, 900)], vec![between]), track(vec![group], Vec::new())],
+            audio_tracks: Vec::new(),
+            markers: Vec::new(),
+            beats: Default::default(),
+            motion_tracks: Vec::new(),
+            template: None,
+        };
+        let project = layers.view();
+        let keys = used_keys(&project, &paths).unwrap();
+        for key in ["gpufx/g/blur", "gpufx/g/grow", "gpufx/g/fade", "gpufx/g/wipe"] {
+            assert!(keys.contains(key), "{key} in {keys:?}");
+        }
+        assert!(!keys.contains("gpufx/g/spin"), "a pack nothing uses is left out");
+        // A flat project made in memory has no layers behind it: the error, not a short list.
+        assert!(used_keys(&project_using("packages/gpufx/g/blur"), &paths).unwrap_err().contains("layers"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -753,6 +795,7 @@ mod tests {
         text.font = engine::FontRef::Pack { pack: "../../../evil".to_owned(), file: "a.ttf".to_owned() };
         project.tracks[0].clips[0].text = Some(text);
         project.tracks[0].clips[0].animation.enter = Some(engine::AnimationRef { preset: "../x".to_owned(), duration: Time::from_ticks(30) });
+        let project = project.layered();
         let paths = ProjectPaths::new(&project_file, vec![shipped.clone(), user.clone()]);
         assert!(pack_uses(&project, &paths).iter().all(|(key, _)| safe_key(key)), "{:?}", pack_uses(&project, &paths));
         assert_eq!(backup_used_packs(&project, &paths, &project_file).unwrap(), 2);
