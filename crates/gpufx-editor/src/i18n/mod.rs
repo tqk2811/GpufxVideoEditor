@@ -427,6 +427,8 @@ pub enum Message {
     PackRestored(usize),
     PackRestoreFailed(String),
     PackVersionsChanged(String),
+    /// Shown in place of the installed version in that warning when the pack declares none now.
+    PackNoVersion,
     /// Installed packs the opened project uses whose version cannot be read (each `key (why)`).
     PackVersionsUnreadable(String),
     NoUserPackageFolder,
@@ -1331,6 +1333,7 @@ impl Message {
         Message::PackRestoreInstall => Text::key("packRestoreInstall"),
         Message::PackRestoreDismiss => Text::key("packRestoreDismiss"),
         Message::PackRestoreFailed(detail) => Text::key("packRestoreFailed").arg("detail", detail),
+        Message::PackNoVersion => Text::key("packNoVersion"),
         Message::PackVersionsChanged(detail) => Text::key("packVersionsChanged").arg("detail", detail),
         Message::PackVersionsUnreadable(detail) => Text::key("packVersionsUnreadable").arg("detail", detail),
         Message::NoUserPackageFolder => Text::key("noUserPackageFolder"),
@@ -2400,6 +2403,7 @@ mod tests {
         Message::PackRestored(2),
         Message::PackRestoreFailed(s()),
         Message::PackVersionsChanged(s()),
+        Message::PackNoVersion,
         Message::PackVersionsUnreadable(s()),
         Message::NoUserPackageFolder,
         Message::MenuProxy,

@@ -563,9 +563,11 @@ fn pack_version(path: &Path) -> Result<Option<String>, String> {
 /// The version of each pack `project` uses, by key, read from the copy it is opened from (the
 /// first root of `paths` holding it): what a save records in the project file, so a later open
 /// can tell when another version is installed. A pack that is not installed or declares no
-/// version is left out. A project whose layers cannot be had ([`used_keys`]) or an installed pack
-/// whose version cannot be read is the error: the save would record a short list without a word.
-pub fn used_pack_versions(project: &Project, paths: &ProjectPaths) -> Result<BTreeMap<String, String>, String> {
+/// version is left out. A project whose layers cannot be had ([`used_keys`]) is the error: the
+/// save would record a short list without a word. An installed pack whose version cannot be read
+/// does not stop the save: it is left out of the map and named in the second part (each
+/// `key (why)`), which the caller reports.
+pub fn used_pack_versions(project: &Project, paths: &ProjectPaths) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
     let mut versions = BTreeMap::new();
     let mut unreadable = Vec::new();
     for key in used_keys(project, paths)? {
@@ -578,7 +580,7 @@ pub fn used_pack_versions(project: &Project, paths: &ProjectPaths) -> Result<BTr
             Err(message) => unreadable.push(format!("{key} ({message})")),
         }
     }
-    if unreadable.is_empty() { Ok(versions) } else { Err(format!("the version of a pack cannot be read: {}", unreadable.join(", "))) }
+    Ok((versions, unreadable))
 }
 
 /// A pack whose installed version is not the one the project file recorded when it was saved.
@@ -850,7 +852,7 @@ mod tests {
             write_shader(&shipped, package);
             fs::write(shipped.join("packages/gpufx").join(package).join("manifest.json"), format!(r#"{{"version":"{version}"}}"#)).unwrap();
         }
-        let versions = used_pack_versions(&project, &paths).unwrap();
+        let versions = used_pack_versions(&project, &paths).unwrap().0;
         assert_eq!(versions, BTreeMap::from([("gpufx/g/blur".to_owned(), "1.0.0".to_owned()), ("gpufx/g/grow".to_owned(), "2.0.0".to_owned()), ("gpufx/g/fade".to_owned(), "3.0.0".to_owned())]));
         // A flat project made in memory has no layers behind it: the error, not a short list.
         assert!(used_keys(&project_using("packages/gpufx/g/blur"), &paths).unwrap_err().contains("layers"));
@@ -865,7 +867,8 @@ mod tests {
         let roots = vec![user.clone(), shipped.clone()];
         let paths = ProjectPaths::new(&project_file, roots.clone());
         // The shader package of the fixture declares no version, so only the sticker pack is kept.
-        let saved = used_pack_versions(&project, &paths).unwrap();
+        let (saved, problems) = used_pack_versions(&project, &paths).unwrap();
+        assert!(problems.is_empty());
         assert_eq!(saved, BTreeMap::from([("sticker/mine".to_owned(), "1.2.0".to_owned())]));
         assert_eq!(pack_version_changes(&saved, &roots), PackVersionReport::default(), "the same pack installed: no warning");
 
@@ -873,9 +876,14 @@ mod tests {
         fs::write(&manifest, fs::read_to_string(&manifest).unwrap().replace("\"1.2.0\"", "\"2.0.0\"")).unwrap();
         assert_eq!(pack_version_changes(&saved, &roots).changes, vec![PackVersionChange { key: "sticker/mine".to_owned(), saved: "1.2.0".to_owned(), installed: "2.0.0".to_owned() }]);
 
-        // A manifest that no longer reads is reported, at save and at open, never taken as no version.
+        // A manifest that no longer reads is reported, at save and at open, never taken as no version;
+        // the save is not stopped: the versions that read are still there.
         fs::write(&manifest, "{ not json").unwrap();
-        assert!(used_pack_versions(&project, &paths).unwrap_err().contains("sticker/mine"));
+        fs::write(shipped.join("packages/gpufx/g/blur/manifest.json"), r#"{"version":"4.0.0"}"#).unwrap();
+        let (versions, problems) = used_pack_versions(&project, &paths).unwrap();
+        assert_eq!(versions, BTreeMap::from([("gpufx/g/blur".to_owned(), "4.0.0".to_owned())]));
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("sticker/mine"));
         assert_eq!(pack_version_changes(&saved, &roots).unreadable.len(), 1);
 
         // A pack that is gone is left to the restore offer, and an unsafe key is never looked up.

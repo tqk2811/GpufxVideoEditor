@@ -29,7 +29,7 @@ Nơi DUY NHẤT ghi luật nghiệp vụ về MCP/agent trên mô hình layer: c
 
 ## Phiên bản gói
 
-- `project_open` và `project_get` LUÔN trả mảng `pack_version_changes` (`{key, saved, installed}`, rỗng khi không lệch hoặc project chưa có file) và mảng `pack_version_problems` (gói đang cài đọc version lỗi). Agent không phải phân biệt "không có trường" với "không lệch". (tạm, chờ user duyệt 2026-12-22) Mã: `add_pack_versions` trong [run.rs](../../crates/gpufx-editor/src/agent/run.rs). Luật lưu/so version ở mục "Phiên bản gói trong project" của [spec-package-manager-vi.md](../plans/spec-package-manager-vi.md).
+- `project_open` và `project_get` LUÔN trả mảng `pack_version_changes` (`{key, saved, installed}`, rỗng khi không lệch hoặc project chưa có file) và mảng `pack_version_problems` (gói đang cài đọc version lỗi). Agent không phải phân biệt "không có trường" với "không lệch". `installed` là `""` khi gói không khai version nữa (MCP giữ `""`, cửa sổ hiện chữ "không có phiên bản"). `project_get` so theo bản đã lưu trên đĩa, không theo bộ nhớ. `project_save` trả thêm `pack_version_problems` khi một gói đọc version lỗi (lưu vẫn thành công, không chặn). (tạm, chờ user duyệt 2026-12-22) Mã: `add_pack_versions` trong [run.rs](../../crates/gpufx-editor/src/agent/run.rs). Luật lưu/so version ở mục "Phiên bản gói trong project" của [spec-package-manager-vi.md](../plans/spec-package-manager-vi.md).
 - `project_save` lỗi `save_failed` khi không đọc được version một gói đang cài hoặc không lấy được layer của project; file không bị ghi.
 
 ## Mã lỗi

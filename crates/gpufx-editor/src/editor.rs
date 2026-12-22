@@ -4089,6 +4089,35 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(crate::project_file::backup_path(&file));
     }
 
+    #[test]
+    fn the_pack_versions_held_during_a_live_edit_survive_its_commit() {
+        let mut state = state_with_clip();
+        state.select(Some(key(0)));
+        state.live_gain(-6.0);
+        assert!(state.is_live());
+        let versions = std::collections::BTreeMap::from([("sticker/mine".to_owned(), "1.2.0".to_owned())]);
+        state.record_pack_versions(versions.clone());
+        state.commit_live();
+        assert!(!state.is_live());
+        assert_eq!(state.layers().pack_versions, versions, "the commit keeps what the save recorded mid-drag");
+        state.undo();
+        assert_eq!(state.layers().pack_versions, versions);
+    }
+
+    #[test]
+    fn the_pack_versions_survive_an_undo_and_a_redo() {
+        let mut state = state_with_clip();
+        let versions = std::collections::BTreeMap::from([("sticker/mine".to_owned(), "1.2.0".to_owned())]);
+        state.record_pack_versions(versions.clone());
+        state.select(Some(key(0)));
+        state.live_gain(-6.0);
+        state.commit_live();
+        state.undo();
+        assert_eq!(state.layers().pack_versions, versions);
+        state.redo();
+        assert_eq!(state.layers().pack_versions, versions);
+    }
+
     fn clips(project: &Project, track: usize) -> Vec<(Time, Time)> {
         project.tracks[track].clips.iter().map(|clip| (clip.start, clip.duration)).collect()
     }

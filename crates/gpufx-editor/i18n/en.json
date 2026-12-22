@@ -160,6 +160,7 @@
   "packRestoreDismiss": "Not now",
   "packRestoreFailed": "The packs could not be installed: {detail}",
   "packVersionsUnreadable": "The version of some packs this project uses cannot be read; check them in the package manager: {detail}",
+  "packNoVersion": "no version",
   "packVersionsChanged": "This project was saved with other versions of some packs than the ones installed now; it may look different: {detail}",
   "noUserPackageFolder": "LOCALAPPDATA is not set, so there is no folder for installed packs",
   "menuAutosave": "Autosave",

@@ -1604,12 +1604,13 @@ fn project_save<H: AgentHost>(host: &mut H, path: Option<&Path>, overwrite: bool
             return Err(AgentError::new("file_exists", format!("{} exists: pass overwrite to replace it", file.display())));
         }
     }
-    let pack_versions = crate::package_manager::used_pack_versions(state.project(), &paths).map_err(|message| AgentError::new("save_failed", format!("the pack versions to record: {message}")))?;
+    let (pack_versions, pack_problems) = crate::package_manager::used_pack_versions(state.project(), &paths).map_err(|message| AgentError::new("save_failed", format!("the pack versions to record: {message}")))?;
     crate::project_file::save_project_file_with_versions(state.project(), &file, pack_versions.clone()).map_err(|message| AgentError::new("save_failed", message))?;
     state.record_pack_versions(pack_versions);
     state.claim_project_lock(&file);
     state.mark_saved(file.clone());
-    Ok(json!({"path": file}))
+    // A pack whose version cannot be read does not stop the save: it is named here, as in project_open.
+    Ok(json!({"path": file, "pack_version_problems": pack_problems}))
 }
 
 /// The text clips of subtitle track `track` as SRT, also written to `path` when given. A file that

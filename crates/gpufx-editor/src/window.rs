@@ -1838,8 +1838,8 @@ impl Session {
     /// Writes the project to `file`, then the packed copy when `choice` asks for it. `problems` are
     /// those of the bundle copy before it.
     fn write_project(&mut self, file: PathBuf, choice: SaveChoice, problems: Vec<String>) -> bool {
-        let pack_versions = match crate::package_manager::used_pack_versions(self.state.project(), &self.paths) {
-            Ok(versions) => versions,
+        let (pack_versions, pack_problems) = match crate::package_manager::used_pack_versions(self.state.project(), &self.paths) {
+            Ok(found) => found,
             Err(message) => {
                 self.state.report_error(Message::SaveFailed(format!("the pack versions to record: {message}")));
                 return false;
@@ -1851,6 +1851,10 @@ impl Session {
                 self.state.record_pack_versions(pack_versions);
                 if !problems.is_empty() {
                     self.state.report_error(Message::BundleFailed(problems.join("; ")));
+                }
+                // The save went through without the version of a pack that cannot be read.
+                if !pack_problems.is_empty() {
+                    self.state.report_warning(Message::PackVersionsUnreadable(pack_problems.join(", ")));
                 }
                 // Packed after the bundle, so the archive holds what the project now points at.
                 if choice.zip {
@@ -2394,7 +2398,8 @@ impl Session {
         }
         let changes = report.changes;
         if !changes.is_empty() {
-            let detail = changes.iter().map(|change| format!("{} ({} → {})", change.key, change.saved, change.installed)).collect::<Vec<_>>().join(", ");
+            let none = self.state.language().t(Message::PackNoVersion);
+            let detail = changes.iter().map(|change| format!("{} ({} → {})", change.key, change.saved, if change.installed.is_empty() { none.as_str() } else { change.installed.as_str() })).collect::<Vec<_>>().join(", ");
             self.state.report_warning(Message::PackVersionsChanged(detail));
         }
     }
