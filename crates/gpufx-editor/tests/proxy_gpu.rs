@@ -56,7 +56,8 @@ fn one_clip_project(source: &Path, seconds: i64) -> Arc<Project> {
         motion_tracks: Vec::new(),
         template: None,
         layer_origin: Default::default(),
-    })
+    }
+    .layered())
 }
 
 fn mean_difference(a: &[u8], b: &[u8]) -> f64 {
@@ -177,6 +178,7 @@ fn a_proxy_of_an_odd_rate_source_with_a_start_offset_shows_the_frame_the_origina
     // clip that lands just after the start of a source frame, where a drifting proxy is behind.
     project.tracks[0].clips[0].source_in = Time::from_ticks(1000);
     project.tracks[0].clips[0].duration = Time::from_ticks(9 * engine::TICKS_PER_SECOND);
+    let project = project.layered();
     let plain = Arc::new(ProjectPaths::new(Path::new("p.json"), package_roots()));
     let mut worst = (0.0, 0);
     // 60 fps output frames over a 59.94 fps source, at the start and late, where drift adds up.

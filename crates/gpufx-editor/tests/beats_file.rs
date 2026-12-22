@@ -135,7 +135,7 @@ fn the_editor_writes_the_beats_to_the_source_as_one_undo_step() {
     let audio = add_track(&empty, TrackKind::Audio).unwrap();
     let track = audio.tracks.len() - 1;
     let project = add_clip(&audio, track, new_clip(&source, Time::ZERO, Time::from_seconds(10).unwrap())).unwrap();
-    let mut state = EditorState::new(project);
+    let mut state = EditorState::new(project.layered());
     let key = ClipKey { track, clip: 0 };
     state.detect_beats(key);
     let started = Instant::now();
@@ -162,7 +162,7 @@ fn editor_with(path: &Path) -> (EditorState, ClipKey) {
     let audio = add_track(&empty, TrackKind::Audio).unwrap();
     let track = audio.tracks.len() - 1;
     let project = add_clip(&audio, track, new_clip(&path.to_string_lossy(), Time::ZERO, Time::from_seconds(10).unwrap())).unwrap();
-    (EditorState::new(project), ClipKey { track, clip: 0 })
+    (EditorState::new(project.layered()), ClipKey { track, clip: 0 })
 }
 
 fn finish(state: &mut EditorState) {

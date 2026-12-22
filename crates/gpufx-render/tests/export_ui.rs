@@ -52,6 +52,7 @@ fn project_with_transition_and_sound() -> Project {
         markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), template: None,
         layer_origin: Default::default(),
     }
+    .layered()
 }
 
 fn export_job(file: &Path, out: &Path, hashes: Option<&Path>) -> ExportJob {

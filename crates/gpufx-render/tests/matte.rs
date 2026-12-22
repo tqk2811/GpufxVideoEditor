@@ -57,7 +57,7 @@ fn project(top: &Path, bottom: &Path, matte: &str) -> (Project, Arc<ProjectPaths
         clip(bottom, ""),
         clip(top, &format!(r#","matte":{matte}"#))
     );
-    let project = Project::from_flat_json(&json).expect("project parses");
+    let project = Project::from_flat_json(&json).expect("project parses").layered();
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root(), models_root()]));
     let errors = validate(&project, paths.as_ref());
     assert!(errors.is_empty(), "invalid project: {errors:?}");

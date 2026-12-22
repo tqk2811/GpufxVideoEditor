@@ -1105,9 +1105,9 @@ impl EditorState {
 
     /// An empty project with a frame of `width` by `height`, replacing the current one.
     pub fn new_project_framed(&mut self, width: u32, height: u32) {
-        let mut project = default_project();
-        (project.output.width, project.output.height) = (width, height);
-        self.replace_project(project, None);
+        let mut layers = engine::layer::LayerProject::empty(default_project().output, 0);
+        (layers.output.width, layers.output.height) = (width, height);
+        self.replace_project(layers.view(), None);
     }
 
     pub fn is_exporting(&self) -> bool {
@@ -4111,7 +4111,7 @@ pub(crate) mod tests {
         let mut project = before.clone();
         project.tracks[0].clips[0].source = "logo.png".into();
         let mut image = EditorState::default();
-        image.replace_project(project, None);
+        image.replace_project(project.layered(), None);
         image.select(Some(key(0)));
         image.set_reverse(true);
         assert_eq!(image.status(), &Status::Refused(Message::EditReverseOfStill(TrackLabel::Video(1))));
@@ -4553,7 +4553,7 @@ pub(crate) mod tests {
                 let mut clip = new_clip("a.mp4", Time::ZERO, DEFAULT_CLIP_DURATION);
                 clip.source_in = Time::from_ticks(1);
                 base.tracks[0].clips.push(clip);
-                base
+                base.layered()
             };
             let mut state = EditorState::new(project);
             state.select(Some(key(0)));
@@ -4577,7 +4577,7 @@ pub(crate) mod tests {
         let mut base = default_project();
         base.tracks.push(engine::Track { origin: Default::default(), kind: TrackKind::Video, clips: Vec::new(), transitions: Vec::new(), locked: false, hidden: false, subtitle: None });
         base.tracks[0].clips.push(new_clip("a.mp4", Time::ZERO, DEFAULT_CLIP_DURATION));
-        let mut state = EditorState::new(base);
+        let mut state = EditorState::new(base.layered());
         state.select(Some(key(0)));
         state
     }
@@ -6140,7 +6140,7 @@ pub(crate) mod tests {
     fn a_dropped_or_added_image_runs_five_seconds_and_can_be_dragged_longer() {
         let mut state = EditorState::default();
         let with_track = add_track(state.project(), TrackKind::Video).unwrap();
-        state.replace_project(with_track, None);
+        state.replace_project(with_track.layered(), None);
         state.add_probed_file(0, Path::new("C:/a/logo.png"), &MediaProbe { has_video: true, has_audio: false, video_duration: None, audio_duration: None, video_problem: None, audio_problem: None });
         let clip = state.project().tracks[0].clips[0].clone();
         assert_eq!((clip.duration, clip.placement), (DEFAULT_IMAGE_DURATION, None));
@@ -6149,7 +6149,7 @@ pub(crate) mod tests {
         let listed = state.library.visible(crate::media::MediaKind::Video, "");
         assert_eq!((listed.len(), listed[0].duration), (1, Some(DEFAULT_IMAGE_DURATION)));
         let longer = engine::trim_end(state.project(), ClipKey { track: 0, clip: 0 }, seconds(90)).unwrap();
-        state.replace_project(longer, None);
+        state.replace_project(longer.layered(), None);
         assert_eq!(state.library.visible(crate::media::MediaKind::Video, "")[0].duration, Some(DEFAULT_IMAGE_DURATION), "a long clip does not make the library item long");
     }
 
@@ -6192,7 +6192,7 @@ pub(crate) mod tests {
         let mut state = EditorState::default();
         let mut project = default_project();
         project.tracks.push(engine::Track { origin: Default::default(), kind: TrackKind::Video, clips: vec![new_clip("C:/v/x.mp4", Time::ZERO, seconds(4))], transitions: Vec::new(), locked: false, hidden: false, subtitle: None });
-        state.replace_project(project, Some(PathBuf::from("p.json")));
+        state.replace_project(project.layered(), Some(PathBuf::from("p.json")));
         let listed = state.library.visible(crate::media::MediaKind::Video, "");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].name, "x.mp4");
@@ -6796,7 +6796,7 @@ lines"));
         let mut state = EditorState::default();
         let mut project = state.project().clone();
         project.motion_tracks.push(engine::MotionTrack { id: 3, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![box_at(Time::ZERO, 0.5, true)] });
-        state.replace_project(project, None);
+        state.replace_project(project.layered(), None);
         let request = crate::tracking::RunRequest::for_track(state.project().motion_track(3).unwrap(), None, crate::tracking::Direction::Forward, false).unwrap();
         let id = state.tracking.start(request, || Ok(Box::new(Still) as Box<dyn crate::tracking::FrameSource>)).unwrap();
         state.tracking.wait(id);

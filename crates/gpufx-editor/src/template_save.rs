@@ -628,6 +628,7 @@ mod tests {
             template: None,
             layer_origin: Default::default(),
         }
+        .layered()
     }
 
     #[test]
@@ -758,9 +759,12 @@ mod tests {
         let dir = scratch("preview");
         let mut choices = slot_choices(&project(&dir), |_| None).unwrap();
         choices.iter_mut().for_each(|choice| choice.marked = choice.kind != SlotKind::Audio);
-        let mut made = template_project(&project(&dir), &choices).unwrap();
-        made.tracks.truncate(2);
-        made.output.audio = None;
+        // Without the song: its sound track and the sound output.
+        let made = template_project(&project(&dir), &choices).unwrap().with_layers_changed(|layers| {
+            layers.audio_tracks.clear();
+            layers.output.audio = None;
+            Ok(())
+        }).expect("layers behind").unwrap();
         let preview = render_preview(&made, Arc::new(ProjectPaths::new(&dir.join("t.json"), crate::project_file::package_roots()))).unwrap();
         assert!(preview.webp.starts_with(b"RIFF"), "a WebP");
         assert!(preview.cpu.is_none(), "a graphics card drew it");
@@ -772,9 +776,12 @@ mod tests {
         let dir = scratch("preview-cpu");
         let mut choices = slot_choices(&project(&dir), |_| None).unwrap();
         choices.iter_mut().for_each(|choice| choice.marked = choice.kind != SlotKind::Audio);
-        let mut made = template_project(&project(&dir), &choices).unwrap();
-        made.tracks.truncate(2);
-        made.output.audio = None;
+        // Without the song: its sound track and the sound output.
+        let made = template_project(&project(&dir), &choices).unwrap().with_layers_changed(|layers| {
+            layers.audio_tracks.clear();
+            layers.output.audio = None;
+            Ok(())
+        }).expect("layers behind").unwrap();
         let gpu = d3d12_backend::Gpu::create_software().expect("WARP comes with Windows");
         assert!(gpu.is_software());
         let bytes = render_preview_on(Arc::new(gpu), &made, Arc::new(ProjectPaths::new(&dir.join("t.json"), crate::project_file::package_roots()))).unwrap();
@@ -787,9 +794,11 @@ mod tests {
         let dir = scratch("placeholders");
         let mut choices = slot_choices(&project(&dir), |_| None).unwrap();
         choices.iter_mut().for_each(|choice| choice.marked = choice.kind != SlotKind::Audio);
-        let mut made = template_project(&project(&dir), &choices).unwrap();
-        made.output.width = 90;
-        made.output.height = 160;
+        let made = template_project(&project(&dir), &choices).unwrap().with_layers_changed(|layers| {
+            layers.output.width = 90;
+            layers.output.height = 160;
+            Ok(())
+        }).expect("layers behind").unwrap();
         let mut rgba = vec![0; 90 * 160 * 4];
         draw_placeholders(&mut rgba, 90, 160, &made, Time::ZERO);
         let white = rgba.chunks(4).filter(|pixel| pixel[..3] == [255, 255, 255]).count();

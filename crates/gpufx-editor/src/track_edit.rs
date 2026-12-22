@@ -668,9 +668,8 @@ mod tests {
         stickers.clips = vec![sticker];
         stickers.transitions.clear();
         project.tracks.push(stickers);
-        // A track added by hand has no place on the layers the view came from: start from the view.
-        project.layer_origin = Default::default();
-        state.replace_project(project, None);
+        // A track added by hand has no place on the layers the view came from: make the layers anew.
+        state.replace_project(project.layered(), None);
         state
     }
 
@@ -836,8 +835,7 @@ mod tests {
         state.visuals.borrow_mut().set_video_for_test("a.mp4", 16.0 / 9.0, (24, 1));
         let mut project = state.project().clone();
         project.output.frame_rate = engine::FrameRate::whole(60);
-        project.layer_origin = Default::default();
-        state.replace_project(project, None);
+        state.replace_project(project.layered(), None);
         state
     }
 
@@ -876,7 +874,7 @@ mod tests {
         let mut project = state.project().clone();
         let link = engine::TrackLink { track_id: 1, anchor_source_time: Time::ZERO, follow_scale: true, follow_rotation: true, smooth: 0.0 };
         project.tracks[0].clips[0].lock = Some(engine::TrackLock { link, zoom: 1.5, perspective: false });
-        state.replace_project(project, None);
+        state.replace_project(project.layered(), None);
         let (locked, _) = state.clip_frame_now(key).unwrap();
         assert_ne!(locked, plain, "the picture itself is drawn locked");
         // The box of track 1 drives the lock, so it is drawn and dragged in the clip's own place:
@@ -926,9 +924,15 @@ mod tests {
         state.select(Some(key));
         assert_eq!(state.track_pick(), None, "undo does not bring it back");
         state.toggle_track_pick(key);
-        let mut project = state.project().clone();
-        project.tracks[0].clips[0].source = "b.mp4".into();
-        state.replace_project(project, None);
+        let project = state.project().with_layers_changed(|layers| {
+            layers.for_each_clip_mut(|clip| {
+                if clip.source == "a.mp4" {
+                    clip.source = "b.mp4".into();
+                }
+            });
+            Ok(())
+        });
+        state.replace_project(project.expect("layers behind").unwrap(), None);
         state.select(Some(key));
         assert_eq!(state.track_pick(), None, "another project");
         // A clip of another file landing on the key does not take the drawing.
@@ -958,9 +962,15 @@ mod tests {
         state.commit_live();
         assert_eq!(track_smooth(state.project(), 1), 0.5);
         state.select(Some(ClipKey { track: 0, clip: 0 }));
-        let mut project = state.project().clone();
-        project.tracks[0].clips[0].effects.push(engine::Effect { package: "pixelate".into(), params: Default::default(), keyframes: Default::default(), region: None });
-        state.replace_project(project, None);
+        let project = state.project().with_layers_changed(|layers| {
+            layers.for_each_clip_mut(|clip| {
+                if clip.source == "a.mp4" {
+                    clip.effects.push(engine::Effect { package: "pixelate".into(), params: Default::default(), keyframes: Default::default(), region: None });
+                }
+            });
+            Ok(())
+        });
+        state.replace_project(project.expect("layers behind").unwrap(), None);
         state.select(Some(ClipKey { track: 0, clip: 0 }));
         state.set_effect_region(0, Some(EffectRegion { shape: engine::RegionShape::Ellipse, cx: 0.25, cy: 0.5, w: 0.2, h: 0.2, angle: 0.0, feather: 0.2, link: None, perspective: false, corners: None }));
         state.link_effect_region(0, Some(1));

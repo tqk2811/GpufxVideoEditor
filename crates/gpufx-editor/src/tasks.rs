@@ -1241,7 +1241,7 @@ mod tests {
         tasks.begin(&mut state, Request::OpenProject);
         tasks.on_arrival(&mut state, Arrival::PromptAnswered { prompt, accepted: true });
         let load = start_read(&mut tasks, &mut state, "b.json");
-        let opened = Project { tracks: Vec::new(), ..before.clone() };
+        let opened = Project { tracks: Vec::new(), ..before.clone() }.layered();
         assert_eq!(tasks.on_arrival(&mut state, read(load, "b.json", Ok(opened.clone()))), Action::ProjectReplaced);
         assert_eq!(state.project(), &opened);
         assert!(!state.is_dirty());
@@ -1250,7 +1250,7 @@ mod tests {
     #[test]
     fn a_known_file_opens_after_the_prompt_and_close_project_goes_to_an_empty_one() {
         let (mut tasks, mut state) = (Tasks::default(), with_tracks());
-        let opened = Project { tracks: Vec::new(), ..state.project().clone() };
+        let opened = Project { tracks: Vec::new(), ..state.project().clone() }.layered();
         let load = match tasks.open_file(&mut state, PathBuf::from("c.json")) {
             Action::ReadProject { load, file } if file == PathBuf::from("c.json") => load,
             other => panic!("a clean project reads at once, got {other:?}"),
@@ -1289,7 +1289,7 @@ mod tests {
     fn a_project_from_a_template_replaces_the_open_one_unsaved_once_agreed() {
         let (mut tasks, mut state) = (Tasks::default(), with_tracks());
         state.add_track(TrackKind::Video);
-        let made = Project { tracks: Vec::new(), ..state.project().clone() };
+        let made = Project { tracks: Vec::new(), ..state.project().clone() }.layered();
         state.ui.template_apply.made = Some((made.clone(), "Vlog".to_owned()));
         assert_eq!(tasks.begin(&mut state, Request::NewFromTemplate), Action::ShowPrompt(Prompt::DiscardFor(Discard::Template)), "the open project has changes");
         let prompt = Prompt::DiscardFor(Discard::Template);
@@ -1398,7 +1398,7 @@ mod tests {
         let load = start_read(&mut tasks, &mut state, "b.json");
         state.add_track(TrackKind::Video);
         let edited = state.project().clone();
-        let opened = Project { tracks: Vec::new(), ..edited.clone() };
+        let opened = Project { tracks: Vec::new(), ..edited.clone() }.layered();
         let action = tasks.on_arrival(&mut state, read(load, "b.json", Ok(opened)));
         assert_eq!(action, Action::Nothing);
         assert_eq!(state.project(), &edited, "the edit made while reading is kept");
@@ -1417,7 +1417,7 @@ mod tests {
         state.add_track(TrackKind::Audio);
         let load = start_read(&mut tasks, &mut state, "b.json");
         let edited = state.project().clone();
-        let opened = Project { tracks: Vec::new(), ..edited.clone() };
+        let opened = Project { tracks: Vec::new(), ..edited.clone() }.layered();
         tasks.on_arrival(&mut state, read(load, "b.json", Ok(opened)));
         assert_eq!(state.project(), &edited);
         assert_eq!(state.status(), &Status::Refused(Message::OpenCancelled));
@@ -1428,7 +1428,7 @@ mod tests {
         let (mut tasks, mut state) = (Tasks::default(), with_tracks());
         tasks.begin(&mut state, Request::OpenProject);
         let load = start_read(&mut tasks, &mut state, "b.json");
-        let opened = Project { tracks: Vec::new(), ..state.project().clone() };
+        let opened = Project { tracks: Vec::new(), ..state.project().clone() }.layered();
         let action = tasks.on_arrival(&mut state, read(load, "b.json", Ok(opened.clone())));
         assert_eq!(action, Action::ProjectReplaced);
         assert_eq!(state.project(), &opened);

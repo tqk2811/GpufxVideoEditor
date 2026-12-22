@@ -2063,7 +2063,7 @@ mod tests {
         let mut project = host.state.project().clone();
         let sample = engine::TrackSample { source_time: Time::ZERO, cx: 0.5, cy: 0.5, w: 0.2, h: 0.2, angle: 0.0, confidence: 1.0, manual: true, quad: None };
         project.motion_tracks.push(engine::MotionTrack { id: 1, media_path: "missing.mp4".into(), aspect: 16.0 / 9.0, samples: vec![sample] });
-        host.state.replace_project(project, None);
+        host.state.replace_project(project.layered(), None);
         let now = host.state.revision();
         let answer = host.run(AgentRequest::TrackRun { expected_revision: now, track_id: 1, from: None, direction: Some("forward".into()), rotation: Some(false), mode: None }).expect("an answer");
         assert_eq!(answer["state"], "failed", "{answer}");
@@ -2113,7 +2113,7 @@ mod tests {
         let mut host = FakeHost::new("live");
         host.state.add_track(TrackKind::Audio);
         let project = engine::add_clip(host.state.project(), 0, new_clip(&path.to_string_lossy(), Time::ZERO, Time::from_ticks(8 * 90_000))).unwrap();
-        host.state.replace_project(project, None);
+        host.state.replace_project(project.layered(), None);
         let clip = ClipRef::Flat { track: 0, clip: 0 };
         let first = host.run(AgentRequest::BeatsDetect { expected_revision: host.state.revision(), clip, retry: false }).expect("started");
         assert_eq!(first["state"], "running", "{first}");
@@ -2142,7 +2142,7 @@ mod tests {
         let mut host = FakeHost::new("live");
         host.state.add_track(TrackKind::Audio);
         let project = engine::add_clip(host.state.project(), 0, new_clip(&path.to_string_lossy(), Time::ZERO, Time::from_ticks(90_000))).unwrap();
-        host.state.replace_project(project, None);
+        host.state.replace_project(project.layered(), None);
         let clip = ClipRef::Flat { track: 0, clip: 0 };
         let started = std::time::Instant::now();
         let failed = loop {
@@ -2175,7 +2175,7 @@ mod tests {
         let mut host = FakeHost::new("live");
         host.state.add_track(TrackKind::Audio);
         let project = engine::add_clip(host.state.project(), 0, new_clip(&path.to_string_lossy(), Time::ZERO, Time::from_ticks(8 * 90_000))).unwrap();
-        host.state.replace_project(project, None);
+        host.state.replace_project(project.layered(), None);
         let clip = ClipRef::Flat { track: 0, clip: 0 };
         let started = std::time::Instant::now();
         while host.run(AgentRequest::BeatsDetect { expected_revision: host.state.revision(), clip, retry: false }).expect("polled")["state"] != "done" {
@@ -2201,7 +2201,7 @@ mod tests {
         clip.source_in = Time::from_ticks(90_000);
         let mut project = engine::add_clip(host.state.project(), 0, clip).unwrap();
         project.beats.insert("C:/media/song.mp3".into(), std::sync::Arc::new(engine::ClipBeats { tempo: 60.0, beats: (0..5).map(|second| engine::Beat { at: Time::from_ticks(second * 90_000), downbeat: second == 2 }).collect() }));
-        host.state.replace_project(project, None);
+        host.state.replace_project(project.layered(), None);
         let listed = host.run(AgentRequest::MarkersList).expect("list");
         // The clip plays source 1 to 3 s from 5 s: the beats at source 1 and 2 s.
         assert_eq!(listed["beats"][0]["beats"], json!([{"at": 450_000, "downbeat": false}, {"at": 540_000, "downbeat": true}]));
@@ -2628,7 +2628,7 @@ mod tests {
     fn an_export_that_leaves_template_slots_out_says_which_ones() {
         let mut host = FakeHost::new("file");
         let out = std::path::absolute("slots-out.mp4").unwrap();
-        host.state.replace_project(crate::export::tests::project_with_empty_slot(), None);
+        host.state.replace_project(crate::export::tests::project_with_empty_slot().layered(), None);
         let started = host.run(AgentRequest::ExportStart { out: out.clone(), overwrite: true, codec: None, encoder: None }).expect("started");
         let slots = json!([{"index": 3, "label_key": "intro", "layer": 2, "clip": 0, "start": 9000, "duration": 9000}]);
         assert_eq!(started["empty_slots"], slots, "{started}");
@@ -2642,7 +2642,7 @@ mod tests {
         // Every slot filled: no warning.
         let mut project = crate::export::tests::project_with_empty_slot();
         project.tracks[0].clips[1].source = "b.mp4".into();
-        host.state.replace_project(project, None);
+        host.state.replace_project(project.layered(), None);
         let started = host.run(AgentRequest::ExportStart { out, overwrite: true, codec: None, encoder: None }).expect("started");
         assert!(started.get("warning").is_none() && started.get("empty_slots").is_none(), "{started}");
     }

@@ -254,7 +254,7 @@ fn the_flat_model_goes_through_the_file_unchanged() {
         template: None,
         layer_origin: Default::default(),
     };
-    let text = flat.to_json().unwrap();
+    let text = LayerProject::from_flat(&flat).unwrap().to_json();
     let layers = LayerProject::from_json(&text).expect("a valid version 2 file");
     assert_eq!(layers.tracks.len(), 2, "the sound track is apart");
     assert_eq!(layers.audio_tracks.len(), 1);
@@ -290,7 +290,6 @@ fn a_follow_of_a_missing_clip_is_an_error_in_from_flat() {
     sticker.follow = Some(engine::tracking::Follow { link: engine::tracking::TrackLink { track_id: 7, anchor_source_time: engine::Time::ZERO, follow_scale: false, follow_rotation: false, smooth: 0.0 }, ref_track: 5, ref_clip: 0, offset: [0.0, 0.0], perspective: false, follow_distance_scale: false });
     flat.tracks[0].clips.push(sticker);
     assert!(engine::layer::LayerProject::from_flat(&flat).is_err());
-    assert!(flat.to_json().is_err(), "and the project is not saved without its follow");
 }
 
 #[test]

@@ -26,7 +26,7 @@ fn render(project: &PathBuf, out: &PathBuf, hashes: &PathBuf) -> Output {
 /// the layer model of version 2 (layer model phase 1). Text that is not a flat project (a broken
 /// file a test means to give) is kept as it is.
 fn as_file(json: &str) -> String {
-    engine::Project::from_flat_json(json).map_or_else(|_| json.to_owned(), |project| project.to_json().unwrap())
+    engine::Project::from_flat_json(json).map_or_else(|_| json.to_owned(), |project| project.layered().to_json().unwrap())
 }
 
 fn write_project(dir: &PathBuf, json: &str) -> PathBuf {

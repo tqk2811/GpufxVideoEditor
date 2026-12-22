@@ -1180,7 +1180,7 @@ mod tests {
         let mut project = EditorState::default().project().clone();
         project.tracks.push(engine::Track { origin: Default::default(), kind: TrackKind::Video, clips: vec![crate::editor::new_clip("a.mp4", Time::ZERO, seconds(5))], transitions: Vec::new(), locked: false, hidden: false, subtitle: None });
         project.tracks[0].clips[0].gain_db = -80.0;
-        let mut state = EditorState::new(project);
+        let mut state = EditorState::new(project.layered());
         state.select(Some(ClipKey { track: 0, clip: 0 }));
         let ctx = egui::Context::default();
         let mut requests = Vec::new();

@@ -96,7 +96,7 @@ mod tests {
         let mut project = Project::from_flat_json(r#"{"version":1,"output":{"width":1080,"height":1920,"frame_rate":{"num":30,"den":1}},"tracks":[{"clips":[{"source":"","start":0,"source_in":0,"duration":90000},{"source":"a.mp4","start":90000,"source_in":0,"duration":90000}]}]}"#).unwrap();
         project.tracks[0].clips[0].slot = Some(ClipSlot { index: 4, kind: SlotKind::Video, label_key: None });
         project.tracks[0].clips[1].slot = Some(ClipSlot { index: 5, kind: SlotKind::Video, label_key: None });
-        project
+        project.layered()
     }
 
     fn close(a: [f64; 4], b: [f64; 4]) -> bool {
@@ -111,8 +111,10 @@ mod tests {
         assert_eq!(shown[0].0, 4);
         assert!(close(bounds(&shown[0].1), [0.0, 0.0, 1.0, 1.0]), "a frame as large as the output: {:?}", shown[0].1);
         assert!(placeholders(&project, Time::from_ticks(100_000)).is_empty(), "a filled slot has no placeholder");
-        let mut hidden = project.clone();
-        hidden.tracks[0].hidden = true;
+        let hidden = project.with_layers_changed(|layers| {
+            layers.tracks[0].hidden = true;
+            Ok(())
+        }).expect("layers behind").unwrap();
         assert!(placeholders(&hidden, Time::from_ticks(1000)).is_empty());
     }
 

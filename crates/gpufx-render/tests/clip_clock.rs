@@ -48,7 +48,7 @@ impl FrameSink for Capture {
 }
 
 fn render_with_root(gpu: &Arc<Gpu>, json: &str, root: &Path, capture: &mut Capture) -> Result<(), RenderError> {
-    let project = Project::from_flat_json(json).expect("project parses");
+    let project = Project::from_flat_json(json).expect("project parses").layered();
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root(), root.to_path_buf()]));
     let errors = validate(&project, paths.as_ref());
     assert!(errors.is_empty(), "invalid project: {errors:?}");

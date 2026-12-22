@@ -72,7 +72,7 @@ impl FrameSink for Capture {
 
 fn run(gpu: &Arc<Gpu>, tracks: &str) -> Vec<Vec<u8>> {
     let json = format!(r#"{{"version":1,"output":{{"width":{WIDTH},"height":{HEIGHT},"frame_rate":{{"num":90000,"den":{FRAME}}}}},"tracks":[{tracks}]}}"#);
-    let project = Project::from_flat_json(&json).expect("project parses");
+    let project = Project::from_flat_json(&json).expect("project parses").layered();
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
     let errors = validate(&project, paths.as_ref());
     assert!(errors.is_empty(), "invalid project: {errors:?}");

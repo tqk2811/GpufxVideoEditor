@@ -588,7 +588,7 @@ mod tests {
         state.add_clip_from_file(0, std::path::Path::new("a.mp4"));
         let mut project = state.project().clone();
         project.tracks[0].clips[0].duration = Time::from_ticks(4 * TICKS_PER_SECOND);
-        state.replace_project(project, None);
+        state.replace_project(project.layered(), None);
         (state, ClipKey { track: 0, clip: 0 })
     }
 
@@ -715,7 +715,7 @@ mod tests {
             state.faces.wait(id);
             let mut project = state.project().clone();
             edit(&mut project.tracks[0].clips[0]);
-            state.replace_project(project, None);
+            state.replace_project(project.layered(), None);
             let before = state.project().clone();
             state.poll_face_censor();
             assert_eq!(state.faces.reports[&id].outcome, "stale", "{what}");
@@ -739,7 +739,7 @@ mod tests {
         let (mut state, key) = rigged();
         let mut project = state.project().clone();
         project.tracks[0].locked = true;
-        state.replace_project(project, None);
+        state.replace_project(project.layered(), None);
         let error = state.face_request(key, FaceCensorStyle::default()).unwrap_err();
         assert_eq!(error, EditError::TrackLocked { track: 0 }.to_string());
     }

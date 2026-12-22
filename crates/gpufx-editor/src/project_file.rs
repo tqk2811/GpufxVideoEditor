@@ -303,7 +303,7 @@ mod tests {
 
     fn project(sources: Vec<String>) -> Project {
         let clips = sources.into_iter().enumerate().map(|(i, source)| clip(source, i as i64 * 900)).collect();
-        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { origin: Default::default(), kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), layer_origin: Default::default(), template: None }
+        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { origin: Default::default(), kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), layer_origin: Default::default(), template: None }.layered()
     }
 
     #[test]
@@ -340,7 +340,7 @@ mod tests {
                 text.font = engine::FontRef::File { path: path.to_owned() };
                 clip.text = Some(text);
             }
-            project
+            project.layered()
         };
         let font = |project: &Project, clip: usize| project.tracks[0].clips[clip].text.as_ref().unwrap().font.clone();
         let file_font = |path: &str| engine::FontRef::File { path: path.to_owned() };
@@ -363,7 +363,7 @@ mod tests {
             text.fill = paint(fill);
             text.outlines = vec![engine::TextOutline { width: 0.1, paint: paint(outline) }];
             project.tracks[0].clips[0].text = Some(text);
-            project
+            project.layered()
         };
         let images = |project: &Project| gpufx_text::text_images(project.tracks[0].clips[0].text.as_ref().unwrap()).into_iter().cloned().collect::<Vec<_>>();
         let stored = with_relative_sources(&with_textures(r"D:\Work\pictures\a.png", r"E:\pictures\b.png"), file);
@@ -423,6 +423,7 @@ mod tests {
         std::fs::write(&outside, b"x").unwrap();
         let mut original = project(vec![inside.to_string_lossy().into_owned(), outside.to_string_lossy().into_owned()]);
         original.tracks[0].clips[0].gain_db = -3.5;
+        let original = original.layered();
         let file = dir.join("p.json");
 
         save_project_file(&original, &file).unwrap();
@@ -446,7 +447,7 @@ mod tests {
         let first_text = std::fs::read_to_string(&file).unwrap();
 
         first.tracks[0].clips[0].gain_db = -6.0;
-        save_project_file(&first, &file).unwrap();
+        save_project_file(&first.layered(), &file).unwrap();
 
         assert_eq!(backup_path(&file), dir.join("p.json.bak"));
         assert_eq!(std::fs::read_to_string(backup_path(&file)).unwrap(), first_text);

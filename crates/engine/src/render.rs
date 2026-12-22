@@ -1031,8 +1031,13 @@ mod tests {
         }
     }
 
+    /// The flat project of `json` as a view of its layers (the fixture `Project::layered`).
+    fn layered_json(json: &str) -> Project {
+        Project::from_flat_json(json).expect("valid json").layered()
+    }
+
     fn run(json: &str) -> (Journal, RenderSummary) {
-        let project = Project::from_flat_json(json).expect("valid json");
+        let project = layered_json(json);
         let journal = Rc::new(RefCell::new(Journal::default()));
         let mut compositor = FakeCompositor {
             journal: journal.clone(),
@@ -1194,7 +1199,7 @@ mod tests {
         {"clips":[{"source":"a","start":0,"source_in":0,"duration":300}]}]}"#;
 
     fn run_audio(json: &str, source: &mut dyn AudioSource) -> Result<(AudioSink, RenderSummary), RenderError> {
-        let project = Project::from_flat_json(json).expect("valid json");
+        let project = layered_json(json);
         let journal = Rc::new(RefCell::new(Journal::default()));
         let mut compositor = FakeCompositor { journal };
         let mut sink = AudioSink::default();
@@ -1230,7 +1235,7 @@ mod tests {
 
     #[test]
     fn render_without_a_source_refuses_a_project_with_audio_output() {
-        let project = Project::from_flat_json(WITH_AUDIO).expect("valid json");
+        let project = layered_json(WITH_AUDIO);
         let journal = Rc::new(RefCell::new(Journal::default()));
         let mut compositor = FakeCompositor { journal: journal.clone() };
         let mut sink = AudioSink::default();
@@ -1261,7 +1266,7 @@ mod tests {
     #[test]
     fn every_finished_frame_tells_the_compositor_its_clips() {
         let (mut compositor, mut renderer, journal) = single_frame_rig();
-        let project = Project::from_flat_json(TWO_TRACKS).expect("valid json");
+        let project = layered_json(TWO_TRACKS);
         renderer.render_frame(&project, &mut compositor, 0, consume_nothing).expect("frame 0");
         renderer.render_frame(&project, &mut compositor, 1, consume_nothing).expect("frame 1");
         // The keys name the layer (from_flat numbers the layers from 1) and the clip in it.
@@ -1272,7 +1277,7 @@ mod tests {
     #[test]
     fn a_change_of_the_layers_alone_makes_the_scene_again_and_an_unmeasured_picture_fails_loudly() {
         let (mut compositor, mut renderer, journal) = single_frame_rig();
-        let layers = Project::from_flat_json(TWO_TRACKS).expect("valid json").layer_project().expect("layers").into_owned();
+        let layers = layered_json(TWO_TRACKS).layer_project().expect("layers").into_owned();
         let plain = layers.view();
         renderer.render_frame(&plain, &mut compositor, 0, consume_nothing).expect("frame 0");
         // The opacity of a layer is not in the flat view either: it shows once changed.
@@ -1297,8 +1302,8 @@ mod tests {
     #[test]
     fn a_renumbered_clip_reopens_its_decoder() {
         let (mut compositor, mut renderer, journal) = single_frame_rig();
-        let first = Project::from_flat_json(TWO_TRACKS).expect("valid json");
-        let renumbered = Project::from_flat_json(&TWO_TRACKS.replace(r#""source":"a""#, r#""source":"c""#)).expect("valid json");
+        let first = layered_json(TWO_TRACKS);
+        let renumbered = layered_json(&TWO_TRACKS.replace(r#""source":"a""#, r#""source":"c""#));
         renderer.render_frame(&first, &mut compositor, 0, consume_nothing).expect("first frame");
         renderer.render_frame(&renumbered, &mut compositor, 0, consume_nothing).expect("edited frame");
         let opened: Vec<_> = journal.borrow().events.iter().filter(|e| e.starts_with("open")).cloned().collect();
@@ -1311,7 +1316,7 @@ mod tests {
     #[test]
     fn a_text_clip_reaches_the_compositor_with_its_text() {
         let (mut compositor, mut renderer, journal) = single_frame_rig();
-        let project = Project::from_flat_json(TEXT).expect("valid json");
+        let project = layered_json(TEXT);
         renderer.render_frame(&project, &mut compositor, 0, consume_nothing).expect("frame");
         renderer.render_frame(&project, &mut compositor, 1, consume_nothing).expect("same text, same decoder");
         let opened: Vec<_> = journal.borrow().events.iter().filter(|e| e.starts_with("open")).cloned().collect();
@@ -1333,15 +1338,15 @@ mod tests {
     #[test]
     fn new_text_or_width_reopens_but_opacity_does_not() {
         let (mut compositor, mut renderer, journal) = single_frame_rig();
-        let base = Project::from_flat_json(TEXT).expect("valid json");
+        let base = layered_json(TEXT);
         let mut faded = base.clone();
         faded.tracks[0].clips[0].motion.opacity = 0.5;
         let mut retyped = faded.clone();
         retyped.tracks[0].clips[0].text.as_mut().unwrap().content = "Yo".into();
         let mut wider = retyped.clone();
         wider.tracks[0].clips[0].placement = Some(ClipPlacement { x: 0.0, y: 0.0, width: 2.0 });
-        for project in [&base, &faded, &retyped, &wider] {
-            renderer.render_frame(project, &mut compositor, 0, consume_nothing).expect("frame");
+        for project in [base, faded, retyped, wider].map(|project| project.layered()) {
+            renderer.render_frame(&project, &mut compositor, 0, consume_nothing).expect("frame");
         }
         let opened: Vec<_> = journal.borrow().events.iter().filter(|e| e.starts_with("open")).cloned().collect();
         assert_eq!(opened, ["open text:Hi", "open text:Yo", "open text:Yo"]);
@@ -1350,7 +1355,7 @@ mod tests {
     #[test]
     fn moving_a_text_or_widening_it_within_a_step_keeps_its_decoder() {
         let (mut compositor, mut renderer, journal) = single_frame_rig();
-        let mut placed = Project::from_flat_json(TEXT).expect("valid json");
+        let mut placed = layered_json(TEXT);
         placed.tracks[0].clips[0].placement = Some(ClipPlacement { x: 0.1, y: 0.1, width: 0.5 });
         let mut moved = placed.clone();
         moved.tracks[0].clips[0].placement = Some(ClipPlacement { x: 0.3, y: 0.6, width: 0.5 });
@@ -1361,8 +1366,8 @@ mod tests {
         keyed.tracks[0].clips[0].motion.keyframes.insert(ClipProperty::Width, vec![Keyframe { at: Time::from_ticks(0), value: 0.48, easing: Default::default() }]);
         let mut past_step = keyed.clone();
         past_step.tracks[0].clips[0].placement = Some(ClipPlacement { x: 0.3, y: 0.6, width: 0.55 });
-        for project in [&placed, &moved, &nudged, &keyed, &past_step] {
-            renderer.render_frame(project, &mut compositor, 0, consume_nothing).expect("frame");
+        for project in [placed, moved, nudged, keyed, past_step].map(|project| project.layered()) {
+            renderer.render_frame(&project, &mut compositor, 0, consume_nothing).expect("frame");
         }
         let opened = journal.borrow().events.iter().filter(|e| e.starts_with("open")).count();
         assert_eq!(opened, 2, "only crossing the 0.5 step reopens: {:?}", journal.borrow().events);
@@ -1371,7 +1376,7 @@ mod tests {
     #[test]
     fn a_failed_layer_returns_the_images_of_earlier_layers_and_the_next_frame_works() {
         let (mut compositor, mut renderer, journal) = single_frame_rig();
-        let project = Project::from_flat_json(TWO_TRACKS).expect("valid json");
+        let project = layered_json(TWO_TRACKS);
         journal.borrow_mut().failing_track = Some(2);
         let error = renderer.render_frame(&project, &mut compositor, 1, consume_nothing).expect_err("layer 2 is broken");
         assert!(error.0.contains("layer 2, clip 0"), "{}", error.0);
@@ -1385,7 +1390,7 @@ mod tests {
     #[test]
     fn a_frame_past_the_end_is_blank_without_opening_a_decoder() {
         let (mut compositor, mut renderer, journal) = single_frame_rig();
-        let project = Project::from_flat_json(TWO_TRACKS).expect("valid json");
+        let project = layered_json(TWO_TRACKS);
         renderer.render_frame(&project, &mut compositor, 99, consume_nothing).expect("blank");
         assert_eq!(journal.borrow().events, ["blank"]);
     }
@@ -1478,7 +1483,7 @@ mod tests {
         for speed in ["2", "0.5", "1.234", "10"] {
             let json = TWO_TRACKS.replace(r#""duration":200}"#, &format!(r#""duration":200,"speed":{speed}}}"#));
             let (exported, _) = run(&json);
-            let project = Project::from_flat_json(&json).expect("valid json");
+            let project = layered_json(&json);
             let (mut compositor, mut renderer, journal) = single_frame_rig();
             for frame in 0..2 {
                 renderer.render_frame(&project, &mut compositor, frame, consume_nothing).expect("frame");

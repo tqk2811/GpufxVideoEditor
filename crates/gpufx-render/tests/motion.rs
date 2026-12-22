@@ -101,7 +101,7 @@ fn run(gpu: &Arc<Gpu>, project: &Project, root: Option<&Path>) -> Capture {
 }
 
 fn parse(json: &str) -> Project {
-    Project::from_flat_json(json).expect("project parses")
+    Project::from_flat_json(json).expect("project parses").layered()
 }
 
 fn pixel(rgba: &[u8], x: u32, y: u32) -> [i32; 3] {
@@ -359,7 +359,7 @@ fn a_trim_keeps_what_each_frame_of_the_timeline_looks_like() {
     let end = 8 * FRAME;
     let motion = format!(r#","motion":{{"keyframes":{{"opacity":[{{"at":0,"value":0,"easing":"ease_in_out"}},{{"at":{end},"value":1}}]}}}}"#);
     let original = parse(&project_json(&image_track(&image, 9, &motion)));
-    let trimmed = trim_start(&original, ClipKey { track: 0, clip: 0 }, Time::from_ticks(3 * FRAME)).expect("trim");
+    let trimmed = trim_start(&original, ClipKey { track: 0, clip: 0 }, Time::from_ticks(3 * FRAME)).expect("trim").layered();
     let whole = run(&gpu, &original, None);
     let cut = run(&gpu, &trimmed, None);
     assert_near(pixel(cut.frame(1), WIDTH / 2, HEIGHT / 2), [0; 3], 2, "before the clip now");

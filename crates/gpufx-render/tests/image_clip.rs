@@ -88,7 +88,7 @@ impl FrameSink for Capture {
 }
 
 fn run(gpu: &Arc<Gpu>, json: &str, capture: &mut Capture) -> Result<(), RenderError> {
-    let project = Project::from_flat_json(json).expect("project parses");
+    let project = Project::from_flat_json(json).expect("project parses").layered();
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
     let errors = validate(&project, paths.as_ref());
     assert!(errors.is_empty(), "invalid project: {errors:?}");
@@ -188,7 +188,7 @@ impl Drop for AlphaPackages {
 }
 
 fn run_with_root(gpu: &Arc<Gpu>, json: &str, root: &Path, capture: &mut Capture) -> Result<(), RenderError> {
-    let project = Project::from_flat_json(json).expect("project parses");
+    let project = Project::from_flat_json(json).expect("project parses").layered();
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root(), root.to_path_buf()]));
     let errors = validate(&project, paths.as_ref());
     assert!(errors.is_empty(), "invalid project: {errors:?}");
@@ -307,7 +307,7 @@ fn a_clip_longer_than_five_seconds_keeps_showing_the_picture_and_the_file_is_rea
     let picture = scratch.png("blue.png", (WIDTH, HEIGHT), |_, _| [10, 20, 200, 255]);
     // 8 seconds at 30 fps: 240 frames, with the last frames past five seconds.
     let project = project_json(&image_track(&picture, 240, ""));
-    let parsed = Project::from_flat_json(&project).unwrap();
+    let parsed = Project::from_flat_json(&project).unwrap().layered();
     let paths = Arc::new(ProjectPaths::new(Path::new(&format!("{}/test.json", clips_dir().display())), vec![packages_root()]));
     let mut compositor = D3d12Compositor::new(gpu.clone(), paths.clone(), WIDTH, HEIGHT).expect("compositor");
     let mut renderer = engine::render::FrameRenderer::default();
