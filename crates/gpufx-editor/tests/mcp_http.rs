@@ -11,6 +11,14 @@ use common::*;
 use d3d12_backend::Gpu;
 use serde_json::{json, Value};
 
+/// A project file of the size of the test pictures, 640 by 360, whose one track has a layer of
+/// `source` for each of `spans`, a (start, duration) in ticks.
+fn write_project(file: &std::path::Path, source: &str, spans: &[(i64, i64)]) {
+    let output = serde_json::from_value(json!({"width": 640, "height": 360, "frame_rate": {"num": 90000, "den": FRAME}})).expect("an output");
+    let clips = spans.iter().map(|&(start, duration)| gpufx_editor::editor::new_clip(source, engine::Time::from_ticks(start), engine::Time::from_ticks(duration))).collect();
+    std::fs::write(file, layer_project_json(output, clips, Vec::new())).unwrap();
+}
+
 /// The headless server and a client of it. Dropping it kills the server.
 struct Client {
     child: Child,
@@ -94,8 +102,7 @@ fn opens_a_project_edits_it_and_captures_by_time_and_by_frame() {
     let (a, b) = clip_paths();
     let dir = scratch("stdio");
     let file = dir.join("project.json");
-    let project = json!({"version": 1, "output": {"width": 640, "height": 360, "frame_rate": {"num": 90000, "den": FRAME}}, "tracks": [{"clips": [{"source": a, "start": 0, "source_in": 0, "duration": 60 * FRAME}]}]});
-    std::fs::write(&file, engine::Project::from_flat_json(&project.to_string()).expect("a flat test project").to_json().unwrap()).unwrap();
+    write_project(&file, &a, &[(0, 60 * FRAME)]);
 
     let mut client = Client::start();
     let tools = client.mcp.rpc("tools/list", json!({}));
@@ -144,8 +151,7 @@ fn clip_set_speed_changes_what_a_capture_shows() {
     let (a, _) = clip_paths();
     let dir = scratch("speed");
     let file = dir.join("project.json");
-    let project = json!({"version": 1, "output": {"width": 640, "height": 360, "frame_rate": {"num": 90000, "den": FRAME}}, "tracks": [{"clips": [{"source": a, "start": 0, "source_in": 0, "duration": 60 * FRAME}]}]});
-    std::fs::write(&file, engine::Project::from_flat_json(&project.to_string()).expect("a flat test project").to_json().unwrap()).unwrap();
+    write_project(&file, &a, &[(0, 60 * FRAME)]);
 
     let mut client = Client::start();
     let tools = client.mcp.rpc("tools/list", json!({}));
@@ -202,9 +208,8 @@ fn render_tool() -> std::path::PathBuf {
 /// A long project, so an export is still running when the test acts on it.
 fn long_project(file: &std::path::Path, clips: i64) {
     let (a, _) = clip_paths();
-    let clips: Vec<Value> = (0..clips).map(|i| json!({"source": a, "start": i * 150 * FRAME, "source_in": 0, "duration": 150 * FRAME})).collect();
-    let project = json!({"version": 1, "output": {"width": 640, "height": 360, "frame_rate": {"num": 90000, "den": FRAME}}, "tracks": [{"clips": clips}]});
-    std::fs::write(file, engine::Project::from_flat_json(&project.to_string()).expect("a flat test project").to_json().unwrap()).unwrap();
+    let spans: Vec<(i64, i64)> = (0..clips).map(|i| (i * 150 * FRAME, 150 * FRAME)).collect();
+    write_project(file, &a, &spans);
 }
 
 fn wait_for(limit: u64, mut done: impl FnMut() -> bool) -> bool {

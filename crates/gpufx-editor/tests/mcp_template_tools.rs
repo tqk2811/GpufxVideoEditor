@@ -13,14 +13,19 @@ use serde_json::{json, Value};
 
 const MANIFEST: &str = r#"{"format":1,"type":"template","id":"t-mcp","name":"Vlog","description":"Three shots","version":"1","aspect":"9:16","duration_ms":6000,"tags":["vlog"],"labels":{"opening":"Opening shot"}}"#;
 
-const PROJECT: &str = r#"{"version":1,"output":{"width":1080,"height":1920,"frame_rate":{"num":30,"den":1}},"tracks":[
-    {"clips":[
-        {"source":"","start":0,"source_in":0,"duration":180000,"slot":{"index":1,"kind":"video","label_key":"opening"}},
-        {"source":"","start":180000,"source_in":0,"duration":180000,"slot":{"index":2,"kind":"image"}},
-        {"source":"","start":360000,"source_in":0,"duration":90000,"slot":{"index":1,"kind":"video"}}
-    ]},
-    {"kind":"audio","clips":[{"source":"media/song.mp3","start":0,"source_in":0,"duration":540000,"slot":{"index":3,"kind":"audio"}}]}
-]}"#;
+/// The project of the template `t-mcp`: one picture track of three layers, each a clip with a slot
+/// (the first and the last show slot 1), and a sound track with the music in slot 3.
+fn template_project_json() -> String {
+    let clip = |value: Value| serde_json::from_value::<engine::Clip>(value).expect("a test clip");
+    let output = serde_json::from_value(json!({"width": 1080, "height": 1920, "frame_rate": {"num": 30, "den": 1}})).expect("an output");
+    let pictures = vec![
+        clip(json!({"source": "", "start": 0, "source_in": 0, "duration": 180000, "slot": {"index": 1, "kind": "video", "label_key": "opening"}})),
+        clip(json!({"source": "", "start": 180000, "source_in": 0, "duration": 180000, "slot": {"index": 2, "kind": "image"}})),
+        clip(json!({"source": "", "start": 360000, "source_in": 0, "duration": 90000, "slot": {"index": 1, "kind": "video"}})),
+    ];
+    let music = vec![clip(json!({"source": "media/song.mp3", "start": 0, "source_in": 0, "duration": 540000, "slot": {"index": 3, "kind": "audio"}}))];
+    layer_project_json(output, pictures, music)
+}
 
 /// A package root holding the template `t-mcp`.
 fn root_with_template(name: &str) -> PathBuf {
@@ -28,7 +33,7 @@ fn root_with_template(name: &str) -> PathBuf {
     let folder = root.join("packages/template/t-mcp");
     std::fs::create_dir_all(folder.join("media")).unwrap();
     std::fs::write(folder.join("manifest.json"), MANIFEST).unwrap();
-    std::fs::write(folder.join("project.json"), engine::Project::from_flat_json(&PROJECT).expect("a flat test project").to_json().unwrap()).unwrap();
+    std::fs::write(folder.join("project.json"), template_project_json()).unwrap();
     root
 }
 
@@ -72,7 +77,7 @@ fn template_apply_fills_every_slot_and_leaves_an_unsaved_project() {
     assert_eq!((Path::new(&clips[0].source), Path::new(&clips[2].source)), (Path::new(&video), Path::new(&video)));
     assert_eq!(Path::new(&clips[1].source), picture.as_path());
     let layer = clips[1].origin.0.expect("a clip of a layer").0;
-    let layers = project.layer_project().unwrap();
+    let layers = layers_of(&mut session);
     let filled = engine::layer_edit::find_layer(&layers, layer).unwrap();
     assert_eq!(filled.clips[0].content.fit, engine::layer::ContentFit::Cover, "the picture fills the frame of the slot's layer");
     assert!(project.tracks[1].clips[0].source.ends_with("song.mp3"), "the music of the template stays");
