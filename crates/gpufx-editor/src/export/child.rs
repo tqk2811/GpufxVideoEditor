@@ -42,6 +42,9 @@ fn absolute_project(project: &Project, paths: &ProjectPaths) -> Result<Project, 
     let mut stored = project.layer_project()?.into_owned();
     stored.for_each_clip_mut(|clip| absolute_clip(clip, paths));
     absolute_tracks(&mut stored.tracks, paths);
+    for transition in stored.audio_tracks.iter_mut().flat_map(|track| &mut track.transitions) {
+        absolute_package(&mut transition.package, paths);
+    }
     Ok(stored.view())
 }
 
@@ -410,6 +413,18 @@ mod tests {
         assert_eq!(paths.package_path(&stored.tracks[0].clips[0].effects[0].package), Some(dir.join("fx")));
         let unknown = absolute_project(&project("clip.mp4", "absent"), &paths).unwrap();
         assert_eq!(unknown.tracks[0].clips[0].effects[0].package, "absent");
+    }
+
+    #[test]
+    fn the_crossfades_of_a_sound_track_become_absolute() {
+        let dir = scratch("audio-transition");
+        std::fs::create_dir_all(dir.join("fade")).expect("create");
+        std::fs::write(dir.join("fade").join("manifest.json"), b"{}").expect("write");
+        let paths = ProjectPaths::new(&dir.join("project.json"), Vec::new());
+        let mut layers = project("clip.mp4", "fx").layer_project().unwrap().into_owned();
+        layers.audio_tracks.push(engine::layer::AudioTrack { transitions: vec![engine::Transition { after_clip: 0, package: "fade".into(), duration: Time::from_ticks(10), params: Map::new() }], ..Default::default() });
+        let stored = absolute_project(&layers.view(), &paths).unwrap().layer_project().unwrap().into_owned();
+        assert_eq!(stored.audio_tracks[0].transitions[0].package, dir.join("fade").to_string_lossy());
     }
 
     #[test]
