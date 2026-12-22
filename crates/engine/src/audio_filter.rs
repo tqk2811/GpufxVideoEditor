@@ -882,6 +882,11 @@ const DRIVE_FULL_FROM: f64 = 0.2;
 /// goes on where the last read stopped, and the samples of that read, so that reading it again
 /// gives them back. The owner makes a new one when the chain, the clip's audio or `span` changes;
 /// `source` is whatever the owner compares to tell that the clip's audio is the same.
+///
+/// It is made for one reader reading in order: each read goes on from the last one, or from a
+/// little before it. A seek, or a second reader taking turns with the first, starts the run afresh
+/// with a preroll each time, which costs that much more work and is not bit for bit the
+/// continuous run.
 pub struct FilterCache {
     chain: Arc<FilterChain>,
     span: (i64, i64),
@@ -939,19 +944,29 @@ impl FilterCache {
         let first = start.max(self.span.0);
         let until = end.min(self.span.1);
         if first < until {
-            // Go on from the last read when it ended at most a preroll before; else start afresh,
-            // and as the run before would have started: with its preroll.
+            // Go on from the last read when it ended at most a preroll before, or when this read
+            // starts inside the last one (a reader that steps back a little): the samples up to
+            // where the processor stands come from the last read. Else start afresh, and as the
+            // run before would have started: with its preroll.
+            let (last_start, last_len) = (self.last.0, (self.last.1.len() / MIX_CHANNELS) as i64);
             let from = match self.live.take() {
                 Some((processor, next)) if next <= first && first - next <= self.preroll => Some((processor, next)),
+                Some((processor, next)) if next > first && first >= last_start && next <= last_start + last_len && next <= until => Some((processor, next)),
                 _ => None,
             };
             let (mut processor, next) = from.unwrap_or_else(|| (VoiceProcessor::for_clip(&self.chain, self.span.0), (first - self.preroll).max(self.span.0)));
+            if next > first {
+                let to = (first - start) as usize * MIX_CHANNELS;
+                let from = (first - last_start) as usize * MIX_CHANNELS;
+                let count = (next - first) as usize * MIX_CHANNELS;
+                out[to..to + count].copy_from_slice(&self.last.1[from..from + count]);
+            }
             let mut input = vec![0.0f32; (until - next) as usize * MIX_CHANNELS];
             read_input(next, &mut input)?;
             let mut x: Vec<[f64; 2]> = input.chunks_exact(MIX_CHANNELS).map(|frame| [f64::from(frame[0]), f64::from(frame[1])]).collect();
             processor.run_frames(next, &mut x);
-            let skip = (first - next) as usize;
-            let to = (first - start) as usize * MIX_CHANNELS;
+            let skip = (first - next).max(0) as usize;
+            let to = (first.max(next) - start) as usize * MIX_CHANNELS;
             for (frame, sample) in out[to..].chunks_exact_mut(MIX_CHANNELS).zip(&x[skip..]) {
                 frame[0] = sample[0] as f32;
                 frame[1] = sample[1] as f32;
@@ -1068,6 +1083,25 @@ mod tests {
         VoiceProcessor::for_clip(&chain, span.0).run_block(0, &mut reference);
         reference[..2 * span.0 as usize].fill(0.0);
         assert!(whole == reference, "the blocks differ from one run");
+        // A reader that steps back half a block (but not to the last block's start) goes on
+        // without starting afresh: still bit for bit the one run.
+        let mut stepped = vec![0.0; 2 * 150_000];
+        let mut cache = FilterCache::new(chain.clone(), span);
+        let (block, mut at) = (1111usize, 0usize);
+        while at < 150_000 {
+            let len = block.min(150_000 - at);
+            cache.read(at as i64, &mut stepped[2 * at..2 * (at + len)], &mut { source }).unwrap();
+            if at + len >= 150_000 { break; }
+            at += len;
+            // Read the second half of the last block again together with the next one.
+            let back = at - block / 2;
+            let len = (block + block / 2).min(150_000 - back);
+            let mut part = vec![0.0; 2 * len];
+            cache.read(back as i64, &mut part, &mut { source }).unwrap();
+            stepped[2 * back..2 * (back + len)].copy_from_slice(&part);
+            at = back + len;
+        }
+        assert!(stepped == reference, "stepping back started the run afresh");
         // A seek starts afresh a preroll before: what rings on longer than that is left out.
         for start in [47_000, 96_100, 1000, 1500] {
             let mut block = vec![0.0; 2 * 3000];

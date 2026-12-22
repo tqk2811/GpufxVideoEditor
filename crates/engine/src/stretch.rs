@@ -129,7 +129,10 @@ struct ClipStretch {
 
 /// The per-clip work of the mixer kept between blocks: the stretchers and the noise reduction of
 /// the clips being mixed. Keep one for a whole render or playback. It is only memoisation: the
-/// mixed samples do not depend on it.
+/// mixed samples do not depend on it, up to the filter chains: those run on from block to block
+/// only for one reader reading in order (see `FilterCache`), so give each reader its own. Calling
+/// `mix_audio` block by block, which makes a new `default()` each time, pays a preroll for every
+/// block.
 #[derive(Default)]
 pub struct StretchStates {
     clips: HashMap<ClipKey, ClipStretch>,
