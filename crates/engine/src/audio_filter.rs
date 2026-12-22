@@ -16,21 +16,22 @@
 //!
 //! # Determinism
 //!
-//! A sample of the output depends only on the project and the source audio, never on where
-//! playback or an export began, so preview and export agree from any seek point.
+//! A sample of the output depends only on the project and the source audio, and on where the
+//! read that reached it began:
 //!
 //! * Stages without memory (ring modulation, drive, stereo width, gain) run sample by sample. The
 //!   oscillators of ring modulation and chorus follow the timeline sample, not the start of the
-//!   clip, so the two halves of a split clip go on in phase.
-//! * A chain with memory (filters, reverb, delay, chorus, whisper) is cut into chunks of
-//!   [`VOICE_CHUNK`] samples on a grid of timeline samples, like the voice noise reduction of
-//!   [`crate::denoise`]. Chunk `j` comes from a fresh chain that starts the preroll of the chain
+//!   clip, so the two halves of a split clip go on in phase. They agree from any seek point.
+//! * A chain with memory (filters, reverb, delay, chorus, whisper) runs once over the clip's audio
+//!   while it is read in order: each block goes on from the memory the block before left. A read
+//!   that does not follow on (a seek) starts a fresh chain the preroll of the chain
 //!   ([`FilterChain::preroll`], at most [`MAX_FILTER_PREROLL`]) before it, or at the start of the
-//!   clip's audio when that is later, and runs [`VOICE_CROSSFADE`] samples past it; the first
-//!   samples of a chunk blend the end of the run before into it. Echoes and reverb tails older
-//!   than the preroll are dropped; the preroll is sized so that they have died down by then, but
-//!   a reverb with a room size near 1 rings longer than [`MAX_FILTER_PREROLL`], and what is left of
-//!   it after 3 s is cut at the chunk edges.
+//!   clip's audio when that is later. So an export, read in order from the start, gives one run
+//!   over the whole clip, and playback after a seek differs from it only by the echoes and tails
+//!   older than the preroll, which the preroll is sized to let die down by 60 dB (a reverb with a
+//!   room size near 1 rings longer than [`MAX_FILTER_PREROLL`]). Before 2026-12 every second was
+//!   a fresh run with its own preroll, so that any seek gave the same samples, at up to four
+//!   seconds of work per second of audio.
 //!
 //! # Tail
 //!
@@ -58,10 +59,6 @@ pub const ROBOT_AUDIO_FILTER: &str = "robot";
 pub const BUILTIN_AUDIO_FILTERS: [&str; 1] = [ROBOT_AUDIO_FILTER];
 /// The most stages a chain may have.
 pub const MAX_FILTER_STAGES: usize = 16;
-/// The samples of a chunk of a chain with memory: one second.
-pub const VOICE_CHUNK: i64 = 48_000;
-/// The samples over which a chunk blends in from the run before it.
-pub const VOICE_CROSSFADE: i64 = 480;
 /// The longest preroll of a chain: three seconds.
 pub const MAX_FILTER_PREROLL: i64 = 3 * 48_000;
 
@@ -881,31 +878,31 @@ impl VoiceProcessor {
 /// The `amount` of a drive stage from which its curve is used alone; below it the curve fades in.
 const DRIVE_FULL_FROM: f64 = 0.2;
 
-/// Input chunks kept beyond those the preroll needs.
-const KEPT_EXTRA_INPUTS: usize = 3;
-/// Runs kept: the one being read, the one before it and one more.
-const KEPT_RUNS: usize = 3;
-
-/// The runs of a chain with memory over one clip, by chunk (see the module documentation). It is
-/// only memoisation: what [`FilterCache::read`] gives depends on the chain, the clip's audio and
-/// `span` alone. The owner makes a new one when any of them changes; `source` is whatever the owner
-/// compares to tell that the clip's audio is the same.
+/// The run of a chain with memory over one clip (see the module documentation): a processor that
+/// goes on where the last read stopped, and the samples of that read, so that reading it again
+/// gives them back. The owner makes a new one when the chain, the clip's audio or `span` changes;
+/// `source` is whatever the owner compares to tell that the clip's audio is the same.
+///
+/// It is made for one reader reading in order: each read goes on from the last one, or from a
+/// little before it. A seek, or a second reader taking turns with the first, starts the run afresh
+/// with a preroll each time, which costs that much more work and is not bit for bit the
+/// continuous run.
 pub struct FilterCache {
     chain: Arc<FilterChain>,
     span: (i64, i64),
     source: Option<crate::project::Clip>,
     preroll: i64,
-    /// The clip's audio before the chain, by chunk: `(chunk, frames)`.
-    inputs: VecDeque<(i64, Vec<f32>)>,
-    /// The output of run `j` over `[j * VOICE_CHUNK, (j + 1) * VOICE_CHUNK + VOICE_CROSSFADE)`.
-    runs: VecDeque<(i64, Vec<f32>)>,
+    /// The processor and the timeline sample it runs next; `None` before the first read.
+    live: Option<(VoiceProcessor, i64)>,
+    /// The output of the last read, interleaved stereo, from its first timeline sample.
+    last: (i64, Vec<f32>),
 }
 
 impl FilterCache {
     /// A cache for `chain` over a clip whose audio sounds in timeline samples `span.0..span.1`.
     pub fn new(chain: Arc<FilterChain>, span: (i64, i64)) -> Self {
         let preroll = chain.preroll().max(1);
-        FilterCache { chain, span, source: None, inputs: VecDeque::new(), runs: VecDeque::new(), preroll }
+        FilterCache { chain, span, source: None, preroll, live: None, last: (0, Vec::new()) }
     }
 
     /// The same, remembering `source`, what the clip's audio comes from.
@@ -914,9 +911,18 @@ impl FilterCache {
         self
     }
 
-    /// Whether it was made for `chain` over `span`, from `source`.
-    pub fn matches(&self, chain: &FilterChain, span: (i64, i64), source: &crate::project::Clip) -> bool {
-        *self.chain == *chain && self.span == span && self.source.as_ref() == Some(source)
+    /// Whether it was made for `chain` over `span`, from the audio of `source`. The gain and fades
+    /// of a clip apply after the chain, so `source` may differ from the remembered clip in them;
+    /// the comparison copies them over instead of cloning the clip.
+    pub fn matches(&mut self, chain: &FilterChain, span: (i64, i64), source: &crate::project::Clip) -> bool {
+        if self.span != span || *self.chain != *chain {
+            return false;
+        }
+        let Some(kept) = self.source.as_mut() else { return false };
+        kept.gain_db = source.gain_db;
+        kept.fade_in = source.fade_in;
+        kept.fade_out = source.fade_out;
+        *kept == *source
     }
 
     /// Fills `out` (interleaved stereo) with the chain's output from timeline sample `start`.
@@ -924,93 +930,53 @@ impl FilterCache {
     /// timeline sample `at`, zeros where the clip has none.
     pub fn read(&mut self, start: i64, out: &mut [f32], read_input: &mut dyn FnMut(i64, &mut [f32]) -> Result<(), RenderError>) -> Result<(), RenderError> {
         let frames = (out.len() / MIX_CHANNELS) as i64;
-        let mut at = start;
-        while at < start + frames {
-            let chunk = at.div_euclid(VOICE_CHUNK);
-            let chunk_start = chunk * VOICE_CHUNK;
-            let until = ((chunk + 1) * VOICE_CHUNK).min(start + frames);
-            self.ensure_run(chunk - 1, read_input)?;
-            self.ensure_run(chunk, read_input)?;
-            let previous = self.run_samples(chunk - 1);
-            let current = self.run_samples(chunk);
-            for t in at..until {
-                let offset = (t - chunk_start) as usize;
-                let to = (t - start) as usize * MIX_CHANNELS;
-                for channel in 0..MIX_CHANNELS {
-                    let now = current[offset * MIX_CHANNELS + channel];
-                    out[to + channel] = if (offset as i64) < VOICE_CROSSFADE {
-                        let weight = (offset as f32 + 0.5) / VOICE_CROSSFADE as f32;
-                        let before = previous[(VOICE_CHUNK as usize + offset) * MIX_CHANNELS + channel];
-                        before * (1.0 - weight) + now * weight
-                    } else {
-                        now
-                    };
-                }
-            }
-            at = until;
-        }
-        Ok(())
-    }
-
-    fn run_samples(&self, chunk: i64) -> &[f32] {
-        self.runs.iter().find(|(at, _)| *at == chunk).map(|(_, samples)| samples.as_slice()).expect("the run was just made")
-    }
-
-    fn ensure_run(&mut self, chunk: i64, read_input: &mut dyn FnMut(i64, &mut [f32]) -> Result<(), RenderError>) -> Result<(), RenderError> {
-        if let Some(index) = self.runs.iter().position(|(at, _)| *at == chunk) {
-            let run = self.runs.remove(index).expect("the index was just found");
-            self.runs.push_front(run);
+        let end = start + frames;
+        // The same samples again (a mix of the same block after an edit of the gain).
+        let (last_start, last) = &self.last;
+        let last_end = last_start + (last.len() / MIX_CHANNELS) as i64;
+        if start >= *last_start && end <= last_end && !last.is_empty() {
+            let from = (start - last_start) as usize * MIX_CHANNELS;
+            out[..frames as usize * MIX_CHANNELS].copy_from_slice(&self.last.1[from..from + frames as usize * MIX_CHANNELS]);
             return Ok(());
         }
-        let len = (VOICE_CHUNK + VOICE_CROSSFADE) as usize;
-        let mut samples = vec![0.0f32; len * MIX_CHANNELS];
-        let first = chunk * VOICE_CHUNK;
-        // Before the clip's audio the input is silent, and a silent chain stays silent, so starting
-        // there gives what starting earlier would.
-        let begin = (first - self.preroll).max(self.span.0);
-        let end = (first + len as i64).min(self.span.1);
-        if begin < end {
-            // Every run starts fresh (a wasm plugin is reset) and is cut into pieces on the grid
-            // of input chunks, so it is the same whichever read made it.
-            let mut processor = VoiceProcessor::for_clip(&self.chain, self.span.0);
-            let mut frames: Vec<[f64; 2]> = Vec::new();
-            let mut t = begin;
-            while t < end {
-                let input_chunk = t.div_euclid(VOICE_CHUNK);
-                let until = ((input_chunk + 1) * VOICE_CHUNK).min(end);
-                let input = self.input(input_chunk, read_input)?;
-                let base = input_chunk * VOICE_CHUNK;
-                frames.clear();
-                frames.extend((t..until).map(|s| {
-                    let i = (s - base) as usize * MIX_CHANNELS;
-                    [f64::from(input[i]), f64::from(input[i + 1])]
-                }));
-                processor.run_frames(t, &mut frames);
-                for (s, frame) in (t..until).zip(&frames) {
-                    if s >= first {
-                        let o = (s - first) as usize * MIX_CHANNELS;
-                        samples[o] = frame[0] as f32;
-                        samples[o + 1] = frame[1] as f32;
-                    }
-                }
-                t = until;
+        out.fill(0.0);
+        // The chain sounds over the clip's audio only.
+        let first = start.max(self.span.0);
+        let until = end.min(self.span.1);
+        if first < until {
+            // Go on from the last read when it ended at most a preroll before, or when this read
+            // starts inside the last one (a reader that steps back a little): the samples up to
+            // where the processor stands come from the last read. Else start afresh, and as the
+            // run before would have started: with its preroll.
+            let (last_start, last_len) = (self.last.0, (self.last.1.len() / MIX_CHANNELS) as i64);
+            let from = match self.live.take() {
+                Some((processor, next)) if next <= first && first - next <= self.preroll => Some((processor, next)),
+                Some((processor, next)) if next > first && first >= last_start && next <= last_start + last_len && next <= until => Some((processor, next)),
+                _ => None,
+            };
+            let (mut processor, next) = from.unwrap_or_else(|| (VoiceProcessor::for_clip(&self.chain, self.span.0), (first - self.preroll).max(self.span.0)));
+            if next > first {
+                let to = (first - start) as usize * MIX_CHANNELS;
+                let from = (first - last_start) as usize * MIX_CHANNELS;
+                let count = (next - first) as usize * MIX_CHANNELS;
+                out[to..to + count].copy_from_slice(&self.last.1[from..from + count]);
             }
+            let mut input = vec![0.0f32; (until - next) as usize * MIX_CHANNELS];
+            read_input(next, &mut input)?;
+            let mut x: Vec<[f64; 2]> = input.chunks_exact(MIX_CHANNELS).map(|frame| [f64::from(frame[0]), f64::from(frame[1])]).collect();
+            processor.run_frames(next, &mut x);
+            let skip = (first - next).max(0) as usize;
+            let to = (first.max(next) - start) as usize * MIX_CHANNELS;
+            for (frame, sample) in out[to..].chunks_exact_mut(MIX_CHANNELS).zip(&x[skip..]) {
+                frame[0] = sample[0] as f32;
+                frame[1] = sample[1] as f32;
+            }
+            self.live = Some((processor, until));
         }
-        self.runs.push_front((chunk, samples));
-        self.runs.truncate(KEPT_RUNS);
+        self.last.0 = start;
+        self.last.1.clear();
+        self.last.1.extend_from_slice(&out[..frames as usize * MIX_CHANNELS]);
         Ok(())
-    }
-
-    fn input(&mut self, chunk: i64, read_input: &mut dyn FnMut(i64, &mut [f32]) -> Result<(), RenderError>) -> Result<Vec<f32>, RenderError> {
-        if let Some((_, frames)) = self.inputs.iter().find(|(at, _)| *at == chunk) {
-            return Ok(frames.clone());
-        }
-        let mut frames = vec![0.0f32; VOICE_CHUNK as usize * MIX_CHANNELS];
-        read_input(chunk * VOICE_CHUNK, &mut frames)?;
-        self.inputs.push_front((chunk, frames.clone()));
-        let kept = (self.preroll / VOICE_CHUNK) as usize + 1 + KEPT_EXTRA_INPUTS;
-        self.inputs.truncate(kept);
-        Ok(frames)
     }
 }
 
@@ -1088,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn the_chunks_agree_with_one_long_run_wherever_reading_starts() {
+    fn a_sequential_read_is_one_run_and_a_seek_comes_close_to_it() {
         let chain = Arc::new(FilterChain { pitch: 0.0, stages: vec![FilterStage::HighPass { hz: 200.0, q: 0.7 }, FilterStage::Delay { time_ms: 50.0, feedback: 0.3, mix: 0.5, tone_hz: None }] });
         let span = (1000, 150_000);
         let source = |at: i64, frames: &mut [f32]| -> Result<(), RenderError> {
@@ -1100,20 +1066,50 @@ mod tests {
             }
             Ok(())
         };
+        // Read in order in blocks of an odd size, as playback does.
         let mut whole = vec![0.0; 2 * 150_000];
-        FilterCache::new(chain.clone(), span).read(0, &mut whole, &mut { source }).unwrap();
-        // A seek reads a block bit for bit as the sequential read gave it.
-        for start in [47_000, 96_100, 1000] {
-            let mut block = vec![0.0; 2 * 3000];
-            FilterCache::new(chain.clone(), span).read(start, &mut block, &mut { source }).unwrap();
-            assert!(block == whole[2 * start as usize..2 * (start as usize + 3000)], "seek to {start}");
+        let mut cache = FilterCache::new(chain.clone(), span);
+        for (n, block) in whole.chunks_mut(2 * 1111).enumerate() {
+            cache.read(n as i64 * 1111, block, &mut { source }).unwrap();
         }
-        // And close to one long run: the restart of each chunk does not show.
+        // Reading the last block again gives it back.
+        let last = 150_000 / 1111 * 1111;
+        let mut again = vec![0.0; 2 * (150_000 - last)];
+        cache.read(last as i64, &mut again, &mut { source }).unwrap();
+        assert!(again == whole[2 * last..]);
+        // It is one run over the clip: bit for bit what one processor gives.
         let mut reference = vec![0.0; 2 * 150_000];
         source(0, &mut reference).unwrap();
-        VoiceProcessor::new(&chain).run_block(0, &mut reference);
-        let worst = whole.iter().zip(&reference).fold(0.0f32, |worst, (a, b)| worst.max((a - b).abs()));
-        assert!(worst < 1e-3, "the chunks differ from one run by {worst}");
+        VoiceProcessor::for_clip(&chain, span.0).run_block(0, &mut reference);
+        reference[..2 * span.0 as usize].fill(0.0);
+        assert!(whole == reference, "the blocks differ from one run");
+        // A reader that steps back half a block (but not to the last block's start) goes on
+        // without starting afresh: still bit for bit the one run.
+        let mut stepped = vec![0.0; 2 * 150_000];
+        let mut cache = FilterCache::new(chain.clone(), span);
+        let (block, mut at) = (1111usize, 0usize);
+        while at < 150_000 {
+            let len = block.min(150_000 - at);
+            cache.read(at as i64, &mut stepped[2 * at..2 * (at + len)], &mut { source }).unwrap();
+            if at + len >= 150_000 { break; }
+            at += len;
+            // Read the second half of the last block again together with the next one.
+            let back = at - block / 2;
+            let len = (block + block / 2).min(150_000 - back);
+            let mut part = vec![0.0; 2 * len];
+            cache.read(back as i64, &mut part, &mut { source }).unwrap();
+            stepped[2 * back..2 * (back + len)].copy_from_slice(&part);
+            at = back + len;
+        }
+        assert!(stepped == reference, "stepping back started the run afresh");
+        // A seek starts afresh a preroll before: what rings on longer than that is left out.
+        for start in [47_000, 96_100, 1000, 1500] {
+            let mut block = vec![0.0; 2 * 3000];
+            FilterCache::new(chain.clone(), span).read(start, &mut block, &mut { source }).unwrap();
+            let part = &whole[2 * start as usize..2 * (start as usize + 3000)];
+            let worst = block.iter().zip(part).fold(0.0f32, |worst, (a, b)| worst.max((a - b).abs()));
+            assert!(worst < 1e-3, "seek to {start} differs by {worst}");
+        }
     }
 
     #[test]

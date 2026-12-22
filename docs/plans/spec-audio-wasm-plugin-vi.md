@@ -50,7 +50,7 @@ Import: KHÔNG cho phép import nào, trừ `env.abort` (AssemblyScript) và cá
 ## Chạy trong editor
 
 - Tất định: bật chuẩn hoá NaN của wasmtime, tắt threads và relaxed SIMD; plugin không có đồng hồ, file, mạng hay số ngẫu nhiên ngoài seed của chính nó. Cùng input cho cùng output trên mọi máy.
-- Khớp luật audio filter hiện có: chuỗi chia khối 1 giây theo lưới mẫu timeline, mỗi khối chạy từ preroll trước nó (`gpufx_reset` rồi chạy preroll), crossfade 10 ms với khối trước. Preview và xuất cho cùng mẫu dù tua từ đâu.
+- Khớp luật audio filter hiện có: chuỗi chạy liên tục khi đọc tuần tự; khi seek thì `gpufx_reset` rồi chạy preroll trước điểm đọc. Xuất cho một lượt chạy liên tục; preview sau seek chỉ lệch phần đuôi cũ hơn preroll.
 - An toàn: giới hạn bộ nhớ mỗi instance (đề xuất 64 MiB), giới hạn thời gian bằng fuel hoặc epoch; plugin không khởi động được, trap, trả mã lỗi, quá giờ hay ghi mẫu không hữu hạn thì không làm sập preview hay xuất, nhưng không bị bỏ qua: xem mục "Plugin lỗi" dưới.
 
 ## Plugin lỗi (user chốt 2026-12-11)
@@ -84,7 +84,7 @@ Bước 1 (2026-12-11, nhánh `feat/audio-wasm-plugins`):
 - wasmtime 51, chỉ bật `cranelift`, `runtime`, `std` (không WASI, component model, threads, async, cache); cấu hình: NaN canonicalization, relaxed SIMD tắt, threads tắt (feature không build). Không nhận WAT, chỉ nhận nhị phân.
 - Giới hạn thời gian bằng **fuel** (tất định, không như epoch theo đồng hồ): `gpufx_init`/`gpufx_reset`/mô tả 200 triệu, mỗi lần `gpufx_process` 1 triệu + 20 000 mỗi khung. Bộ nhớ mỗi instance 64 MiB; module tối đa 8 MiB.
 - Kiểm khi nạp: biên dịch, import chỉ `env.abort(i32,i32,i32,i32)`, đủ export đúng kiểu, `memory` 32-bit không shared, ABI 1, mô tả tham số hợp lệ (id không trùng, min ≤ mặc định ≤ max, hữu hạn), `gpufx_tail_seconds` hữu hạn ≥ 0, rồi chạy thử `gpufx_init` với giá trị mặc định. `params` của preset phải là tham số module khai báo và trong khoảng.
-- Module biên dịch một lần mỗi tiến trình (cache theo hash + so bytes). Mỗi luồng giữ instance rảnh theo (module, giá trị tham số); mỗi lần chạy khối (chunk 1 giây + preroll) lấy một instance và gọi `gpufx_reset` trước. Preroll của khối wasm = `gpufx_tail_seconds` (mặc định 3 giây), cộng chung với các khối khác, tối đa 3 giây.
+- Module biên dịch một lần mỗi tiến trình (cache theo hash + so bytes). Mỗi luồng giữ instance rảnh theo (module, giá trị tham số); mỗi lần dựng lại sau seek lấy một instance và gọi `gpufx_reset` trước, rồi giữ nó chạy tiếp khi đọc tuần tự. Preroll của khối wasm = `gpufx_tail_seconds` (mặc định 3 giây), cộng chung với các khối khác, tối đa 3 giây.
 - Plugin lỗi (2026-12-12, thay bypass): xem mục "Plugin lỗi"; code ở [audio_wasm.rs](../../crates/engine/src/audio_wasm.rs) (`report`, `WasmRunner`), [audio_mix.rs](../../crates/engine/src/audio_mix.rs), [render.rs](../../crates/engine/src/render.rs) (`audio_filter_check`), [export.rs](../../crates/gpufx-editor/src/export.rs) (`export_blocker`), [inspector.rs](../../crates/gpufx-editor/src/ui/inspector.rs) (`audio_filter_problem_row`).
 - `VoiceProcessor` chạy theo khối, từng khối DSP lần lượt (khối Rust vẫn cho đúng từng bit như chạy từng mẫu).
 - Gói: file ở `wasm/<tên>.wasm`; bộ đọc gói ([audio_filter_pack.rs](../../crates/d3d12-backend/src/audio_filter_pack.rs)) nạp module khi đọc, module thiếu/hỏng thì từ chối cả gói; trình cài ([audio_filter_install.rs](../../crates/gpufx-editor/src/audio_filter_install.rs)) chỉ nhận `.wasm` trong `wasm/`, giới hạn file 8 MiB, tổng 32 MiB, và kiểm module trước khi đặt gói vào chỗ.

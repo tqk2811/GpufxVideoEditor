@@ -224,19 +224,21 @@ fn a_plugin_with_memory_gives_the_same_samples_wherever_reading_starts() {
     assert!(!chain.is_stateless());
     let mut whole = vec![0.0f32; 2 * 150_000];
     FilterCache::new(chain.clone(), span).read(0, &mut whole, &mut source(span)).unwrap();
-    // Seeks read bit for bit what the sequential read gave, though they reuse instances of this
-    // thread (each reset first) in another order.
+    // A seek starts afresh a preroll before, though it reuses instances of this thread (each
+    // reset first) in another order: the same samples but for what rings on past the preroll.
     for start in [47_000i64, 96_100, 1000, 47_000] {
         let mut block = vec![0.0f32; 2 * 3000];
         FilterCache::new(chain.clone(), span).read(start, &mut block, &mut source(span)).unwrap();
-        assert!(block == whole[2 * start as usize..2 * (start as usize + 3000)], "seek to {start}");
+        let part = &whole[2 * start as usize..2 * (start as usize + 3000)];
+        let worst = block.iter().zip(part).fold(0.0f32, |worst, (a, b)| worst.max((a - b).abs()));
+        assert!(worst < 1e-3, "seek to {start} differs by {worst}");
     }
-    // And close to one long run.
+    // And the read in order is one long run.
     let mut reference = vec![0.0f32; 2 * 150_000];
     source(span)(0, &mut reference).unwrap();
     VoiceProcessor::for_clip(&chain, span.0).run_block(0, &mut reference);
     let worst = whole.iter().zip(&reference).fold(0.0f32, |worst, (a, b)| worst.max((a - b).abs()));
-    assert!(worst < 1e-3, "the chunks differ from one run by {worst}");
+    assert!(worst < 1e-6, "the read differs from one run by {worst}");
     // The plugin really keeps something: without its echo the output is the input.
     let mut input = vec![0.0f32; 2 * 150_000];
     source(span)(0, &mut input).unwrap();

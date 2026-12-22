@@ -18,10 +18,6 @@ Ghi ngày 2026-12-13.
 
 `export::child::absolute_project` và `project_file::with_paths_mapped` chưa đổi sang tuyệt đối (hoặc tương đối khi lưu) các đường dẫn: `media_path` của motion track (export), matte/mask của clip, `Layer.subtitle` (tệp phụ đề nếu có), `clip.censor` và `audio_filter` (gói lọc âm thanh). Có từ trước đợt bỏ `apply_flat`; project mở từ thư mục khác có thể không tìm thấy các tệp này. Ghi ngày 2026-12-22.
 
-### [Vừa] Bộ lọc âm thanh có trạng thái: xử lý theo khối 1 giây + preroll tới 3 giây tốn CPU
-
-`crates/engine/src/audio_filter.rs` (`FilterCache`) chạy chuỗi có trạng thái (reverb, echo, chorus, whisper, lọc) theo khối 1 giây, mỗi khối chạy lại từ preroll tối đa 3 giây trước nó, nên mỗi giây âm thanh tốn tới 4 giây xử lý. Cần đo với project có 8 clip dùng "giọng trong đầu" cùng lúc. Hướng xử lý: giữ processor chạy liên tục khi đọc tuần tự (chỉ dựng lại preroll khi seek); `read_clip_audio` trong `crates/engine/src/audio_mix.rs` lập lịch cả project cho mỗi lần đọc, nên lọc segment theo clip thay vì cả project; `audio_identity` cùng file clone cả `Clip` mỗi khối để so khớp, nên đổi sang so khoá nhẹ (hash hoặc revision) thay vì clone. Ghi ngày 2026-12-11.
-
 ### [Thấp] Plugin audio filter: biên dịch JS/TS sang WASM ngay trong editor
 
 User hoãn (2026-12-11): hiện plugin phải biên dịch sẵn ra `.wasm` bên ngoài (mẫu trong repo Assets, `plugins/audio/templates/`), editor chỉ nạp module nhị phân ([spec-audio-wasm-plugin-vi.md](plans/spec-audio-wasm-plugin-vi.md)). Muốn người dùng viết plugin bằng AssemblyScript/TypeScript rồi chạy luôn thì có hai hướng: (1) chế độ nhà phát triển gọi `asc` của Node đã cài trên máy (nhẹ, nhưng phụ thuộc Node và npm); (2) nhúng một engine JS kèm trình biên dịch `asc` vào editor (không cần cài gì, nhưng nặng và phải giữ phiên bản `asc`). Ghi ngày 2026-12-12.

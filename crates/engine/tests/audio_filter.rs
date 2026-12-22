@@ -279,10 +279,19 @@ fn a_range_mixed_after_a_seek_equals_the_same_range_of_a_longer_mix() {
             mix_audio_with(&project, &mut noisy, &mut states, (n * 1111) as i64, block).unwrap();
         }
         // Ranges starting anywhere, across chunk and key grain boundaries, each from a fresh state.
+        // A filter with memory runs on from block to block when read in order and starts afresh a
+        // preroll before a seek, so there the tails older than the preroll are left out.
+        let pack = name.starts_with("pack");
         for (start, len) in [(0usize, 5000usize), (47_000, 3000), (95_999, 2), (131_072, 20_000), (200_001, 48_000)] {
             let mut part = vec![0.0f32; len * 2];
             mix_audio_with(&project, &mut source(Clean::Voiced, 0.05), &mut StretchStates::default(), start as i64, &mut part).unwrap();
-            assert!(part == whole[start * 2..(start + len) * 2], "{name}: range {start} + {len} differs after a seek");
+            let range = &whole[start * 2..(start + len) * 2];
+            let worst = part.iter().zip(range).fold(0.0f32, |worst, (a, b)| worst.max((a - b).abs()));
+            if pack {
+                assert!(worst < 1e-3, "{name}: range {start} + {len} differs by {worst} after a seek");
+            } else {
+                assert!(part == range, "{name}: range {start} + {len} differs after a seek");
+            }
         }
     }
 }
@@ -512,7 +521,9 @@ fn install_test_effects() -> std::sync::MutexGuard<'static, ()> {
     let mind: engine::FilterChain = serde_json::from_str(r#"{"pitch":-1,"stages":[{"kind":"high_pass","hz":150},{"kind":"low_pass","hz":5000},{"kind":"reverb","room_size":0.35,"damping":0.6,"wet":0.35,"dry":0.9,"pre_delay_ms":8,"width":0.3},{"kind":"stereo","width":0}]}"#).unwrap();
     let echo: engine::FilterChain = serde_json::from_str(r#"{"stages":[{"kind":"delay","time_ms":180,"feedback":0.45,"mix":0.5,"tone_hz":2500},{"kind":"chorus","rate_hz":0.8,"depth_ms":2,"mix":0.4},{"kind":"whisper","amount":0.2}]}"#).unwrap();
     let shift: engine::FilterChain = serde_json::from_str(r#"{"pitch":5}"#).unwrap();
-    engine::set_audio_filters(engine::AudioFilters::new([("test/mind".to_owned(), mind), ("test/echo".to_owned(), echo), ("test/shift".to_owned(), shift)]));
+    // A large room: its preroll is the longest, three seconds.
+    let hall: engine::FilterChain = serde_json::from_str(r#"{"stages":[{"kind":"reverb","room_size":0.95,"damping":0.2,"wet":0.5,"dry":0.8}]}"#).unwrap();
+    engine::set_audio_filters(engine::AudioFilters::new([("test/mind".to_owned(), mind), ("test/echo".to_owned(), echo), ("test/shift".to_owned(), shift), ("test/hall".to_owned(), hall)]));
     guard
 }
 
@@ -574,4 +585,43 @@ fn an_edit_of_the_clip_is_heard_through_the_runs_kept_by_the_effect() {
     louder.tracks[0].clips[0].gain_db = -6.0;
     mix_audio_with(&louder, &mut source(Clean::Voiced, 0.0), &mut states, 60_000, &mut block).unwrap();
     assert!(block == mix(&louder, &mut source(Clean::Voiced, 0.0), 60_000, 2000));
+}
+
+/// Eight clips on eight tracks, all with the audio filter `effect` at once.
+fn eight_clips_with(seconds: i64, effect: Option<&str>) -> Project {
+    let mut project = project_of(Vec::new());
+    let track = project.tracks.remove(0);
+    for _ in 0..8 {
+        let mut track = track.clone();
+        track.clips = vec![clip_with(seconds, 0, ClipDenoise::default(), voice(0.0, effect), 1.0)];
+        project.tracks.push(track);
+    }
+    project
+}
+
+/// Milliseconds of work per second of audio with eight clips using the same filter at once: none,
+/// the pack "inner voice" (filters and a small reverb) and a large room (the longest preroll).
+/// Run it in release: `cargo test -p engine --release --test audio_filter -- --ignored --nocapture eight`.
+#[test]
+#[ignore]
+fn cost_of_eight_clips_with_a_filter() {
+    let _table = install_test_effects();
+    let seconds = 10;
+    for (name, effect) in [("none", None), ("inner voice", Some("test/mind")), ("large room", Some("test/hall"))] {
+        let project = eight_clips_with(seconds, effect);
+        let mut states = StretchStates::default();
+        let mut tone = source(Clean::Tone(440.0), 0.05);
+        let mut block = vec![0.0f32; 2 * 1024];
+        let started = Instant::now();
+        let mut at = 0;
+        while at < seconds as usize * RATE {
+            mix_audio_with(&project, &mut tone, &mut states, at as i64, &mut block).unwrap();
+            at += 1024;
+        }
+        let per_second = started.elapsed().as_secs_f64() * 1000.0 / seconds as f64;
+        let started = Instant::now();
+        mix_audio_with(&project, &mut tone, &mut StretchStates::default(), 7 * RATE as i64 + 12_345, &mut block).unwrap();
+        let seek = started.elapsed().as_secs_f64() * 1000.0;
+        println!("eight clips, {name:>11}: {per_second:7.2} ms per second of audio, first block after a seek {seek:7.2} ms");
+    }
 }

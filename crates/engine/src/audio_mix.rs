@@ -2,7 +2,7 @@
 //!
 //! This module holds no FFmpeg or device code. A backend implements [`AudioSource`].
 
-use crate::audio_schedule::{audio_segments_in, MIX_CHANNELS};
+use crate::audio_schedule::{audio_segments_in, audio_segments_of, MIX_CHANNELS};
 use crate::project::Project;
 use crate::render::{ClipKey, RenderError};
 use crate::stretch::StretchStates;
@@ -124,8 +124,8 @@ pub fn mix_audio_with<S: AudioSource + ?Sized>(
             }
             Some((fx, chain)) => {
                 let key = segment.key;
-                let audio = audio_identity(&project.tracks[key.track].clips[key.clip]);
-                let mut cache = stretch.take_voice(key).filter(|cache| cache.matches(&chain, fx.span, &audio)).unwrap_or_else(|| FilterCache::new(chain, fx.span).with_source(audio));
+                let audio = &project.tracks[key.track].clips[key.clip];
+                let mut cache = stretch.take_voice(key).and_then(|mut cache| cache.matches(&chain, fx.span, audio).then_some(cache)).unwrap_or_else(|| FilterCache::new(chain, fx.span).with_source(audio.clone()));
                 let result = cache.read(segment.start, &mut scratch, &mut |at, frames| read_clip_audio(project, &table, source, stretch, key, at, frames));
                 stretch.put_voice(key, cache);
                 result?;
@@ -162,23 +162,13 @@ pub fn mix_audio_with<S: AudioSource + ?Sized>(
     Ok(report)
 }
 
-/// What the audio of `clip` before its audio filter depends on: the clip without its gain and fades,
-/// which apply after the effect, so that moving them keeps the runs of the effect.
-fn audio_identity(clip: &crate::project::Clip) -> crate::project::Clip {
-    let mut identity = clip.clone();
-    identity.gain_db = 0.0;
-    identity.fade_in = crate::time::Time::ZERO;
-    identity.fade_out = crate::time::Time::ZERO;
-    identity
-}
-
 /// The audio of clip `key` before its audio filter from timeline sample `at` into `frames`
 /// (interleaved stereo): what the scheduler gives the clip there, zeros where it is silent.
 fn read_clip_audio<S: AudioSource + ?Sized>(project: &Project, table: &crate::audio_filter::AudioFilters, source: &mut S, stretch: &mut StretchStates, key: crate::render::ClipKey, at: i64, frames: &mut [f32]) -> Result<(), RenderError> {
     frames.fill(0.0);
     let len = (frames.len() / MIX_CHANNELS) as i64;
-    let segments = audio_segments_in(project, table, at, len, &mut |key, path| source.source_len(key, path));
-    for segment in segments.into_iter().filter(|segment| segment.key == key) {
+    let segments = audio_segments_of(project, table, at, len, &mut |key, path| source.source_len(key, path), Some(key));
+    for segment in segments {
         let offset = (segment.start - at) as usize * MIX_CHANNELS;
         stretch.read(source, &segment, &mut frames[offset..offset + segment.len as usize * MIX_CHANNELS])?;
     }
