@@ -150,10 +150,11 @@ fn forward_seek_pays(position: i64, target: i64, threshold: i64, min_distance: O
     }
 }
 
-/// Decides what follows a forward seek to `point` for `target`, given the first decoded frame:
-/// `Some(next)` seeks again to the earlier `next`, because the frame shown at `target` lies before
-/// the landing and decoding forward would have shown it. `origin` is the frame held before the seek:
-/// a keyframe not after it always exists, so going there ends the search.
+/// Decides what follows a seek to `point` for `target`, given the first decoded frame: `Some(next)`
+/// seeks again to the earlier `next`, because the frame shown at `target` lies before the landing
+/// and decoding forward would have shown it. `origin` bounds the search: for a forward seek the
+/// frame held before it (a keyframe not after it always exists), for a seek from nothing the start
+/// of the stream (nothing earlier exists).
 fn forward_retry_point(landing: Option<i64>, target: i64, point: i64, origin: i64, threshold: i64) -> Option<i64> {
     if landing.is_some_and(|landing| landing <= target) || point <= origin {
         return None;
@@ -878,6 +879,64 @@ impl SequentialDecoder {
         Ok(())
     }
 
+    /// Seeks for `target` with nothing to continue from, and decodes the first frame after the seek.
+    /// A landing after `target` is retried further back, down to the start of the stream: with an
+    /// open GOP, or a demuxer whose index is in decoding order, a backward seek can land on a
+    /// keyframe shown after `target` while the frame shown at `target` comes before it.
+    fn seek_back_to(&mut self, target: i64) -> Result<(), String> {
+        let threshold = stream_pts(FORWARD_SEEK_SECONDS * engine::TICKS_PER_SECOND, self.time_base.num, self.time_base.den, 0);
+        self.seek(target)?;
+        let mut point = target;
+        // The first decoding error: a landing that fails to decode (a demuxer seeking by time can
+        // land on packets the decoder refuses) is retried further back like one after `target`,
+        // and only when nothing earlier decodes does the seek fail, with this error.
+        let mut failure: Option<String> = None;
+        loop {
+            self.check_abort()?;
+            let landing = self.landing_or_failure(&mut failure)?;
+            let Some(earlier) = forward_retry_point(landing, target, point, self.start_pts, threshold) else {
+                if self.lookahead.is_none() && !self.end_of_stream {
+                    return Err(failure.unwrap_or_else(|| format!("seeking to {target} decoded nothing")));
+                }
+                break;
+            };
+            if let Err(message) = self.seek(earlier) {
+                // Taken as nothing to seek to before `point` (the index starts later than the
+                // stream): its landing is the earliest frame there is.
+                if cfg!(debug_assertions) {
+                    eprintln!("decoder {}: seeking back to {earlier} for {target} failed ({message}); keeping the landing of {point}", self.path);
+                }
+                self.seek(point).map_err(|again| format!("{message}; seeking back to {point} afterwards failed: {again}"))?;
+                self.check_abort()?;
+                self.landing_or_failure(&mut failure)?;
+                if self.lookahead.is_none() && !self.end_of_stream {
+                    return Err(failure.unwrap_or_else(|| format!("seeking to {target} decoded nothing")));
+                }
+                break;
+            }
+            point = earlier;
+        }
+        // A seek for target, so a landing after it counts as the start of the source only when
+        // nothing earlier was found.
+        self.seek_target = Some(target);
+        Ok(())
+    }
+
+    /// The first frame after a seek, as `fill_lookahead`; a decoding error other than a
+    /// cancellation is kept in `failure` (the first one) and counts as no landing.
+    fn landing_or_failure(&mut self, failure: &mut Option<String>) -> Result<Option<i64>, String> {
+        match self.fill_lookahead() {
+            Err(message) if !is_cancelled(&message) => {
+                if cfg!(debug_assertions) {
+                    eprintln!("decoder {}: the first frame after a seek failed to decode ({message}); seeking further back", self.path);
+                }
+                failure.get_or_insert(message);
+                Ok(None)
+            }
+            other => other,
+        }
+    }
+
     /// Moves `held` to the frame shown at `target`: the last frame not after it.
     fn advance_to(&mut self, target: i64) -> Result<(), String> {
         loop {
@@ -967,7 +1026,7 @@ impl SequentialDecoder {
             (Some(held), Some(seek_target)) => held.pts > target && !(target >= seek_target && self.landing_pts == Some(held.pts)),
             (None, Some(_)) => false,
         };
-        let moved = if cannot_continue { self.seek(target) } else { self.skip_ahead(target) };
+        let moved = if cannot_continue { self.seek_back_to(target) } else { self.skip_ahead(target) };
         let moved = moved.and_then(|()| self.advance_to(target));
         // Nothing held after a seek, interrupted or not: the next request must seek again, not
         // continue from a landing that was meant for another target.
@@ -1180,6 +1239,22 @@ mod tests {
     fn a_retry_stops_at_the_held_frame() {
         assert_eq!(forward_retry_point(Some(10_500), 10_000, 9800, 9500, THRESHOLD), Some(9500));
         assert_eq!(forward_retry_point(Some(10_500), 10_000, 9500, 9500, THRESHOLD), None, "nothing earlier to try");
+    }
+
+    #[test]
+    fn a_seek_from_nothing_retries_down_to_the_start_of_the_stream() {
+        // origin is the stream's start_pts and the target may lie before it.
+        let start = 1000;
+        assert_eq!(forward_retry_point(Some(1500), 900, 900, start, THRESHOLD), None, "no point before the start");
+        let mut point = 10_000;
+        let mut points = vec![point];
+        while let Some(earlier) = forward_retry_point(Some(10_500), 10_000, point, start, THRESHOLD) {
+            assert!(earlier < point, "each retry goes strictly further back: {points:?} then {earlier}");
+            assert!(earlier >= start, "never before the start: {earlier}");
+            point = earlier;
+            points.push(point);
+        }
+        assert_eq!(point, start, "the retries end at the start: {points:?}");
     }
 
     #[test]

@@ -167,7 +167,7 @@ Mỗi khung của `FrameConverter::convert` chờ `av_hwframe_transfer_data` upl
 
 ### [Thấp] Seek đầu tiên trong MPEG-TS ghép có thể rơi vào GOP sau
 
-Clip `.ts` ghép bằng concat demuxer (start_time 1,47 s) cho khung đầu tiên là khung 30 thay vì 0: seek ban đầu của `SequentialDecoder` không thử lùi lại như `skip_ahead`. Chưa kiểm với file TS thường. Ghi ngày 2026-11-17.
+Clip `.ts` ghép bằng concat demuxer (start_time 1,47 s) cho khung đầu tiên là khung 30 thay vì 0: seek ban đầu của `SequentialDecoder` không thử lùi lại như `skip_ahead`. Chưa kiểm với file TS thường. Ghi ngày 2026-11-17. Từ 2026-12-22 `SequentialDecoder::seek_back_to` đã lùi seek khi khung đầu muộn hơn đích hoặc giải mã lỗi (test `seek_open_gop.rs` qua với TS open-GOP thường), nên ca này có thể đã hết, nhưng chưa có test với TS ghép concat để xoá mục.
 
 ### [Thấp] Proxy của nguồn đổi kích thước giữa chừng giữ khung hình phần đầu
 
@@ -184,10 +184,6 @@ Package `scale` của `crates/d3d12-backend/src/compositor.rs` kéo giãn thẳn
 ### [Thấp] Hiệu năng render còn chờ CPU theo từng khung
 
 `D3d12Compositor::read` đọc ngược mỗi khung và chờ CPU, hash SHA-256 và NV12 chạy trên CPU; 1080p bản debug khoảng 6 khung/giây. Chưa đo bản release, chưa dùng đồng bộ GPU cho đường encode. Ghi ngày 2026-11-09.
-
-### [Vừa] Demuxer open-GOP hoặc seek theo DTS có thể trả khung đầu sau seek muộn hơn đích
-
-`crates/d3d12-backend/src/decoder.rs:348-352` và `:365` nhận khung đầu tiên sau seek dù pts của nó lớn hơn đích, coi như nguồn bắt đầu ở đó. Với demuxer seek theo DTS hoặc luồng open-GOP, khung đầu sau seek có thể muộn hơn đích trong khi khung đúng nằm trước nó, và lỗi này bị bỏ qua âm thầm. Chưa kiểm chứng; các test hiện chỉ dùng MP4 closed-GOP. Ghi ngày 2026-11-09.
 
 ### [Thấp] Khoảng trống của bộ test render
 
