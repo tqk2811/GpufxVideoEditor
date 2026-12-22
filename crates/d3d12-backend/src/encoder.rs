@@ -235,12 +235,13 @@ unsafe fn configure_video(context: &mut ffi::AVCodecContext, name: &str, width: 
     context.pix_fmt = format;
     context.time_base = time_base;
     context.framerate = ffi::AVRational { num: time_base.den, den: time_base.num };
-    context.colorspace = ffi::AVCOL_SPC_BT709;
-    context.color_range = ffi::AVCOL_RANGE_MPEG;
-    context.color_primaries = ffi::AVCOL_PRI_BT709;
-    context.color_trc = ffi::AVCOL_TRC_BT709;
-    // Where rgba_to_yuv420 puts each chroma sample (EXPORT_COLOR).
-    context.chroma_sample_location = ffi::AVCHROMA_LOC_LEFT;
+    let tags = StreamColor::of(EXPORT_COLOR);
+    context.colorspace = tags.colorspace;
+    context.color_range = tags.range;
+    context.color_primaries = tags.primaries;
+    context.color_trc = tags.trc;
+    // Where rgba_to_yuv420 puts each chroma sample.
+    context.chroma_sample_location = tags.chroma_location;
     context.bit_rate = bit_rate;
     if has_peak_rate(name) {
         context.rc_max_rate = bit_rate * 2;
@@ -431,6 +432,8 @@ impl Mp4Encoder {
         (*self.frame).width = output.width as i32;
         (*self.frame).height = output.height as i32;
         check(ffi::av_frame_get_buffer(self.frame, 0), "av_frame_get_buffer")?;
+        // The frame is reused for every picture, so its colour is set once.
+        StreamColor::of(EXPORT_COLOR).tag(self.frame);
         Ok(())
     }
 
@@ -590,6 +593,62 @@ const EXPORT_COLOR: gpufx_core::ColorInfo = gpufx_core::ColorInfo {
     peak_nits: 0,
 };
 
+/// The FFmpeg colour tags of a gpufx colour, for the stream and its frames.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StreamColor {
+    colorspace: ffi::AVColorSpace,
+    range: ffi::AVColorRange,
+    primaries: ffi::AVColorPrimaries,
+    trc: ffi::AVColorTransferCharacteristic,
+    chroma_location: ffi::AVChromaLocation,
+}
+
+impl StreamColor {
+    const fn of(color: gpufx_core::ColorInfo) -> Self {
+        use gpufx_core::{ChromaLocation, Matrix, Primaries, Range, Transfer};
+        Self {
+            colorspace: match color.matrix {
+                Matrix::Bt601 => ffi::AVCOL_SPC_SMPTE170M,
+                Matrix::Bt709 => ffi::AVCOL_SPC_BT709,
+                Matrix::Bt2020 => ffi::AVCOL_SPC_BT2020_NCL,
+            },
+            range: match color.range {
+                Range::Limited => ffi::AVCOL_RANGE_MPEG,
+                Range::Full => ffi::AVCOL_RANGE_JPEG,
+            },
+            primaries: match color.primaries {
+                Primaries::Bt709 => ffi::AVCOL_PRI_BT709,
+                Primaries::Bt2020 => ffi::AVCOL_PRI_BT2020,
+            },
+            trc: match color.transfer {
+                Transfer::Sdr => ffi::AVCOL_TRC_BT709,
+                Transfer::Pq => ffi::AVCOL_TRC_SMPTE2084,
+                Transfer::Hlg => ffi::AVCOL_TRC_ARIB_STD_B67,
+            },
+            chroma_location: match color.chroma_location {
+                ChromaLocation::Left => ffi::AVCHROMA_LOC_LEFT,
+                ChromaLocation::Center => ffi::AVCHROMA_LOC_CENTER,
+                ChromaLocation::TopLeft => ffi::AVCHROMA_LOC_TOPLEFT,
+                ChromaLocation::Top => ffi::AVCHROMA_LOC_TOP,
+                ChromaLocation::BottomLeft => ffi::AVCHROMA_LOC_BOTTOMLEFT,
+                ChromaLocation::Bottom => ffi::AVCHROMA_LOC_BOTTOM,
+            },
+        }
+    }
+
+    /// Tags `frame` with these values.
+    ///
+    /// # Safety
+    /// `frame` must be a valid frame.
+    unsafe fn tag(self, frame: *mut ffi::AVFrame) {
+        (*frame).colorspace = self.colorspace;
+        (*frame).color_range = self.range;
+        (*frame).color_primaries = self.primaries;
+        (*frame).color_trc = self.trc;
+        (*frame).chroma_location = self.chroma_location;
+    }
+}
+
 /// Where [`rgba_to_yuv420`] writes the chroma of each 2x2 block.
 enum ChromaPlanes<'a> {
     /// One plane of interleaved U and V, as NV12 has.
@@ -598,50 +657,140 @@ enum ChromaPlanes<'a> {
     Planar { u: &'a mut [u8], v: &'a mut [u8], stride: usize },
 }
 
+impl<'a> ChromaPlanes<'a> {
+    /// The first `rows` chroma rows, and the rest.
+    fn split_rows(self, rows: usize) -> (ChromaPlanes<'a>, ChromaPlanes<'a>) {
+        match self {
+            ChromaPlanes::Interleaved { plane, stride } => {
+                let (head, tail) = plane.split_at_mut((rows * stride).min(plane.len()));
+                (ChromaPlanes::Interleaved { plane: head, stride }, ChromaPlanes::Interleaved { plane: tail, stride })
+            }
+            ChromaPlanes::Planar { u, v, stride } => {
+                let (u_head, u_tail) = u.split_at_mut((rows * stride).min(u.len()));
+                let (v_head, v_tail) = v.split_at_mut((rows * stride).min(v.len()));
+                (ChromaPlanes::Planar { u: u_head, v: v_head, stride }, ChromaPlanes::Planar { u: u_tail, v: v_tail, stride })
+            }
+        }
+    }
+}
+
+/// Fraction bits of the fixed-point coefficients of [`rgba_to_yuv420`].
+const FIXED_BITS: u32 = 20;
+
+const fn fixed(value: f64) -> i32 {
+    let scaled = value * (1u32 << FIXED_BITS) as f64;
+    if scaled >= 0.0 { (scaled + 0.5) as i32 } else { (scaled - 0.5) as i32 }
+}
+
+const KR: f64 = gpufx_core::hdr::BT709_LUMA[0];
+const KG: f64 = gpufx_core::hdr::BT709_LUMA[1];
+const KB: f64 = gpufx_core::hdr::BT709_LUMA[2];
+/// Limited-range luma code of RGB 0..255: Y = 16 + 219 (Kr R + Kg G + Kb B) / 255.
+const LUMA: [i32; 3] = [fixed(KR * 219.0 / 255.0), fixed(KG * 219.0 / 255.0), fixed(KB * 219.0 / 255.0)];
+/// Sum of the chroma filter's weights: [1 2 1] across times [1 3 3 1] down.
+const FILTER_WEIGHT: f64 = 32.0;
+const U_SCALE: f64 = 224.0 / (2.0 * (1.0 - KB) * FILTER_WEIGHT * 255.0);
+const V_SCALE: f64 = 224.0 / (2.0 * (1.0 - KR) * FILTER_WEIGHT * 255.0);
+/// Limited-range U and V codes (minus 128) of the filtered sums: U = 224 (B - Y) / (2 (1 - Kb)).
+const CHROMA_U: [i32; 3] = [fixed(-KR * U_SCALE), fixed(-KG * U_SCALE), fixed((1.0 - KB) * U_SCALE)];
+const CHROMA_V: [i32; 3] = [fixed((1.0 - KR) * V_SCALE), fixed(-KG * V_SCALE), fixed(-KB * V_SCALE)];
+
+/// A fixed-point value plus `offset` as a code, rounded to nearest.
+#[inline(always)]
+fn fixed_code(value: i32, offset: i32) -> u8 {
+    ((value + (offset << FIXED_BITS) + (1 << (FIXED_BITS - 1))) >> FIXED_BITS).clamp(0, 255) as u8
+}
+
+/// One RGBA row filtered [1 2 1] across around every even pixel, the left edge repeated.
+fn filter_across(rgba_row: &[u8], out: &mut [[u16; 3]]) {
+    let mut left = [rgba_row[0], rgba_row[1], rgba_row[2]];
+    for (pair, out) in rgba_row.chunks_exact(8).zip(out.iter_mut()) {
+        let right = [pair[4], pair[5], pair[6]];
+        for k in 0..3 {
+            out[k] = u16::from(left[k]) + 2 * u16::from(pair[k]) + u16::from(right[k]);
+        }
+        left = right;
+    }
+}
+
 /// Fills 4:2:0 planes from tightly packed RGBA8 with the conversion gpufx's output pass
 /// (convert_out.wgsl) does for [`EXPORT_COLOR`], so export and the GPU path agree: BT.709 luma
 /// weights from gpufx, limited range, rounded to nearest, and each chroma sample left-sited (the
 /// H.264 default) as the triangle filter of that pass, [1 2 1] across and [1 3 3 1] down, with
 /// edge pixels repeated. `width` and `height` must be even.
-fn rgba_to_yuv420(rgba: &[u8], width: usize, height: usize, luma: &mut [u8], luma_stride: usize, mut chroma: ChromaPlanes<'_>) {
-    const KR: f32 = gpufx_core::hdr::BT709_LUMA[0] as f32;
-    const KG: f32 = gpufx_core::hdr::BT709_LUMA[1] as f32;
-    const KB: f32 = gpufx_core::hdr::BT709_LUMA[2] as f32;
-    let code = |value: f32, scale: f32, offset: f32| (value * scale + offset).round().clamp(0.0, 255.0) as u8;
+///
+/// The filter sums whole numbers (weight 32) and only the matrix uses fixed point; large frames
+/// are split into bands of rows converted on up to 4 threads.
+fn rgba_to_yuv420(rgba: &[u8], width: usize, height: usize, luma: &mut [u8], luma_stride: usize, chroma: ChromaPlanes<'_>) {
+    // Below about 720p a thread costs more than it saves.
+    let threads = if width * height < 1280 * 720 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) };
+    rgba_to_yuv420_on(threads, rgba, width, height, luma, luma_stride, chroma);
+}
+
+fn rgba_to_yuv420_on(threads: usize, rgba: &[u8], width: usize, height: usize, mut luma: &mut [u8], luma_stride: usize, mut chroma: ChromaPlanes<'_>) {
+    let chroma_rows = height / 2;
+    let band = chroma_rows.div_ceil(threads.max(1)).max(1);
+    if band >= chroma_rows {
+        convert_band(rgba, width, height, 0..chroma_rows, luma, luma_stride, chroma);
+        return;
+    }
+    std::thread::scope(|scope| {
+        let mut start = 0;
+        while start < chroma_rows {
+            let end = (start + band).min(chroma_rows);
+            let rest = std::mem::take(&mut luma);
+            let (luma_band, luma_rest) = rest.split_at_mut((2 * (end - start) * luma_stride).min(rest.len()));
+            let (chroma_band, chroma_rest) = chroma.split_rows(end - start);
+            (luma, chroma) = (luma_rest, chroma_rest);
+            if end == chroma_rows {
+                convert_band(rgba, width, height, start..end, luma_band, luma_stride, chroma_band);
+            } else {
+                scope.spawn(move || convert_band(rgba, width, height, start..end, luma_band, luma_stride, chroma_band));
+            }
+            start = end;
+        }
+    });
+}
+
+/// Converts chroma rows `rows` and the luma rows they cover; `luma` and `chroma` start at them.
+fn convert_band(rgba: &[u8], width: usize, height: usize, rows: std::ops::Range<usize>, luma: &mut [u8], luma_stride: usize, mut chroma: ChromaPlanes<'_>) {
     let row = width * 4;
-    for y in 0..height {
-        let rgba_row = &rgba[y * row..(y + 1) * row];
-        let luma_row = &mut luma[y * luma_stride..y * luma_stride + width];
-        for (x, out) in luma_row.iter_mut().enumerate() {
-            let p = &rgba_row[x * 4..x * 4 + 4];
-            let y = (KR * f32::from(p[0]) + KG * f32::from(p[1]) + KB * f32::from(p[2])) / 255.0;
-            *out = code(y, 219.0, 16.0);
+    let pixels = &rgba[2 * rows.start * row..2 * rows.end * row];
+    for (rgba_row, luma_row) in pixels.chunks_exact(row).zip(luma.chunks_mut(luma_stride)) {
+        for (p, out) in rgba_row.chunks_exact(4).zip(luma_row[..width].iter_mut()) {
+            *out = fixed_code(LUMA[0] * i32::from(p[0]) + LUMA[1] * i32::from(p[1]) + LUMA[2] * i32::from(p[2]), 16);
         }
     }
     let chroma_width = width / 2;
-    // Each row filtered across: RGB (0..255) of every chroma column, [1 2 1] around pixel 2s.
-    let across = |y: usize, s: usize, channel: usize| {
-        let at = |x: usize| f32::from(rgba[y * row + x * 4 + channel]);
-        (at((2 * s).saturating_sub(1)) + 2.0 * at(2 * s) + at((2 * s + 1).min(width - 1))) / 4.0
-    };
-    for t in 0..height / 2 {
-        let rows = [(2 * t).saturating_sub(1), 2 * t, 2 * t + 1, (2 * t + 2).min(height - 1)];
-        for s in 0..chroma_width {
-            let filtered = |channel: usize| {
-                (across(rows[0], s, channel) + 3.0 * across(rows[1], s, channel) + 3.0 * across(rows[2], s, channel) + across(rows[3], s, channel)) / (8.0 * 255.0)
-            };
-            let (r, g, b) = (filtered(0), filtered(1), filtered(2));
-            let y = KR * r + KG * g + KB * b;
-            let u = code((b - y) / (2.0 * (1.0 - KB)), 224.0, 128.0);
-            let v = code((r - y) / (2.0 * (1.0 - KR)), 224.0, 128.0);
-            match &mut chroma {
-                ChromaPlanes::Interleaved { plane, stride } => {
-                    plane[t * *stride + 2 * s] = u;
-                    plane[t * *stride + 2 * s + 1] = v;
+    // Rows filtered across, by row number modulo 4: a chroma row reads four consecutive rows.
+    let mut ring = [(); 4].map(|_| (usize::MAX, vec![[0u16; 3]; chroma_width]));
+    for (index, t) in rows.clone().enumerate() {
+        let sources = [(2 * t).saturating_sub(1), 2 * t, 2 * t + 1, (2 * t + 2).min(height - 1)];
+        for y in sources {
+            let slot = &mut ring[y % 4];
+            if slot.0 != y {
+                filter_across(&rgba[y * row..(y + 1) * row], &mut slot.1);
+                slot.0 = y;
+            }
+        }
+        let [a, b, c, d] = sources.map(|y| ring[y % 4].1.as_slice());
+        let samples = a.iter().zip(b).zip(c).zip(d).map(|(((a, b), c), d)| {
+            let sum = |k: usize| i32::from(a[k]) + 3 * (i32::from(b[k]) + i32::from(c[k])) + i32::from(d[k]);
+            let (r, g, b) = (sum(0), sum(1), sum(2));
+            (fixed_code(CHROMA_U[0] * r + CHROMA_U[1] * g + CHROMA_U[2] * b, 128), fixed_code(CHROMA_V[0] * r + CHROMA_V[1] * g + CHROMA_V[2] * b, 128))
+        });
+        match &mut chroma {
+            ChromaPlanes::Interleaved { plane, stride } => {
+                for (out, (u, v)) in plane[index * *stride..index * *stride + 2 * chroma_width].chunks_exact_mut(2).zip(samples) {
+                    out[0] = u;
+                    out[1] = v;
                 }
-                ChromaPlanes::Planar { u: u_plane, v: v_plane, stride } => {
-                    u_plane[t * *stride + s] = u;
-                    v_plane[t * *stride + s] = v;
+            }
+            ChromaPlanes::Planar { u: u_plane, v: v_plane, stride } => {
+                let span = index * *stride..index * *stride + chroma_width;
+                for ((u_out, v_out), (u, v)) in u_plane[span.clone()].iter_mut().zip(v_plane[span].iter_mut()).zip(samples) {
+                    *u_out = u;
+                    *v_out = v;
                 }
             }
         }
@@ -714,7 +863,16 @@ mod tests {
         let mut rgba = Vec::with_capacity(width * height * 4);
         for y in 0..height {
             for x in 0..width {
-                let pixel = if x < width / 2 {
+                // Solids on the top and left edges, where the chroma filter repeats edge pixels.
+                let edge = match (x / 8, y / 8) {
+                    (0, 0) => Some([255, 0, 0]),
+                    (1, 0) => Some([0, 255, 0]),
+                    (0, 1) => Some([0, 0, 255]),
+                    _ => None,
+                };
+                let pixel = if let Some(edge) = edge {
+                    edge
+                } else if x < width / 2 {
                     let (fx, fy) = (x as f32 / (width / 2) as f32, y as f32 / height as f32);
                     [(25.0 + 205.0 * fx) as u8, (50.0 + 150.0 * fy) as u8, (230.0 - 180.0 * (fx + fy) / 2.0) as u8]
                 } else {
@@ -725,6 +883,53 @@ mod tests {
             }
         }
         rgba
+    }
+
+    /// The conversion as plain float code, one pixel at a time, to check the fast one against.
+
+    fn reference_rgba_to_yuv420(rgba: &[u8], width: usize, height: usize, luma: &mut [u8], luma_stride: usize, mut chroma: ChromaPlanes<'_>) {
+        const KR: f32 = gpufx_core::hdr::BT709_LUMA[0] as f32;
+        const KG: f32 = gpufx_core::hdr::BT709_LUMA[1] as f32;
+        const KB: f32 = gpufx_core::hdr::BT709_LUMA[2] as f32;
+        let code = |value: f32, scale: f32, offset: f32| (value * scale + offset).round().clamp(0.0, 255.0) as u8;
+        let row = width * 4;
+        for y in 0..height {
+            let rgba_row = &rgba[y * row..(y + 1) * row];
+            let luma_row = &mut luma[y * luma_stride..y * luma_stride + width];
+            for (x, out) in luma_row.iter_mut().enumerate() {
+                let p = &rgba_row[x * 4..x * 4 + 4];
+                let y = (KR * f32::from(p[0]) + KG * f32::from(p[1]) + KB * f32::from(p[2])) / 255.0;
+                *out = code(y, 219.0, 16.0);
+            }
+        }
+        let chroma_width = width / 2;
+        // Each row filtered across: RGB (0..255) of every chroma column, [1 2 1] around pixel 2s.
+        let across = |y: usize, s: usize, channel: usize| {
+            let at = |x: usize| f32::from(rgba[y * row + x * 4 + channel]);
+            (at((2 * s).saturating_sub(1)) + 2.0 * at(2 * s) + at((2 * s + 1).min(width - 1))) / 4.0
+        };
+        for t in 0..height / 2 {
+            let rows = [(2 * t).saturating_sub(1), 2 * t, 2 * t + 1, (2 * t + 2).min(height - 1)];
+            for s in 0..chroma_width {
+                let filtered = |channel: usize| {
+                    (across(rows[0], s, channel) + 3.0 * across(rows[1], s, channel) + 3.0 * across(rows[2], s, channel) + across(rows[3], s, channel)) / (8.0 * 255.0)
+                };
+                let (r, g, b) = (filtered(0), filtered(1), filtered(2));
+                let y = KR * r + KG * g + KB * b;
+                let u = code((b - y) / (2.0 * (1.0 - KB)), 224.0, 128.0);
+                let v = code((r - y) / (2.0 * (1.0 - KR)), 224.0, 128.0);
+                match &mut chroma {
+                    ChromaPlanes::Interleaved { plane, stride } => {
+                        plane[t * *stride + 2 * s] = u;
+                        plane[t * *stride + 2 * s + 1] = v;
+                    }
+                    ChromaPlanes::Planar { u: u_plane, v: v_plane, stride } => {
+                        u_plane[t * *stride + s] = u;
+                        v_plane[t * *stride + s] = v;
+                    }
+                }
+            }
+        }
     }
 
     /// The NV12 planes gpufx writes for `rgba` with the colour export tags its frames with.
@@ -768,6 +973,55 @@ mod tests {
         let (chroma_worst, chroma_psnr) = compare(&chroma, &gpu_chroma);
         eprintln!("luma: max {luma_worst}, PSNR {luma_psnr:.1} dB; chroma: max {chroma_worst}, PSNR {chroma_psnr:.1} dB");
         assert!(luma_worst <= 1 && chroma_worst <= 1, "luma max {luma_worst}, chroma max {chroma_worst}");
+    }
+
+    #[test]
+    fn the_fast_conversion_matches_the_float_one_on_any_thread_count() {
+        let (width, height) = (96usize, 50usize);
+        let rgba = test_card(width, height);
+        let (mut luma, mut chroma) = (vec![0u8; width * height], vec![0u8; width * height / 2]);
+        reference_rgba_to_yuv420(&rgba, width, height, &mut luma, width, ChromaPlanes::Interleaved { plane: &mut chroma, stride: width });
+        for threads in [1, 2, 3, 4] {
+            let (mut fast_luma, mut fast_chroma) = (vec![0u8; width * height], vec![0u8; width * height / 2]);
+            rgba_to_yuv420_on(threads, &rgba, width, height, &mut fast_luma, width, ChromaPlanes::Interleaved { plane: &mut fast_chroma, stride: width });
+            let (luma_worst, chroma_worst) = (compare(&luma, &fast_luma).0, compare(&chroma, &fast_chroma).0);
+            assert!(luma_worst <= 1 && chroma_worst <= 1, "{threads} threads: luma max {luma_worst}, chroma max {chroma_worst}");
+        }
+    }
+
+    #[test]
+    fn the_stream_tags_decode_back_to_the_export_colour() {
+        // SAFETY: the frame is allocated, read and freed here.
+        unsafe {
+            let mut frame = ffi::av_frame_alloc();
+            StreamColor::of(EXPORT_COLOR).tag(frame);
+            let decoded = crate::decoder::frame_color_info(frame);
+            ffi::av_frame_free(&mut frame);
+            assert_eq!(decoded.unwrap(), EXPORT_COLOR);
+        }
+    }
+
+    /// Milliseconds per frame of the conversion at 1080p and 4K.
+    #[test]
+    #[ignore = "benchmark: cargo test --release -p d3d12-backend --lib bench_rgba_to_yuv420 -- --ignored --nocapture"]
+    fn bench_rgba_to_yuv420() {
+        for (width, height) in [(1920usize, 1080usize), (3840, 2160)] {
+            let rgba = test_card(width, height);
+            let (mut luma, mut chroma) = (vec![0u8; width * height], vec![0u8; width * height / 2]);
+            let mut time = |label: &str, convert: &mut dyn FnMut(&mut [u8], &mut [u8])| {
+                convert(&mut luma, &mut chroma);
+                let runs = 20;
+                let start = std::time::Instant::now();
+                for _ in 0..runs {
+                    convert(&mut luma, &mut chroma);
+                }
+                eprintln!("{width}x{height} {label}: {:.2} ms/frame", start.elapsed().as_secs_f64() * 1000.0 / runs as f64);
+            };
+            time("float reference", &mut |l, c| reference_rgba_to_yuv420(&rgba, width, height, l, width, ChromaPlanes::Interleaved { plane: c, stride: width }));
+            for threads in [1, 2] {
+                time(&format!("fixed point, {threads} threads"), &mut |l, c| rgba_to_yuv420_on(threads, &rgba, width, height, l, width, ChromaPlanes::Interleaved { plane: c, stride: width }));
+            }
+        }
     }
 
     #[test]
