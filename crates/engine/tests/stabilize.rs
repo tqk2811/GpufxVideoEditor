@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use engine::{apply_track_run, remove_motion_track, set_lock, set_stabilize, ClipKey, ClipStabilize, EditError, MotionTrack, Project, TrackLink, TrackLock, TrackRun, TrackSample, ValidationError, MAX_STABILIZE_ZOOM};
+use engine::{apply_track_run, remove_motion_track, set_lock, set_stabilize, ClipKey, ClipStabilize, EditError, MotionTrack, MotionTrackKind, Project, TrackLink, TrackLock, TrackRun, TrackSample, ValidationError, MAX_STABILIZE_ZOOM};
 
 const SECOND: i64 = 90_000;
 const FRAME: i64 = 3_000;
@@ -24,7 +24,7 @@ fn shaky(frames: i64) -> Vec<TrackSample> {
 }
 
 fn camera(samples: Vec<TrackSample>) -> MotionTrack {
-    MotionTrack { id: 3, media_path: "a.mp4".into(), aspect: ASPECT, samples }
+    MotionTrack { kind: MotionTrackKind::Camera, id: 3, media_path: "a.mp4".into(), aspect: ASPECT, samples }
 }
 
 fn rig(samples: Vec<TrackSample>) -> Project {
@@ -63,6 +63,10 @@ fn stabilizing_is_refused_with_the_reason() {
     let mut other = p.clone();
     other.motion_tracks[0].media_path = "b.mp4".into();
     assert!(invalid(set_stabilize(&other, KEY, Some(ClipStabilize::new(3)))).contains("not of the clip's source"));
+    // A track of an object is no camera track.
+    let mut object = p.clone();
+    object.motion_tracks[0].kind = MotionTrackKind::Object;
+    assert!(invalid(set_stabilize(&object, KEY, Some(ClipStabilize::new(3)))).contains("not the camera"));
     let mut image = p.clone();
     image.tracks[0].clips[0].source = "a.png".into();
     image.motion_tracks[0].media_path = "a.png".into();
@@ -113,4 +117,42 @@ fn a_tripod_holds_the_first_frame_of_the_clip() {
     let mut other = clip.clone();
     other.source = "b.mp4".into();
     assert_eq!(p.stabilize_warp(&other, t(FRAME)), None);
+}
+
+#[test]
+fn a_tripod_on_a_reversed_clip_holds_the_frame_it_shows_first() {
+    let mut p = rig(shaky(60));
+    p.tracks[0].clips[0].reverse = true;
+    let mut p = set_stabilize(&p, KEY, Some(ClipStabilize { tripod: true, ..ClipStabilize::new(3) })).unwrap();
+    p.tracks[0].clips[0].stabilize.as_mut().unwrap().zoom = 1.0;
+    let clip = &p.tracks[0].clips[0];
+    let first = clip.source_time_at(t(0));
+    assert_eq!(first, t(2 * SECOND - 1));
+    let track = &p.motion_tracks[0];
+    let held = track.point_at(first, 0.0).unwrap();
+    for frame in [1, 2, 7] {
+        let at = t(frame * FRAME);
+        let warp = p.stabilize_warp(clip, at).unwrap();
+        let now = track.point_at(at, 0.0).unwrap();
+        // The middle of the reference picture goes back to where the first frame shown has it.
+        let back = warp.apply([now.cx, now.cy]);
+        assert!((back[0] - held.cx).abs() < 1e-9 && (back[1] - held.cy).abs() < 1e-9, "frame {frame}: {back:?} vs {held:?}");
+    }
+}
+
+#[test]
+fn a_shake_past_the_largest_zoom_is_told() {
+    // A camera that jumps by a third of the picture: no zoom up to the largest hides the edges.
+    let wild: Vec<TrackSample> = (0..60).map(|k| sample(k, if k % 2 == 0 { 0.5 } else { 1.2 }, 0.5, 1.0, 0.0)).collect();
+    let p = set_stabilize(&rig(wild), KEY, Some(ClipStabilize { tripod: true, ..ClipStabilize::new(3) })).unwrap();
+    let clip = &p.tracks[0].clips[0];
+    assert_eq!(clip.stabilize.unwrap().zoom, MAX_STABILIZE_ZOOM);
+    assert_eq!(p.stabilize_edges_show(clip), Some(true));
+    // A shake the zoom hides is not.
+    let calm = set_stabilize(&rig(shaky(60)), KEY, Some(ClipStabilize::new(3))).unwrap();
+    assert_eq!(calm.stabilize_edges_show(&calm.tracks[0].clips[0]), Some(false));
+    // Nor is one with a zoom by hand large enough, but a zoom by hand too small is.
+    let by_hand = set_stabilize(&calm, KEY, Some(ClipStabilize { zoom: 1.0, auto_zoom: false, ..ClipStabilize::new(3) })).unwrap();
+    assert_eq!(by_hand.stabilize_edges_show(&by_hand.tracks[0].clips[0]), Some(true));
+    assert_eq!(p.stabilize_edges_show(&rig(shaky(2)).tracks[0].clips[0]), None);
 }

@@ -21,7 +21,7 @@ fn planar(seconds: f64, quad: [[f64; 2]; 4]) -> TrackSample {
 }
 
 fn planar_track() -> MotionTrack {
-    MotionTrack { id: 7, media_path: "a.mp4".into(), aspect: ASPECT, samples: vec![planar(0.0, AT_ANCHOR), planar(2.0, LATER)] }
+    MotionTrack { kind: Default::default(), id: 7, media_path: "a.mp4".into(), aspect: ASPECT, samples: vec![planar(0.0, AT_ANCHOR), planar(2.0, LATER)] }
 }
 
 fn follow(perspective: bool) -> Follow {

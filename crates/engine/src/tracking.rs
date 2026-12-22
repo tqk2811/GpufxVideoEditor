@@ -36,6 +36,35 @@ pub struct MotionTrack {
     /// Samples sorted by `source_time`, no two at the same time.
     #[serde(default)]
     pub samples: Vec<TrackSample>,
+    /// What the track follows: an object, or the camera (the whole picture, for stabilization).
+    /// Only the tracker of its kind may write it.
+    #[serde(default, skip_serializing_if = "MotionTrackKind::is_object")]
+    pub kind: MotionTrackKind,
+}
+
+/// What a [`MotionTrack`] follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionTrackKind {
+    /// An object, followed by the object trackers.
+    #[default]
+    Object,
+    /// The motion of the whole picture, measured by the camera tracker (see [`crate::stabilize`]).
+    Camera,
+}
+
+impl MotionTrackKind {
+    fn is_object(&self) -> bool {
+        *self == Self::Object
+    }
+
+    /// The name used in the project file and by the agent.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Object => "object",
+            Self::Camera => "camera",
+        }
+    }
 }
 
 /// Where the object is at one moment of the source.
@@ -245,51 +274,80 @@ pub struct TrackPoint {
     pub angle: f64,
 }
 
+/// How far from the time read a Gaussian smoothing of `smooth` seconds reaches (three sigma),
+/// `None` when it does not smooth.
+pub(crate) fn smooth_reach(smooth: f64) -> Option<Time> {
+    (smooth > 0.0 && smooth.is_finite()).then(|| Time::from_ticks((smooth * TICKS_PER_SECOND as f64 * 3.0).ceil() as i64))
+}
+
+/// The Gaussian mean of `samples` (those within [`smooth_reach`] of `at`) around source time `at`,
+/// over `smooth` seconds; each weighted by its confidence too when `by_confidence` is true. `None`
+/// when no weight is left.
+pub(crate) fn gaussian_mean(samples: &[TrackSample], at: Time, smooth: f64, by_confidence: bool) -> Option<TrackPoint> {
+    let sigma = smooth * TICKS_PER_SECOND as f64;
+    let base = samples.first()?.angle;
+    let mut sum = [0.0; 5];
+    let mut total = 0.0;
+    for sample in samples {
+        let d = (sample.source_time.ticks() - at.ticks()) as f64 / sigma;
+        let mut weight = (-0.5 * d * d).exp();
+        if by_confidence {
+            weight *= sample.confidence.clamp(0.0, 1.0);
+        }
+        let angle = base + wrap_degrees(sample.angle - base);
+        for (slot, value) in sum.iter_mut().zip([sample.cx, sample.cy, sample.w, sample.h, angle]) {
+            *slot += weight * value;
+        }
+        total += weight;
+    }
+    if !(total > 0.0) {
+        return None;
+    }
+    let [cx, cy, w, h, angle] = sum.map(|value| value / total);
+    Some(TrackPoint { cx, cy, w, h, angle })
+}
+
 impl MotionTrack {
     /// The object at source time `at`: interpolated between the samples around it (held at the ends),
     /// then smoothed over `smooth` seconds when that is above 0. `None` without samples.
     pub fn point_at(&self, at: Time, smooth: f64) -> Option<TrackPoint> {
+        self.weighted_point_at(at, smooth, false)
+    }
+
+    /// [`Self::point_at`], each sample of the smoothing weighted by its confidence as well when
+    /// `by_confidence` is true, so a frame the tracker was unsure of moves the result less.
+    pub fn weighted_point_at(&self, at: Time, smooth: f64, by_confidence: bool) -> Option<TrackPoint> {
         let samples = &self.samples;
         if samples.is_empty() {
             return None;
         }
-        if smooth > 0.0 && smooth.is_finite() {
-            let sigma = smooth * TICKS_PER_SECOND as f64;
-            let reach = Time::from_ticks((sigma * 3.0).ceil() as i64);
+        if let Some(reach) = smooth_reach(smooth) {
             let low = samples.partition_point(|s| s.source_time < at.saturating_sub(reach));
             let high = samples.partition_point(|s| s.source_time <= at.saturating_add(reach));
-            if high > low {
-                let base = samples[low].angle;
-                let mut sum = [0.0; 5];
-                let mut total = 0.0;
-                for sample in &samples[low..high] {
-                    let d = (sample.source_time.ticks() - at.ticks()) as f64 / sigma;
-                    let weight = (-0.5 * d * d).exp();
-                    let angle = base + wrap_degrees(sample.angle - base);
-                    for (slot, value) in sum.iter_mut().zip([sample.cx, sample.cy, sample.w, sample.h, angle]) {
-                        *slot += weight * value;
-                    }
-                    total += weight;
-                }
-                if total > 0.0 {
-                    let [cx, cy, w, h, angle] = sum.map(|value| value / total);
-                    return Some(TrackPoint { cx, cy, w, h, angle });
-                }
+            if let Some(point) = gaussian_mean(&samples[low..high], at, smooth, by_confidence) {
+                return Some(point);
             }
         }
+        Some(self.raw_point_at(at))
+    }
+
+    /// The object at source time `at`, interpolated between the samples around it (held at the
+    /// ends), not smoothed. The track must have samples.
+    pub(crate) fn raw_point_at(&self, at: Time) -> TrackPoint {
+        let samples = &self.samples;
         let next = samples.partition_point(|s| s.source_time <= at);
         let point = |s: &TrackSample| TrackPoint { cx: s.cx, cy: s.cy, w: s.w, h: s.h, angle: s.angle };
         if next == 0 {
-            return Some(point(&samples[0]));
+            return point(&samples[0]);
         }
         if next == samples.len() {
-            return Some(point(&samples[next - 1]));
+            return point(&samples[next - 1]);
         }
         let (a, b) = (&samples[next - 1], &samples[next]);
         let span = (b.source_time.ticks() - a.source_time.ticks()) as f64;
         let k = (at.ticks() - a.source_time.ticks()) as f64 / span;
         let lerp = |x: f64, y: f64| x + (y - x) * k;
-        Some(TrackPoint { cx: lerp(a.cx, b.cx), cy: lerp(a.cy, b.cy), w: lerp(a.w, b.w), h: lerp(a.h, b.h), angle: a.angle + wrap_degrees(b.angle - a.angle) * k })
+        TrackPoint { cx: lerp(a.cx, b.cx), cy: lerp(a.cy, b.cy), w: lerp(a.w, b.w), h: lerp(a.h, b.h), angle: a.angle + wrap_degrees(b.angle - a.angle) * k }
     }
 
     /// Whether any sample has four corners (a planar track).

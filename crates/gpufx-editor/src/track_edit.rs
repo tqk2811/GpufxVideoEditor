@@ -250,7 +250,7 @@ impl EditorState {
         }
         let id = self.project().next_motion_track_id();
         let sample = TrackSample { source_time, cx: (a[0] + b[0]) / 2.0, cy: (a[1] + b[1]) / 2.0, w, h, angle: 0.0, confidence: 1.0, manual: true, quad: None };
-        let track = MotionTrack { id, media_path: clip.source.clone(), aspect: self.clip_aspect(&clip), samples: vec![sample] };
+        let track = MotionTrack { kind: Default::default(), id, media_path: clip.source.clone(), aspect: self.clip_aspect(&clip), samples: vec![sample] };
         if self.run_extras(|project| engine::set_motion_track(project, track)) {
             self.ui.motion_track = Some(id);
             self.status_info(Message::TrackCreated);
@@ -319,7 +319,8 @@ impl EditorState {
 
     /// Starts the run `ask` reading `decode_path`; a refusal goes to the status line.
     pub fn run_track_ask(&mut self, decode_path: std::path::PathBuf, ask: TrackRunAsk) {
-        let started = self.track_request(ask.track_id, ask.from, ask.direction, true, ask.mode.unwrap_or(self.ui.track_mode)).and_then(|request| self.start_track_request(decode_path, crate::tracking::RunRequest { limit: ask.limit, ..request }));
+        let kind = self.project().motion_track(ask.track_id).map_or_else(Default::default, |track| track.kind);
+        let started = self.track_request(ask.track_id, ask.from, ask.direction, true, ask.mode.unwrap_or(crate::tracking::TrackMode::default_for(kind, self.ui.track_mode))).and_then(|request| self.start_track_request(decode_path, crate::tracking::RunRequest { limit: ask.limit, ..request }));
         if let Err(message) = started {
             self.report_error(Message::TrackingFailed(message));
         }
@@ -664,7 +665,7 @@ mod tests {
         state.add_clip_from_file(0, std::path::Path::new("a.mp4"));
         let mut project = state.project().clone();
         project.tracks[0].clips[0].duration = Time::from_ticks(4 * SECOND);
-        project.motion_tracks.push(MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![sample(0, 0.25), sample(2, 0.75)] });
+        project.motion_tracks.push(MotionTrack { kind: Default::default(), id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![sample(0, 0.25), sample(2, 0.75)] });
         let mut sticker = engine::censor_clip(Time::ZERO, Time::from_ticks(4 * SECOND), engine::CensorContent::default(), Some(ClipPlacement { x: 0.1, y: 0.1, width: 0.2 }));
         sticker.censor = Some(engine::CensorContent::default());
         let mut stickers = engine::Track { kind: TrackKind::Sticker, ..project.tracks[0].clone() };

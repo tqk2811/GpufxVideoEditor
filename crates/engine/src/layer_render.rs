@@ -117,7 +117,9 @@ impl PictureLayout {
             PictureLayout::Quad(quad) => ResolvedLayout { cut: None, corners: through(quad, in_box) },
             PictureLayout::Content(content) => {
                 let crop = content.crop;
-                if crop.is_default() {
+                // A stabilized picture is moved and zoomed inside its box, so it is cut by the box as
+                // a crop is: it never spills past it.
+                if crop.is_default() && transform.stabilize.is_none() {
                     return ResolvedLayout { cut: None, corners: through(&content.box_corners(source_aspect, transform), in_box) };
                 }
                 // The picture in the 0..1 space of the crop: the first pass puts the crop on the
@@ -918,6 +920,22 @@ mod tests {
 
     fn layer() -> Layer {
         Layer::new(LayerId(1), LayerKind::Video, Time::ZERO, Time::from_ticks(90_000))
+    }
+
+    #[test]
+    fn a_stabilized_picture_is_cut_by_its_box() {
+        // A picture in picture: half the frame, in its middle; stabilized with a zoom of 1.5 and a
+        // shift, which takes the picture past its box.
+        let content = ContentPlacement { fit: ContentFit::Stretch, pan: [0.5, 0.5], zoom: 0.5, rotation: 0.0, crop: ContentCrop::default(), frame: [1600.0, 900.0] };
+        let warp = crate::stabilize::PictureWarp { m: [1.5, 0.0, -0.2, 0.0, 1.5, -0.3] };
+        let transform = ClipTransform { stabilize: Some(warp), ..ClipTransform::default() };
+        let resolved = PictureLayout::Content(content).resolve(&transform, 16.0 / 9.0, (0.0, 0.0));
+        // Drawn on the box, the picture moved inside it by the first pass.
+        close(resolved.corners, [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]);
+        let cut = resolved.cut.expect("the box cuts the stabilized picture");
+        close(cut, UNIT_CORNERS.map(|point| warp.apply(point)));
+        // Without stabilization nothing is cut.
+        assert_eq!(PictureLayout::Content(content).resolve(&ClipTransform::default(), 16.0 / 9.0, (0.0, 0.0)).cut, None);
     }
 
     /// Backlog 8(a): the canvas of a frame is as large as the frame shows on the output, never

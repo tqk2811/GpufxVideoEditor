@@ -435,7 +435,7 @@ mod tests {
         content.font = FontRef::File { path: font.clone() };
         text.text = Some(content);
         let mut project = project(vec![clip(&a), clip(&a), clip(&b), text, clip("asset:sticker/mine/a.png"), clip(&dir.join("in/gone.mp4").to_string_lossy())]);
-        project.motion_tracks.push(MotionTrack { id: 1, media_path: a.clone(), aspect: 1.0, samples: Vec::new() });
+        project.motion_tracks.push(MotionTrack { kind: Default::default(), id: 1, media_path: a.clone(), aspect: 1.0, samples: Vec::new() });
         let file = dir.join("work/film.json");
         let report = bundle_media(&project, &file);
         let media = dir.join("work/film.bundle/media");

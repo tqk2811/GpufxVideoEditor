@@ -484,6 +484,7 @@
   "stabilizeAutoZoom": "Tự cắt viền",
   "stabilizeAutoZoomHint": "Phóng vừa đủ để ảnh đã dời không lộ viền trống",
   "stabilizeZoom": "Zoom",
+  "stabilizeEdgesShow": "Rung mạnh hơn mức zoom che được: còn lộ viền trống. Tăng zoom, giảm độ mượt hoặc tắt khoá cứng",
   "matteImported": "Đã cài model xoá nền",
   "matteImportFailed": "Không cài được model: {problem}",
   "filterMatteModel": "Gói model",

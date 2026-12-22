@@ -14,8 +14,12 @@
 use crate::project::{Clip, Project};
 use crate::time::Time;
 use crate::tracker::similarity::Similarity;
-use crate::tracking::{MotionTrack, TrackPoint};
+use crate::tracking::{gaussian_mean, smooth_reach, MotionTrack, MotionTrackKind, TrackPoint};
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Mutex, OnceLock};
 
 /// The default smoothing, in seconds of source time (provisional).
 pub const DEFAULT_STABILIZE_SMOOTH: f64 = 1.0;
@@ -33,8 +37,8 @@ pub struct ClipStabilize {
     /// [`MAX_STABILIZE_SMOOTH`]. 0 leaves the shake as it is. Ignored for a tripod.
     #[serde(default = "default_smooth")]
     pub smooth: f64,
-    /// Hold the camera where it stood at the clip's first source frame (`source_in`), as on a
-    /// tripod, instead of following its smoothed path.
+    /// Hold the camera where it stood at the frame the clip shows first ([`stabilize_anchor`]), as
+    /// on a tripod, instead of following its smoothed path.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tripod: bool,
     /// Scale of the stabilized picture around its middle, 1 to [`MAX_STABILIZE_ZOOM`], so the
@@ -135,10 +139,17 @@ pub fn camera_pose(point: &TrackPoint, aspect: f64) -> Similarity {
 
 /// The correction of the frame at source time `at`, in pixels of the track's picture (see
 /// [`camera_pose`]), before the zoom: from where the camera put the picture to where the smoothed
-/// (or held) camera would. `anchor` is the source time a tripod holds. `None` without samples.
+/// (or held) camera would. `anchor` is the source time a tripod holds. The smoothing weighs each
+/// sample by its confidence too, so a frame the analysis could not measure moves the path less.
+/// `None` without samples.
 pub fn correction(track: &MotionTrack, stabilize: &ClipStabilize, anchor: Time, at: Time) -> Option<Similarity> {
+    let wanted = if stabilize.tripod { track.point_at(anchor, 0.0)? } else { track.weighted_point_at(at, stabilize.smooth, true)? };
+    correction_to(track, wanted, at)
+}
+
+/// The correction at source time `at` that takes the camera to `wanted`.
+fn correction_to(track: &MotionTrack, wanted: TrackPoint, at: Time) -> Option<Similarity> {
     let raw = track.point_at(at, 0.0)?;
-    let wanted = if stabilize.tripod { track.point_at(anchor, 0.0)? } else { track.point_at(at, stabilize.smooth)? };
     let aspect = track.aspect;
     Some(after(&camera_pose(&wanted, aspect), &inverse(&camera_pose(&raw, aspect))?))
 }
@@ -164,36 +175,117 @@ fn covers(correction: &Similarity, zoom: f64, aspect: f64) -> bool {
     })
 }
 
+/// What [`auto_zoom`] found: the zoom, and whether it hides the edges (false when even
+/// [`MAX_STABILIZE_ZOOM`] leaves some showing, the zoom then being that).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoomFit {
+    pub zoom: f64,
+    pub covered: bool,
+}
+
 /// The smallest zoom from 1 to [`MAX_STABILIZE_ZOOM`] at which the stabilized picture covers its
 /// frame at every sample of `track` from source time `from` to `to` (and at those two), for the
-/// settings of `stabilize`; [`MAX_STABILIZE_ZOOM`] when even that does not.
-pub fn auto_zoom(track: &MotionTrack, stabilize: &ClipStabilize, anchor: Time, from: Time, to: Time) -> f64 {
+/// settings of `stabilize`; [`MAX_STABILIZE_ZOOM`], not covered, when even that does not.
+///
+/// It runs after every edit for every stabilized clip (and for the warning of the inspector), so the answers are kept by what they depend
+/// on (the samples the range reads, the settings, the range): an edit that changes none of that
+/// costs a hash of those samples. The smoothed path is worked out in one sweep over them.
+pub fn auto_zoom(track: &MotionTrack, stabilize: &ClipStabilize, anchor: Time, from: Time, to: Time) -> ZoomFit {
+    let key = fit_key(track, stabilize, anchor, from, to);
+    if let Some(fit) = fits().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+        return *fit;
+    }
+    let fit = work_out_zoom(track, stabilize, anchor, from, to);
+    let mut kept = fits().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if kept.len() >= MAX_KEPT_FITS {
+        kept.clear();
+    }
+    kept.insert(key, fit);
+    fit
+}
+
+/// The most answers of [`auto_zoom`] kept at once.
+const MAX_KEPT_FITS: usize = 256;
+
+fn fits() -> &'static Mutex<HashMap<u64, ZoomFit>> {
+    static FITS: OnceLock<Mutex<HashMap<u64, ZoomFit>>> = OnceLock::new();
+    FITS.get_or_init(Default::default)
+}
+
+/// A hash of everything [`work_out_zoom`] reads: the settings, the times, the aspect and the
+/// samples within the reach of the smoothing of the range, with one more on each side (which the
+/// interpolation at its ends reads).
+fn fit_key(track: &MotionTrack, stabilize: &ClipStabilize, anchor: Time, from: Time, to: Time) -> u64 {
+    let samples = &track.samples;
+    let reach = smooth_reach(stabilize.smooth).unwrap_or(Time::ZERO);
+    let (first, last) = (from.min(anchor), to.max(anchor));
+    let low = samples.partition_point(|s| s.source_time < first.saturating_sub(reach)).saturating_sub(1);
+    let high = (samples.partition_point(|s| s.source_time <= last.saturating_add(reach)) + 1).min(samples.len());
+    let mut hasher = DefaultHasher::new();
+    (track.aspect.to_bits(), stabilize.smooth.to_bits(), stabilize.tripod, anchor, from, to).hash(&mut hasher);
+    for s in &samples[low.min(high)..high] {
+        (s.source_time, [s.cx, s.cy, s.w, s.h, s.angle, s.confidence].map(f64::to_bits)).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`work_out_zoom`] ran on this thread.
+    static WORKED_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`auto_zoom`] without the answers kept.
+fn work_out_zoom(track: &MotionTrack, stabilize: &ClipStabilize, anchor: Time, from: Time, to: Time) -> ZoomFit {
+    #[cfg(test)]
+    WORKED_OUT.with(|count| count.set(count.get() + 1));
     let aspect = track.aspect;
-    let mut times: Vec<Time> = track.samples.iter().map(|s| s.source_time).filter(|t| (from..=to).contains(t)).collect();
+    let samples = &track.samples;
+    let mut times: Vec<Time> = samples.iter().map(|s| s.source_time).filter(|t| (from..=to).contains(t)).collect();
     times.push(from);
     times.push(to);
+    times.sort_unstable();
+    times.dedup();
+    let held = if stabilize.tripod { track.point_at(anchor, 0.0) } else { None };
+    let reach = smooth_reach(stabilize.smooth);
+    // The window of each smoothed time only moves forward, so it is found in one sweep.
+    let (mut low, mut high) = (0, 0);
     let mut needed: f64 = 1.0;
     for at in times {
-        let Some(correction) = correction(track, stabilize, anchor, at) else { continue };
+        let wanted = match (held, reach) {
+            (Some(held), _) => Some(held),
+            (None, Some(reach)) => {
+                while low < samples.len() && samples[low].source_time < at.saturating_sub(reach) {
+                    low += 1;
+                }
+                high = high.max(low);
+                while high < samples.len() && samples[high].source_time <= at.saturating_add(reach) {
+                    high += 1;
+                }
+                gaussian_mean(&samples[low..high], at, stabilize.smooth, true).or_else(|| track.point_at(at, 0.0))
+            }
+            (None, None) => track.point_at(at, 0.0),
+        };
+        let Some(correction) = wanted.and_then(|wanted| correction_to(track, wanted, at)) else { continue };
         if covers(&correction, needed, aspect) {
             continue;
         }
         if !covers(&correction, MAX_STABILIZE_ZOOM, aspect) {
-            return MAX_STABILIZE_ZOOM;
+            return ZoomFit { zoom: MAX_STABILIZE_ZOOM, covered: false };
         }
-        let (mut low, mut high) = (needed, MAX_STABILIZE_ZOOM);
+        let (mut short, mut enough) = (needed, MAX_STABILIZE_ZOOM);
         for _ in 0..40 {
-            let middle = (low + high) / 2.0;
+            let middle = (short + enough) / 2.0;
             if covers(&correction, middle, aspect) {
-                high = middle;
+                enough = middle;
             } else {
-                low = middle;
+                short = middle;
             }
         }
-        needed = high;
+        needed = enough;
     }
     // A hair more, so rounding never shows a one pixel edge.
-    (needed * 1.0005).min(MAX_STABILIZE_ZOOM)
+    ZoomFit { zoom: (needed * 1.0005).min(MAX_STABILIZE_ZOOM), covered: true }
 }
 
 impl Project {
@@ -202,8 +294,19 @@ impl Project {
     pub fn stabilize_warp(&self, clip: &Clip, source_time: Time) -> Option<PictureWarp> {
         let stabilize = clip.stabilize?;
         let track = self.motion_track(stabilize.track_id).filter(|track| track.media_path == clip.source)?;
-        let correction = correction(track, &stabilize, clip.source_in, source_time)?;
+        let correction = correction(track, &stabilize, stabilize_anchor(clip), source_time)?;
         Some(picture_warp(&correction, stabilize.zoom, track.aspect))
+    }
+
+    /// Whether the stabilized picture of `clip` leaves some of its edges showing somewhere in the
+    /// source range it plays: the zoom it has is less than the one that hides them, or none up to
+    /// [`MAX_STABILIZE_ZOOM`] does. `None` when it does not stabilize or its track cannot be read.
+    pub fn stabilize_edges_show(&self, clip: &Clip) -> Option<bool> {
+        let stabilize = clip.stabilize?;
+        let track = self.motion_track(stabilize.track_id).filter(|track| track.media_path == clip.source)?;
+        let fit = auto_zoom(track, &stabilize, stabilize_anchor(clip), clip.source_in, clip.source_end());
+        // The zoom found has a hair more than it needs (see [`work_out_zoom`]).
+        Some(!fit.covered || stabilize.zoom * 1.0005 < fit.zoom - 1.0e-9)
     }
 
     /// Why the stabilization of the clip at (`track`, `clip`) cannot be used, if it cannot.
@@ -226,6 +329,9 @@ impl Project {
         if motion.media_path != own.source {
             return Some(format!("motion track {} is of {}, not of the clip's source {}", stabilize.track_id, motion.media_path, own.source));
         }
+        if motion.kind != MotionTrackKind::Camera {
+            return Some(format!("motion track {} follows an object, not the camera", stabilize.track_id));
+        }
         None
     }
 
@@ -242,10 +348,16 @@ impl Project {
 /// Works out again the zoom of `clip` when its stabilization is automatic, from its track among
 /// `motion_tracks`, over the source range it plays.
 pub(crate) fn refresh_zoom(clip: &mut Clip, motion_tracks: &[MotionTrack]) {
-    let (source, from, to) = (clip.source.clone(), clip.source_in, clip.source_end());
+    let (source, from, to, anchor) = (clip.source.clone(), clip.source_in, clip.source_end(), stabilize_anchor(clip));
     let Some(stabilize) = clip.stabilize.as_mut().filter(|s| s.auto_zoom) else { return };
     let Some(track) = motion_tracks.iter().find(|t| t.id == stabilize.track_id && t.media_path == source) else { return };
-    stabilize.zoom = auto_zoom(track, stabilize, from, from, to);
+    stabilize.zoom = auto_zoom(track, stabilize, anchor, from, to).zoom;
+}
+
+/// The source time a tripod holds the camera at: the frame the clip shows first on the timeline
+/// (its last source frame when it plays backwards).
+pub fn stabilize_anchor(clip: &Clip) -> Time {
+    clip.source_time_at(Time::ZERO)
 }
 
 #[cfg(test)]
@@ -258,7 +370,7 @@ mod tests {
     }
 
     fn track(samples: Vec<TrackSample>) -> MotionTrack {
-        MotionTrack { id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples }
+        MotionTrack { kind: MotionTrackKind::Camera, id: 1, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples }
     }
 
     #[test]
@@ -267,7 +379,7 @@ mod tests {
         let settings = ClipStabilize::new(1);
         let c = correction(&still, &settings, Time::ZERO, Time::from_ticks(45_000)).unwrap();
         assert!((c.a - 1.0).abs() < 1e-12 && c.b.abs() < 1e-12 && c.tx.abs() < 1e-12 && c.ty.abs() < 1e-12, "{c:?}");
-        assert!((auto_zoom(&still, &settings, Time::ZERO, Time::ZERO, Time::from_ticks(90_000)) - 1.0005).abs() < 1e-9);
+        assert!((auto_zoom(&still, &settings, Time::ZERO, Time::ZERO, Time::from_ticks(90_000)).zoom - 1.0005).abs() < 1e-9);
     }
 
     #[test]
@@ -283,7 +395,7 @@ mod tests {
         let shown = camera_pose(&shaky.point_at(at, 0.0).unwrap(), aspect).apply(reference);
         let back = c.apply(shown);
         assert!((back[0] - reference[0]).abs() < 1e-9 && (back[1] - reference[1]).abs() < 1e-9, "{back:?}");
-        let zoom = auto_zoom(&shaky, &settings, Time::ZERO, Time::ZERO, at);
+        let zoom = auto_zoom(&shaky, &settings, Time::ZERO, Time::ZERO, at).zoom;
         assert!(zoom > 1.05 && zoom < MAX_STABILIZE_ZOOM, "{zoom}");
         let warp = picture_warp(&c, zoom, aspect);
         // The zoomed picture covers its frame: every corner of the frame shows some of it.
@@ -312,5 +424,62 @@ mod tests {
             let pan = (0.4 + 0.05 * f64::from(i) / 30.0) * aspect;
             assert!((middle[0] - pan).abs() < 0.002 * aspect, "frame {i}: {} vs {pan}", middle[0]);
         }
+    }
+
+    #[test]
+    fn the_sweep_finds_the_zoom_that_reading_each_frame_needs() {
+        // A long shaky walk with turns and confidence dips; the zoom found in one sweep covers
+        // every frame as the renderer reads it, and only just.
+        let samples = (0..900).map(|i| {
+            let t = f64::from(i) / 30.0;
+            let mut s = sample(t, 0.5 + 0.02 * (t * 7.0).sin(), 0.5 + 0.015 * (t * 5.0).cos(), 1.0 + 0.01 * (t * 3.0).sin(), 0.8 * (t * 4.0).sin());
+            s.confidence = if i % 7 == 0 { 0.2 } else { 1.0 };
+            s
+        });
+        let shaky = track(samples.collect());
+        let aspect = shaky.aspect;
+        for settings in [ClipStabilize { smooth: 0.7, ..ClipStabilize::new(1) }, ClipStabilize { tripod: true, ..ClipStabilize::new(1) }] {
+            let (from, to) = (Time::from_ticks(90_000), Time::from_ticks(20 * 90_000));
+            let fit = work_out_zoom(&shaky, &settings, from, from, to);
+            assert!(fit.covered && fit.zoom > 1.0, "{fit:?}");
+            let mut tightest = f64::MAX;
+            for s in shaky.samples.iter().filter(|s| (from..=to).contains(&s.source_time)) {
+                let c = correction(&shaky, &settings, from, s.source_time).unwrap();
+                assert!(covers(&c, fit.zoom, aspect), "{:?}", s.source_time);
+                tightest = tightest.min(fit.zoom - (1..=200).map(|k| 1.0 + f64::from(k) * 0.005).find(|z| covers(&c, *z, aspect)).unwrap_or(MAX_STABILIZE_ZOOM));
+            }
+            assert!(tightest < 0.01, "the zoom is larger than any frame needs: {tightest}");
+        }
+    }
+
+    #[test]
+    fn the_zoom_is_worked_out_again_only_when_what_it_reads_changes() {
+        let samples = (0..300).map(|i| sample(f64::from(i) / 30.0, 0.5 + if i % 2 == 0 { 0.01 } else { -0.01 }, 0.5, 1.0, 0.0));
+        let mut tracks = vec![track(samples.collect())];
+        let mut clip = crate::project::tests_support::clip();
+        clip.stabilize = Some(ClipStabilize { smooth: 0.37, ..ClipStabilize::new(1) });
+        let count = || WORKED_OUT.with(|count| count.get());
+        let before = count();
+        refresh_zoom(&mut clip, &tracks);
+        assert_eq!(count(), before + 1);
+        // The same clip, settings and track: the zoom is not worked out again.
+        for _ in 0..5 {
+            refresh_zoom(&mut clip, &tracks);
+        }
+        assert_eq!(count(), before + 1);
+        // A sample far past the range read changes nothing either.
+        tracks[0].samples.push(sample(60.0, 0.9, 0.5, 1.0, 0.0));
+        refresh_zoom(&mut clip, &tracks);
+        assert_eq!(count(), before + 1);
+        // A sample inside it, the settings or the range do.
+        tracks[0].samples[10].cx = 0.6;
+        refresh_zoom(&mut clip, &tracks);
+        assert_eq!(count(), before + 2);
+        clip.stabilize = clip.stabilize.map(|s| ClipStabilize { smooth: 0.38, ..s });
+        refresh_zoom(&mut clip, &tracks);
+        assert_eq!(count(), before + 3);
+        clip.duration = Time::from_ticks(45_000);
+        refresh_zoom(&mut clip, &tracks);
+        assert_eq!(count(), before + 4);
     }
 }

@@ -1823,11 +1823,11 @@ impl D3d12Compositor {
     fn place(&mut self, picture: ImageId, transform: ClipTransform, source_aspect: f64, margin: (f64, f64), through_alpha: bool, info: &FrameInfo) -> Result<ImageId, String> {
         let placed = self.place_blurred(picture, transform, source_aspect, margin, through_alpha, info)?;
         // The crop cuts what the clip finally draws, blur included, so nothing spills past it. It is
-        // measured on the clip's box as placed now, so it moves with the clip.
-        let Some(crop) = transform.crop.filter(|crop| !crop.covers_box()) else {
+        // measured on the clip's box as placed now, so it moves with the clip. A stabilized picture
+        // is cut by its box the same way (see [`ClipTransform::cut_rect`]).
+        let Some(rect) = transform.cut_rect(f64::from(self.width) / f64::from(self.height), source_aspect) else {
             return Ok(placed);
         };
-        let rect = crop.in_frame(transform.rect(f64::from(self.width) / f64::from(self.height), source_aspect));
         match self.crop(placed, rect, info) {
             Ok(cropped) => Ok(cropped),
             Err(message) => {
@@ -3360,7 +3360,7 @@ mod tests {
         let planar = |seconds: f64, quad| engine::TrackSample::from_quad(engine::Time::from_ticks((seconds * 90_000.0) as i64), quad, aspect, 1.0, false);
         let first = [[0.2, 0.3], [0.45, 0.3], [0.45, 0.7], [0.2, 0.7]];
         let later = [[0.5, 0.2], [0.85, 0.3], [0.8, 0.65], [0.55, 0.8]];
-        project.motion_tracks.push(engine::MotionTrack { id: 7, media_path: "a.mp4".into(), aspect, samples: vec![planar(0.0, first), planar(2.0, later)] });
+        project.motion_tracks.push(engine::MotionTrack { kind: Default::default(), id: 7, media_path: "a.mp4".into(), aspect, samples: vec![planar(0.0, first), planar(2.0, later)] });
         let layers = engine::layers_at_frame(&project, 30);
         let engine::LayerContent::Clip(sample) = layers[0].content else { panic!("one clip") };
         let transform = sample.transform;

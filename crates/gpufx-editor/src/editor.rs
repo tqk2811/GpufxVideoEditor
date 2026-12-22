@@ -4267,7 +4267,7 @@ pub(crate) mod tests {
         let dressed = |state: &EditorState| (engine::layer_edit::find_layer(state.layers(), id).cloned(), engine::layer_edit::find_layer(state.layers(), group).map(|g| (g.frame.clone(), g.motion.clone(), g.effects.clone())));
         let before = dressed(&state);
         let source = engine::layer_edit::find_layer(state.layers(), id).unwrap().clips[0].clip.source.clone();
-        let track = engine::MotionTrack { id: 5, media_path: source, aspect: 16.0 / 9.0, samples: Vec::new() };
+        let track = engine::MotionTrack { kind: Default::default(), id: 5, media_path: source, aspect: 16.0 / 9.0, samples: Vec::new() };
         assert!(state.run_extras(|project| engine::set_motion_track(project, track)));
         state.set_playhead(Time::from_ticks(engine::TICKS_PER_SECOND));
         state.add_marker_at_playhead();
@@ -6796,7 +6796,7 @@ lines"));
     fn state_with_a_finished_run() -> (EditorState, u64) {
         let mut state = EditorState::default();
         let mut project = state.project().clone();
-        project.motion_tracks.push(engine::MotionTrack { id: 3, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![box_at(Time::ZERO, 0.5, true)] });
+        project.motion_tracks.push(engine::MotionTrack { kind: Default::default(), id: 3, media_path: "a.mp4".into(), aspect: 16.0 / 9.0, samples: vec![box_at(Time::ZERO, 0.5, true)] });
         state.replace_project(project, None);
         let request = crate::tracking::RunRequest::for_track(state.project().motion_track(3).unwrap(), None, crate::tracking::Direction::Forward, false).unwrap();
         let id = state.tracking.start(request, || Ok(Box::new(Still) as Box<dyn crate::tracking::FrameSource>)).unwrap();

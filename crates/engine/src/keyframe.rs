@@ -388,6 +388,22 @@ impl ClipTransform {
         Some(corners)
     }
 
+    /// The rectangle (parts of the frame) what the clip draws is cut to, for a source of
+    /// `source_aspect`: its crop on the box as placed now, or, when it stabilizes and does not turn,
+    /// the box itself (unless it fills the frame, which cuts it anyway), since the stabilized picture moves and zooms inside its box and must not
+    /// spill past it. `None` when nothing is cut. A turned stabilized picture is not cut (the cut is
+    /// upright).
+    pub fn cut_rect(self, output_aspect: f64, source_aspect: f64) -> Option<PlacedRect> {
+        let placed = self.rect(output_aspect, source_aspect);
+        match self.crop.filter(|crop| !crop.covers_box()) {
+            Some(crop) => Some(crop.in_frame(placed)),
+            None => {
+                let fills = placed.x <= 0.0 && placed.y <= 0.0 && placed.x + placed.width >= 1.0 && placed.y + placed.height >= 1.0;
+                (self.stabilize.is_some() && !self.rotates && !fills).then_some(placed)
+            }
+        }
+    }
+
     /// The rectangle of the picture without the motion of a follow ([`Self::rect`] of the same
     /// transform with no `follow`): where a corner pinned picture stands before the pin.
     pub fn unfollowed_rect(self, output_aspect: f64, source_aspect: f64) -> PlacedRect {
@@ -584,6 +600,17 @@ mod tests {
 
     fn at(ticks: i64) -> Time {
         Time::from_ticks(ticks)
+    }
+
+    #[test]
+    fn a_stabilized_picture_in_picture_is_cut_by_its_box() {
+        let warp = crate::stabilize::PictureWarp { m: [1.5, 0.0, -0.25, 0.0, 1.5, -0.25] };
+        let small = ClipTransform { stabilize: Some(warp), ..ClipTransform::still(Some(ClipPlacement { x: 0.1, y: 0.2, width: 0.4 })) };
+        let rect = small.cut_rect(16.0 / 9.0, 16.0 / 9.0).expect("cut by its box");
+        assert_eq!(rect, small.rect(16.0 / 9.0, 16.0 / 9.0));
+        // A full frame needs no cut, nor a picture without stabilization or crop.
+        assert_eq!(ClipTransform { stabilize: Some(warp), ..ClipTransform::still(None) }.cut_rect(16.0 / 9.0, 16.0 / 9.0), None);
+        assert_eq!(ClipTransform { stabilize: None, ..small }.cut_rect(16.0 / 9.0, 16.0 / 9.0), None);
     }
 
     #[test]

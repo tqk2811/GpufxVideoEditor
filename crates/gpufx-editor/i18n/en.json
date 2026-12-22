@@ -485,6 +485,7 @@
   "stabilizeAutoZoom": "Crop the edges automatically",
   "stabilizeAutoZoomHint": "Zooms in just enough that the moved picture never shows an empty edge",
   "stabilizeZoom": "Zoom",
+  "stabilizeEdgesShow": "The shake is larger than the zoom hides: some empty edge shows. Raise the zoom, lower the smoothness or turn off the tripod",
   "matteImported": "Background removal model installed",
   "matteImportFailed": "The model could not be installed: {problem}",
   "filterMatteModel": "Model package",
