@@ -186,9 +186,9 @@ Package `scale` của `crates/d3d12-backend/src/compositor.rs` kéo giãn thẳn
 
 `D3d12Compositor::read` đọc ngược mỗi khung và chờ CPU, hash SHA-256 và NV12 chạy trên CPU; 1080p bản debug khoảng 6 khung/giây. Chưa đo bản release, chưa dùng đồng bộ GPU cho đường encode. Ghi ngày 2026-11-09.
 
-### [Vừa] Demuxer open-GOP hoặc seek theo DTS có thể trả khung đầu sau seek muộn hơn đích
+### [Vừa] Seek vào MPEG-TS open-GOP lỗi avcodec_send_packet EPERM
 
-`crates/d3d12-backend/src/decoder.rs:348-352` và `:365` nhận khung đầu tiên sau seek dù pts của nó lớn hơn đích, coi như nguồn bắt đầu ở đó. Với demuxer seek theo DTS hoặc luồng open-GOP, khung đầu sau seek có thể muộn hơn đích trong khi khung đúng nằm trước nó, và lỗi này bị bỏ qua âm thầm. Chưa kiểm chứng; các test hiện chỉ dùng MP4 closed-GOP. Ghi ngày 2026-11-09.
+Decoder mới mở rồi seek vào giữa clip `.ts` H.264 open-GOP (libx264 `open_gop=1`, 3 B-frame, keyint 30) báo `avcodec_send_packet failed: Operation not permitted (-1)`, trong khi giải mã từ đầu thì được. Test `seeks_into_an_open_gop_mpeg_ts_land_on_the_frame_asked_for` của `crates/gpufx-render/tests/seek_open_gop.rs` tái hiện, đang `#[ignore]`. Chưa rõ do seek MPEG-TS (theo timestamp, có thể rơi vào gói không phải keyframe) hay do D3D12VA từ chối khung thiếu tham chiếu. MP4/MKV open-GOP đã đúng sau khi `SequentialDecoder::seek_back_to` lùi seek khi khung đầu muộn hơn đích. Ghi ngày 2026-12-22.
 
 ### [Vừa] Hai đường màu độc lập: shader gpufx và hàm rgba_to_nv12 viết tay
 

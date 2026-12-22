@@ -150,10 +150,11 @@ fn forward_seek_pays(position: i64, target: i64, threshold: i64, min_distance: O
     }
 }
 
-/// Decides what follows a forward seek to `point` for `target`, given the first decoded frame:
-/// `Some(next)` seeks again to the earlier `next`, because the frame shown at `target` lies before
-/// the landing and decoding forward would have shown it. `origin` is the frame held before the seek:
-/// a keyframe not after it always exists, so going there ends the search.
+/// Decides what follows a seek to `point` for `target`, given the first decoded frame: `Some(next)`
+/// seeks again to the earlier `next`, because the frame shown at `target` lies before the landing
+/// and decoding forward would have shown it. `origin` bounds the search: for a forward seek the
+/// frame held before it (a keyframe not after it always exists), for a seek from nothing the start
+/// of the stream (nothing earlier exists).
 fn forward_retry_point(landing: Option<i64>, target: i64, point: i64, origin: i64, threshold: i64) -> Option<i64> {
     if landing.is_some_and(|landing| landing <= target) || point <= origin {
         return None;
@@ -878,6 +879,34 @@ impl SequentialDecoder {
         Ok(())
     }
 
+    /// Seeks for `target` with nothing to continue from, and decodes the first frame after the seek.
+    /// A landing after `target` is retried further back, down to the start of the stream: with an
+    /// open GOP, or a demuxer whose index is in decoding order, a backward seek can land on a
+    /// keyframe shown after `target` while the frame shown at `target` comes before it.
+    fn seek_back_to(&mut self, target: i64) -> Result<(), String> {
+        let threshold = stream_pts(FORWARD_SEEK_SECONDS * engine::TICKS_PER_SECOND, self.time_base.num, self.time_base.den, 0);
+        self.seek(target)?;
+        let mut point = target;
+        loop {
+            self.check_abort()?;
+            let landing = self.fill_lookahead()?;
+            let Some(earlier) = forward_retry_point(landing, target, point, self.start_pts, threshold) else { break };
+            if let Err(message) = self.seek(earlier) {
+                // Nothing to seek to before `point` (the index starts later than the stream):
+                // its landing is the earliest frame there is.
+                self.seek(point).map_err(|again| format!("{message}; seeking back to {point} afterwards failed: {again}"))?;
+                self.check_abort()?;
+                self.fill_lookahead()?;
+                break;
+            }
+            point = earlier;
+        }
+        // A seek for target, so a landing after it counts as the start of the source only when
+        // nothing earlier was found.
+        self.seek_target = Some(target);
+        Ok(())
+    }
+
     /// Moves `held` to the frame shown at `target`: the last frame not after it.
     fn advance_to(&mut self, target: i64) -> Result<(), String> {
         loop {
@@ -967,7 +996,7 @@ impl SequentialDecoder {
             (Some(held), Some(seek_target)) => held.pts > target && !(target >= seek_target && self.landing_pts == Some(held.pts)),
             (None, Some(_)) => false,
         };
-        let moved = if cannot_continue { self.seek(target) } else { self.skip_ahead(target) };
+        let moved = if cannot_continue { self.seek_back_to(target) } else { self.skip_ahead(target) };
         let moved = moved.and_then(|()| self.advance_to(target));
         // Nothing held after a seek, interrupted or not: the next request must seek again, not
         // continue from a landing that was meant for another target.
