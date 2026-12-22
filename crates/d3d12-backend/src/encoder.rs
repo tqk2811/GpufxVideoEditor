@@ -808,6 +808,9 @@ impl FrameSink for Mp4Encoder {
             let luma = std::slice::from_raw_parts_mut(frame.data[0], luma_stride * self.height);
             let chroma_rows = self.height / 2;
             let chroma = if self.pixel_format == ffi::AV_PIX_FMT_YUV420P {
+                if frame.linesize[1] != frame.linesize[2] {
+                    return Err(RenderError(self.encoder_failed(&format!("the U and V planes have different strides ({} and {}), which the converter cannot write", frame.linesize[1], frame.linesize[2]))));
+                }
                 // av_frame_get_buffer gives both chroma planes of planar 4:2:0 the same stride.
                 let u = std::slice::from_raw_parts_mut(frame.data[1], chroma_stride * chroma_rows);
                 let v = std::slice::from_raw_parts_mut(frame.data[2], frame.linesize[2] as usize * chroma_rows);
@@ -986,6 +989,27 @@ mod tests {
             rgba_to_yuv420_on(threads, &rgba, width, height, &mut fast_luma, width, ChromaPlanes::Interleaved { plane: &mut fast_chroma, stride: width });
             let (luma_worst, chroma_worst) = (compare(&luma, &fast_luma).0, compare(&chroma, &fast_chroma).0);
             assert!(luma_worst <= 1 && chroma_worst <= 1, "{threads} threads: luma max {luma_worst}, chroma max {chroma_worst}");
+        }
+    }
+
+    #[test]
+    fn the_fast_conversion_keeps_to_its_rows_when_the_strides_have_padding() {
+        const PAD: u8 = 0xA5;
+        let (width, height) = (96usize, 50usize);
+        let (luma_stride, chroma_stride) = (width + 18, width / 2 + 9);
+        let rgba = test_card(width, height);
+        let planes = || (vec![PAD; luma_stride * height], vec![PAD; chroma_stride * height / 2], vec![PAD; chroma_stride * height / 2]);
+        let (mut luma, mut u, mut v) = planes();
+        reference_rgba_to_yuv420(&rgba, width, height, &mut luma, luma_stride, ChromaPlanes::Planar { u: &mut u, v: &mut v, stride: chroma_stride });
+        let outside = |buffer: &[u8], stride: usize, used: usize| buffer.chunks(stride).all(|row| row[used..].iter().all(|byte| *byte == PAD));
+        for threads in [1, 3] {
+            let (mut fast_luma, mut fast_u, mut fast_v) = planes();
+            rgba_to_yuv420_on(threads, &rgba, width, height, &mut fast_luma, luma_stride, ChromaPlanes::Planar { u: &mut fast_u, v: &mut fast_v, stride: chroma_stride });
+            let worst = [compare(&luma, &fast_luma).0, compare(&u, &fast_u).0, compare(&v, &fast_v).0];
+            assert!(worst.iter().all(|w| *w <= 1), "{threads} threads: luma, U, V max {worst:?}");
+            assert!(outside(&fast_luma, luma_stride, width), "{threads} threads: the luma padding was written");
+            assert!(outside(&fast_u, chroma_stride, width / 2), "{threads} threads: the U padding was written");
+            assert!(outside(&fast_v, chroma_stride, width / 2), "{threads} threads: the V padding was written");
         }
     }
 
