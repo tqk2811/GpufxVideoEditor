@@ -1839,6 +1839,14 @@ impl Project {
         crate::layer::LayerProject::from_flat(self).map(std::borrow::Cow::Owned).map_err(|error| crate::layer_edit::EditError::Invalid(vec![error]).into())
     }
 
+    /// Test fixture: this flat project (made in memory) as a view of the layer project
+    /// [`crate::layer::LayerProject::from_flat`] makes of it, so [`Project::layer_project`],
+    /// saving and rendering see layers. Panics when the flat project has no layer project.
+    #[doc(hidden)]
+    pub fn layered(&self) -> Project {
+        crate::layer::LayerProject::from_flat(self).expect("the flat project has a layer project").view()
+    }
+
     /// Whether a layer project is behind this project (a view of one), not one made in memory.
     pub fn has_layers_behind(&self) -> bool {
         self.layer_origin.0.is_some()

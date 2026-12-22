@@ -55,9 +55,15 @@ pub fn load_template(folder: &Path) -> Result<LoadedTemplate, String> {
     let read = |name: &str| std::fs::read(folder.join(name)).map_err(|e| format!("{}: {e}", folder.join(name).display()));
     let manifest = parse_template_manifest(&read(MANIFEST)?)?;
     let project = check_project(&read(PROJECT_FILE)?).map_err(|e| format!("{e:?}"))?;
-    let mut project = crate::project_file::with_absolute_sources(project, &folder.join(PROJECT_FILE));
-    project.template = Some(manifest.id.clone());
-    project.layer_project().map_err(|e| format!("the layers of the template: {e}"))?;
+    let project = crate::project_file::with_absolute_sources(project, &folder.join(PROJECT_FILE));
+    let id = manifest.id.clone();
+    let project = project
+        .with_layers_changed(|layers| {
+            layers.template = Some(id);
+            Ok(())
+        })
+        .ok_or_else(|| "the template has no layers".to_owned())?
+        .map_err(|e| format!("the layers of the template: {e}"))?;
     Ok(LoadedTemplate { folder: folder.to_path_buf(), manifest, project, translations: PackTranslations::read_folder(folder) })
 }
 
@@ -409,7 +415,7 @@ mod tests {
     ]}"#;
 
     fn template() -> Project {
-        let project = Project::from_flat_json(PROJECT).unwrap();
+        let project = Project::from_flat_json(PROJECT).unwrap().layered();
         crate::project_file::with_absolute_sources(project, Path::new("C:/tpl/project.json"))
     }
 
@@ -521,16 +527,18 @@ mod tests {
     #[test]
     fn a_text_slot_takes_new_words_and_keeps_its_style() {
         let mut project = template();
-        project.tracks.push(serde_json::from_str(r#"{"kind":"text","clips":[{"source":"text:","start":0,"source_in":0,"duration":90000,"text":{"content":"Hello","size":0.05},"slot":{"index":4,"kind":"text"}}]}"#).unwrap());
+        // The text track goes above the video track, before the sound track (as in its layers).
+        project.tracks.insert(1, serde_json::from_str(r#"{"kind":"text","clips":[{"source":"text:","start":0,"source_in":0,"duration":90000,"text":{"content":"Hello","size":0.05},"slot":{"index":4,"kind":"text"}}]}"#).unwrap());
+        let project = project.layered();
         let slots = slots_of(&project);
         assert_eq!(slots[3].preset, Some(SlotFill::Text("Hello".to_owned())));
         let mut fills = preset_fills(&slots);
         fills.insert(4, SlotFill::Text("Xin chào".to_owned()));
         let made = apply(&project, &fills);
-        let text = made.tracks[2].clips[0].text.as_ref().unwrap();
+        let text = made.tracks[1].clips[0].text.as_ref().unwrap();
         assert_eq!((text.content.as_str(), text.size), ("Xin chào", 0.05));
         fills.insert(4, SlotFill::Text("  ".to_owned()));
-        assert_eq!(apply(&project, &fills).tracks[2].clips[0].text.as_ref().unwrap().content, "Hello", "no text keeps the template's");
+        assert_eq!(apply(&project, &fills).tracks[1].clips[0].text.as_ref().unwrap().content, "Hello", "no text keeps the template's");
     }
 
     #[test]
@@ -564,7 +572,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("i18n")).unwrap();
         std::fs::write(dir.join("manifest.json"), r#"{"format":1,"type":"template","id":"t","name":"Vlog","version":"1","aspect":"9:16","duration_ms":7000,"labels":{"opening":"Opening shot"}}"#).unwrap();
-        std::fs::write(dir.join("project.json"), engine::Project::from_flat_json(&PROJECT).expect("a flat test project").to_json().unwrap()).unwrap();
+        std::fs::write(dir.join("project.json"), engine::Project::from_flat_json(&PROJECT).expect("a flat test project").layered().to_json().unwrap()).unwrap();
         std::fs::write(dir.join("i18n/vi.json"), r#"{"name":"Nhật ký","items":{"opening":{"name":"Cảnh mở"}}}"#).unwrap();
         let loaded = load_template(&dir).unwrap();
         assert_eq!((loaded.name("vi"), loaded.name("en")), ("Nhật ký".to_owned(), "Vlog".to_owned()));

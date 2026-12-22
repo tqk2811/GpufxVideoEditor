@@ -34,38 +34,57 @@ pub fn sibling_render_exe() -> PathBuf {
     exe.parent().map_or_else(|| PathBuf::from(RENDER_EXE), |folder| folder.join(RENDER_EXE))
 }
 
-/// `project` with every source and package absolute, so it means the same from any folder.
-/// A package that is not found stays as it is: only a hidden track can get here with one.
-fn absolute_project(project: &Project, paths: &ProjectPaths) -> Project {
-    let mut stored = project.clone();
-    for track in stored.tracks.iter_mut() {
-        for clip in &mut track.clips {
-            // A pack that cannot be found stays as it is, so the render reports which one it needs.
-            if let Some(engine::FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
+/// `project` with every source and package absolute, so it means the same from any folder: changed
+/// on the layer project behind it ([`Project::layer_project`]), so the layer effects and the
+/// transitions between layers become absolute too. A package that is not found stays as it is:
+/// only a hidden track can get here with one.
+fn absolute_project(project: &Project, paths: &ProjectPaths) -> Result<Project, engine::EditError> {
+    let mut stored = project.layer_project()?.into_owned();
+    stored.for_each_clip_mut(|clip| absolute_clip(clip, paths));
+    absolute_tracks(&mut stored.tracks, paths);
+    Ok(stored.view())
+}
+
+fn absolute_clip(clip: &mut engine::Clip, paths: &ProjectPaths) {
+    // A pack that cannot be found stays as it is, so the render reports which one it needs.
+    if let Some(engine::FontRef::File { path }) = clip.text.as_mut().map(|text| &mut text.font) {
+        let found = paths.source_path(path);
+        *path = std::path::absolute(&found).unwrap_or(found).to_string_lossy().into_owned();
+    }
+    for paint in clip.text.as_mut().map(|text| text.paints_mut()).unwrap_or_default() {
+        if let engine::TextPaint::Texture(engine::TextTexture { image: engine::TextImageRef::File { path }, .. }) = paint {
+            if Path::new(path.as_str()).is_relative() && !gpufx_text::is_network_or_device_path(path) {
                 let found = paths.source_path(path);
                 *path = std::path::absolute(&found).unwrap_or(found).to_string_lossy().into_owned();
             }
-            for paint in clip.text.as_mut().map(|text| text.paints_mut()).unwrap_or_default() {
-                if let engine::TextPaint::Texture(engine::TextTexture { image: engine::TextImageRef::File { path }, .. }) = paint {
-                    if Path::new(path.as_str()).is_relative() && !gpufx_text::is_network_or_device_path(path) {
-                        let found = paths.source_path(path);
-                        *path = std::path::absolute(&found).unwrap_or(found).to_string_lossy().into_owned();
-                    }
-                }
-            }
-            if clip.names_file() && paths.asset_problem(&clip.source).is_none() {
-                let source = paths.source_path(&clip.source);
-                clip.source = std::path::absolute(&source).unwrap_or(source).to_string_lossy().into_owned();
-            }
-            for effect in &mut clip.effects {
-                absolute_package(&mut effect.package, paths);
-            }
         }
+    }
+    if clip.names_file() && paths.asset_problem(&clip.source).is_none() {
+        let source = paths.source_path(&clip.source);
+        clip.source = std::path::absolute(&source).unwrap_or(source).to_string_lossy().into_owned();
+    }
+    for effect in &mut clip.effects {
+        absolute_package(&mut effect.package, paths);
+    }
+}
+
+/// The packages of the layer effects and of the transitions of `tracks` and of every track under
+/// them, absolute.
+fn absolute_tracks(tracks: &mut [engine::layer::Track], paths: &ProjectPaths) {
+    for track in tracks {
         for transition in &mut track.transitions {
             absolute_package(&mut transition.package, paths);
         }
+        for layer in &mut track.layers {
+            for effect in &mut layer.effects {
+                absolute_package(&mut effect.package, paths);
+            }
+            for transition in &mut layer.transitions {
+                absolute_package(&mut transition.package, paths);
+            }
+            absolute_tracks(&mut layer.tracks, paths);
+        }
     }
-    stored
 }
 
 fn absolute_package(package: &mut String, paths: &ProjectPaths) {
@@ -79,7 +98,7 @@ struct TemporaryProject(PathBuf);
 
 impl TemporaryProject {
     fn write(project: &Project, paths: &ProjectPaths) -> Result<Self, String> {
-        let text = absolute_project(project, paths).to_json().map_err(|e| format!("the project cannot be written: {e}"))?;
+        let text = absolute_project(project, paths).and_then(|stored| stored.to_json()).map_err(|e| format!("the project cannot be written: {e}"))?;
         let target = std::env::temp_dir().join("gpufx-export.json");
         let path = reserve_temporary(&target).map_err(|e| format!("creating the temporary project failed: {e}"))?;
         let file = Self(path);
@@ -307,7 +326,7 @@ mod tests {
 
     fn project(source: &str, package: &str) -> Project {
         let clip = Clip { origin: Default::default(), source: source.into(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(9000), effects: vec![Effect { package: package.into(), params: Map::new(), keyframes: Default::default(), region: None }], gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false };
-        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { origin: Default::default(), kind: TrackKind::Video, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: true, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), layer_origin: Default::default(), template: None }
+        Project { version: SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![Track { origin: Default::default(), kind: TrackKind::Video, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: true, subtitle: None }], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), layer_origin: Default::default(), template: None }.layered()
     }
 
     fn job(dir: &Path, mode: &str) -> ExportJob {
@@ -386,10 +405,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("fx")).expect("create");
         std::fs::write(dir.join("fx").join("manifest.json"), b"{}").expect("write");
         let paths = ProjectPaths::new(&dir.join("project.json"), Vec::new());
-        let stored = absolute_project(&project("clip.mp4", "fx"), &paths);
+        let stored = absolute_project(&project("clip.mp4", "fx"), &paths).unwrap();
         assert_eq!(stored.tracks[0].clips[0].effects[0].package, dir.join("fx").to_string_lossy());
         assert_eq!(paths.package_path(&stored.tracks[0].clips[0].effects[0].package), Some(dir.join("fx")));
-        let unknown = absolute_project(&project("clip.mp4", "absent"), &paths);
+        let unknown = absolute_project(&project("clip.mp4", "absent"), &paths).unwrap();
         assert_eq!(unknown.tracks[0].clips[0].effects[0].package, "absent");
     }
 
