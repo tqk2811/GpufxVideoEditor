@@ -203,10 +203,23 @@ pub fn audio_segments_in<'a>(
     len: i64,
     source_len: &mut dyn FnMut(ClipKey, &str) -> Option<i64>,
 ) -> Vec<AudioSegment<'a>> {
+    audio_segments_of(project, table, start, len, source_len, None)
+}
+
+/// Like [`audio_segments_in`], keeping only the segments of clip `only` when it is given: the same
+/// segments the whole schedule has for that clip, without working out those of the others.
+pub(crate) fn audio_segments_of<'a>(
+    project: &'a Project,
+    table: &crate::audio_filter::AudioFilters,
+    start: i64,
+    len: i64,
+    source_len: &mut dyn FnMut(ClipKey, &str) -> Option<i64>,
+    only: Option<ClipKey>,
+) -> Vec<AudioSegment<'a>> {
     let end = start.saturating_add(len.max(0));
     let mut segments = Vec::new();
-    for (t, track) in project.tracks.iter().enumerate().filter(|(_, track)| !track.hidden) {
-        for (c, clip) in track.clips.iter().enumerate() {
+    for (t, track) in project.tracks.iter().enumerate().filter(|(t, track)| !track.hidden && only.is_none_or(|key| key.track == *t)) {
+        for (c, clip) in track.clips.iter().enumerate().filter(|(c, _)| only.is_none_or(|key| key.clip == *c)) {
             // A still image or text has nothing to play, and its source is no audio file to open.
             // An empty template slot has no media yet.
             if clip.muted || clip.is_still() || clip.freeze || clip.ramp.is_some() || clip.is_empty_slot() {
