@@ -75,21 +75,21 @@ fn a_censor_region_follows_a_track_of_the_video_under_it() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let (clip_a, _) = clip_paths();
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    let now = revision(&call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": clip_a, "start": 0, "duration": 180_000})));
+    let now = revision(&call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": clip_a, "start": 0, "duration": 180_000})));
     let added = call_ok(&mut session, "censor_add", json!({"expected_revision": now, "start": 0, "duration": 180_000}));
-    let started = call_ok(&mut session, "track_set_sample", json!({"expected_revision": revision(&added), "clip": {"track": 0, "clip": 0}, "source_time": 0, "cx": 0.25, "cy": 0.5, "w": 0.1, "h": 0.1}));
+    let started = call_ok(&mut session, "track_set_sample", json!({"expected_revision": revision(&added), "clip": clip_at(1, 0), "source_time": 0, "cx": 0.25, "cy": 0.5, "w": 0.1, "h": 0.1}));
     let id = started["track_id"].as_u64().expect("an id");
     let more = call_ok(&mut session, "track_set_sample", json!({"expected_revision": revision(&started), "track_id": id, "source_time": 90_000, "cx": 0.75, "cy": 0.5, "w": 0.1, "h": 0.1}));
-    let followed = call_ok(&mut session, "clip_follow_set", json!({"expected_revision": revision(&more), "clip": {"track": 1, "clip": 0}, "track_id": id, "reference": {"track": 0, "clip": 0}}));
+    let followed = call_ok(&mut session, "clip_follow_set", json!({"expected_revision": revision(&more), "clip": clip_at(2, 0), "track_id": id, "reference": clip_at(1, 0)}));
     let project = project_of(&mut session);
     let follow = project.tracks[1].clips[0].follow.expect("follows");
     assert_eq!((follow.link.track_id, follow.ref_track, follow.ref_clip), (id as u32, 0, 0));
     assert!(project.motion_tracks[0].samples.iter().all(|sample| sample.manual), "entered by hand");
-    let cleared = call_ok(&mut session, "clip_follow_clear", json!({"expected_revision": revision(&followed), "clip": {"track": 1, "clip": 0}}));
+    let cleared = call_ok(&mut session, "clip_follow_clear", json!({"expected_revision": revision(&followed), "clip": clip_at(2, 0)}));
     assert!(project_of(&mut session).tracks[1].clips[0].follow.is_none());
 
     // Lock the video itself to the track, then bake and undo, then clear.
-    let video = json!({"track": 0, "clip": 0});
+    let video = clip_at(1, 0);
     assert_eq!(call_err(&mut session, "clip_lock_set", json!({"expected_revision": revision(&cleared), "clip": video, "track_id": id, "zoom": 50.0})).code, "invalid_project");
     let locked = call_ok(&mut session, "clip_lock_set", json!({"expected_revision": revision(&cleared), "clip": video, "track_id": id, "at": 45_000, "lock_rotation": true, "zoom": 1.25}));
     let lock = project_of(&mut session).tracks[0].clips[0].lock.expect("locked");
@@ -111,9 +111,9 @@ fn track_create_takes_four_corners_and_clip_follow_set_pins_in_perspective() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let (clip_a, _) = clip_paths();
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    let now = revision(&call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": clip_a, "start": 0, "duration": 180_000})));
+    let now = revision(&call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": clip_a, "start": 0, "duration": 180_000})));
     let added = call_ok(&mut session, "censor_add", json!({"expected_revision": now, "start": 0, "duration": 180_000}));
-    let video = json!({"track": 0, "clip": 0});
+    let video = clip_at(1, 0);
     assert_eq!(call_err(&mut session, "track_create", json!({"expected_revision": revision(&added), "clip": video, "cx": 0.5})).code, "invalid_params", "neither a whole box nor corners");
     let folded = [[0.2, 0.2], [0.6, 0.6], [0.6, 0.2], [0.2, 0.6]];
     assert_eq!(call_err(&mut session, "track_create", json!({"expected_revision": revision(&added), "clip": video, "quad": folded})).code, "invalid_project");
@@ -124,7 +124,7 @@ fn track_create_takes_four_corners_and_clip_follow_set_pins_in_perspective() {
     let sample = project.motion_tracks[0].samples[0];
     assert_eq!(sample.quad, Some(quad));
     assert!((sample.cx - 0.4).abs() < 1e-9 && (sample.cy - (0.2 + 0.25 + 0.6 + 0.7) / 4.0).abs() < 1e-9, "the box comes from the corners: {sample:?}");
-    let followed = call_ok(&mut session, "clip_follow_set", json!({"expected_revision": revision(&created), "clip": {"track": 1, "clip": 0}, "track_id": id, "reference": video, "perspective": true}));
+    let followed = call_ok(&mut session, "clip_follow_set", json!({"expected_revision": revision(&created), "clip": clip_at(2, 0), "track_id": id, "reference": video, "perspective": true}));
     assert!(project_of(&mut session).tracks[1].clips[0].follow.expect("follows").perspective);
     let more = call_ok(&mut session, "track_set_sample", json!({"expected_revision": revision(&followed), "track_id": id, "source_time": 90_000, "quad": [[0.3, 0.2], [0.7, 0.25], [0.7, 0.6], [0.3, 0.7]]}));
     assert!(revision(&more) > revision(&followed));
@@ -162,8 +162,8 @@ fn track_run_follows_an_object_through_the_file_as_one_undo_step() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let clip = moving_square_clip();
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": clip, "start": 0, "duration": 180_000}));
-    let started = call_ok(&mut session, "track_set_sample", json!({"expected_revision": revision(&added), "clip": {"track": 0, "clip": 0}, "source_time": 0, "cx": 72.0 / 320.0, "cy": 92.0 / 180.0, "w": 0.2, "h": 64.0 / 180.0}));
+    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": clip, "start": 0, "duration": 180_000}));
+    let started = call_ok(&mut session, "track_set_sample", json!({"expected_revision": revision(&added), "clip": clip_at(1, 0), "source_time": 0, "cx": 72.0 / 320.0, "cy": 92.0 / 180.0, "w": 0.2, "h": 64.0 / 180.0}));
     let id = started["track_id"].as_u64().expect("an id");
     let before = revision(&started);
     assert_eq!(call_err(&mut session, "track_run", json!({"expected_revision": before, "track_id": id, "from": 12_345})).code, "invalid_params");
@@ -191,12 +191,12 @@ fn track_create_runs_both_ways_then_smooth_and_bake_reach_the_follower() {
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let clip = moving_square_clip();
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": clip, "start": 0, "duration": 180_000}));
+    let added = call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": clip, "start": 0, "duration": 180_000}));
     // At 1 s (frame 30) the square's middle is at x = 40 + 60 + 32.
-    let created = call_ok(&mut session, "track_create", json!({"expected_revision": revision(&added), "clip": {"track": 0, "clip": 0}, "at": 90_000, "cx": 132.0 / 320.0, "cy": 92.0 / 180.0, "w": 0.2, "h": 64.0 / 180.0}));
+    let created = call_ok(&mut session, "track_create", json!({"expected_revision": revision(&added), "clip": clip_at(1, 0), "at": 90_000, "cx": 132.0 / 320.0, "cy": 92.0 / 180.0, "w": 0.2, "h": 64.0 / 180.0}));
     let id = created["track_id"].as_u64().expect("an id");
     assert_eq!(created["source_time"], 90_000);
-    assert_eq!(call_err(&mut session, "track_create", json!({"expected_revision": revision(&created), "clip": {"track": 0, "clip": 0}, "at": 900_000, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1})).code, "invalid_params");
+    assert_eq!(call_err(&mut session, "track_create", json!({"expected_revision": revision(&created), "clip": clip_at(1, 0), "at": 900_000, "cx": 0.5, "cy": 0.5, "w": 0.1, "h": 0.1})).code, "invalid_params");
     let run = call_ok(&mut session, "track_run", json!({"expected_revision": revision(&created), "track_id": id, "direction": "both", "rotation": false}));
     assert_eq!(run["state"], "done", "{run}");
     assert_eq!(run["count"], 29, "frames 31 to 59");
@@ -209,17 +209,17 @@ fn track_create_runs_both_ways_then_smooth_and_bake_reach_the_follower() {
 
     let now = revision(&call_ok(&mut session, "project_get", json!({})));
     let censor = call_ok(&mut session, "censor_add", json!({"expected_revision": now, "start": 0, "duration": 180_000}));
-    let followed = call_ok(&mut session, "clip_follow_set", json!({"expected_revision": revision(&censor), "clip": {"track": 1, "clip": 0}, "track_id": id, "reference": {"track": 0, "clip": 0}}));
+    let followed = call_ok(&mut session, "clip_follow_set", json!({"expected_revision": revision(&censor), "clip": clip_at(2, 0), "track_id": id, "reference": clip_at(1, 0)}));
     let smoothed = call_ok(&mut session, "track_smooth", json!({"expected_revision": revision(&followed), "track_id": id, "smooth": 0.25}));
     assert_eq!(project_of(&mut session).tracks[1].clips[0].follow.expect("follows").link.smooth, 0.25);
     assert_eq!(call_err(&mut session, "track_smooth", json!({"expected_revision": revision(&smoothed), "track_id": id, "smooth": 9.0})).code, "invalid_project");
-    let baked = call_ok(&mut session, "track_bake_keyframes", json!({"expected_revision": revision(&smoothed), "clip": {"track": 1, "clip": 0}}));
+    let baked = call_ok(&mut session, "track_bake_keyframes", json!({"expected_revision": revision(&smoothed), "clip": clip_at(2, 0)}));
     let project = project_of(&mut session);
     let overlay = &project.tracks[1].clips[0];
     assert!(overlay.follow.is_none());
     let xs = &overlay.motion.keyframes[&engine::ClipProperty::X];
     assert!(xs.len() >= 60 && xs.last().unwrap().value > xs[0].value + 0.2, "the box moves right: {} .. {}", xs[0].value, xs.last().unwrap().value);
-    assert_eq!(call_err(&mut session, "track_bake_keyframes", json!({"expected_revision": revision(&baked), "clip": {"track": 1, "clip": 0}})).code, "not_following");
+    assert_eq!(call_err(&mut session, "track_bake_keyframes", json!({"expected_revision": revision(&baked), "clip": clip_at(2, 0)})).code, "not_following");
     call_ok(&mut session, "undo", json!({"expected_revision": revision(&baked)}));
     assert!(project_of(&mut session).tracks[1].clips[0].follow.is_some(), "the bake is one undo step");
 }
@@ -236,15 +236,15 @@ fn censor_faces_refuses_what_is_not_a_video_and_finds_the_faces_of_one() {
     assert_eq!(call_err(&mut session, "censor_faces_status", json!({})).code, "job_not_found");
     let (clip_a, _) = clip_paths();
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    let now = revision(&call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": clip_a, "start": 0, "duration": 180_000})));
+    let now = revision(&call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": clip_a, "start": 0, "duration": 180_000})));
     let added = call_ok(&mut session, "censor_add", json!({"expected_revision": now, "start": 0, "duration": 180_000}));
     let now = revision(&added);
-    let region = json!({"track": 1, "clip": 0});
+    let region = clip_at(2, 0);
     // Each refusal must name its own reason, so a clip address the tool cannot read does not pass
     // for one.
     let refused = call_err(&mut session, "censor_faces", json!({"expected_revision": now, "clip": region}));
     assert!(refused.code == "invalid_params" && refused.message.contains("is not a video"), "a censor region is not a video: {refused:?}");
-    let video = json!({"track": 0, "clip": 0});
+    let video = clip_at(1, 0);
     let refused = call_err(&mut session, "censor_faces", json!({"expected_revision": now, "clip": video, "mode": "smear"}));
     assert!(refused.code == "invalid_params" && refused.message.contains("smear"), "{refused:?}");
     let refused = call_err(&mut session, "censor_faces", json!({"expected_revision": now, "clip": video, "feather": 3.0}));
@@ -254,8 +254,7 @@ fn censor_faces_refuses_what_is_not_a_video_and_finds_the_faces_of_one() {
         eprintln!("skipping the face detector: yunet-2023mar.zip is not built");
         return;
     }
-    // call_flat: the raw call does not turn the flat {track, clip} into a layer address.
-    let answer = call_flat(&mut session, "censor_faces", json!({"expected_revision": now, "clip": video, "shape": "rect", "mode": "pixelate"}));
+    let answer = call(&mut session, "censor_faces", json!({"expected_revision": now, "clip": video, "shape": "rect", "mode": "pixelate"}));
     match answer {
         // a machine without a GPU
         Ok(failed) if failed["state"] == "failed" => assert!(std::env::var_os("GPUFX_REQUIRE_GPU").is_none() && failed["message"].as_str().unwrap_or("").contains("GPU"), "{failed}"),
@@ -273,9 +272,9 @@ fn effect_region_set_limits_a_blur_and_links_it_to_a_planar_track_in_perspective
     let _lock = gpu_lock();
     let mut session = FileSession::with_roots(vec![packages_root()]);
     let (clip_a, _) = clip_paths();
-    let video = json!({"track": 0, "clip": 0});
+    let video = clip_at(1, 0);
     call_ok(&mut session, "track_add", json!({"expected_revision": 0, "kind": "video"}));
-    let now = revision(&call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": 0, "source": clip_a, "start": 0, "duration": 180_000})));
+    let now = revision(&call_ok(&mut session, "clip_add", json!({"expected_revision": 1, "track": picture_track(0), "source": clip_a, "start": 0, "duration": 180_000})));
     let now = revision(&call_ok(&mut session, "effect_add", json!({"expected_revision": now, "clip": video, "package": "invert"})));
     let now = revision(&call_ok(&mut session, "effect_add", json!({"expected_revision": now, "clip": video, "package": "pixelate"})));
     // An effect that hides nothing takes no region; a bad index is not found.
