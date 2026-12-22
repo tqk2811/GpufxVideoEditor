@@ -29,7 +29,7 @@ Nơi DUY NHẤT ghi luật nghiệp vụ về MCP/agent trên mô hình layer: c
 
 ## Chống rung
 
-- `clip_set_stabilize` bật/đổi/tắt (`remove`) chống rung của clip video, chạy trên clip của layer (`apply_agent_clip`); file chưa có track camera thì tạo track với mẫu đầu cả khung; trả `track_id` và `analysed`; thiếu tham số thì giữ giá trị cũ, có `zoom` thì tắt `auto_zoom` trừ khi gửi kèm; số ngoài khoảng trả `out_of_range`, ảnh tĩnh trả `invalid_params`, vướng follow/lock trả `invalid_project` ([run.rs:1001](../../crates/gpufx-editor/src/agent/run.rs#L1001), [tools.rs:1576](../../crates/gpufx-editor/src/mcp/tools.rs#L1576)). Phân tích bằng `track_run` với `mode: "camera"` trên `track_id` đó, theo dõi bằng `track_status` như tracking. (tạm, chờ user duyệt)
+- `clip_set_stabilize` bật/đổi/tắt (`remove`) chống rung của clip video, chạy trên clip của layer (`apply_agent_clip`); file chưa có track camera thì tạo track với mẫu đầu cả khung; tạo track và gán clip là một bước undo (lỗi thì không để lại track); trả `track_id`, `analysed`, `edges_show`; `remove: true` kèm tham số khác hoặc `zoom` kèm `auto_zoom: true` trả `invalid_params`; thiếu tham số thì giữ giá trị cũ, có `zoom` thì tắt `auto_zoom` trừ khi gửi kèm; số ngoài khoảng trả `out_of_range`, ảnh tĩnh trả `invalid_params`, vướng follow/lock trả `invalid_project` ([run.rs:1001](../../crates/gpufx-editor/src/agent/run.rs#L1001), [tools.rs:1576](../../crates/gpufx-editor/src/mcp/tools.rs#L1576)). Phân tích bằng `track_run` trên `track_id` đó (không nêu mode thì là camera; mode khác trên track camera, hay camera trên track đối tượng, trả `invalid_params`), theo dõi bằng `track_status` như tracking. (tạm, chờ user duyệt)
 
 ## Mã lỗi
 

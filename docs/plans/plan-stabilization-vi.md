@@ -35,3 +35,18 @@ Agent làm khi user ngủ, mọi lựa chọn dưới đây là tạm.
 - Track camera hiện chung danh sách với track đối tượng. Có muốn ẩn khỏi danh sách tracking không (cần thêm trường đánh dấu vào `MotionTrack`)?
 - Chống rung đang loại trừ với follow/lock. Có cần cho chồng lên nhau không?
 - Chưa sửa rolling shutter hay méo phối cảnh (chỉ similarity). Có cần mức homography không?
+
+## Sửa sau review (2026-12-22, tạm, chờ user duyệt)
+
+- Tự zoom nhớ kết quả theo khoá và làm mượt cả đoạn trong một lượt quét; vẫn là O(số mẫu × cửa sổ) khi khoá đổi (vd mỗi tick thanh độ mượt).
+- Thêm `MotionTrack.kind` (`object`/`camera`), trái với quyết định 1 cũ ("không thêm trường").
+- Làm mượt nặng theo `confidence` của mẫu (chỉ chống rung; follow/lock giữ như cũ).
+- Tripod neo theo khung clip hiện đầu tiên (clip đảo chiều: khung nguồn cuối).
+- Ảnh đã bù cắt theo hộp của clip; đường phẳng chưa cắt khi clip có xoay.
+
+## Rủi ro / câu hỏi còn mở thêm
+
+- Tripod trên clip dài: quỹ đạo camera là tích luỹ từng cặp khung nên trôi dần; đề xuất đo lại so với khung neo định kỳ.
+- Xoá track camera gỡ chống rung của mọi clip dùng nó mà không báo.
+- Gaussian bị cắt ở hai đầu file (cửa sổ lệch), đầu/cuối file làm mượt kém hơn.
+- Làm mượt theo tham số (cx, cy, scale, góc) thay vì trong không gian pose; với xoay/zoom lớn có thể lệch nhẹ.
