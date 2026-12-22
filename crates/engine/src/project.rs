@@ -375,9 +375,9 @@ pub struct Clip {
 }
 
 /// The layer and clip index a clip of a flat view ([`crate::layer::LayerProject::flat_view`])
-/// shows, so an edit of the view can be written back onto the layer project without losing what
-/// the view leaves out ([`crate::layer::LayerProject::apply_flat`]). Absent on a clip a flat edit
-/// made; a flat edit that copies a clip (a cut) copies its origin. Compares equal to any other.
+/// shows, so a command on the view finds the layer clip to change ([`crate::layer_edit`]) without
+/// losing what the view leaves out. Absent on a clip a flat edit made; a flat edit that copies a
+/// clip (a cut) copies its origin. Compares equal to any other.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClipOrigin(pub Option<(crate::layer::LayerId, usize)>);
 
@@ -1823,20 +1823,16 @@ impl Project {
     ///
     /// A view read from a file (or made by [`crate::layer::LayerProject::view`]) and not edited
     /// since gives the layer project it came from, whole (groups, skew, layer effects… which the
-    /// view leaves out). An edited view of one gives that layer project with the edit written onto
-    /// it ([`crate::layer::LayerProject::apply_flat`]), so a flat change such as making the sources
-    /// of a saved or a template project relative keeps the layers. An edit `apply_flat` refuses is
-    /// an error, never the lossy fallback (it would drop groups, skew and ids without a word). A
-    /// view with no layer project behind it (made in memory) is turned into one by
-    /// [`crate::layer::LayerProject::from_flat`].
+    /// view leaves out). Every edit goes onto the layers ([`Project::with_layers_changed`] and the
+    /// commands of [`crate::layer_edit`]), so a view edited by hand, or a flat project made in
+    /// memory with no layers behind it, is an error ([`crate::layer_edit::EditError::ViewEdit`]):
+    /// guessing its layers would drop groups, skew and ids without a word.
     pub fn layer_project(&self) -> Result<std::borrow::Cow<'_, crate::layer::LayerProject>, crate::EditError> {
-        if let Some(origin) = &self.layer_origin.0 {
-            if origin.0 == *self {
-                return Ok(std::borrow::Cow::Borrowed(&origin.1));
-            }
-            return origin.1.apply_flat(&origin.0, self).map(std::borrow::Cow::Owned).map_err(Into::into);
+        match &self.layer_origin.0 {
+            Some(origin) if origin.0 == *self => Ok(std::borrow::Cow::Borrowed(&origin.1)),
+            Some(_) => Err(crate::layer_edit::EditError::ViewEdit { problem: "the flat view was edited by hand; edit its layers instead".to_owned() }.into()),
+            None => Err(crate::layer_edit::EditError::ViewEdit { problem: "no layer project is behind this flat project".to_owned() }.into()),
         }
-        crate::layer::LayerProject::from_flat(self).map(std::borrow::Cow::Owned).map_err(|error| crate::layer_edit::EditError::Invalid(vec![error]).into())
     }
 
     /// Test fixture: this flat project (made in memory) as a view of the layer project
@@ -1852,21 +1848,17 @@ impl Project {
         self.layer_origin.0.is_some()
     }
 
-    /// For a view with a layer project behind it ([`Self::layer_project`]): that layer project
-    /// changed by `change`, as its view. `None` for a project with no layers behind it (one made
-    /// in memory), which the caller then changes itself. A refusal of `change`, or a result that
-    /// does not validate ([`crate::layer::validate_layers`]), is the error.
-    pub fn with_layers_changed(&self, change: impl FnOnce(&mut crate::layer::LayerProject) -> Result<(), crate::EditError>) -> Option<Result<Project, crate::EditError>> {
-        self.layer_origin.0.as_ref()?;
-        Some(self.layer_project().and_then(|layers| {
-            let mut layers = layers.into_owned();
-            change(&mut layers)?;
-            let errors = crate::layer::validate_layers(&layers);
-            if !errors.is_empty() {
-                return Err(crate::layer_edit::EditError::Invalid(errors).into());
-            }
-            Ok(layers.view())
-        }))
+    /// The layer project behind this view ([`Self::layer_project`]) changed by `change`, as its
+    /// view. No layers behind it ([`Self::layer_project`] fails), a refusal of `change`, or a
+    /// result that does not validate ([`crate::layer::validate_layers`]) is the error.
+    pub fn with_layers_changed(&self, change: impl FnOnce(&mut crate::layer::LayerProject) -> Result<(), crate::EditError>) -> Result<Project, crate::EditError> {
+        let mut layers = self.layer_project()?.into_owned();
+        change(&mut layers)?;
+        let errors = crate::layer::validate_layers(&layers);
+        if !errors.is_empty() {
+            return Err(crate::layer_edit::EditError::Invalid(errors).into());
+        }
+        Ok(layers.view())
     }
 
     /// Reads the flat model itself from JSON in its own shape (tracks of clips), whatever version

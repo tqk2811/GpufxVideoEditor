@@ -360,6 +360,7 @@
   "addSound": "Add",
   "audioAddHint": "Click a sound to listen. Double-click or press + to add a sound at the playhead, or drag it onto an audio track.",
   "soundPreviewFailed": "The sound cannot be played: {reason}",
+  "compareBeforeFailed": "The picture without effects cannot be shown: {reason}",
   "searchMedia": "Search media",
   "searchAudio": "Search audio",
   "searchEffects": "Search effects",

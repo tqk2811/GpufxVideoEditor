@@ -142,8 +142,7 @@ pub enum EditError {
     AudioFilterParams { key: ClipKey, problem: String },
     /// The result would not pass validation.
     Invalid(Vec<ValidationError>),
-    /// The edit was refused by the layer project behind the flat view (see
-    /// [`crate::layer::LayerProject::apply_flat`] and [`crate::layer_edit`]).
+    /// The edit was refused by the layer project behind the flat view (see [`crate::layer_edit`]).
     Layer(Box<crate::layer_edit::EditError>),
 }
 

@@ -451,14 +451,14 @@ fn changing_the_layers_behind_a_view_refuses_a_change_that_does_not_validate() {
         edit::walk_mut(&mut layers.tracks, id).unwrap().clips[0].clip.source = "b.mp4".into();
         Ok(())
     });
-    assert_eq!(moved.unwrap().unwrap().tracks[0].clips[0].source, "b.mp4");
+    assert_eq!(moved.unwrap().tracks[0].clips[0].source, "b.mp4");
     let broken = view.with_layers_changed(|layers| {
         edit::walk_mut(&mut layers.tracks, id).unwrap().motion.opacity = 7.0;
         Ok(())
     });
-    assert!(broken.unwrap().is_err(), "an opacity of 7 does not validate");
+    assert!(broken.is_err(), "an opacity of 7 does not validate");
     let refused = view.with_layers_changed(|_| Err(engine::EditError::TrackNotFound { track: 3 }));
-    assert_eq!(refused.unwrap().unwrap_err(), engine::EditError::TrackNotFound { track: 3 });
+    assert_eq!(refused.unwrap_err(), engine::EditError::TrackNotFound { track: 3 });
 }
 
 #[test]

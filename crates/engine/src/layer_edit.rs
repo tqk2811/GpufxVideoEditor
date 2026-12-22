@@ -122,8 +122,8 @@ pub enum EditError {
     /// A flat edit of what the project holds beside its tracks (markers, beats, motion tracks) was
     /// refused, see [`change_extras_flat`].
     Extras(FlatEditError),
-    /// An edit of the flat view ([`LayerProject::apply_flat`]) has no faithful place on the layer
-    /// project, so it is refused rather than written with a loss.
+    /// An edit of the flat view has no faithful place on the layer project (or a view edited by
+    /// hand, [`crate::Project::layer_project`]), so it is refused rather than written with a loss.
     ViewEdit { problem: String },
     /// The result has problems (see [`validate_layers`]).
     Invalid(Vec<LayerError>),
@@ -549,7 +549,7 @@ pub fn add_audio_track(project: &LayerProject) -> Result<(LayerProject, usize), 
 }
 
 /// Writes into the `view_hint` of each track the row the flat view showed it on, `rows` being the
-/// origins of the rows of that view in order, as [`LayerProject::apply_flat`] does, so a track
+/// origins of the rows of that view in order, so a track
 /// added after (which goes where its own hint says) leaves the others where they were.
 pub fn pin_view_order(project: &LayerProject, rows: &[Option<crate::project::TrackRef>]) -> LayerProject {
     let mut next = project.clone();
@@ -826,7 +826,7 @@ pub fn add_flat_clip(project: &LayerProject, parent: Option<LayerId>, track: usi
 }
 
 /// A cue of a subtitle layer from `clip` of the flat model: its place, crop, follow, lock and
-/// motion are left out, since the subtitle layer places its cues (as [`LayerProject::apply_flat`]).
+/// motion are left out, since the subtitle layer places its cues.
 fn subtitle_cue(clip: &Clip, start: Time) -> Clip {
     let mut cue = Clip { origin: ClipOrigin::default(), start, ..clip.clone() };
     (cue.placement, cue.crop, cue.follow, cue.lock) = (None, None, None, None);

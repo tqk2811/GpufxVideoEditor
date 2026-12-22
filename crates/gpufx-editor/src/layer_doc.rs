@@ -1,12 +1,11 @@
 //! The project the editor holds: a layer project ([`LayerProject`]) with its undo history, and the
 //! flat view of it ([`LayerProject::view`]) that most screens and commands still read and edit.
 //!
-//! Every edit ends on the layer project: an edit of the view is written back by
-//! [`LayerProject::apply_flat`], which keeps ids, groups and everything the view leaves out; an
-//! edit of the layers ([`DocHistory::apply_layers`]) runs a command of [`engine::layer_edit`]
-//! directly. Saving, rendering and exporting read the layer project through the view's origin
-//! ([`Project::layer_project`]), so nothing goes through the lossy
-//! [`LayerProject::from_flat`]. See `docs/designs/LayerRules-vi.md`, "Khung nhìn phẳng của editor".
+//! Every edit is an edit of the layer project ([`DocHistory::apply_layers`]), a command of
+//! [`engine::layer_edit`]; the view is only read. Saving, rendering and exporting read the layer
+//! project through the view's origin ([`Project::layer_project`]), which refuses a view edited by
+//! hand, so nothing goes through the lossy [`LayerProject::from_flat`]. See
+//! `docs/designs/LayerRules-vi.md`, "Khung nhìn phẳng của editor".
 
 use engine::layer::LayerProject;
 use engine::{EditError, Project, TrackRef};

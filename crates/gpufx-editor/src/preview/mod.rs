@@ -40,17 +40,14 @@ impl CompareMode {
 
 /// `project` with the effects of every clip left out, the "before" of [`CompareMode`]. The
 /// animations, transitions, text styles and the rest stay: they are not effects the user added.
-pub fn without_clip_effects(project: &engine::Project) -> engine::Project {
-    let strip = |layers: &mut engine::layer::LayerProject| {
+/// The effects of layers and groups stay too (an open question, see `docs/Backlog-vi.md`).
+/// Changed on the layer project behind `project`; a project the layers cannot be had from is the
+/// error, for the caller to show.
+pub fn without_clip_effects(project: &engine::Project) -> Result<engine::Project, engine::EditError> {
+    project.with_layers_changed(|layers| {
         layers.for_each_clip_mut(|clip| clip.effects.clear());
         Ok(())
-    };
-    match project.with_layers_changed(strip) {
-        Some(Ok(bare)) => bare,
-        // Clearing effects cannot make the layers invalid; a project with no layers behind it
-        // (made in memory) is shown as it is.
-        _ => project.clone(),
-    }
+    })
 }
 
 /// The revision a preview request of `mode` goes out with: distinct for each mode of one project
@@ -71,10 +68,14 @@ mod tests {
         let mut project = crate::editor::default_project();
         project.tracks.push(engine::Track { origin: Default::default(), kind: engine::TrackKind::Video, clips: vec![clip], transitions: Vec::new(), locked: false, hidden: false, subtitle: None });
         let project = project.layered();
-        let bare = without_clip_effects(&project);
+        let bare = without_clip_effects(&project).unwrap();
         assert!(bare.tracks[0].clips[0].effects.is_empty());
         assert_eq!(bare.tracks[0].clips[0].motion.rotation, 10.0);
         assert_eq!(project.tracks[0].clips[0].effects.len(), 1, "the project itself is untouched");
+        // A view edited by hand has no layers to strip: the error is told, not hidden.
+        let mut edited = project.clone();
+        edited.tracks[0].clips[0].gain_db = -3.0;
+        assert!(without_clip_effects(&edited).is_err());
     }
 
     #[test]

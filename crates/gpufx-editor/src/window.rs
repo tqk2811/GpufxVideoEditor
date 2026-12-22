@@ -1049,12 +1049,20 @@ impl Session {
         if let (true, Some((_, project, _))) = (stale, &template) {
             self.snapshot = Some((revision, project.clone(), None));
         } else if stale {
-            let project = self.state.project();
-            // Preview only: the export takes the project from the state, never from here.
+            let project = self.state.project().clone();
+            // Preview only: the export takes the project from the state, never from here. A
+            // "before" that cannot be made is reported, and the project is shown as it is.
+            let bare = |state: &mut crate::editor::EditorState| match crate::preview::without_clip_effects(&project) {
+                Ok(bare) => Some(bare),
+                Err(error) => {
+                    state.report_error(Message::CompareBeforeFailed(error.to_string()));
+                    None
+                }
+            };
             let (shown, original) = match compare {
                 crate::preview::CompareMode::Off => (project.clone(), None),
-                crate::preview::CompareMode::Bypass => (crate::preview::without_clip_effects(project), None),
-                crate::preview::CompareMode::Split => (project.clone(), Some(Arc::new(crate::preview::without_clip_effects(project)))),
+                crate::preview::CompareMode::Bypass => (bare(&mut self.state).unwrap_or_else(|| project.clone()), None),
+                crate::preview::CompareMode::Split => (project.clone(), bare(&mut self.state).map(Arc::new)),
             };
             self.snapshot = Some((revision, Arc::new(shown), original));
         }

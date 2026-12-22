@@ -932,7 +932,7 @@ mod tests {
             });
             Ok(())
         });
-        state.replace_project(project.expect("layers behind").unwrap(), None);
+        state.replace_project(project.unwrap(), None);
         state.select(Some(key));
         assert_eq!(state.track_pick(), None, "another project");
         // A clip of another file landing on the key does not take the drawing.
@@ -970,7 +970,7 @@ mod tests {
             });
             Ok(())
         });
-        state.replace_project(project.expect("layers behind").unwrap(), None);
+        state.replace_project(project.unwrap(), None);
         state.select(Some(ClipKey { track: 0, clip: 0 }));
         state.set_effect_region(0, Some(EffectRegion { shape: engine::RegionShape::Ellipse, cx: 0.25, cy: 0.5, w: 0.2, h: 0.2, angle: 0.0, feather: 0.2, link: None, perspective: false, corners: None }));
         state.link_effect_region(0, Some(1));

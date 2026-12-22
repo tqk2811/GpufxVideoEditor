@@ -359,6 +359,7 @@
   "addSound": "Thêm",
   "audioAddHint": "Bấm vào bài để nghe thử. Bấm đúp hoặc nút + để thêm âm thanh vào vị trí đầu phát, hoặc kéo vào một track âm thanh.",
   "soundPreviewFailed": "Không phát được âm thanh: {reason}",
+  "compareBeforeFailed": "Không hiện được hình khi chưa có effect: {reason}",
   "searchMedia": "Tìm trong phương tiện",
   "searchAudio": "Tìm trong âm thanh",
   "searchEffects": "Tìm hiệu ứng",

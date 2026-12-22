@@ -139,7 +139,7 @@ pub fn label_key(index: u32) -> String {
 /// ([`Project::layer_project`]). The template's own id is dropped: the project made from it gets
 /// the id of the new template when it is opened.
 pub fn template_project(project: &Project, choices: &[SlotChoice]) -> Result<Project, String> {
-    let made = if project.has_layers_behind() { slots_on_layers(project, choices)? } else { slots_on_flat(project, choices)? };
+    let made = slots_on_layers(project, choices)?;
     let bytes = made.to_json().map_err(|e| format!("the template cannot be written: {e}"))?.into_bytes();
     crate::template_install::check_project(&bytes).map_err(|problem| format!("{problem:?}"))?;
     Ok(made)
@@ -185,31 +185,6 @@ fn slots_on_layers(project: &Project, choices: &[SlotChoice]) -> Result<Project,
         }
     }
     Ok(layers.view())
-}
-
-/// The slots of [`template_project`] on a project made in memory, with no layers behind it (as the
-/// flat model has them; goes with `LayerProject::from_flat`).
-fn slots_on_flat(project: &Project, choices: &[SlotChoice]) -> Result<Project, String> {
-    let mut made = project.clone();
-    made.template = None;
-    for choice in choices {
-        let clip = made.tracks.get_mut(choice.key.track).and_then(|track| track.clips.get_mut(choice.key.clip)).ok_or_else(|| format!("no clip {:?}", choice.key))?;
-        if !choice.marked {
-            clip.slot = None;
-            continue;
-        }
-        if !(1..=engine::MAX_SLOT_INDEX).contains(&choice.index) {
-            return Err(format!("slot number {} is not from 1 to {}", choice.index, engine::MAX_SLOT_INDEX));
-        }
-        let label = choice.label.trim();
-        let slot = ClipSlot { index: choice.index, kind: choice.kind, label_key: (!label.is_empty()).then(|| label_key(choice.index)) };
-        if matches!(choice.kind, SlotKind::Video | SlotKind::Image | SlotKind::Media) {
-            clip.source.clear();
-            clip.source_in = Time::ZERO;
-        }
-        clip.slot = Some(slot);
-    }
-    Ok(made)
 }
 
 /// The end of the last clip of `project`.
@@ -293,7 +268,7 @@ pub fn build_folder(project: &Project, paths: &ProjectPaths, info: &TemplateInfo
     fs::remove_dir_all(&bundle).map_err(|e| io(&bundle.display().to_string(), e))?;
     let mut stored = project.clone();
     crate::project_bundle::relocate(&mut stored, &relocated).map_err(|e| format!("the files of the project cannot be pointed into the template: {e}"))?;
-    let stored = crate::project_file::with_relative_sources(&stored, &folder.join(PROJECT_FILE));
+    let stored = crate::project_file::with_relative_sources(&stored, &folder.join(PROJECT_FILE)).map_err(|e| format!("the project cannot be written: {e}"))?;
     let text = stored.to_json().map_err(|e| format!("the project cannot be written: {e}"))?;
     fs::write(folder.join(PROJECT_FILE), text).map_err(|e| io(PROJECT_FILE, e))?;
     if let Some(preview) = preview {
@@ -764,7 +739,7 @@ mod tests {
             layers.audio_tracks.clear();
             layers.output.audio = None;
             Ok(())
-        }).expect("layers behind").unwrap();
+        }).unwrap();
         let preview = render_preview(&made, Arc::new(ProjectPaths::new(&dir.join("t.json"), crate::project_file::package_roots()))).unwrap();
         assert!(preview.webp.starts_with(b"RIFF"), "a WebP");
         assert!(preview.cpu.is_none(), "a graphics card drew it");
@@ -781,7 +756,7 @@ mod tests {
             layers.audio_tracks.clear();
             layers.output.audio = None;
             Ok(())
-        }).expect("layers behind").unwrap();
+        }).unwrap();
         let gpu = d3d12_backend::Gpu::create_software().expect("WARP comes with Windows");
         assert!(gpu.is_software());
         let bytes = render_preview_on(Arc::new(gpu), &made, Arc::new(ProjectPaths::new(&dir.join("t.json"), crate::project_file::package_roots()))).unwrap();
@@ -798,7 +773,7 @@ mod tests {
             layers.output.width = 90;
             layers.output.height = 160;
             Ok(())
-        }).expect("layers behind").unwrap();
+        }).unwrap();
         let mut rgba = vec![0; 90 * 160 * 4];
         draw_placeholders(&mut rgba, 90, 160, &made, Time::ZERO);
         let white = rgba.chunks(4).filter(|pixel| pixel[..3] == [255, 255, 255]).count();

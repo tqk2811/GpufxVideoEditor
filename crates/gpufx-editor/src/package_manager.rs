@@ -372,9 +372,27 @@ pub fn uses_of(project: &Project, paths: &ProjectPaths, key: &str) -> Vec<UseSit
     pack_uses(project, paths).into_iter().filter(|(used, _)| used == key).map(|(_, site)| site).collect()
 }
 
-/// The keys of the packs `project` uses, each once.
+/// The keys of the packs `project` uses, each once: those of its clips ([`pack_uses`]) and the
+/// effects and transitions its flat view leaves out, of the layers and groups behind it and
+/// between them.
 fn used_keys(project: &Project, paths: &ProjectPaths) -> BTreeSet<String> {
-    pack_uses(project, paths).into_iter().map(|(key, _)| key).collect()
+    fn walk(tracks: &[engine::layer::Track], paths: &ProjectPaths, keys: &mut BTreeSet<String>) {
+        for track in tracks {
+            keys.extend(track.transitions.iter().filter_map(|transition| shader_key(paths, &transition.package)));
+            for layer in &track.layers {
+                keys.extend(layer.effects.iter().filter_map(|effect| shader_key(paths, &effect.package)));
+                keys.extend(layer.transitions.iter().filter_map(|transition| shader_key(paths, &transition.package)));
+                walk(&layer.tracks, paths, keys);
+            }
+        }
+    }
+    let mut keys: BTreeSet<String> = pack_uses(project, paths).into_iter().map(|(key, _)| key).collect();
+    if let Ok(layers) = project.layer_project() {
+        let mut more = BTreeSet::new();
+        walk(&layers.tracks, paths, &mut more);
+        keys.extend(more.into_iter().filter(|key| safe_key(key)));
+    }
+    keys
 }
 
 /// The installed pack of `key`, in the first root holding it, turned off or not.

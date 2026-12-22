@@ -80,15 +80,21 @@ fn motion_paths(tracks: &mut [engine::MotionTrack], visit: &mut impl FnMut(&mut 
     }
 }
 
-/// The file paths of `project` (see [`for_each_path`]), each once.
+/// The file paths of `project` (see [`for_each_path`]), each once: read from the layer project
+/// behind it ([`for_each_layer_path`]), which holds every clip at any depth.
 pub fn referenced_files(project: &Project) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
-    let mut copy = project.clone();
-    for_each_path(&mut copy, |path| {
+    let note = |path: &mut String| {
         if !path.is_empty() && !found.iter().any(|known| same_source(known, path)) {
             found.push(path.clone());
         }
-    });
+    };
+    match project.layer_project() {
+        Ok(layers) => for_each_layer_path(&mut layers.into_owned(), note),
+        // Only read, never written back: the view shows every clip and motion track of its
+        // layers, so it names the same files. Saving such a project reports why it cannot be.
+        Err(_) => for_each_path(&mut project.clone(), note),
+    }
     found
 }
 
@@ -342,35 +348,19 @@ pub fn relocate_layers(project: &mut LayerProject, relocated: &BTreeMap<String, 
     });
 }
 
-/// [`relocate_layers`] on a view: on the layer project behind it when it has one
-/// ([`Project::with_layers_changed`]), else (a project made in memory) on the flat project itself.
-/// A view whose layers cannot be had, or do not validate once moved, is the error and is left as
-/// it was, rather than moved on its flat view alone (which would leave the layers behind).
+/// [`relocate_layers`] on a view, on the layer project behind it
+/// ([`Project::with_layers_changed`]). A view whose layers cannot be had, or do not validate once
+/// moved, is the error and is left as it was, rather than moved on its flat view alone (which
+/// would leave the layers behind).
 pub fn relocate(project: &mut Project, relocated: &BTreeMap<String, String>) -> Result<(), engine::EditError> {
     if relocated.is_empty() {
         return Ok(());
     }
-    match project.with_layers_changed(|layers| {
+    *project = project.with_layers_changed(|layers| {
         relocate_layers(layers, relocated);
         Ok(())
-    }) {
-        Some(view) => *project = view?,
-        None => relocate_flat(project, relocated),
-    }
+    })?;
     Ok(())
-}
-
-/// [`relocate`] on the flat project itself, leaving the layers behind it: for a view shown during a
-/// live edit, whose layers are rewritten in the undo history.
-pub fn relocate_flat(project: &mut Project, relocated: &BTreeMap<String, String>) {
-    if relocated.is_empty() {
-        return;
-    }
-    for_each_path(project, |path| {
-        if let Some((_, to)) = relocated.iter().find(|(from, _)| same_source(from, path)) {
-            *path = to.clone();
-        }
-    });
 }
 
 #[cfg(test)]
@@ -390,7 +380,9 @@ mod tests {
         Clip { origin: Default::default(), source: source.to_owned(), start: Time::ZERO, source_in: Time::ZERO, duration: Time::from_ticks(900), effects: Vec::new(), gain_db: 0.0, muted: false, fade_in: Time::ZERO, fade_out: Time::ZERO, speed: 1.0, placement: None, motion: Default::default(), text: None, animation: Default::default(), denoise: Default::default(), voice: Default::default(), audio_filter: None, audio_filter_params: Default::default(), reverse: false, matte: Default::default(), follow: None, lock: None, censor: None, slot: None, crop: None, ramp: None, freeze: false }
     }
 
+    /// One video track holding `clips` one after another.
     fn project(clips: Vec<Clip>) -> Project {
+        let clips: Vec<Clip> = clips.into_iter().enumerate().map(|(i, clip)| Clip { start: Time::from_ticks(i as i64 * 900), ..clip }).collect();
         let track = Track { origin: Default::default(), kind: TrackKind::Video, clips, transitions: Vec::new(), locked: false, hidden: false, subtitle: None };
         Project { version: engine::SUPPORTED_VERSION, output: Output { width: 16, height: 16, frame_rate: engine::FrameRate::whole(30), audio: None }, tracks: vec![track], markers: Vec::new(), beats: Default::default(), motion_tracks: Vec::new(), layer_origin: Default::default(), template: None }
     }
@@ -436,6 +428,7 @@ mod tests {
         text.text = Some(content);
         let mut project = project(vec![clip(&a), clip(&a), clip(&b), text, clip("asset:sticker/mine/a.png"), clip(&dir.join("in/gone.mp4").to_string_lossy())]);
         project.motion_tracks.push(MotionTrack { id: 1, media_path: a.clone(), aspect: 1.0, samples: Vec::new() });
+        let mut project = project.layered();
         let file = dir.join("work/film.json");
         let report = bundle_media(&project, &file);
         let media = dir.join("work/film.bundle/media");
@@ -543,7 +536,7 @@ mod tests {
         let dir = scratch("outside");
         let a = write(&dir.join("in/a.mp4"), b"first");
         let file = dir.join("work/film.json");
-        let mut project = project(vec![clip(&a)]);
+        let mut project = project(vec![clip(&a)]).layered();
         let report = bundle_media(&project, &file);
         relocate(&mut project, &report.relocated).unwrap();
         assert!(files_outside_bundle(&project, &file).is_empty(), "everything is in the bundle");

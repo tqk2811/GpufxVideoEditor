@@ -55,14 +55,13 @@ pub fn load_template(folder: &Path) -> Result<LoadedTemplate, String> {
     let read = |name: &str| std::fs::read(folder.join(name)).map_err(|e| format!("{}: {e}", folder.join(name).display()));
     let manifest = parse_template_manifest(&read(MANIFEST)?)?;
     let project = check_project(&read(PROJECT_FILE)?).map_err(|e| format!("{e:?}"))?;
-    let project = crate::project_file::with_absolute_sources(project, &folder.join(PROJECT_FILE));
+    let project = crate::project_file::with_absolute_sources(project, &folder.join(PROJECT_FILE)).map_err(|e| format!("the layers of the template: {e}"))?;
     let id = manifest.id.clone();
     let project = project
         .with_layers_changed(|layers| {
             layers.template = Some(id);
             Ok(())
         })
-        .ok_or_else(|| "the template has no layers".to_owned())?
         .map_err(|e| format!("the layers of the template: {e}"))?;
     Ok(LoadedTemplate { folder: folder.to_path_buf(), manifest, project, translations: PackTranslations::read_folder(folder) })
 }
@@ -416,7 +415,7 @@ mod tests {
 
     fn template() -> Project {
         let project = Project::from_flat_json(PROJECT).unwrap().layered();
-        crate::project_file::with_absolute_sources(project, Path::new("C:/tpl/project.json"))
+        crate::project_file::with_absolute_sources(project, Path::new("C:/tpl/project.json")).unwrap()
     }
 
     fn video(path: &str, aspect: f64) -> MediaChoice {

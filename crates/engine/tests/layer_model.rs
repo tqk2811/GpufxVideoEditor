@@ -288,8 +288,16 @@ fn a_follow_of_a_missing_clip_is_an_error_in_from_flat() {
     let mut flat = engine::Project::from_flat_json(r#"{"version":1,"output":{"width":1920,"height":1080,"frame_rate":{"num":30,"den":1}},"tracks":[{"kind":"sticker","clips":[]}]}"#).expect("a project");
     let mut sticker = common::clip("s.png", 0, 0, 90_000);
     sticker.follow = Some(engine::tracking::Follow { link: engine::tracking::TrackLink { track_id: 7, anchor_source_time: engine::Time::ZERO, follow_scale: false, follow_rotation: false, smooth: 0.0 }, ref_track: 5, ref_clip: 0, offset: [0.0, 0.0], perspective: false, follow_distance_scale: false });
-    flat.tracks[0].clips.push(sticker);
+    flat.tracks[0].clips.push(sticker.clone());
     assert!(engine::layer::LayerProject::from_flat(&flat).is_err());
+    // On the layers: a follow of a layer that is not there is refused, so the project never
+    // holds a follow it cannot draw.
+    flat.tracks[0].clips[0].follow = None;
+    let layers = flat.layered().layer_project().unwrap().into_owned();
+    let id = layers.tracks[0].layers[0].id;
+    let link = sticker.follow.as_ref().unwrap().link.clone();
+    let follow = engine::layer::LayerFollow { link, ref_layer: engine::layer::LayerId(999), ref_clip: 0, offset: [0.0, 0.0], follow_distance_scale: false, perspective: false };
+    assert!(engine::layer_edit::set_layer_follow(&layers, id, Some(follow)).is_err(), "and the layers refuse a follow of a layer that is not there");
 }
 
 #[test]

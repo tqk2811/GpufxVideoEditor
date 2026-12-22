@@ -114,7 +114,7 @@ mod tests {
         let hidden = project.with_layers_changed(|layers| {
             layers.tracks[0].hidden = true;
             Ok(())
-        }).expect("layers behind").unwrap();
+        }).unwrap();
         assert!(placeholders(&hidden, Time::from_ticks(1000)).is_empty());
     }
 

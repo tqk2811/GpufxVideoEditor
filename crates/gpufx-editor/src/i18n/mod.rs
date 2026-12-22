@@ -697,6 +697,8 @@ pub enum Message {
     /// The hint under the search of the Audio tab's packs.
     AudioAddHint,
     SoundPreviewFailed(String),
+    /// The "before" of the effect comparison cannot be made.
+    CompareBeforeFailed(String),
     SearchMedia,
     SearchAudio,
     SearchEffects,
@@ -1527,6 +1529,7 @@ impl Message {
         Message::AddSound => Text::key("addSound"),
         Message::AudioAddHint => Text::key("audioAddHint"),
         Message::SoundPreviewFailed(reason) => Text::key("soundPreviewFailed").arg("reason", reason),
+        Message::CompareBeforeFailed(reason) => Text::key("compareBeforeFailed").arg("reason", reason),
         Message::SearchMedia => Text::key("searchMedia"),
         Message::SearchAudio => Text::key("searchAudio"),
         Message::SearchEffects => Text::key("searchEffects"),
@@ -2607,6 +2610,7 @@ mod tests {
         Message::AddSound,
         Message::AudioAddHint,
         Message::SoundPreviewFailed(s()),
+        Message::CompareBeforeFailed(s()),
         Message::SearchMedia,
         Message::SearchAudio,
         Message::SearchEffects,

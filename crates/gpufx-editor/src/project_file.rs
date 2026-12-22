@@ -113,35 +113,29 @@ pub(crate) fn texture_files(clip: &mut engine::Clip) -> Vec<&mut String> {
 }
 
 /// `project` as stored in `file`: sources under its folder become relative. An `asset:` source is
-/// no path, and is kept as it is both ways, so a project holds no absolute path to a pack.
-pub fn with_relative_sources(project: &Project, file: &Path) -> Project {
+/// no path, and is kept as it is both ways, so a project holds no absolute path to a pack. A
+/// project whose layers cannot be had ([`Project::layer_project`]) is the error.
+pub fn with_relative_sources(project: &Project, file: &Path) -> Result<Project, engine::EditError> {
     let folder = file.parent().unwrap_or_else(|| Path::new("."));
     with_paths_mapped(project, |clip| relative_clip(clip, folder), |motion| relative_motion(motion, folder))
 }
 
-/// `project`, read from `file`, with every source absolute.
-pub fn with_absolute_sources(project: Project, file: &Path) -> Project {
+/// `project`, read from `file`, with every source absolute. A project whose layers cannot be had
+/// ([`Project::layer_project`]) is the error.
+pub fn with_absolute_sources(project: Project, file: &Path) -> Result<Project, engine::EditError> {
     let folder = file.parent().unwrap_or_else(|| Path::new("."));
     with_paths_mapped(&project, |clip| absolute_clip(clip, folder), |motion| absolute_motion(motion, folder))
 }
 
-/// `project` with `on_clip` run on every clip and `on_motion` on every motion track: on the layer
-/// project behind it when it has one, so nothing the flat view leaves out is lost
-/// ([`Project::with_layers_changed`]), else on the flat project itself. A view whose layers cannot
-/// be had is changed as a flat project; saving it reports why.
-fn with_paths_mapped(project: &Project, mut on_clip: impl FnMut(&mut engine::Clip), mut on_motion: impl FnMut(&mut engine::MotionTrack)) -> Project {
-    let on_layers = |layers: &mut engine::layer::LayerProject| {
+/// `project` with `on_clip` run on every clip and `on_motion` on every motion track, on the layer
+/// project behind it, so nothing the flat view leaves out is lost
+/// ([`Project::with_layers_changed`]).
+fn with_paths_mapped(project: &Project, mut on_clip: impl FnMut(&mut engine::Clip), mut on_motion: impl FnMut(&mut engine::MotionTrack)) -> Result<Project, engine::EditError> {
+    project.with_layers_changed(|layers| {
         layers.for_each_clip_mut(&mut on_clip);
         layers.motion_tracks.iter_mut().for_each(&mut on_motion);
         Ok(())
-    };
-    if let Some(Ok(view)) = project.with_layers_changed(on_layers) {
-        return view;
-    }
-    let mut flat = project.clone();
-    flat.all_clips_mut().for_each(&mut on_clip);
-    flat.motion_tracks.iter_mut().for_each(&mut on_motion);
-    flat
+    })
 }
 
 fn relative_clip(clip: &mut engine::Clip, folder: &Path) {
@@ -202,7 +196,7 @@ fn absolute_motion(motion: &mut engine::MotionTrack, folder: &Path) {
 /// Writes `project` to `file` through a temporary file, so a failure leaves any earlier save intact.
 /// The previous save, if any, is first copied to `<file>.bak`; a failed copy does not stop the save.
 pub fn save_project_file(project: &Project, file: &Path) -> Result<(), String> {
-    let text = with_relative_sources(project, file).to_json().map_err(|e| format!("the project cannot be written: {e}"))?;
+    let text = with_relative_sources(project, file).and_then(|stored| stored.to_json()).map_err(|e| format!("the project cannot be written: {e}"))?;
     if file.is_file() {
         if let Err(error) = std::fs::copy(file, backup_path(file)) {
             eprintln!("keeping the previous save of {} as .bak failed: {error}", file.display());
@@ -238,28 +232,39 @@ pub fn write_file_atomically(file: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Reduces the frame rate of the file (60/2 becomes 30/1, so it equals the menu's rates) and brings
 /// a rate written by hand outside 1 to 60 fps to the nearer end, so it still opens. The app never
 /// wrote one. Times are in ticks, so no clip moves; the file itself changes only if the user saves.
-fn limit_frame_rate(project: &mut Project, file: &Path) {
-    let output = &mut project.output;
-    if !output.frame_rate.is_valid() {
-        return;
+/// Changed on the layer project behind `project` ([`Project::with_layers_changed`]).
+fn limit_frame_rate(project: Project, file: &Path) -> Result<Project, engine::EditError> {
+    let rate = limited_frame_rate(project.output.frame_rate, file);
+    if rate == project.output.frame_rate {
+        return Ok(project);
     }
-    output.frame_rate = FrameRate::new(output.frame_rate.num, output.frame_rate.den);
-    let limit = if output.frame_rate.is_faster_than(FrameRate::MAX) {
+    project.with_layers_changed(|layers| {
+        layers.output.frame_rate = rate;
+        Ok(())
+    })
+}
+
+/// The rate [`limit_frame_rate`] gives `rate`, read from `file`.
+fn limited_frame_rate(rate: FrameRate, file: &Path) -> FrameRate {
+    if !rate.is_valid() {
+        return rate;
+    }
+    let rate = FrameRate::new(rate.num, rate.den);
+    let limit = if rate.is_faster_than(FrameRate::MAX) {
         FrameRate::MAX
-    } else if FrameRate::MIN.is_faster_than(output.frame_rate) {
+    } else if FrameRate::MIN.is_faster_than(rate) {
         FrameRate::MIN
     } else {
-        return;
+        return rate;
     };
-    eprintln!("{}: frame_rate {} is outside {} to {} fps, using {limit}", file.display(), output.frame_rate, FrameRate::MIN, FrameRate::MAX);
-    output.frame_rate = limit;
+    eprintln!("{}: frame_rate {} is outside {} to {} fps, using {limit}", file.display(), rate, FrameRate::MIN, FrameRate::MAX);
+    limit
 }
 
 /// Parses `text` as the project stored in `file` and validates it, reporting at most a few problems.
 pub fn parse_project(text: &str, file: &Path, resolver: &dyn Resolver) -> Result<Project, String> {
     let project = Project::from_json(text).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut project = with_absolute_sources(project, file);
-    limit_frame_rate(&mut project, file);
+    let project = with_absolute_sources(project, file).and_then(|project| limit_frame_rate(project, file)).map_err(|e| format!("{}: {e}", file.display()))?;
     let errors = validate(&project, resolver);
     // A project that needs sounds of packs which are not installed says which ones, all at once,
     // so they can be installed in one go rather than found one per attempt.
@@ -317,7 +322,7 @@ mod tests {
     #[test]
     fn saved_sources_are_relative_inside_the_folder_and_absolute_outside() {
         let file = Path::new(r"D:\Work\p.json");
-        let stored = with_relative_sources(&project(vec![r"D:\Work\clips\a.mp4".to_owned(), r"E:\media\b.mp4".to_owned()]), file);
+        let stored = with_relative_sources(&project(vec![r"D:\Work\clips\a.mp4".to_owned(), r"E:\media\b.mp4".to_owned()]), file).unwrap();
         assert_eq!(stored.tracks[0].clips[0].source, "clips/a.mp4");
         assert_eq!(stored.tracks[0].clips[1].source, r"E:\media\b.mp4");
     }
@@ -325,7 +330,7 @@ mod tests {
     #[test]
     fn an_opened_project_holds_absolute_sources() {
         let file = Path::new(r"D:\Work\p.json");
-        let opened = with_absolute_sources(project(vec!["clips/a.mp4".to_owned(), r"E:\media\b.mp4".to_owned()]), file);
+        let opened = with_absolute_sources(project(vec!["clips/a.mp4".to_owned(), r"E:\media\b.mp4".to_owned()]), file).unwrap();
         assert_eq!(opened.tracks[0].clips[0].source, r"D:\Work\clips\a.mp4");
         assert_eq!(opened.tracks[0].clips[1].source, r"E:\media\b.mp4");
     }
@@ -344,10 +349,10 @@ mod tests {
         };
         let font = |project: &Project, clip: usize| project.tracks[0].clips[clip].text.as_ref().unwrap().font.clone();
         let file_font = |path: &str| engine::FontRef::File { path: path.to_owned() };
-        let stored = with_relative_sources(&with_font([r"D:\Work\fonts\a.ttf", r"E:\fonts\b.ttf"]), file);
+        let stored = with_relative_sources(&with_font([r"D:\Work\fonts\a.ttf", r"E:\fonts\b.ttf"]), file).unwrap();
         assert_eq!(font(&stored, 0), file_font("fonts/a.ttf"));
         assert_eq!(font(&stored, 1), file_font(r"E:\fonts\b.ttf"));
-        let opened = with_absolute_sources(with_font(["fonts/a.ttf", r"E:\fonts\b.ttf"]), file);
+        let opened = with_absolute_sources(with_font(["fonts/a.ttf", r"E:\fonts\b.ttf"]), file).unwrap();
         assert_eq!(font(&opened, 0), file_font(r"D:\Work\fonts\a.ttf"));
         assert_eq!(font(&opened, 1), file_font(r"E:\fonts\b.ttf"));
     }
@@ -366,9 +371,9 @@ mod tests {
             project.layered()
         };
         let images = |project: &Project| gpufx_text::text_images(project.tracks[0].clips[0].text.as_ref().unwrap()).into_iter().cloned().collect::<Vec<_>>();
-        let stored = with_relative_sources(&with_textures(r"D:\Work\pictures\a.png", r"E:\pictures\b.png"), file);
+        let stored = with_relative_sources(&with_textures(r"D:\Work\pictures\a.png", r"E:\pictures\b.png"), file).unwrap();
         assert_eq!(images(&stored), vec![image("pictures/a.png"), image(r"E:\pictures\b.png")]);
-        let opened = with_absolute_sources(with_textures("pictures/a.png", r"\\server\share\c.png"), file);
+        let opened = with_absolute_sources(with_textures("pictures/a.png", r"\\server\share\c.png"), file).unwrap();
         assert_eq!(images(&opened), vec![image(r"D:\Work\pictures\a.png"), image(r"\\server\share\c.png")]);
     }
 
@@ -376,9 +381,9 @@ mod tests {
     fn an_asset_source_stays_as_it_is_when_saved_and_opened() {
         let file = Path::new(r"D:\Work\p.json");
         let asset = "asset:sfx/avs-sfx-impact/audio/boom.flac".to_owned();
-        let stored = with_relative_sources(&project(vec![asset.clone()]), file);
+        let stored = with_relative_sources(&project(vec![asset.clone()]), file).unwrap();
         assert_eq!(stored.tracks[0].clips[0].source, asset);
-        let opened = with_absolute_sources(project(vec![asset.clone()]), file);
+        let opened = with_absolute_sources(project(vec![asset.clone()]), file).unwrap();
         assert_eq!(opened.tracks[0].clips[0].source, asset);
     }
 
@@ -509,7 +514,10 @@ mod tests {
     #[test]
     fn an_unreduced_rate_opens_reduced_so_it_equals_the_presets() {
         let file = Path::new(r"D:\p.json");
-        assert_eq!(parse_project(&project_at(60, 2), file, &AcceptAll).unwrap().output.frame_rate, FrameRate::whole(30));
+        let opened = parse_project(&project_at(60, 2), file, &AcceptAll).unwrap();
+        assert_eq!(opened.output.frame_rate, FrameRate::whole(30));
+        // Reduced on the layers too, so the project still saves and opens in the editor.
+        assert_eq!(opened.layer_project().expect("the layers behind it").output.frame_rate, FrameRate::whole(30));
         assert_eq!(parse_project(&project_at(48000, 2002), file, &AcceptAll).unwrap().output.frame_rate, FrameRate::NTSC_FILM);
     }
 
