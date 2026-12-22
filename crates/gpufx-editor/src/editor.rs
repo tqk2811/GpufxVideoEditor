@@ -560,6 +560,10 @@ pub struct UiState {
     pub packages: crate::ui::package_manager::PackageManagerUi,
     /// The template picker and the dialog that fills a template.
     pub template_apply: crate::ui::template_apply::TemplateApplyUi,
+    /// Whether the stabilized clip the inspector shows still has edges showing, with the revision
+    /// of the project and the clip it was worked out for (the answer hashes the samples read, so it
+    /// is not asked every frame).
+    pub stabilize_edges: Option<(u64, engine::ClipKey, bool)>,
     /// The Save as template dialog.
     pub template_save: crate::ui::template_save::TemplateSaveUi,
     /// The MCP server window, and how the server stands.

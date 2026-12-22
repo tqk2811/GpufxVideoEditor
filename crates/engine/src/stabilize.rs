@@ -191,12 +191,18 @@ pub struct ZoomFit {
 /// on (the samples the range reads, the settings, the range): an edit that changes none of that
 /// costs a hash of those samples. The smoothed path is worked out in one sweep over them.
 pub fn auto_zoom(track: &MotionTrack, stabilize: &ClipStabilize, anchor: Time, from: Time, to: Time) -> ZoomFit {
+    auto_zoom_in(fits(), track, stabilize, anchor, from, to)
+}
+
+/// [`auto_zoom`] keeping its answers in `fits` (the tests give their own, so what others keep or
+/// clear does not change what they count).
+fn auto_zoom_in(fits: &Mutex<HashMap<u64, ZoomFit>>, track: &MotionTrack, stabilize: &ClipStabilize, anchor: Time, from: Time, to: Time) -> ZoomFit {
     let key = fit_key(track, stabilize, anchor, from, to);
-    if let Some(fit) = fits().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
+    if let Some(fit) = fits.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&key) {
         return *fit;
     }
     let fit = work_out_zoom(track, stabilize, anchor, from, to);
-    let mut kept = fits().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut kept = fits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if kept.len() >= MAX_KEPT_FITS {
         kept.clear();
     }
@@ -348,10 +354,14 @@ impl Project {
 /// Works out again the zoom of `clip` when its stabilization is automatic, from its track among
 /// `motion_tracks`, over the source range it plays.
 pub(crate) fn refresh_zoom(clip: &mut Clip, motion_tracks: &[MotionTrack]) {
+    refresh_zoom_in(fits(), clip, motion_tracks);
+}
+
+fn refresh_zoom_in(fits: &Mutex<HashMap<u64, ZoomFit>>, clip: &mut Clip, motion_tracks: &[MotionTrack]) {
     let (source, from, to, anchor) = (clip.source.clone(), clip.source_in, clip.source_end(), stabilize_anchor(clip));
     let Some(stabilize) = clip.stabilize.as_mut().filter(|s| s.auto_zoom) else { return };
     let Some(track) = motion_tracks.iter().find(|t| t.id == stabilize.track_id && t.media_path == source) else { return };
-    stabilize.zoom = auto_zoom(track, stabilize, anchor, from, to).zoom;
+    stabilize.zoom = auto_zoom_in(fits, track, stabilize, anchor, from, to).zoom;
 }
 
 /// The source time a tripod holds the camera at: the frame the clip shows first on the timeline
@@ -458,6 +468,8 @@ mod tests {
         let mut tracks = vec![track(samples.collect())];
         let mut clip = crate::project::tests_support::clip();
         clip.stabilize = Some(ClipStabilize { smooth: 0.37, ..ClipStabilize::new(1) });
+        let fits = Mutex::new(HashMap::new());
+        let refresh_zoom = |clip: &mut Clip, tracks: &[MotionTrack]| refresh_zoom_in(&fits, clip, tracks);
         let count = || WORKED_OUT.with(|count| count.get());
         let before = count();
         refresh_zoom(&mut clip, &tracks);

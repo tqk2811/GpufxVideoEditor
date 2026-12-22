@@ -526,7 +526,16 @@ fn stabilize_rows(ui: &mut egui::Ui, state: &mut EditorState, key: ClipKey, clip
     if changed {
         state.live_stabilize(key, engine::ClipStabilize { zoom, auto_zoom: false, ..settings });
     }
-    if state.project().stabilize_edges_show(clip) == Some(true) {
+    let revision = state.revision();
+    let edges_show = match state.ui.stabilize_edges {
+        Some((at, of, shown)) if at == revision && of == key => shown,
+        _ => {
+            let shown = state.project().stabilize_edges_show(clip) == Some(true);
+            state.ui.stabilize_edges = Some((revision, key, shown));
+            shown
+        }
+    };
+    if edges_show {
         ui.colored_label(theme::refused(), language.t(Message::StabilizeEdgesShow));
     }
 }

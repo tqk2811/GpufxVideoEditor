@@ -50,3 +50,4 @@ Agent làm khi user ngủ, mọi lựa chọn dưới đây là tạm.
 - Xoá track camera gỡ chống rung của mọi clip dùng nó mà không báo.
 - Gaussian bị cắt ở hai đầu file (cửa sổ lệch), đầu/cuối file làm mượt kém hơn.
 - Làm mượt theo tham số (cx, cy, scale, góc) thay vì trong không gian pose; với xoay/zoom lớn có thể lệch nhẹ.
+- Đường phẳng (`ClipTransform::cut_rect`) không cắt ảnh chống rung khi clip vừa chống rung vừa xoay, đường layer thì có cắt; xem backlog.
