@@ -101,3 +101,7 @@ Quay toàn màn hình, một vùng hoặc một cửa sổ (Windows Graphics Cap
 ## so sánh với BananaV (editor Rust, host OpenFX và VST 3)
 
 [acasoq-web/BananaV](https://github.com/acasoq-web/BananaV) (GPL-3.0, Rust): video editor phi tuyến mã nguồn mở cho Windows, macOS, Linux; timeline theo track, envelope và keyframe, effect ở mọi cấp (event, track, master), host plugin OpenFX và VST 3, âm thanh và chỉnh màu kiểu studio. Đáng khảo sát cách host OpenFX/VST 3 (mở rộng hệ plugin ngoài WASM audio hiện có), bus master và envelope. GPL nên chỉ đọc học ý tưởng, không chép code. Ghi ngày 2026-12-17.
+
+## làm template từ skill video (GPT-code-video-skills)
+
+[zhenbai123/GPT-code-video-skills](https://github.com/zhenbai123/GPT-code-video-skills) (MIT, tài liệu tiếng Trung): skill cho agent dựng video bằng code. User nhận xét dạng skill này làm template được. Hai phần đáng dùng: (1) script Python (cần ffmpeg) tách video mẫu thành từng cảnh, kèm bảng màu, nhịp, BPM, chuyển cảnh, ghi ra bộ file `VIDEO.md`; từ đó agent có thể dựng template project qua MCP rồi thay media, chữ (gần mục `template project` và `skill "dựng lại animation" cho agent qua MCP`); (2) danh mục 662 skill video mã nguồn mở chia 10 loại (quảng cáo sản phẩm, giải thích, Shorts, logo, MV...) để chọn mẫu tham khảo. Từng skill trong danh mục có giấy phép riêng, phải kiểm trước khi chép. Mới đọc README, chưa đọc mã và chưa chạy thử. Ghi ngày 2026-12-24.
